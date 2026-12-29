@@ -188,31 +188,66 @@ async fn a_swap_by_a_caller_who_cannot_read_the_member_answers_the_same_while_it
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
 }
 
-/// The member compared is another than the one written, and its declaration changes while the holder is read.
+/// The verb is told `unavailable` at once, and never that the comparison failed: with the value the member has, with
+/// another and with none.
 #[tokio::test]
-async fn an_update_compared_with_an_inherited_member_whose_declaration_changes_is_refused() {
+async fn a_verb_whose_swap_compares_an_inherited_member_is_told_unavailable_when_its_declaration_changes() {
     let mut wrong = Vec::new();
     for b in backends() {
-        for change in [false, true] {
-            let n = format!("[{}] change={change}", b.name);
+        for name in [MEMBER, "beside"] {
+            for (case, expected) in [("equal", Some(VALUE)), ("other", Some("fixture-other-8")), ("none", None)] {
+                for change in [false, true] {
+                    let n = format!("[{}] {name} expected {case} change={change}", b.name);
+                    let fx = Fx::new(b.store.clone(), Cfg::default()).await;
+                    let (parent, child, keep) = family(&fx, At::Parent, &["public"]).await;
+                    let seen = register_updater(&fx, child.clone(), name, expected);
+                    let (exec, route) = (fx.exec.clone(), format!("{}:w", fx.o()));
+                    let call = move || {
+                        exec.invoke(&route, Some(VerbKind::Action), &principal("alice"), Vec::new()).map(|_| ())
+                    };
+                    let out = held_read(&fx, &parent, &n, call, || {
+                        if change {
+                            set_props(&fx.exec, &keep, vec![inherited(&["public"], &["public", "owner"])]);
+                        }
+                    });
+                    let lines = answers(&seen);
+                    let stored = row(&fx, &child).contains_key(name);
+                    let want = match (change, case) {
+                        (true, _) => "ERR:unavailable:",
+                        (false, "equal") => "ok",
+                        (false, _) => "ERR:precondition-failed:",
+                    };
+                    // The verb handles the refusal, so its call succeeds.
+                    let ok = out.is_ok() && lines.len() == 1 && lines[0].starts_with(want) && stored == (want == "ok");
+                    if !ok {
+                        wrong.push(format!("{n}: {out:?}, {lines:?}, stored: {stored}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// `set-at-if` takes the same path.
+#[tokio::test]
+async fn a_set_at_if_on_an_inherited_member_whose_declaration_changes_is_unavailable() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for (case, expected) in [("equal", Some(VALUE)), ("other", Some("fixture-other-8")), ("none", None)] {
+            let n = format!("[{}] expected {case}", b.name);
             let fx = Fx::new(b.store.clone(), Cfg::default()).await;
             let (parent, child, keep) = family(&fx, At::Parent, &["public"]).await;
-            let seen = register_updater(&fx, child.clone(), "beside", Some(VALUE));
-            let (exec, route) = (fx.exec.clone(), format!("{}:w", fx.o()));
-            let call = move || exec.invoke(&route, Some(VerbKind::Action), &principal("alice"), Vec::new()).map(|_| ());
+            let (exec, path) = (fx.exec.clone(), child.clone());
+            let call = move || {
+                exec.object_set_at_if(&path, MEMBER, json!(NEW), expected.map(|e| json!(e)), &principal("alice"))
+            };
             let out = held_read(&fx, &parent, &n, call, || {
-                if change {
-                    set_props(&fx.exec, &keep, vec![inherited(&["public"], &["public", "owner"])]);
-                }
+                set_props(&fx.exec, &keep, vec![inherited(&["public"], &["public", "owner"])]);
             });
-            let lines = answers(&seen);
-            let stored = row(&fx, &child).contains_key("beside");
-            // A refusal may end the verb's frame, and so answer as the call.
-            let busy = matches!(out, Err(InvokeError::Busy { .. }))
-                || lines.first().is_some_and(|l| l.starts_with("ERR:unavailable:"));
-            let ok = if change { busy && !stored } else { out.is_ok() && lines == ["ok"] && stored };
-            if !ok {
-                wrong.push(format!("{n}: {out:?}, {lines:?}, stored: {stored}"));
+            let stored = row(&fx, &child).contains_key(MEMBER);
+            if !matches!(out, Err(InvokeError::Busy { retry_after_secs: 1, .. })) || stored {
+                wrong.push(format!("{n}: {out:?}, stored: {stored}"));
             }
         }
     }
