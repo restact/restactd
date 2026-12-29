@@ -670,6 +670,16 @@ fn path_param_collision_message(route: &str) -> String {
     )
 }
 
+/// The stderr line for a declared root `$ref` that the bridge leaves in place while it adds its own arguments.
+fn root_ref_kept_message(route: &str) -> String {
+    let route = restact::output::sanitize_line(route);
+    format!(
+        "restact mcp: route '{route}''s declared input schema has a root $ref that cannot be replaced by its \
+         definition without a change of meaning, so it stays; if that definition allows no other properties, no \
+         arguments satisfy the tool's schema, because the bridge adds its own at the root"
+    )
+}
+
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
 /// index if one is configured — everything `build_catalog` needs per host, replacing
 /// the M0–M4 `(usize, &str, &DiscoveryDoc)` tuple now that there's a third,
@@ -772,6 +782,22 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             None => route_schemas.and_then(|s| s.input.clone()).unwrap_or_else(permissive_schema),
         };
+        let query_schema = verb
+            .http_verb
+            .as_ref()
+            .filter(|_| query_hosts.contains(&host))
+            .and_then(|http| query_argument_schema(&http.request_query));
+        // The bridge's own arguments go at the root, where a closed definition behind a declared root `$ref`
+        // would refuse them. The verb's schema is otherwise used as it is.
+        if verb.input_schema.is_some()
+            && input_schema.contains_key("$ref")
+            && (route_is_templated(route) || query_schema.is_some())
+        {
+            match super::openapi::declared_definition_at_root(&input_schema) {
+                Some(root) => input_schema = Arc::new(root),
+                None => eprintln!("{}", root_ref_kept_message(route)),
+            }
+        }
         // restact#78: a wildcard-templated route's own dynamic tool has no other way to
         // receive the concrete object path a call binds to — merge in a required
         // `__path` property (see `resolve_templated_route`'s doc comment for the
@@ -790,27 +816,24 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
         let mut offers_query = false;
         if let Some(http) = &verb.http_verb {
             description.push_str(HTTP_RESULT_NOTE);
-            if query_hosts.contains(&host) {
-                if let Some(schema) = query_argument_schema(&http.request_query) {
-                    offers_query = true;
-                    if declares_query {
-                        eprintln!(
-                            "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
+            if let Some(schema) = query_schema {
+                offers_query = true;
+                if declares_query {
+                    eprintln!(
+                        "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
                              the bridge's query argument shadows it and a value sent there never reaches the verb",
-                            restact::output::sanitize_line(route)
-                        );
-                    }
-                    let mut m = (*input_schema).clone();
-                    if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
-                    {
-                        props.insert(QUERY_ARG_NAME.to_string(), schema);
-                    }
-                    input_schema = Arc::new(m);
-                    description.push_str(
-                        "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
-                         string or a list of strings); they are sent in the URL, never in the body.",
+                        restact::output::sanitize_line(route)
                     );
                 }
+                let mut m = (*input_schema).clone();
+                if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut() {
+                    props.insert(QUERY_ARG_NAME.to_string(), schema);
+                }
+                input_schema = Arc::new(m);
+                description.push_str(
+                    "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
+                         string or a list of strings); they are sent in the URL, never in the body.",
+                );
             }
             let ceiling = ceilings.get(&host).and_then(Option::as_ref);
             if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
@@ -4588,6 +4611,94 @@ mod tests {
         let by_ref = input(json!({"$ref": "#/components/schemas/Body"}));
         assert!(by_ref["properties"]["n"].is_object() && by_ref["properties"]["__query"].is_object(), "{by_ref}");
         assert_eq!(by_ref, input(body.clone()));
+    }
+
+    /// The tool schema of a declared input on a route with a placeholder.
+    fn declared_on_template(schema: &Value) -> Value {
+        let doc = doc_with_declared("docs/{id}:rename", Some(schema.clone()), None);
+        let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        tool_input(cat.tools.iter().find(|t| t.name.ends_with("rename")).unwrap())
+    }
+
+    fn rename_definition() -> Value {
+        json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": false})
+    }
+
+    #[test]
+    fn a_declared_root_ref_takes_the_path_argument() {
+        let inline = declared_on_template(&rename_definition());
+        assert!(inline["properties"]["title"].is_object() && inline["properties"]["__path"].is_object(), "{inline}");
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": rename_definition()}});
+        assert_eq!(declared_on_template(&by_ref), inline);
+
+        let mut untyped = rename_definition();
+        untyped.as_object_mut().unwrap().remove("type");
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": untyped}});
+        assert_eq!(declared_on_template(&by_ref), inline, "the root's own type is enough");
+    }
+
+    #[test]
+    fn a_declared_root_ref_takes_the_query_argument_and_is_verbatim_without_one() {
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": rename_definition()}});
+        let input = |query: &[&str]| {
+            let mut doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(query));
+            doc.verbs[0].verb.input_schema = Some(by_ref.clone());
+            tool_input(find_tool(&build_catalog(&[hd(0, "default", &doc)], false, true, true), "demo__go"))
+        };
+        let with_query = input(&["a"]);
+        assert!(with_query.get("$ref").is_none(), "{with_query}");
+        assert!(
+            with_query["properties"]["title"].is_object() && with_query["properties"]["__query"].is_object(),
+            "{with_query}"
+        );
+        assert_eq!(input(&[]), by_ref);
+    }
+
+    #[test]
+    fn a_declared_recursive_definition_stays_strict_below_the_root() {
+        for nested in ["#/$defs/Node", "#/$defs/%4Eode", "#/%24defs/Node"] {
+            let node =
+                json!({"type": "object", "properties": {"child": {"$ref": nested}}, "additionalProperties": false});
+            let got = declared_on_template(&json!({"type": "object", "$ref": "#/$defs/Node", "$defs": {"Node": node}}));
+            assert!(got.get("$ref").is_none() && got["properties"]["__path"].is_object(), "{nested}: {got}");
+            assert_eq!(got["properties"]["child"], json!({"$ref": nested}));
+            assert_eq!(got["$defs"]["Node"], node, "{nested}: the nested definition is unchanged");
+        }
+    }
+
+    #[test]
+    fn a_declared_root_ref_that_cannot_be_copied_stays_a_reference() {
+        let closed = rename_definition();
+        let cases = [
+            ("a reference to the root", json!({"$ref": "#"})),
+            (
+                "a cycle",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}}),
+            ),
+            ("an external reference", json!({"$ref": "https://example.com/rename.json"})),
+            ("a dangling reference", json!({"$ref": "#/$defs/Gone", "$defs": {"Rename": closed}})),
+            ("a constraint beside it", json!({"$ref": "#/$defs/A", "required": ["title"], "$defs": {"A": closed}})),
+            ("properties beside it", json!({"$ref": "#/$defs/A", "properties": {"x": true}, "$defs": {"A": closed}})),
+            ("a definition that admits nothing", json!({"$ref": "#/$defs/A", "$defs": {"A": false}})),
+            ("a definition that is not an object", json!({"$ref": "#/$defs/A", "$defs": {"A": {"type": "array"}}})),
+            (
+                "a node that means the root",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {"properties": {"child": {"$ref": "#"}}, "additionalProperties": false}}}),
+            ),
+            (
+                "an identifier in an escaped name",
+                json!({"$ref": "#/$defs/a~1b", "$defs": {"a/b": {"$id": "https://example.com/b", "type": "object"}}}),
+            ),
+        ];
+        for (what, mut schema) in cases {
+            schema["type"] = json!("object");
+            let got = declared_on_template(&schema);
+            assert_eq!(got["$ref"], schema["$ref"], "{what}");
+            assert_eq!(got.get("$defs"), schema.get("$defs"), "{what}");
+            assert!(got["required"].as_array().unwrap().contains(&json!("__path")), "{what}");
+        }
+        let message = root_ref_kept_message("x:y\u{1b}[31m\nrestact mcp: FORGED");
+        assert!(message.contains("x:y") && !message.contains('\u{1b}') && !message.contains('\n'), "{message:?}");
     }
 
     #[test]
