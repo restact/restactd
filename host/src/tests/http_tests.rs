@@ -188,6 +188,7 @@ pub(crate) fn mk_state_bound(
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
@@ -597,6 +598,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
@@ -11627,6 +11629,7 @@ fn oidc_state() -> Arc<AppState> {
             crate::response_budget::DEFAULT_BYTES,
         ))),
         ready_ping: Default::default(),
+        draining: tokio::sync::watch::channel(false).1,
     })
 }
 
