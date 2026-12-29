@@ -35,12 +35,12 @@ freeze already protects someone.
 ### D1. Adoption starts the freeze
 
 The package is every file under `wit/`. It is not frozen until outside adoption, which starts at the
-first release of restactd without an `-rc` suffix, or earlier on the day a maintainer declares it.
-The adoption date is recorded in the line under this ADR's header when it happens.
+first public release of restactd (the first tag with no `-rc` suffix), or earlier on the day the
+maintainer declares it. The adoption date is recorded in the line under this ADR's header when it happens.
 
 ### D2. Before adoption: discouraged, and approved one change at a time
 
-Any change to a file under `wit/`, comments included, needs a maintainer's approval on the issue
+Any change to a file under `wit/`, comments included, needs the maintainer's approval on the issue
 or PR that makes it. An agent that needs one stops and escalates. Doc comments are part of the
 parsed package and flow into generated bindings, so even a comment edit moves the vendored copy and
 the committed bindings.
@@ -114,7 +114,7 @@ The reference host's behaviour, covered by tests on both executor backends:
 - A breaking change needs a new package version and a new feature token, as the draft requires.
   The ADR that makes the first one decides whether the host binds both versions at once.
 - `wit/world.wit` is not edited at all, comments included. A comment edit in a sibling file still
-  needs a maintainer's approval and leaves every declaration identical.
+  needs the maintainer's approval and leaves every declaration identical.
 
 This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Other ADRs that say
 "`world.wit` byte-unchanged" describe the additions they made and stay as written.
@@ -128,7 +128,7 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
 - **Freeze when an outside party is known to depend on the package.** Rejected: once restactd is
   public, anyone may build against the package without telling us. That signal might never be
   observed, so the freeze would start late or never, after a break had already reached someone. The
-  first release without `-rc` is an event we control and can see.
+  first public release is an event we control and can see.
 - **No approval step before adoption.** Rejected: every change moves eight places at once, and the
   package is what the draft and the conformance suite describe. Requiring approval keeps changes
   rare and deliberate.
@@ -146,7 +146,7 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
   first-release runbook [#628](https://github.com/restact/restactd/issues/628). It records the
   adoption date here, adds a byte gate on `world.wit` and its `sdk/rust/wit/` copy, switches the
   docs to the post-adoption rule, and confirms that restact-specs' same-version rule binds.
-- A restact-specs clarification, which needs a maintainer's approval: the draft's "MUST NOT make a
+- A restact-specs clarification, which needs the maintainer's approval: the draft's "MUST NOT make a
   breaking change under the same package version" binds from adoption, so that D3 does not
   contradict it. #798 carries it.
 
@@ -160,7 +160,7 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
 ## Residual risk
 
 1. The contract gate (D2) catches a declaration change, but a re-bless of `wit/.contract-baseline`
-   is one command, and the gate cannot tell whether a maintainer approved it; review has to. The gate
+   is one command, and the gate cannot tell whether the maintainer approved it; review has to. The gate
    ignores comments. The byte gate locks the three `world.wit` copies against
    `scripts/wit-freeze.lock`, written once at adoption, and `--freeze` refuses once the lock is
    real. Resetting or hand-editing the lock is caught only in review. Other files under `wit/` are
