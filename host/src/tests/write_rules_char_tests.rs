@@ -508,12 +508,12 @@ async fn write_rules_char_put_secret() {
         let m = format!("/secrets/{name}");
         for body in [r#"{"version":2}"#, r#"{"value":"s","version":1}"#] {
             let (s, out) = put(&st, &m, body.as_bytes()).await;
-            assert_eq!((s, code_of(&out).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {out}", b.name);
-            assert!(out.contains("'version' is set by the server and cannot be written"), "[{}] {out}", b.name);
+            assert_eq!((s, code_of(&out).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}]", b.name);
+            assert!(out.contains("'version' is set by the server and cannot be written"), "[{}]", b.name);
         }
         assert!(absent(&st, &m).await, "[{}] the refused writes created no secret", b.name);
         let (s, out) = put_secret(&st, Some(&token("alice")), &name, "s3cret").await;
-        assert!(s.is_success(), "[{}] {s}", b.name);
+        assert!(s.is_success(), "[{}] a value alone is stored", b.name);
         let read = get_json(&st, &m).await;
         let stored = b.store.get_attrs(&record_key(&name)).expect("record");
         assert!(!stored.is_empty(), "[{}] the record is stored", b.name);

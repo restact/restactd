@@ -608,7 +608,7 @@ fn a_secret_through_checkpoint_and_restore(env: &[(&str, &str)]) {
     let store = |h: &Host, value: &str| {
         let body = serde_json::json!({"value": value, "verifiers": [{"route": HOOK, "owner": "alice"}]}).to_string();
         let (c, _) = h.call("PUT", &at, "application/json", body.as_bytes());
-        assert_eq!(c / 100, 2, "store the secret: {c}");
+        assert_eq!(c / 100, 2, "store the secret");
     };
 
     let h = start();

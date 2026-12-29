@@ -1556,7 +1556,7 @@ async fn d13_a_delegated_value_put_is_refused_but_a_secret_without_one_may_be_cr
         // Control first: the user's own bearer types the value; the backend is hit once.
         let own = format!("ws/{}/own-key", uniq("w"));
         let (status, _) = put_secret(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
-        assert!(status.is_success(), "[{n}] control: {status}");
+        assert!(status.is_success(), "[{n}] control: the user stores a value");
         assert_eq!(sb.calls("put"), 1, "[{n}] control reached the backend");
         let meta_only = format!("/secrets/ws/{}/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
@@ -1586,7 +1586,7 @@ async fn d7_a_read_only_grant_changes_no_secret() {
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
         let (held, free) = (format!("ws/{}/held", uniq("w")), format!("ws/{}/free", uniq("w")));
         let (status, _) = put_secret(&st, Some(&token(&alice)), &held, "typed-by-the-user").await;
-        assert!(status.is_success(), "[{n}] control: {status}");
+        assert!(status.is_success(), "[{n}] control: the user stores a value");
         let record =
             |name: &str| st.store.get_attrs(&crate::wasm_exec::secret_records::record_key(name)).expect("record");
         let before = record(&held);

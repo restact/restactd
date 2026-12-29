@@ -1450,9 +1450,9 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
     let host = HostProc::start(&[("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display()))]);
 
     let (status, _) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-1");
-    assert!((200..300).contains(&status), "create: {status}");
+    assert!((200..300).contains(&status), "create");
     let (status, _) = host.put_secret("ws/w1/secrets/c7a-stripe-key", "sekrit-2");
-    assert!((200..300).contains(&status), "rotate: {status}");
+    assert!((200..300).contains(&status), "rotate");
     assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
     assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
     host.settle();
@@ -1558,7 +1558,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
     let (status, _) = host.put_secret("ws/w1/secrets/c7a-json-key", "sekrit");
-    assert!((200..300).contains(&status), "{status}");
+    assert!((200..300).contains(&status), "create");
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";

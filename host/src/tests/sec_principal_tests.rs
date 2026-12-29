@@ -795,7 +795,7 @@ async fn sp275_a_value_write_does_not_claim_an_ownerless_secret() {
         assert_eq!(owner_of(&st, &record_key(&legacy)), None, "[{n}] the fixture is ownerless");
 
         let (status, _) = put_secret(&st, Some(&token("carol")), &owned, "s3cret").await;
-        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned secret: {status}");
+        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned secret");
         assert_eq!(
             owner_of(&st, &record_key(&owned)).as_deref(),
             Some("alice"),
