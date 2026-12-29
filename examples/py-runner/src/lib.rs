@@ -869,10 +869,10 @@ fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
     items.into_iter().take(PROPERTY_NAMES_READ_MAX).map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
 }
 
-/// `query`'s arguments with `prefix` and `properties` required.
+/// `query`'s arguments with `prefix` and `properties` required. A `prefix` of `None` is the whole store, as in `query`.
 fn read_query_select_args(args: &CallArgs) -> Result<(QueryArgs, Vec<String>), String> {
     let query = read_query_args("query_select", args, &QUERY_SELECT_NAMES)?;
-    arg_or_kw(args, 0, "prefix")?.ok_or("`prefix` is required")?;
+    raw_arg(args, 0, "prefix")?.ok_or("`prefix` is required")?;
     let properties = arg_or_kw(args, 1, "properties")?.ok_or("`properties` is required")?;
     Ok((query, property_names(properties)?))
 }
@@ -2572,6 +2572,16 @@ mod tests {
                 "select_tuple",
                 "obj.query_select('a/', ('x', 'y'))",
                 select(["a/", "<none>", "false", "<none>", "0", "<none>", r#"["x", "y"]"#]),
+            ),
+            (
+                "select_prefix_none",
+                "obj.query_select(None, ['x'])",
+                select(["", "<none>", "false", "<none>", "0", "<none>", r#"["x"]"#]),
+            ),
+            (
+                "select_prefix_none_kwarg",
+                "obj.query_select(prefix=None, properties=['x'])",
+                select(["", "<none>", "false", "<none>", "0", "<none>", r#"["x"]"#]),
             ),
             (
                 "select_positional",

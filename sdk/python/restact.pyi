@@ -208,7 +208,7 @@ class Obj:
 
     def query_select(
         self,
-        prefix: str,
+        prefix: Optional[str],
         properties: Union[list[str], tuple[str, ...]],
         order_by: Optional[str] = None,
         descending: bool = False,

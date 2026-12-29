@@ -801,7 +801,8 @@ one is required (`None` included), an extra positional argument or an unknown ke
 and the `data` of `publish` may be left out, and then read as empty. If one is given it must be a
 string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
 wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `query`
-and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. A
+and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. The
+`prefix` of `query_select` must be given, and `None` there is the whole store. A
 limit must be an int; a bool or a float raises `invalid-input`. A method belongs to its own object,
 so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier also throws on a missing or non-string argument.
 

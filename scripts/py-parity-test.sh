@@ -351,6 +351,7 @@ select_matrix() {
   sel_same "[$p] query_select: prefix and one name" "$all" '["name"]'
   sel_same "[$p] query_select: two names" "$all" '["name","extra"]'
   sel_same "[$p] query_select: order_by a name not selected" '{"prefix":"sel/","order_by":"rk","limit":50}' '["name"]'
+  sel_same "[$p] query_select: a prefix of None is the whole store, as in query" '{"order_by":"rk","limit":50}' '["name"]'
   sel_same "[$p] query_select: descending" '{"prefix":"sel/","order_by":"rk","descending":true,"limit":50}' '["name"]'
   sel_same "[$p] query_select: predicate on a name not selected" '{"prefix":"sel/","predicate":{"key":"grp","value":"g"},"limit":50}' '["name"]'
   sel_same "[$p] query_select: limit" '{"prefix":"sel/","order_by":"rk","limit":2}' '["name"]'
