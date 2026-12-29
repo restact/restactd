@@ -29,7 +29,7 @@ principal that owns no operations at all on an auth-configured host: the list is
 `DELETE /operations/{id}` is `401`, none consulting the store.
 
 **No pagination, deliberately.** The table is bounded (`MAX_OPERATIONS` = 1024, evicting from the largest holder, so
-it cannot grow without bound) and owner-filtered, so a full listing is at most a few hundred small rows; AIP-158 page
+it cannot grow without bound) and owner-filtered, so a full listing is at most 1,024 small rows in-process and 2,048 on PostgreSQL; AIP-158 page
 tokens would add a cursor protocol to a table that cannot grow. If the bound ever rises
 materially, pagination is the recorded follow-up.
 
