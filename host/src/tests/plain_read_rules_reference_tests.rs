@@ -241,6 +241,7 @@ async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
                     }
                 })
                 .await;
+            assert_eq!(out.first().map(String::as_str), Some("ok"), "[{}] {change:?}: the write was refused", b.name);
             if out.last().map(String::as_str) != Some(NONE) {
                 wrong.push(format!("[{}] {change:?}", b.name));
             }
@@ -257,8 +258,8 @@ async fn a_rule_replaced_while_its_names_are_asked_is_a_change() {
     let s = set_up(fx, Read::GetAt, OWNER).await;
     let (registry, below) = (s.fx.exec.registry().clone(), format!("{}/o", s.ws));
     let noted = registry.declaration_mark();
-    let unchanged = registry.any_read_name(&below, MEMBER, noted, |n| registry.declaration_changed(&below, n, noted));
-    assert!(!unchanged, "control: nothing changed yet");
+    let changed = registry.any_read_name(&below, MEMBER, noted, |n| registry.declaration_changed(&below, n, noted));
+    assert!(!changed, "control: nothing changed yet");
     set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", PUBLIC, OWNER)]);
     let mut replaced = false;
     let changed = registry.any_read_name(&below, MEMBER, noted, |n| {
