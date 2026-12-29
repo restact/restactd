@@ -274,7 +274,7 @@ features and runs against any compliant server.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
   run `git config core.hooksPath .githooks`. `make secrets-scan` (in `make ci`, and CI's
-  `supply-chain` job) scans the whole history; the 7 reviewed test-fixture findings are
+  `supply-chain` job) scans the whole history; the reviewed test-fixture findings are
   fingerprinted in `.gitleaksignore` (restact#301). Never `--no-verify` past a finding: a real
   secret is unstaged and rotated; a false positive gets an inline `gitleaks:allow` or a
   `.gitleaksignore` fingerprint, with a maintainer's OK.
