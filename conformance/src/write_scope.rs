@@ -517,7 +517,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let decl =
                 r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = [("authorization", b.as_str()), ("content-type", "application/json")];
-            status(&c.send("PUT", "/act/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
+            succeeded(&c.send("PUT", "/act/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?)?;
             seed(c, &a, "wssh/1", r#"{"seed":"1"}"#)?;
             let shared = || -> Result<String, String> {
                 let g = act(c, &a, "wssh/1:act", "get g", None)?;

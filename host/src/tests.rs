@@ -123,6 +123,8 @@ pub(crate) mod response_budget_tests;
 #[cfg(test)]
 mod runner_compile_limit_tests;
 #[cfg(test)]
+mod shared_records_tests;
+#[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;

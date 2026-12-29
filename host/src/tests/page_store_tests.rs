@@ -148,7 +148,7 @@ fn walk(store: &Arc<dyn Store>, q: &Query, n: usize) -> Vec<QueryRow> {
 }
 
 fn shown(rows: &[QueryRow]) -> Vec<(String, Attrs)> {
-    rows.iter().map(|r| (r.path.clone(), r.attrs.clone())).collect()
+    rows.iter().map(|r| (r.path.clone(), Attrs::clone(&r.attrs))).collect()
 }
 
 #[test]
