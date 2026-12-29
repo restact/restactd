@@ -215,6 +215,8 @@ fn every_enum_backed_set_is_exactly_its_variants() {
     let published = values(facade::M_EVENTS_PUBLISHED, facade::EVENTS_TOPIC_CLASS);
     let dropped = values(facade::M_EVENTS_DROPPED, facade::EVENTS_TOPIC_CLASS);
     assert_eq!(&published | &dropped, classes);
+    assert_eq!(published, strings([EventsTopicClass::Object, EventsTopicClass::Anchor], |v| v.as_str()));
+    assert_eq!(dropped, strings([EventsTopicClass::Gap], |v| v.as_str()));
 
     let firings = strings(variants!(ScheduleOutcome: Ok, VerbError, TaskFailed), |v| v.as_str());
     assert_eq!(values(facade::M_SCHEDULE_FIRED, facade::SCHEDULE_OUTCOME), firings);

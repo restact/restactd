@@ -1773,7 +1773,7 @@ async fn webhook_pipeline(
     let slot = match state.principal_inflight.try_slot_account(&account) {
         Ok(slot) => slot,
         Err(()) => {
-            audit("quota", None);
+            audit(AuditReason::Quota, None);
             guard.release_awaited().await;
             return Err(Box::new(problem(
                 StatusCode::TOO_MANY_REQUESTS,

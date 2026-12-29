@@ -272,7 +272,7 @@ instruments! {
         "Bytes of the binary values freed.";
     WEBHOOK_DELIVERIES: Counter verify::DELIVERIES_COUNTER,
         [always("scheme", OPEN), always("outcome", verify::OUTCOMES), always("reason", verify::REASONS)],
-        "Webhook deliveries, except those the blocking-read limiter or the verb's execute policy refused.";
+        "Webhook deliveries, except those the blocking-read limiter refused.";
     WEBHOOK_AUDIT_DROPPED: Counter verify::AUDIT_DROPPED_COUNTER,
         [always("reason", verify::FREE_REASONS)],
         "Audit lines of refused deliveries that the rate limit withheld.";

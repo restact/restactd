@@ -203,15 +203,6 @@
       "description": "Calls holding one of the host's execution slots.",
       "labels": [
         {
-          "key": "restact.verb.tier",
-          "always": false,
-          "values": [
-            "wasm",
-            "py",
-            "js"
-          ]
-        },
-        {
           "key": "restact.isolation",
           "always": true,
           "values": [
@@ -679,7 +670,7 @@
       "type": "counter",
       "unit": null,
       "feature": "otel",
-      "description": "Webhook deliveries, except those the blocking-read limiter or the verb's execute policy refused.",
+      "description": "Webhook deliveries, except those the blocking-read limiter refused.",
       "labels": [
         {
           "key": "scheme",

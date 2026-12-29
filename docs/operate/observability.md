@@ -119,7 +119,7 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `http.server.active_requests` | up-down-counter | none | `http.request.method`, `url.scheme` | HTTP requests in progress. |
 | `restact.invoke.duration` | histogram | `s` | `restact.verb.route`, `restact.verb.kind`, `restact.verb.tier`, `restact.invoke.outcome`, `restact.caller.kind` | Latency of verb invocations. |
 | `restact.invoke.fuel` | histogram | `{fuel}` | `restact.verb.route`, `restact.verb.kind` | Compute an invocation used, counted once for the whole call tree. |
-| `restact.invoke.inflight` | up-down-counter | none | `restact.verb.tier` (optional), `restact.isolation` | Calls holding one of the host's execution slots. |
+| `restact.invoke.inflight` | up-down-counter | none | `restact.isolation` | Calls holding one of the host's execution slots. |
 | `restact.worker.spawn.duration` | histogram | `s` | `restact.worker.exit` | Time of one worker run, the verb's own work included. Process isolation only. |
 | `restact.store.op.duration` | histogram | `s` | `restact.store.backend`, `restact.store.op`, `restact.store.outcome` | Latency of object reads, writes, deletes and listings in the store. A verb's reads of one object are not timed. |
 | `restact.events.subscribers` | gauge | none | none | Live event subscriptions. |
@@ -137,7 +137,7 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `restact.guest.log.dropped` | counter | none | `restact.guest.log.reason` | Verb log lines dropped by the log limits. |
 | `restact.store.blob.reclaimed` | counter | none | `restact.store.backend`, `restact.store.blob.path` | Binary values freed because nothing references them any more. |
 | `restact.store.blob.reclaimed_bytes` | counter | none | `restact.store.backend`, `restact.store.blob.path` | Bytes of the binary values freed. |
-| `restact.webhook.deliveries` | counter | none | `scheme`, `outcome`, `reason` | Webhook deliveries, except those the blocking-read limiter or the verb's execute policy refused. |
+| `restact.webhook.deliveries` | counter | none | `scheme`, `outcome`, `reason` | Webhook deliveries, except those the blocking-read limiter refused. |
 | `restact.webhook.audit.dropped` | counter | none | `reason` | Audit lines of refused deliveries that the rate limit withheld. |
 <!-- metrics-table:end -->
 
@@ -149,7 +149,7 @@ The three instruments that carry a verb route label stop adding new label sets a
 
 ## Webhook deliveries
 
-A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes a `warn` line for each refusal on the `restact.webhook.audit` log target and counts each delivery, with the two exceptions below. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
+A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes one `warn` line for each refusal on the `restact.webhook.audit` log target, and counts deliveries. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
 
 ```text
 webhook-audit: reason=mismatch scheme=github route=github/acme:recv
@@ -159,7 +159,7 @@ webhook-audit: outcome=unknown scheme=github route=github/acme:recv
 
 A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host` when the replay guard is full; with no `scope` it is a transient refusal that carries `Retry-After: 1`: the node's claim capacity, or a replay guard that could not record the delivery (its database did not answer, its log could not be written, or the system gave no random bytes). `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
 
-Two refusals write no audit line and are not counted in `restact.webhook.deliveries`: the blocking-read limiter's (`503` or `429`) and the verb's `execute` policy's (`401` or `403`). Both come before the signature check. Look for them in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing if enabled.
+If the blocking-read limiter refuses a delivery (`503` or `429` before the signature check), the host writes no audit line and excludes it from `restact.webhook.deliveries`. Look for it in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing if enabled.
 
 After the signature check, an audit line can carry an `outcome` instead of a refusal reason.
 
@@ -170,7 +170,7 @@ An accepted delivery writes no audit line.
 
 Lines for the reasons any sender can trigger without a valid signature (`too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp` and `future-timestamp`) are limited to 20 per 60 seconds for each reason. The rest are written as they happen. When an owner's share of the replay guard reaches 80%, the host writes `webhook-audit: reason=guard-near-full owner=<tag> count=N cap=N`, once for each time it crosses, where the tag is the first four bytes, in hex, of an opaque owner tag. A holder that finds its claim gone writes `webhook-audit: reason=claim-lost op=accept` or `op=release`.
 
-`restact.webhook.deliveries` counts every delivery except those the blocking-read limiter or the verb's `execute` policy refused. Its `outcome` is `accepted`, `refused`, `released` or `unknown`, and its `reason` is `none` when there is no refusal. It has no route label, so its size stays fixed. `restact.webhook.audit.dropped` counts the audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows.
+`restact.webhook.deliveries` counts deliveries, except those the blocking-read limiter refused. Its `outcome` is `accepted`, `refused`, `released` or `unknown`, and its `reason` is `none` when there is no refusal. It has no route label, so its size stays fixed. `restact.webhook.audit.dropped` counts the audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows.
 
 ## Metering signals
 

@@ -349,4 +349,4 @@ Rotate per sender, and give each route its own secret. When one reference lists 
 
 ## Watching it
 
-A refused delivery writes a `webhook-audit:` line on the `restact.webhook.audit` log target, and a counter records deliveries. [Observability](../operate/observability.md#webhook-deliveries) has the line shapes and the two refusals that are neither logged nor counted. When deliveries fail, [Troubleshooting](../operate/troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
+Every refused delivery writes a `webhook-audit:` line on the `restact.webhook.audit` log target, and a counter records every delivery. [Observability](../operate/observability.md#webhook-deliveries) has the line shapes. When deliveries fail, [Troubleshooting](../operate/troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
