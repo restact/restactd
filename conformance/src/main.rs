@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod compose_limits;
 mod failure_detail;
 mod guest_contract;
 mod write_scope;
@@ -7366,6 +7367,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     vnd_checks(r, has_py, r.features.contains("source-languages"));
     guest_contract::checks(r, disc);
+    compose_limits::checks(r, disc);
     draft_rule_checks(r);
     http_verb_checks(r, disc);
 

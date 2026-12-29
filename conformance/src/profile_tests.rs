@@ -568,6 +568,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COMP-04",
     "OPT/COMP-05",
     "OPT/COMP-06",
+    "OPT/COMPLIMIT-FITS",
+    "OPT/COMPLIMIT-FUEL",
+    "OPT/COMPLIMIT-INVALID",
+    "OPT/COMPLIMIT-LAST",
+    "OPT/COMPLIMIT-OWN",
+    "OPT/COMPLIMIT-PASSED-ON",
+    "OPT/COMPLIMIT-TIME",
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
@@ -805,11 +812,15 @@ fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
-        Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
-                .join("\n")
-                .replace("\r\n", "\n")
-        }
+        Some((head, _)) => [
+            head,
+            include_str!("write_scope.rs"),
+            include_str!("guest_contract.rs"),
+            include_str!("failure_detail.rs"),
+            include_str!("compose_limits.rs"),
+        ]
+        .join("\n")
+        .replace("\r\n", "\n"),
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
