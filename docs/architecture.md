@@ -198,7 +198,7 @@ The data plane uses the store for both collection queries and binary values.
   predicate-filtered, keyset-paginated read that backs `GET /act` object listing and the native `query`
   capability (ACL-filtered above the store: a row shows the path, and to a reader its readable properties); a verb's query prefix outside the listing grammar fails the invocation with `invalid-input` before any store read. It takes a page's sort keys
   first (`Store::page_keys`) and the records a few MiB at a time (`Store::load_rows`), so it does not
-  hold every row it examines at once. A default scan on Mem/Fs; a real indexed SQL query with a
+  hold every row it examines at once. The object listing names the values it needs, and the store builds only those. A default scan on Mem/Fs; a real indexed SQL query with a
   `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
