@@ -2214,29 +2214,12 @@ fn the_pass_answers_as_the_walk_does_with_two_declarations_on_layered_chains() {
 mod pg {
     use super::*;
 
-    /// A store per call over `RESTACT_DATABASE_URL`, or `None` (skip) when it is unset.
     fn pg_stores() -> Option<impl Fn() -> Arc<dyn Store>> {
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-            assert!(
-                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
-                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
-            );
-            eprintln!("SKIP postgres leg of inherit_one_pass_tests: RESTACT_DATABASE_URL unset");
-            return None;
-        };
-        let backend = crate::pg::test_support::backend(&url).expect("connect the PostgreSQL test backend");
-        Some(move || {
-            Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn Store>
-        })
-    }
-
-    fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
-        crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner())
+        crate::pg::test_support::scratch_stores("onep", "inherit_one_pass_tests")
     }
 
     #[test]
     fn pg_sf_one_pass_holds_one_record_and_reads_once() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         let calls: [(&str, Call, bool); 6] = [
             ("GET", call_repr, true),
@@ -2254,7 +2237,6 @@ mod pg {
 
     #[test]
     fn pg_sf_one_pass_bound() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         values_over_the_bound_are_refused(&store);
         used_defaults_count(&store);
@@ -2262,63 +2244,54 @@ mod pg {
 
     #[test]
     fn pg_sf_one_pass_bound_verbs() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         bound_verb_cells(&store);
     }
 
     #[test]
     fn pg_sf_a_frame_on_lent_authority_reads_an_inherited_value_afresh() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         lent_frames::read_afresh(&store);
     }
 
     #[test]
     fn pg_sf_the_guards_of_a_frame_on_lent_authority() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         lent_frames::guards(&store);
     }
 
     #[test]
     fn pg_sf_the_lists() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         list_cells(&store);
     }
 
     #[test]
     fn pg_sf_one_pass_guards() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         guards(&store);
     }
 
     #[test]
     fn pg_sf_the_pass_answers_as_the_walk_does() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         differential(&store, 0..300, false);
     }
 
     #[test]
     fn pg_sf_the_pass_answers_as_the_walk_does_with_two_declarations() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         differential(&store, 0..300, true);
     }
 
     #[test]
     fn pg_sf_the_pass_answers_as_the_walk_does_on_layered_chains() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         layered_differential(&store, 0..100, false);
     }
 
     #[test]
     fn pg_sf_the_pass_answers_as_the_walk_does_with_two_declarations_on_layered_chains() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         layered_differential(&store, 0..100, true);
     }
