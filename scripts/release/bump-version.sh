@@ -168,8 +168,11 @@ unreleased_state() {
 DOC_LINE='(VERSION=|(//! )?restact-sdk = ")'
 # doc_versions FILE -> the version on each such line
 doc_versions() { sed -nE "s,^${DOC_LINE}([^\" ]*).*,\\3,p" "$1"; }
-# doc_candidates FILE -> every prerelease version named anywhere in the file
-doc_candidates() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta|rc)[.0-9]*' "$1" | sed 's/\.$//' | sort -u; }
+# doc_mentions FILE -> every version named anywhere in the file, but not the WIT package's or an address
+doc_mentions() {
+  sed -E -e 's#(rest-act:plugin[a-z/-]*@)[0-9.]+#\1#g' -e 's#[0-9]+(\.[0-9]+){3,}##g' "$1" \
+    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]*[0-9A-Za-z])?' | sort -u
+}
 
 # ---------------------------------------------------------------------------------------------
 # Writers: each writes the edited copy of $1 to $2.
@@ -285,14 +288,14 @@ expect_lock() {
   done
 }
 
-# expect_doc FILE LABEL VERSION : one version line at VERSION, and no other candidate in the text
+# expect_doc FILE LABEL VERSION : one version line at VERSION, and no other version in the text
 expect_doc() {
   [ -f "$1" ] || { fail "$2: missing"; return; }
   local got v
   got="$(doc_versions "$1")"
   if [ -z "$got" ]; then fail "$2: no line names the crate's version"
   elif [ "$got" != "$3" ]; then fail "$2: names version $(printf '%s' "$got" | tr '\n' ' '), want one line with $3"; fi
-  for v in $(doc_candidates "$1"); do
+  for v in $(doc_mentions "$1"); do
     [ "$v" = "$3" ] || [ "$v" = "$got" ] || fail "$2: also names $v, want $3"
   done
 }
@@ -400,6 +403,7 @@ edit_lock "$ROOT/Cargo.lock" "$STAGE/root.lock" "$NEW" $MEMBER_NAMES
 # shellcheck disable=SC2086
 expect_lock "$ROOT/Cargo.lock" "Cargo.lock" "$WS_VER" $MEMBER_NAMES
 add_edit Cargo.lock "$STAGE/root.lock"
+[ "$ERRS" -eq 0 ] || die "Cargo.lock is not consistent; run scripts/release/bump-version.sh --check"
 bump_doc "$CRATE_DOC" "$STAGE/crate-doc" "$WS_VER" "$NEW"
 
 if is_final "$NEW"; then

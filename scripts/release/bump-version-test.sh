@@ -555,6 +555,16 @@ bump "$D" --check
 [ "$RC" -eq 0 ] && ok "--check allows a second mention of the current candidate" || bad "--check allows a second mention of the current candidate" "$OUT"
 expect_fail_untouched "a bump that would leave an old candidate in cli/README.md is refused" "$D" 0.1.0-rc.2
 
+# A final version has no -rc to give it away: every other mention counts, the WIT package and addresses do not.
+drift_doc doc-clifinal cli/README.md 's/^# restact$/# restact 0.0.9/' "--check fails when cli/README.md names another final version in its text"
+drift_doc doc-cliquoted cli/README.md 's/^VERSION=.*/&\
+VERSION="0.0.9"/' "--check fails on a second, quoted VERSION line"
+D="$(new_fixture doc-final 0.1.0 0.1.0)"
+printf '\nrestact-sdk = { version = "0.1.0", features = ["compose"] }\ncurl http://127.0.0.1:8080/ # rest-act:plugin/object@0.1.0\n' >> "$D/sdk/rust/README.md"
+bump "$D" --check
+[ "$RC" -eq 0 ] && ok "--check allows an address, the WIT package and a second current version" || bad "--check allows an address, the WIT package and a second current version" "$OUT"
+expect_fail_untouched "a final-to-patch bump that would leave an old version in the SDK README is refused" "$D" 0.1.1 --sdk 0.1.1
+
 # --check is local: no network, no build. With no cargo on the PATH it must still pass.
 if PATH=/usr/bin:/bin command -v cargo >/dev/null 2>&1; then
   ok "(skipped) cargo is on the minimal PATH here"

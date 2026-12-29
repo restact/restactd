@@ -27,7 +27,7 @@ Pass `--sdk` whenever `sdk/rust` changed since the last release tag, its `wit/` 
 
 A version is `MAJOR.MINOR.PATCH` with an optional `-prerelease`, no leading `v` and no build metadata, and it must be greater than the current one in semver order (`rc.2` is below `rc.10`, and `rc.1` is below the final). `--sdk` follows the same rule against the SDK's current version.
 
-The script checks everything before it edits anything, so a refused bump leaves the tree as it was. It edits text only: no cargo, no network. It refuses a bump that would leave an older candidate version anywhere in the three crate docs. A final version renames `## [Unreleased]` to `## [X.Y.Z] - DATE` and puts a fresh empty `## [Unreleased]` above it, and it refuses an empty Unreleased section. A release candidate leaves the changelog alone. It never commits, tags or pushes.
+The script checks everything before it edits anything, so a refused bump leaves the tree as it was. It edits text only: no cargo, no network. It refuses a bump that would leave an older version anywhere in the three crate docs. A final version renames `## [Unreleased]` to `## [X.Y.Z] - DATE` and puts a fresh empty `## [Unreleased]` above it, and it refuses an empty Unreleased section. A release candidate leaves the changelog alone. It never commits, tags or pushes.
 
 ## Check
 
