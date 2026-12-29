@@ -135,12 +135,12 @@ pub fn challenge_of(verifier: &str) -> String {
     b64url(d.as_ref())
 }
 
+/// A client grant as the host sends it: the client's label is in `actor`; the top-level one is there only once set.
 fn grant_json(id: &str, read_only: bool, label: &str, expires_at: u64) -> Value {
     json!({
         "id": id, "subject": SUBJECT,
         "actor": {"kind": "client", "id": ACTOR, "label": label},
-        "read_only": read_only, "created_at": now(), "expires_at": expires_at,
-        "label": label
+        "read_only": read_only, "created_at": now(), "expires_at": expires_at
     })
 }
 
@@ -256,11 +256,14 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
         ("PATCH", p) if p == format!("/act/tokens/grants/{}", s.grant_id) => {
             let ro = body["read_only"].as_bool().unwrap_or(true);
             let ttl = body["ttl_seconds"].as_u64().unwrap_or(3600);
-            let label = body["label"].as_str().unwrap_or("x").to_string();
             if let Some(hook) = &s.patch_hook {
                 hook();
             }
-            json_reply(200, &grant_json(&s.grant_id, ro, &label, now() + ttl))
+            let mut g = grant_json(&s.grant_id, ro, "x", now() + ttl);
+            if let Some(l) = body["label"].as_str() {
+                g["label"] = json!(l);
+            }
+            json_reply(200, &g)
         }
         ("GET", "/act/tokens/grants") => {
             json_reply(200, &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}))

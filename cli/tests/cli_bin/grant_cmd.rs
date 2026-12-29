@@ -749,6 +749,9 @@ async fn grant_rm_set_ls_and_damaged_record() {
         for want in [id.as_str(), "listed-label", "agent"] {
             assert!(o.out.contains(want), "ls lacks {want}: {}", o.out);
         }
+        let o = restact(&d, &[], None, &["--json", "--context", "main", "grant", "ls"]);
+        assert_eq!(o.code, 0, "ls --json: {}", o.all());
+        assert!(o.out.contains("listed-label"), "ls --json lacks the label: {}", o.out);
         assert_eq!(
             h.to("GET", "/act/tokens/grants")[0].header("authorization"),
             Some(format!("Bearer {USER_TOKEN}").as_str()),

@@ -784,7 +784,23 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_ttl, utc};
+    use super::{parse_ttl, utc, GrantView};
+    use serde_json::json;
+
+    #[test]
+    fn a_grant_label_is_the_one_set_on_the_grant_or_else_the_client_s() {
+        let label = |actor, top: Option<&str>| {
+            let mut v = json!({"id": "g1", "actor": actor, "expires_at": 1});
+            if let Some(l) = top {
+                v["label"] = json!(l);
+            }
+            GrantView::from_wire(&v, None).expect("a grant").label
+        };
+        let client = json!({"kind": "client", "id": "client:1", "label": "docs agent"});
+        assert_eq!(label(client.clone(), None).as_deref(), Some("docs agent"));
+        assert_eq!(label(client, Some("renamed")).as_deref(), Some("renamed"));
+        assert_eq!(label(json!({"kind": "principal", "sub": "bob"}), None), None);
+    }
 
     #[test]
     fn a_duration_is_seconds_or_a_number_with_a_unit() {
