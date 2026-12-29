@@ -18,7 +18,7 @@ use crate::tests::running_read_rules_case_tests::declare;
 use crate::tests::running_read_rules_tests::{Cfg, Fx, MEMBER};
 
 /// Whether the reader got to its hold, waiting while it is still running.
-fn held<T>(reached: &Receiver<()>, reader: &JoinHandle<T>) -> bool {
+pub(super) fn held<T>(reached: &Receiver<()>, reader: &JoinHandle<T>) -> bool {
     let until = Instant::now() + Duration::from_secs(60);
     loop {
         match reached.recv_timeout(Duration::from_millis(50)) {
@@ -62,17 +62,17 @@ fn under_changes<T: Send + 'static>(
     (thread.join().expect("reader thread"), made)
 }
 
-struct Turns {
-    name: &'static str,
+pub(super) struct Turns {
+    pub(super) name: &'static str,
     /// The read list before the first change, then each list in turn.
-    read: &'static [&'static str],
-    changes: &'static [&'static [&'static str]],
-    want: Got,
+    pub(super) read: &'static [&'static str],
+    pub(super) changes: &'static [&'static [&'static str]],
+    pub(super) want: Got,
 }
 
-const CAROL: &[&str] = &["sub:carol"];
+pub(super) const CAROL: &[&str] = &["sub:carol"];
 
-const TURNS: [Turns; 4] = [
+pub(super) const TURNS: [Turns; 4] = [
     Turns { name: "two changes ending open", read: OWNER, changes: &[CAROL, PUBLIC], want: Got::Value },
     Turns { name: "two changes ending closed", read: OWNER, changes: &[PUBLIC, OWNER], want: Got::Nothing },
     Turns { name: "three changes ending open", read: OWNER, changes: &[CAROL, OWNER, PUBLIC], want: Got::Unavailable },
@@ -107,7 +107,7 @@ async fn a_read_is_refused_after_three_changes_in_a_row() {
 }
 
 /// A `GET` of `path` as bob: the status, `Retry-After` and what the body gave for the member.
-fn get(st: Arc<AppState>, path: String) -> impl FnOnce() -> (StatusCode, Option<String>, Got) {
+pub(super) fn get(st: Arc<AppState>, path: String) -> impl FnOnce() -> (StatusCode, Option<String>, Got) {
     move || {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async move {

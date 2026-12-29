@@ -13,7 +13,7 @@ use crate::tests::running_read_rules_case_tests::{declare, route, At, OTHER};
 use crate::tests::running_read_rules_tests::{open_rules, principal, Cfg, Fx, MEMBER, VALUE};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Plane {
+pub(super) enum Plane {
     /// `GET /act`: path order, returning the member.
     Listing,
     /// A verb's query of whole rows.
@@ -22,34 +22,34 @@ enum Plane {
     Selected,
 }
 
-const PLANES: [Plane; 3] = [Plane::Listing, Plane::Query, Plane::Selected];
+pub(super) const PLANES: [Plane; 3] = [Plane::Listing, Plane::Query, Plane::Selected];
 
 /// One row of a page: its last segment, what it gave for the member, and whether it is ordered by the value.
 #[derive(Debug, PartialEq)]
-struct Row {
-    name: String,
-    got: Got,
+pub(super) struct Row {
+    pub(super) name: String,
+    pub(super) got: Got,
 }
 
 #[derive(Debug, PartialEq)]
-struct Page {
-    rows: Vec<Row>,
+pub(super) struct Page {
+    pub(super) rows: Vec<Row>,
     /// A listing's rows shown as a path alone.
     bare: Vec<String>,
     /// Rows whose sort value is the fixture's value.
     ordered_on_value: Vec<String>,
-    next: Option<String>,
-    refused: bool,
+    pub(super) next: Option<String>,
+    pub(super) refused: bool,
 }
 
 #[derive(Clone, Copy, Default)]
-struct Ask<'a> {
-    filter: Option<&'a str>,
-    order: bool,
-    token: Option<&'a str>,
+pub(super) struct Ask<'a> {
+    pub(super) filter: Option<&'a str>,
+    pub(super) order: bool,
+    pub(super) token: Option<&'a str>,
 }
 
-fn page_reader(fx: &Fx, plane: Plane, ask: Ask<'_>) -> Box<dyn FnOnce() -> Page + Send> {
+pub(super) fn page_reader(fx: &Fx, plane: Plane, ask: Ask<'_>) -> Box<dyn FnOnce() -> Page + Send> {
     let (exec, prefix) = (fx.exec.clone(), format!("{}/", fx.root));
     let (filter, order, token) = (ask.filter.map(str::to_string), ask.order, ask.token.map(str::to_string));
     Box::new(move || {
@@ -103,12 +103,12 @@ enum Change {
     OtherTree,
 }
 
-fn row(fx: &Fx, name: &str) -> String {
+pub(super) fn row(fx: &Fx, name: &str) -> String {
     format!("{}/{name}", fx.root)
 }
 
 /// Rows `a`, `b` and `c`; only `b` holds the fixture's value.
-async fn set_up(fx: &Fx, read: &[&str]) -> String {
+pub(super) async fn set_up(fx: &Fx, read: &[&str]) -> String {
     let keep = route(fx, At::Pattern);
     declare(fx, &keep, "instance", false, read, OWNER);
     for (name, value) in [("a", OTHER), ("b", VALUE), ("c", OTHER)] {
@@ -152,7 +152,7 @@ async fn held_page(fx: &Fx, keep: &str, plane: Plane, ask: Ask<'_>, change: Chan
     (page, all() != held)
 }
 
-fn rows(of: &[(&str, Got)]) -> Vec<Row> {
+pub(super) fn rows(of: &[(&str, Got)]) -> Vec<Row> {
     of.iter().map(|(n, g)| Row { name: n.to_string(), got: *g }).collect()
 }
 
