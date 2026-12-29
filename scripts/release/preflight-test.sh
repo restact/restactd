@@ -162,6 +162,9 @@ R="$(fx_repo "$TMP" req 0.1.0 final)"
 ( cd "$R" && sed 's/version = "=0.1.0"/version = "=0.0.9"/' Cargo.toml > Cargo.toml.new && mv Cargo.toml.new Cargo.toml \
   && git -c user.name=t -c user.email=t@example.invalid commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_refused "an exact internal requirement out of step is refused" "$R" 'bump-version|requires|Cargo\.toml' --tag v0.1.0
+R="$(fx_repo "$TMP" drift-doc 0.1.0 final)"
+printf '# restact\n\nVERSION=0.0.9\n' > "$R/cli/README.md"
+expect_refused "a crate README that names another version is refused" "$R" 'cli/README\.md' --tag v0.1.0
 
 # ---- refused: the committed third-party notices are stale (make check-notices) ----------------------
 R="$(fx_repo "$TMP" notices 0.1.0 final)"

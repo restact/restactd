@@ -268,6 +268,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     let mut features = vec![
         "data-plane",
         "composition",
+        // `compose.invoke-limited`: one composed call within limits its caller sets (ADR-0231).
+        "composition-limits",
         "code-management",
         "conditional-requests",
         // Guaranteed atomic single-resource conditional writes (ADR-0061): the

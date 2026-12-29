@@ -107,6 +107,10 @@ dependencies = [
 ]
 LOCK
   fx_changelog_file "$d/CHANGELOG.md" "$kind"
+  # The crates' own docs, which bump-version.sh --check reads.
+  printf '# restact\n\n```sh\nVERSION=%s\n```\n' "$v" > "$d/cli/README.md"
+  printf '# restact-sdk\n\n```toml\nrestact-sdk = "%s"\n```\n' "$s" > "$d/sdk/rust/README.md"
+  printf '//! ```toml\n//! restact-sdk = "%s"\n//! ```\n' "$s" > "$d/sdk/rust/src/lib.rs"
   # The release notes read the WIT package and the specification revision from the tree.
   mkdir -p "$d/wit" "$d/release"
   printf '// fixture world\n\npackage rest-act:plugin@0.1.0;\n\nworld verb {}\n' > "$d/wit/world.wit"

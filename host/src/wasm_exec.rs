@@ -3971,6 +3971,16 @@ impl HostState {
     }
 
     fn compose_invoke_inner(&mut self, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
+        self.compose_within(verb, input, None)
+    }
+
+    /// The one entry of a composed call, plain or within the limits its caller sets for it (ADR-0231).
+    fn compose_within(
+        &mut self,
+        verb: String,
+        input: Vec<u8>,
+        limits: Option<CallLimits>,
+    ) -> std::result::Result<Vec<u8>, InvocationError> {
         self.open_after_refusal()?;
         // Capability attenuation (E-3): this verb may compose only if `compose`
         // is in its EFFECTIVE (attenuated) capability set — even if its code
@@ -3991,6 +4001,9 @@ impl HostState {
         let http_frame = self.http.as_ref().is_some_and(|h| h.is_http());
         if http_frame && !self.allowed_calls.contains(&verb) {
             return Err(ie("forbidden-side-effect", http_compose_detail(&verb, "is reached through a '*:' pattern")));
+        }
+        if limits.is_some_and(|l| (l.fuel, l.wall_ms) == (None, None) || l.fuel == Some(0) || l.wall_ms == Some(0)) {
+            return Err(ie("invalid-input", "a limited call needs a fuel or a time limit, each above zero".into()));
         }
         // Fan-out cap for this instance (a composition bound → composition-cycle/508).
         if self.fan_out >= MAX_FANOUT {
@@ -4057,13 +4070,15 @@ impl HostState {
             VerbKind::Action
         };
         let above = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+        let budget = CallBudget::carve(&self.pool, &self.tree_deadline, limits.unwrap_or_default());
+        let own_deadline = budget.deadline.as_ref().map(DeadlineScope::enter);
         let core_result = invoke_core(
             &self.ctx,
             &verb,
             input,
-            &self.pool,
+            budget.pool(),
             &self.llm_calls,
-            &self.tree_deadline,
+            budget.deadline.as_ref().unwrap_or(&self.tree_deadline),
             &self.delegation_refusal,
             &self.call_stack,
             &self.principal,
@@ -4087,7 +4102,10 @@ impl HostState {
                 },
             },
         );
+        drop(own_deadline);
         drop(above);
+        let met = core_result.as_ref().err().and_then(|e| budget.met(e, self.ctx.tick_ms));
+        drop(budget);
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
         if let Some(span) = &span {
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
@@ -4101,6 +4119,10 @@ impl HostState {
                 caller_kind,
                 metric_start.elapsed().as_secs_f64(),
             );
+        }
+        if let Some(limit) = met {
+            self.failed_children.met_limit(limit);
+            return Err(ie(CALL_LIMIT_CODE, limit.detail().into()));
         }
         match core_result {
             Ok(bytes) => Ok(bytes),
@@ -6416,7 +6438,8 @@ impl TreeRefusals {
     fn record(&mut self, code: &str, detail: &str) {
         // Only a code a verb may not raise is ever looked up. A native verb can pass on any code its child made up, so
         // keeping the others would let the record grow with every call.
-        if !self.reserves(code) {
+        // `call-limit` is the calling frame's alone (`frame_outcome`), so no other verb of the tree may pass one on.
+        if !self.reserves(code) || code == CALL_LIMIT_CODE {
             return;
         }
         let detail = clip_detail(detail);
@@ -6841,6 +6864,14 @@ fn frame_outcome(
     match r {
         Err(InvokeError::Guest { code, message }) => Err(match (children.passed_on(&code, &message), script) {
             (Some(child), _) => InvokeError::VerbFailed(child),
+            // Left as it is when no call of this frame met its limit, and then refused as a forgery.
+            (None, _) if code == CALL_LIMIT_CODE => match children.limit() {
+                Some(limit) => {
+                    let InvocationError { code, message } = limit.passed_on();
+                    InvokeError::Guest { code, message }
+                }
+                None => InvokeError::Guest { code, message },
+            },
             (None, Some(language)) if code == FailureKind::ScriptError.code() => {
                 InvokeError::VerbFailed(Box::new(Failure::script_error(&message, language)))
             }
@@ -6864,7 +6895,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     clamp_monotonic_clock(&mut linker)?;
     clamp_output_stream_writes(&mut linker)?;
     clamp_poll(&mut linker)?;
-    // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
+    // Bindgen-link every host interface EXCEPT compose. `compose` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
     // `&mut HostState`, with no fuel access (C3 boundary-debit needs it).
@@ -6900,7 +6931,91 @@ fn refund_fuel(pool: &AtomicU64, amount: u64) {
     }
 }
 
-/// Manual host wrapper for `compose.invoke`. To keep the whole call tree bounded by
+/// The fuel and the time of one composed call. With no limit they are the caller's own.
+struct CallBudget<'a> {
+    tree: &'a Arc<AtomicU64>,
+    /// The call's own pool and whether it got the whole limit, not the less that the request had left.
+    own: Option<(Arc<AtomicU64>, bool)>,
+    /// The call's own deadline, capped by the caller's. Its clock starts when the called verb is armed.
+    deadline: Option<Arc<TreeDeadline>>,
+}
+
+impl<'a> CallBudget<'a> {
+    fn carve(tree: &'a Arc<AtomicU64>, around: &TreeDeadline, limits: CallLimits) -> Self {
+        let own = limits.fuel.map(|limit| {
+            let granted = reserve_fuel(tree, limit);
+            (Arc::new(AtomicU64::new(granted)), granted == limit)
+        });
+        let deadline = limits.wall_ms.map(|ms| {
+            Arc::new(TreeDeadline {
+                cap: around.get(),
+                frames_end: Mutex::new(around.frames_end()),
+                ..TreeDeadline::new(std::time::Duration::from_millis(ms.into()))
+            })
+        });
+        CallBudget { tree, own, deadline }
+    }
+
+    fn pool(&self) -> &Arc<AtomicU64> {
+        self.own.as_ref().map_or(self.tree, |(pool, _)| pool)
+    }
+
+    /// The limit of this call that ended it with `e`, if one did: its pool is empty and the request's was not the
+    /// smaller, or its deadline came and is before every deadline around it. The epoch may stop a
+    /// frame early, by up to one tick plus the part of a millisecond that `frame_deadline_ticks` drops.
+    fn met(&self, e: &InvokeError, tick_ms: u64) -> Option<CallLimit> {
+        match e {
+            InvokeError::OutOfFuel | InvokeError::BudgetExhausted => self.fuel_met(),
+            InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, .. } => self.fuel_met(),
+            InvokeError::Guest { code, .. } if code == "cpu-budget" => self.fuel_met(),
+            InvokeError::Timeout => self.time_met(tick_ms),
+            InvokeError::Guest { code, .. } if code == "timeout" => self.time_met(tick_ms),
+            _ => None,
+        }
+    }
+
+    fn fuel_met(&self) -> Option<CallLimit> {
+        let (pool, whole) = self.own.as_ref()?;
+        (*whole && pool.load(Ordering::Acquire) == 0).then_some(CallLimit::Fuel)
+    }
+
+    fn time_met(&self, tick_ms: u64) -> Option<CallLimit> {
+        let deadline = self.deadline.as_ref()?;
+        let at = (*deadline.at.get()?)?;
+        let first = [deadline.cap, WORKER_DEADLINE.get().copied()].into_iter().flatten().all(|around| at < around);
+        let reached = std::time::Instant::now() + std::time::Duration::from_millis(tick_ms + 1) >= at;
+        (first && reached).then_some(CallLimit::Time)
+    }
+}
+
+impl Drop for CallBudget<'_> {
+    /// What the call did not use goes back to the request's pool, however the call was left.
+    fn drop(&mut self) {
+        if let Some((pool, _)) = &self.own {
+            refund_fuel(self.tree, pool.swap(0, Ordering::AcqRel));
+        }
+    }
+}
+
+impl CallLimit {
+    /// What the verb that set the limit is told.
+    fn detail(self) -> &'static str {
+        match self {
+            CallLimit::Fuel => "the call used up its fuel limit",
+            CallLimit::Time => "the call ran past its time limit",
+        }
+    }
+
+    /// What that verb's own caller is told when the verb returns the `call-limit` it was given.
+    fn passed_on(self) -> InvocationError {
+        match self {
+            CallLimit::Fuel => ie("cpu-budget", "a call of this verb used up its fuel limit".into()),
+            CallLimit::Time => ie("timeout", "a call of this verb ran past its time limit".into()),
+        }
+    }
+}
+
+/// Manual host wrapper for `compose.invoke` and `compose.invoke-limited`. To keep the whole call tree bounded by
 /// ONE shared fuel budget regardless of whether a frame burns before or after it
 /// composes (C3), the wrapper LENDS the calling frame's currently-unburned store fuel
 /// back to the shared `pool` before dispatching the child (so the child and its
@@ -6910,8 +7025,24 @@ fn refund_fuel(pool: &AtomicU64, amount: u64) {
 /// re-grant itself fuel the parent still holds — the depth× overspend (and the
 /// matching quota under-count) is closed for every burn/compose ordering.
 fn compose_invoke_trampoline(
-    mut caller: wasmtime::StoreContextMut<'_, HostState>,
+    caller: wasmtime::StoreContextMut<'_, HostState>,
     (verb, input): (String, Vec<u8>),
+) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
+    lend_and_call(caller, verb, input, None)
+}
+
+fn compose_invoke_limited_trampoline(
+    caller: wasmtime::StoreContextMut<'_, HostState>,
+    (verb, input, limits): (String, Vec<u8>, rest_act::plugin::compose::CallLimits),
+) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
+    lend_and_call(caller, verb, input, Some(CallLimits { fuel: limits.fuel, wall_ms: limits.wall_ms }))
+}
+
+fn lend_and_call(
+    mut caller: wasmtime::StoreContextMut<'_, HostState>,
+    verb: String,
+    input: Vec<u8>,
+    limits: Option<CallLimits>,
 ) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
     let pool = caller.data().pool.clone();
     let lent = caller.get_fuel().unwrap_or(0);
@@ -6919,22 +7050,14 @@ fn compose_invoke_trampoline(
     // counted in both the pool and the (still-fueled) parent store (double-spend).
     let out = if lent > 0 && caller.set_fuel(0).is_ok() {
         refund_fuel(&pool, lent);
-        let out = timed_child_call(caller.data_mut(), verb, input);
+        let out = timed_child_call(caller.data_mut(), verb, input, limits);
         let reclaim = reserve_fuel(&pool, lent);
         let _ = caller.set_fuel(reclaim);
         out
     } else {
-        timed_child_call(caller.data_mut(), verb, input)
+        timed_child_call(caller.data_mut(), verb, input, limits)
     };
     trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
-}
-
-/// Manual host wrapper for `compose.invoke-limited`.
-fn compose_invoke_limited_trampoline(
-    _caller: wasmtime::StoreContextMut<'_, HostState>,
-    (_verb, _input, _limits): (String, Vec<u8>, rest_act::plugin::compose::CallLimits),
-) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
-    Ok((Err(unsupported_function("compose.invoke-limited")),))
 }
 
 /// One compose call, timed so the calling frame's own run time leaves it out.
@@ -6942,9 +7065,10 @@ fn timed_child_call(
     state: &mut HostState,
     verb: String,
     input: Vec<u8>,
+    limits: Option<CallLimits>,
 ) -> std::result::Result<Vec<u8>, InvocationError> {
     let _other = OtherTree::enter();
-    state.compose_invoke_inner(verb, input)
+    state.compose_within(verb, input, limits)
 }
 
 thread_local! {
@@ -11227,6 +11351,9 @@ pub(crate) mod loaded_cache_tests;
 
 #[cfg(test)]
 mod trap_fuel_refund_tests;
+
+#[cfg(test)]
+mod compose_limits_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {
