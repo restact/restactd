@@ -7,7 +7,8 @@
 # The first form rewrites the workspace version in the root Cargo.toml (the version and the
 # exact `=` requirements in [workspace.dependencies]), the Cargo.lock entries of the workspace
 # members, and, for a final version, renames `## [Unreleased]` in CHANGELOG.md. With --sdk it does
-# the same for the SDK (sdk/rust and the restact-sdk entries of the SDK locks). Everything is
+# the same for the SDK (sdk/rust and the restact-sdk entries of the SDK locks). The files that ship
+# inside a crate and name its version (CRATE_DOC, SDK_DOCS) move with it. Everything is
 # validated and built in a scratch directory first; a failed bump leaves the tree untouched.
 # It never commits, tags or pushes, and it never builds: the lock entries are edited as text.
 #
@@ -20,6 +21,9 @@ export LC_ALL=C
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SDK_LOCKS="sdk/rust/Cargo.lock examples/word-count-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/obj-probe-wscope-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/bytes-sdk/Cargo.lock examples/http-sdk/Cargo.lock"
+# Files published inside a crate that name its version: a published crate cannot be corrected.
+CRATE_DOC="cli/README.md"
+SDK_DOCS="sdk/rust/README.md sdk/rust/src/lib.rs"
 # Workspace crates other than members that must carry an exact `=` requirement in
 # [workspace.dependencies] (a publishable lockstep crate pins them).
 REQUIRED_REQS="restact-cwasm"
@@ -159,6 +163,17 @@ unreleased_state() {
   ' "$1"
 }
 
+# The one line of a crate's doc that names its version: `VERSION=X` or `restact-sdk = "X"` (in a doc
+# comment too). Group 1 is what precedes the version.
+DOC_LINE='(VERSION=|(//! )?restact-sdk = ")'
+# doc_versions FILE -> the version on each such line
+doc_versions() { sed -nE "s,^${DOC_LINE}([^\" ]*).*,\\3,p" "$1"; }
+# doc_mentions FILE -> every version named anywhere in the file, but not the WIT package's or an address
+doc_mentions() {
+  sed -E -e 's#(rest-act:plugin[a-z/-]*@)[0-9.]+#\1#g' -e 's#[0-9]+(\.[0-9]+){3,}##g' "$1" \
+    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]*[0-9A-Za-z])?' | sort -u
+}
+
 # ---------------------------------------------------------------------------------------------
 # Writers: each writes the edited copy of $1 to $2.
 # ---------------------------------------------------------------------------------------------
@@ -194,6 +209,7 @@ edit_pkg_version() { # edit_pkg_version SRC DST VERSION : the [package] version 
     { print }
   ' "$1" >"$2"
 }
+edit_doc() { sed -E "s,^${DOC_LINE}[^\" ]*,\\1$3," "$1" >"$2"; } # edit_doc SRC DST VERSION
 edit_changelog() { # edit_changelog SRC DST VERSION DATE : rename Unreleased, fresh one above
   VER="$3" DATE="$4" awk '
     /^## \[Unreleased\][ \t]*$/ { print; print ""; print "## [" ENVIRON["VER"] "] - " ENVIRON["DATE"]; next }
@@ -272,6 +288,18 @@ expect_lock() {
   done
 }
 
+# expect_doc FILE LABEL VERSION : one version line at VERSION, and no other version in the text
+expect_doc() {
+  [ -f "$1" ] || { fail "$2: missing"; return; }
+  local got v
+  got="$(doc_versions "$1")"
+  if [ -z "$got" ]; then fail "$2: no line names the crate's version"
+  elif [ "$got" != "$3" ]; then fail "$2: names version $(printf '%s' "$got" | tr '\n' ' '), want one line with $3"; fi
+  for v in $(doc_mentions "$1"); do
+    [ "$v" = "$3" ] || [ "$v" = "$got" ] || fail "$2: also names $v, want $3"
+  done
+}
+
 check_changelog() { # check_changelog FILE LABEL
   [ -f "$1" ] || { fail "$2: missing"; return; }
   case "$(unreleased_state "$1")" in
@@ -295,11 +323,13 @@ do_check() {
   # shellcheck disable=SC2086
   expect_lock "$ROOT/Cargo.lock" "Cargo.lock" "$WS_VER" $MEMBER_NAMES
   check_changelog "$ROOT/CHANGELOG.md" "CHANGELOG.md"
+  expect_doc "$ROOT/$CRATE_DOC" "$CRATE_DOC" "$WS_VER"
   if [ -f "$ROOT/sdk/rust/Cargo.toml" ]; then
-    local sv lk
+    local sv lk doc
     sv="$(pkg_version "$ROOT/sdk/rust/Cargo.toml")"
     [ -n "$sv" ] || fail "sdk/rust/Cargo.toml: no [package] version"
     for lk in $SDK_LOCKS; do expect_lock "$ROOT/$lk" "$lk" "$sv" restact-sdk; done
+    for doc in $SDK_DOCS; do expect_doc "$ROOT/$doc" "$doc" "$sv"; done
     check_changelog "$ROOT/sdk/rust/CHANGELOG.md" "sdk/rust/CHANGELOG.md"
   else
     fail "sdk/rust/Cargo.toml: missing"
@@ -356,6 +386,14 @@ STAGE="$SCRATCH/stage"; mkdir -p "$STAGE"
 EDITS=""   # lines "REL STAGEFILE"
 add_edit() { EDITS="$EDITS$1 $2
 "; }
+bump_doc() { # bump_doc REL STAGEFILE OLD NEW
+  expect_doc "$ROOT/$1" "$1" "$3"
+  [ "$ERRS" -eq 0 ] || die "$1 is not consistent; run scripts/release/bump-version.sh --check"
+  edit_doc "$ROOT/$1" "$2" "$4"
+  expect_doc "$2" "$1" "$4"
+  [ "$ERRS" -eq 0 ] || die "$1 would still name an old version; change that text first"
+  add_edit "$1" "$2"
+}
 
 # shellcheck disable=SC2086
 edit_root "$ROOT/Cargo.toml" "$STAGE/root.toml" "$NEW" $REQ_NAMES
@@ -365,6 +403,8 @@ edit_lock "$ROOT/Cargo.lock" "$STAGE/root.lock" "$NEW" $MEMBER_NAMES
 # shellcheck disable=SC2086
 expect_lock "$ROOT/Cargo.lock" "Cargo.lock" "$WS_VER" $MEMBER_NAMES
 add_edit Cargo.lock "$STAGE/root.lock"
+[ "$ERRS" -eq 0 ] || die "Cargo.lock is not consistent; run scripts/release/bump-version.sh --check"
+bump_doc "$CRATE_DOC" "$STAGE/crate-doc" "$WS_VER" "$NEW"
 
 if is_final "$NEW"; then
   [ -f "$ROOT/CHANGELOG.md" ] || die "CHANGELOG.md is missing"
@@ -393,6 +433,11 @@ if [ "$HAVE_SDK" = 1 ]; then
     [ "$ERRS" -eq 0 ] || die "an SDK lock is not consistent; run scripts/release/bump-version.sh --check"
     edit_lock "$ROOT/$lk" "$STAGE/sdklock.$i" "$SDK_NEW" restact-sdk
     add_edit "$lk" "$STAGE/sdklock.$i"
+  done
+  i=0
+  for doc in $SDK_DOCS; do
+    i=$((i + 1))
+    bump_doc "$doc" "$STAGE/sdkdoc.$i" "$SDK_CUR" "$SDK_NEW"
   done
   if is_final "$SDK_NEW"; then
     [ -f "$ROOT/sdk/rust/CHANGELOG.md" ] || die "sdk/rust/CHANGELOG.md is missing"
