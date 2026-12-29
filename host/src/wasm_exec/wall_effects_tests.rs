@@ -60,6 +60,8 @@ fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
         updated: std::collections::BTreeSet::new(),
+        noted: u64::MAX,
+        swapped: HashSet::new(),
     });
     st
 }

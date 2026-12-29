@@ -2140,6 +2140,10 @@ struct ObjData {
     /// Paths a held `update-at` found stored at its call, the bound one included. The commit refuses the whole
     /// write set when one is gone (ADR-0230 D4).
     updated: std::collections::BTreeSet<String>,
+    /// The registry's declaration mark from before the loaded rows were read.
+    noted: u64,
+    /// Names of the bound object this frame stored by compare-and-swap: its own writes, outside `wrote_instance`.
+    swapped: HashSet<String>,
 }
 
 impl ObjData {
@@ -2178,6 +2182,9 @@ impl ObjData {
         self.pending_create = false;
     }
 }
+
+/// A value from the loaded copy, with the shared value read for it (`Some(None)`: absent).
+type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
 
 /// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
 /// leaves nothing (ADR-0127 D5).
@@ -2252,6 +2259,36 @@ struct ForeignBuf {
     /// This frame deleted the object: it commits as a deletion in the write set, or as nothing when the frame
     /// was the object's pending creator.
     deleted: bool,
+    /// The registry's declaration mark from before the row was read.
+    noted: u64,
+}
+
+impl ForeignBuf {
+    /// Loads the object under a brief lock. A load error fails the write: an empty view could erase keys.
+    fn load(ctx: &ExecCtx, path: &str) -> std::result::Result<Self, InvocationError> {
+        let noted = ctx.registry.declaration_mark();
+        let attrs = {
+            let lock = ctx.lock_for(path);
+            let _held = lock.lock_safe();
+            ctx.store.get_attrs(path).map_err(|e| invoke_error_to_ie(store_fault(path, "read", &e)))?
+        };
+        Ok(Self {
+            pending_create: attrs.is_empty(),
+            ancestry_checked: None,
+            deleted: false,
+            stored: attrs.clone(),
+            attrs,
+            wrote: HashSet::new(),
+            noted,
+        })
+    }
+
+    /// Whether the buffer's answer for `name` predates a change of its declarations and is not the frame's own
+    /// write. A pending creation holds nothing but the frame's writes.
+    fn outdated(&self, registry: &Registry, path: &str, name: &str) -> bool {
+        registry.declaration_changed(path, name, self.noted)
+            && !(self.pending_create || self.deleted || self.wrote.contains(name))
+    }
 }
 
 /// A frame's foreign write buffers by path; empty below atomic-invocation.
@@ -4181,11 +4218,61 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
+        let (found, seen) = self.copy_value(&name)?;
+        let Some(d) = self.data.as_ref() else { return Ok(found) };
+        // Judged first, then the marks: a copy older than a change answers only for what the call wrote.
+        if self.ctx.registry.declaration_changed(&d.object_path, &name, d.noted) {
+            if !self.call_wrote(d, &name) {
+                // A deleted object reads as absent.
+                if d.deleted {
+                    return Ok(None);
+                }
+                return self.reread_bound(&name);
+            }
+            // The call removed its own value: what shows in its place is resolved again.
+            if d.wrote_instance.contains(&name) && !d.instance_attrs.contains_key(&name) && !d.deleted {
+                self.forget_inherited();
+                return Ok(self.copy_value(&name)?.0);
+            }
+        }
+        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
+            d.note_shared(&name, v);
+        }
+        Ok(found)
+    }
+
+    /// Whether the frame wrote `name` of the bound object under the scope the name has now.
+    fn call_wrote(&self, d: &ObjData, name: &str) -> bool {
+        if self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared()) {
+            d.wrote_shared.contains(name)
+        } else {
+            d.wrote_instance.contains(name) || d.swapped.contains(name)
+        }
+    }
+
+    /// The bound object's `name` read from the store again under the rule in force.
+    fn reread_bound(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        let path = d.object_path.clone();
+        let shared = self.ctx.registry.resolve_property(&path, name).is_some_and(|r| r.is_shared());
+        let creating =
+            d.pending_create && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
+        if creating && !shared {
+            // Nothing is stored: the copy holds what the call wrote, and what it inherits is resolved again.
+            self.forget_inherited();
+            return Ok(self.copy_value(name)?.0);
+        }
+        self.get_at_noted(&path, name, creating)
+    }
+
+    /// `get` from the frame's loaded copy. The second item is the shared value read, for the caller to keep if
+    /// it gives the answer.
+    fn copy_value(&mut self, name: &str) -> std::result::Result<Copied, InvokeError> {
         {
-            let Some(d) = self.data.as_ref() else { return Ok(None) };
+            let Some(d) = self.data.as_ref() else { return Ok((None, None)) };
             let (path, attrs, creating) = (&d.object_path, &d.instance_attrs, d.pending_create);
-            if !self.ctx.bound_read_allowed(path, attrs, &self.principal, &name, creating)? {
-                return Ok(None);
+            if !self.ctx.bound_read_allowed(path, attrs, &self.principal, name, creating)? {
+                return Ok((None, None));
             }
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
@@ -4193,23 +4280,23 @@ impl HostState {
         // A frame on lent authority remembers none (ADR-0112).
         let mut unkept = BTreeMap::new();
         {
-            let Some(d) = self.data.as_mut() else { return Ok(None) };
-            if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+            let Some(d) = self.data.as_mut() else { return Ok((None, None)) };
+            if !d.instance_attrs.is_empty() && !d.inherited.contains_key(name) && !d.inherit_checked.contains(name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, name, d.held())?
                 {
                     let unfit = match found {
                         found if self.lent => found,
                         found => {
-                            let unfit = found.and_then(|hv| d.keep_inherited(name.clone(), hv).err());
+                            let unfit = found.and_then(|hv| d.keep_inherited(name.to_string(), hv).err());
                             if unfit.is_none() {
-                                d.inherit_checked.insert(name.clone());
+                                d.inherit_checked.insert(name.to_string());
                             }
                             unfit
                         }
                     };
                     if let Some(hv) = unfit {
-                        unkept.insert(name.clone(), hv);
+                        unkept.insert(name.to_string(), hv);
                     }
                 }
             }
@@ -4224,10 +4311,10 @@ impl HostState {
                 if unkept.is_empty() { &d.inherited } else { &unkept },
                 &d.def_path,
                 &this.principal,
-                &name,
+                name,
                 d.pending_create,
                 // A name this frame wrote answers from its buffer, which is no read of the record.
-                &mut |v| seen = (d.shared_loaded && !d.wrote_shared.contains(&name)).then(|| v.cloned()),
+                &mut |v| seen = (d.shared_loaded && !d.wrote_shared.contains(name)).then(|| v.cloned()),
             )
         };
         let mut found = read(self)?;
@@ -4239,10 +4326,7 @@ impl HostState {
         if turned_shared && self.load_shared_late()? {
             found = read(self)?;
         }
-        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
-            d.note_shared(&name, v);
-        }
-        Ok(found)
+        Ok((found, seen))
     }
 
     fn set_value(
@@ -4460,7 +4544,8 @@ impl HostState {
         let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
-        let view = match held.foreign.get(path) {
+        let buffer = held.foreign.get(path);
+        let view = match buffer {
             Some(buf) => Some((&buf.attrs, buf.pending_create)),
             None => self.data.as_ref().filter(|_| creating).map(|d| (&d.instance_attrs, true)),
         };
@@ -4469,6 +4554,15 @@ impl HostState {
                 self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note)
             }
             None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note),
+        };
+        // Judged first, then the marks: an outdated buffer's answer is dropped for the stored row's.
+        let (found, seen) = if buffer.is_some_and(|b| b.outdated(&self.ctx.registry, path, name)) {
+            let mut fresh = None;
+            let mut note = |home: &str, v: Option<&serde_json::Value>| fresh = (home == own).then(|| v.cloned());
+            let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note);
+            (found, fresh)
+        } else {
+            (found, seen)
         };
         if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
             d.note_shared(name, v);
@@ -4681,6 +4775,7 @@ impl HostState {
         match self.data.as_mut().filter(|d| d.object_path == path) {
             Some(d) => {
                 d.wrote_instance.remove(&name);
+                d.swapped.insert(name.clone());
                 match row.filter(|_| d.pending_create) {
                     Some(row) => d.adopt_created(row),
                     None => {
@@ -4853,25 +4948,7 @@ impl HostState {
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
-            let attrs = {
-                let lock = ctx.lock_for(path);
-                let _held = lock.lock_safe();
-                match ctx.store.get_attrs(path) {
-                    Ok(m) => m,
-                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
-                }
-            };
-            d.foreign.insert(
-                path.to_string(),
-                ForeignBuf {
-                    pending_create: attrs.is_empty(),
-                    ancestry_checked: None,
-                    deleted: false,
-                    stored: attrs.clone(),
-                    attrs,
-                    wrote: HashSet::new(),
-                },
-            );
+            d.foreign.insert(path.to_string(), ForeignBuf::load(&ctx, path)?);
         }
         let buf = match d.foreign.get_mut(path) {
             Some(b) => b,
@@ -4972,27 +5049,7 @@ impl HostState {
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
-            // Snapshot under a brief lock; a load error fails the write (fail
-            // closed — never start from an empty view that could erase keys).
-            let attrs = {
-                let lock = ctx.lock_for(&path);
-                let _held = lock.lock_safe();
-                match ctx.store.get_attrs(&path) {
-                    Ok(m) => m,
-                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
-                }
-            };
-            d.foreign.insert(
-                path.clone(),
-                ForeignBuf {
-                    pending_create: attrs.is_empty(),
-                    ancestry_checked: None,
-                    deleted: false,
-                    stored: attrs.clone(),
-                    attrs,
-                    wrote: HashSet::new(),
-                },
-            );
+            d.foreign.insert(path.clone(), ForeignBuf::load(&ctx, &path)?);
         }
         let buf = match d.foreign.get_mut(&path) {
             Some(b) => b,
@@ -5138,25 +5195,7 @@ impl HostState {
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
-            let attrs = {
-                let lock = ctx.lock_for(&path);
-                let _held = lock.lock_safe();
-                match ctx.store.get_attrs(&path) {
-                    Ok(m) => m,
-                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
-                }
-            };
-            d.foreign.insert(
-                path.clone(),
-                ForeignBuf {
-                    pending_create: attrs.is_empty(),
-                    ancestry_checked: None,
-                    deleted: false,
-                    stored: attrs.clone(),
-                    attrs,
-                    wrote: HashSet::new(),
-                },
-            );
+            d.foreign.insert(path.clone(), ForeignBuf::load(&ctx, &path)?);
         }
         let buf = match d.foreign.get_mut(&path) {
             Some(b) => b,
@@ -5388,25 +5427,7 @@ impl HostState {
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
-            let attrs = {
-                let lock = ctx.lock_for(path);
-                let _held = lock.lock_safe();
-                match ctx.store.get_attrs(path) {
-                    Ok(m) => m,
-                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
-                }
-            };
-            d.foreign.insert(
-                path.to_string(),
-                ForeignBuf {
-                    pending_create: attrs.is_empty(),
-                    ancestry_checked: None,
-                    deleted: false,
-                    stored: attrs.clone(),
-                    attrs,
-                    wrote: HashSet::new(),
-                },
-            );
+            d.foreign.insert(path.to_string(), ForeignBuf::load(&ctx, path)?);
         }
         let created = d.pending_created();
         let Some(buf) = d.foreign.get_mut(path) else {
@@ -5557,25 +5578,7 @@ impl HostState {
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
-            let attrs = {
-                let lock = ctx.lock_for(path);
-                let _held = lock.lock_safe();
-                match ctx.store.get_attrs(path) {
-                    Ok(m) => m,
-                    Err(e) => return Err(invoke_error_to_ie(store_fault(path, "read", &e))),
-                }
-            };
-            d.foreign.insert(
-                path.to_string(),
-                ForeignBuf {
-                    pending_create: attrs.is_empty(),
-                    ancestry_checked: None,
-                    deleted: false,
-                    stored: attrs.clone(),
-                    attrs,
-                    wrote: HashSet::new(),
-                },
-            );
+            d.foreign.insert(path.to_string(), ForeignBuf::load(&ctx, path)?);
         }
         let Some(buf) = d.foreign.get_mut(path) else {
             return Err(ie("internal", "foreign write buffer missing".into()));
@@ -8676,6 +8679,8 @@ fn try_load_frame_snapshot(
     principal: &Principal,
     lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
+    // Noted before any row is read, so no copy is newer than its number.
+    let noted = ctx.registry.declaration_mark();
     let instance_key = object_path.to_string();
     // The `@shared/<def>` key is read only when a rule in effect stores its value there: the buffered
     // `get`, `set` and `remove` route by the rule, not by what this verb declares (ADR-0220).
@@ -8757,6 +8762,8 @@ fn try_load_frame_snapshot(
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
         updated: std::collections::BTreeSet::new(),
+        noted,
+        swapped: HashSet::new(),
     };
     for (name, found) in seeded.into_iter().flatten() {
         // Together within the bound, so each is kept.
@@ -11070,6 +11077,8 @@ mod script_blob_read_tests {
                 deleted: false,
                 closed_paths: std::collections::BTreeSet::new(),
                 updated: std::collections::BTreeSet::new(),
+                noted: u64::MAX,
+                swapped: HashSet::new(),
             }),
             request: None,
             script_heap,

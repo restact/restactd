@@ -283,6 +283,24 @@ fn prune(slots: &mut [Slot], fitting: u8) {
     }
 }
 
+/// One ancestor record as a holder, with what is worked out of it once for every rule asked.
+struct Holding<'a> {
+    attrs: &'a crate::store::Attrs,
+    creator: Option<&'a str>,
+    owner: String,
+    /// What names the caller here.
+    named: std::cell::OnceCell<Rc<crate::store::Attrs>>,
+    /// The verdict of the record's own read rule.
+    own: Option<Option<bool>>,
+}
+
+impl<'a> Holding<'a> {
+    fn new(attrs: &'a crate::store::Attrs, creator: Option<&'a str>) -> Self {
+        let owner = acl_owner_of(attrs, creator);
+        Self { attrs, creator, owner, named: Default::default(), own: None }
+    }
+}
+
 /// The verdicts under which `principal` reads a holder with no `$policy`, owned by `owner`.
 fn unjudged(owner: &str, principal: &Principal) -> u8 {
     let mut admits = 1 << ANCHOR_ADMITS | 1 << LISTED;
@@ -505,21 +523,12 @@ impl ExecCtx {
                 continue;
             }
             let buffered = held.foreign.get(&ancestor);
-            let attrs = match (buffered, found.record.as_deref()) {
-                (Some(b), _) => &b.attrs,
-                (None, Some(record)) => record,
-                (None, None) => continue,
-            };
+            if buffered.is_none() && found.record.is_none() {
+                continue;
+            }
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
-            let owner = acl_owner_of(attrs, creator);
-            // What names the caller here, for every rule asked below.
-            let named = std::cell::OnceCell::new();
-            let name_all = || {
-                let kept = found.record.as_ref().filter(|_| buffered.is_none());
-                kept.and_then(|record| super::memoised_naming(record, principal))
-                    .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
-            };
-            let mut own: Option<Option<bool>> = None;
+            let mut copy = buffered.map(|b| Holding::new(&b.attrs, creator));
+            let mut stored = None;
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
                 if slot.covered() == possible
@@ -531,19 +540,37 @@ impl ExecCtx {
                 {
                     continue;
                 }
+                // A buffer older than a change of this declaration answers only for what the frame wrote.
+                let from_buffer = buffered.is_some_and(|b| !b.outdated(&self.registry, &ancestor, rule.name()));
+                let source = if from_buffer {
+                    copy.as_mut()
+                } else {
+                    if stored.is_none() {
+                        stored = found.record.as_deref().map(|record| Holding::new(record, None));
+                    }
+                    stored.as_mut()
+                };
+                let Some(Holding { attrs, creator, owner, named, own }) = source else { continue };
+                let attrs: &crate::store::Attrs = attrs;
                 let Some(value) = attrs.get(rule.name()) else { continue };
-                if own == Some(Some(false))
-                    || !self.holder_admits(&ancestor, &owner, named.get_or_init(name_all), rule, principal)
+                // What names the caller here, for every rule asked below.
+                let name_all = || {
+                    let kept = found.record.as_ref().filter(|_| !from_buffer);
+                    kept.and_then(|record| super::memoised_naming(record, principal))
+                        .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
+                };
+                if *own == Some(Some(false))
+                    || !self.holder_admits(&ancestor, owner, named.get_or_init(name_all), rule, principal)
                 {
                     slot.hide(&ancestor);
                     continue;
                 }
                 // Condition 1, once per record.
-                let verdict = match own {
+                let verdict = match *own {
                     Some(verdict) => verdict,
                     None => {
-                        let parsed = found.policy.clone().filter(|_| buffered.is_none());
-                        let judged = as_created(attrs, creator);
+                        let parsed = found.policy.clone().filter(|_| !from_buffer);
+                        let judged = as_created(attrs, *creator);
                         *own.insert(self.holder_verdict(
                             path,
                             &ancestor,
@@ -557,7 +584,7 @@ impl ExecCtx {
                 let admits = match verdict {
                     Some(true) => possible,
                     Some(false) => 0,
-                    None => unjudged(&acl_owner_of(attrs, creator), principal) & possible,
+                    None => unjudged(owner, principal) & possible,
                 };
                 if admits == 0 {
                     slot.hide(&ancestor);

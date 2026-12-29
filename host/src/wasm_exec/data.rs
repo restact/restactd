@@ -11550,6 +11550,7 @@ mod tests {
                 pending_create: false,
                 ancestry_checked: None,
                 deleted: false,
+                noted: u64::MAX,
             };
             assert_eq!(get(&ForeignBufs::from([("ws/h".to_string(), buffer)])), None);
             assert_eq!(get(&none), Some(serde_json::json!("v")));
@@ -16526,6 +16527,7 @@ mod tests {
                 pending_create: true,
                 ancestry_checked: None,
                 deleted: false,
+                noted: u64::MAX,
             };
             let commit = |bound: &str, foreign_path: &str| {
                 exec.ctx.registry.insert(bound, "edit", mk());
@@ -17387,6 +17389,7 @@ mod tests {
                     pending_create: false,
                     ancestry_checked: None,
                     deleted: false,
+                    noted: u64::MAX,
                 },
             );
             let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
