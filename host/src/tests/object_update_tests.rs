@@ -611,9 +611,11 @@ async fn an_object_gone_before_the_commit_is_a_conflict_and_nothing_held_is_stor
             let ok = parked(&fx, &bound, &ops, || async {}).await.expect("control: nothing is deleted");
             assert_eq!(ok[0], "ok", "[{n}] control: {ok:?}");
             assert_eq!(fx.members(target).await["a"], "2", "[{n}] control: stored");
-            fx.seed(target, json!({"a":"1"})).await;
-            fx.seed(&bound, json!({"a":"1"})).await;
-            fx.seed(&extra, json!({"a":"1"})).await;
+            // A PUT merges, so the control's writes go only with the objects.
+            for p in [&bound, &far, &extra] {
+                delete(&fx, p).await;
+                fx.seed(p, json!({"a":"1"})).await;
+            }
 
             let before = std::sync::Mutex::new(None);
             let res = parked(&fx, &bound, &ops, || async {
