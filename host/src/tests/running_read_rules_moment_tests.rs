@@ -225,20 +225,37 @@ async fn an_http_verb_judges_a_held_ancestor_as_stored_when_its_rule_changes_dur
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
 }
 
-/// After the call deletes its bound object a `shared` name is still read, and the commit compares what was read.
+/// Alice replaces the object with these members, under a policy that lets bob write and delete it but not read it.
+async fn put_unread_by_bob(fx: &Fx, path: &str, mut members: Value) {
+    members["$policy"] = json!({"read":["owner"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]});
+    let (status, body) = fx.send("PUT", path, "application/json", &members.to_string()).await;
+    assert!(matches!(status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT: {status} {body}");
+}
+
+/// After the call deletes its bound object a `shared` name is still read, whoever could read the object, and the
+/// commit compares what was read.
 #[tokio::test]
 async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
     let mut wrong = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            for (changed, other_writer) in [(true, true), (false, true), (true, false), (false, false)] {
+            for (who, changed, other_writer) in [
+                ("alice", true, true),
+                ("alice", false, true),
+                ("alice", true, false),
+                ("alice", false, false),
+                ("bob", true, true),
+                ("bob", false, true),
+                ("bob", true, false),
+                ("bob", false, false),
+            ] {
                 let fx = Fx::new(b.store.clone(), Cfg { atomic, ..Cfg::default() }).await;
                 let (shared, own) = ("cnt", "own");
                 let props = |read| vec![prop(shared, "shared", read, WRITERS), prop(own, "instance", read, OWNER)];
                 let keep = route(&fx, At::Pattern);
                 deploy_declarer(&fx, &keep);
                 set_props(&fx, &keep, props(PUBLIC));
-                fx.put(&fx.o(), json!({ "x": "1", own: VALUE })).await;
+                put_unread_by_bob(&fx, &fx.o(), json!({ "x": "1", own: VALUE })).await;
                 assert!(fx.run("alice", "run", &format!("set {shared} 41")) == ["ok"], "setup: shared value");
 
                 let input = [
@@ -252,7 +269,7 @@ async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
                 let (call, second) = at_gate(
                     &fx,
                     &fx.gate(),
-                    || start(&fx, &format!("{}/{{id}}", fx.root), &fx.o(), "alice", &input),
+                    || start(&fx, &format!("{}/{{id}}", fx.root), &fx.o(), who, &input),
                     || async {
                         if changed {
                             set_props(&fx, &keep, props(WIDER));
@@ -270,7 +287,7 @@ async fn a_shared_name_read_after_a_bound_delete_is_compared_at_commit() {
                 second.release();
                 let (ended, out) = call.end();
                 assert!(out.len() == 6 && out[0] == "ok" && out[5] == "ok", "[{}] the call ran", b.name);
-                let case = format!("[{}] atomic={atomic} changed={changed} other={other_writer}", b.name);
+                let case = format!("[{}] {who} atomic={atomic} changed={changed} other={other_writer}", b.name);
                 if out[2] != NONE {
                     wrong.push(format!("{case}: the object's own name"));
                 }
@@ -478,7 +495,11 @@ async fn check_removed_then_shared(turns: Turns) {
                 )
                 .await;
                 if let Some(inside) = inside {
-                    inside.during(|| set_props(&fx, &keep, props("shared", PUBLIC)));
+                    // The frame's own copy of the shared record holds 41.
+                    inside.during(|| {
+                        set_props(&fx, &keep, props("shared", PUBLIC));
+                        assert!(fx.run("alice", "run", &format!("set {MEMBER} 43")) == ["ok"], "setup: newer value");
+                    });
                 }
                 assert!(second.wait_reached(Duration::from_secs(60)), "the second hold did not fire");
                 let parked = Instant::now();
@@ -492,7 +513,11 @@ async fn check_removed_then_shared(turns: Turns) {
                 let (ended, out) = call.end();
                 assert!(out.len() == 5 && out[0] == "ok" && out[4] == "ok", "[{}] the call ran", b.name);
                 let case = format!("[{}] atomic={atomic} other={other_writer}", b.name);
-                if out[2] != "41" {
+                let given = match turns {
+                    Turns::BeforeTheRead => "41",
+                    Turns::DuringTheRead => "43",
+                };
+                if out[2] != given {
                     wrong.push(format!("{case}: the read"));
                 }
                 let stored = fx.st.store.get_attrs(&format!("@shared/{}/{{id}}", fx.root)).expect("read");
