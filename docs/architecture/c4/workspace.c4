@@ -363,7 +363,7 @@ model {
     restactd.host.management -> restactd.host.policy "uses" #Minor
     restactd.host.management -> restactd.host.registry "uses"
     restactd.host.management -> restactd.host.wasm_exec "uses"
-    restactd.host.management -> restactd.host.write_rules "uses" #Minor
+    restactd.host.management -> restactd.host.write_rules "uses"
     restactd.host.mcp_facet -> restactd.host.app_state "uses" #Minor
     restactd.host.mcp_facet -> restactd.host.auth "uses" #Minor
     restactd.host.mcp_facet -> restactd.host.data_plane "uses" #Minor
@@ -690,6 +690,7 @@ views {
         include restactd.host.telemetry
         include restactd.host.wasm_exec
         include restactd.host.webhook_replay
+        include restactd.host.write_rules
         exclude * -> * where tag is #Minor
         autoLayout LeftRight
     }
@@ -730,10 +731,12 @@ views {
         include restactd.host.registrations
         include restactd.host.registry
         include restactd.host.wasm_exec
+        include restactd.host.write_rules
         exclude restactd.host.compile_cache -> restactd.host.wasm_exec
         exclude restactd.host.egress -> restactd.host.wasm_exec
         exclude restactd.host.http_util -> restactd.host.wasm_exec
         exclude restactd.host.http_verb -> restactd.host.http_util
+        exclude restactd.host.http_verb -> restactd.host.write_rules
         exclude restactd.host.lib -> restactd.host.registry
         exclude restactd.host.lib -> restactd.host.wasm_exec
         exclude restactd.host.llm -> restactd.host.http_verb
@@ -743,6 +746,9 @@ views {
         exclude restactd.host.registrations -> restactd.host.invoke
         exclude restactd.host.registry -> restactd.host.wasm_exec
         exclude restactd.host.wasm_exec -> restactd.host.http_util
+        exclude restactd.host.write_rules -> restactd.host.lib
+        exclude restactd.host.write_rules -> restactd.host.management
+        exclude restactd.host.write_rules -> restactd.host.registry
         autoLayout LeftRight
     }
 
@@ -1033,6 +1039,7 @@ views {
         title "Support (4 of 4)"
         description "Modules from secrets_openbao through write_rules and their dependencies."
         include restactd.host.boot_error
+        include restactd.host.management
         include restactd.host.pg
         include restactd.host.process_exec
         include restactd.host.secrets_openbao
@@ -1048,12 +1055,14 @@ views {
         include restactd.host.write_rules
         exclude restactd.host.pg -> restactd.host.sync
         exclude restactd.host.pg -> restactd.host.wasm_exec
+        exclude restactd.host.seed -> restactd.host.management
         exclude restactd.host.seed -> restactd.host.store
         exclude restactd.host.seed -> restactd.host.wasm_exec
         exclude restactd.host.store -> restactd.host.sync
         exclude restactd.host.store -> restactd.host.wasm_exec
         exclude restactd.host.wasm_exec -> restactd.host.sync
         exclude restactd.host.wasm_exec -> restactd.host.wasi_limits
+        exclude restactd.host.write_rules -> restactd.host.management
         autoLayout LeftRight
     }
 
