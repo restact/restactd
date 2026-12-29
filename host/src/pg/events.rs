@@ -1183,7 +1183,7 @@ mod tests {
     /// restact#681: a publish whose commit lands after a later seq was allocated is never skipped by the
     /// listener. Here one publisher holds its transaction open while another publishes; the second must wait
     /// (seqs are allocated in commit order) and both reach the node's bus.
-    /// Kills: allocating the seq before taking the lock; a `seq > last_seen` drain over out-of-order commits.
+    /// Kills: a publish that does not wait for the ledger lock; a `seq > last_seen` drain over out-of-order commits.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_late_commit_is_never_skipped_by_deliver_since_681() {
         scratch_nodes(2, |url| async move {
@@ -3153,6 +3153,18 @@ mod tests {
         }
     }
 
+    /// Reads `stream` into `text` until it holds `want`, for 60 s in all: the keep-alive lines must not extend it.
+    async fn read_until(stream: &mut axum::body::BodyDataStream, text: &mut String, want: &str) {
+        use tokio_stream::StreamExt as _;
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !text.contains(want) {
+            match tokio::time::timeout_at(end, stream.next()).await {
+                Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                _ => break,
+            }
+        }
+    }
+
     /// How many `onDelete` frames an exact SSE stream shows for one delete. With `race`, the delete commits after
     /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
     /// way the node's catch-up drain then hands the stream the row, as the listener would.
@@ -3213,12 +3225,7 @@ mod tests {
                 deliver_since(&pool, &bus, &mut last_seen).await;
                 let mut stream = resp.into_body().into_data_stream();
                 let mut text = String::new();
-                while !text.contains("event: onDelete") {
-                    match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
-                        Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                        _ => break,
-                    }
-                }
+                read_until(&mut stream, &mut text, "event: onDelete").await;
                 while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
                     text.push_str(&String::from_utf8_lossy(&c));
                 }
@@ -3256,7 +3263,6 @@ mod tests {
     /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
             assert!(
@@ -3302,12 +3308,7 @@ mod tests {
             deliver_since(&pool, &bus, &mut last_seen).await;
             let mut stream = resp.into_body().into_data_stream();
             let mut text = String::new();
-            while !text.contains("event: gap") {
-                match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
-                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                    _ => break,
-                }
-            }
+            read_until(&mut stream, &mut text, "event: gap").await;
             assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
         })
         .await;
