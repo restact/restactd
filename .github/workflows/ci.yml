@@ -768,6 +768,18 @@ jobs:
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
+      # A shell that crashes in a suite leaves a core here, and lanes.sh prints its backtrace. The cores are never uploaded.
+      # The directory is handed on only when a crashed test shell really leaves a core in it.
+      - name: keep the core of a crashed shell for its backtrace
+        continue-on-error: true
+        run: |
+          cores="$RUNNER_TEMP/cores"
+          mkdir -p "$cores"
+          sudo sysctl -q -w "kernel.core_pattern=$cores/core.%E.%p"
+          { ( ulimit -S -c 65536; bash -c 'kill -SEGV $$' ) || true; } 2>/dev/null
+          ls "$cores"/core.*'!bash.'* >/dev/null
+          rm -f "$cores"/core.*
+          echo "RESTACT_CORE_DIR=$cores" >> "$GITHUB_ENV"
       # RESTACT_LANES=1 (the default) runs the suites serially in MANIFEST order (warmup, then lanes
       # A, B, C), streaming each suite's output live; 3 runs three concurrent lanes after a serial warm-up,
       # logs replayed at the end (restact#872). The repository variable RESTACT_CI_LANES is the switch

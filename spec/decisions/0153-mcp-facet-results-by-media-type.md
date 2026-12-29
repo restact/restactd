@@ -31,8 +31,9 @@ A script verb with no `produces` declares `application/json` by default (ADR-019
    - `application/json`, `text/json` or a `+json` type is parsed refusing repeated member names only (U+0000 is
      admitted; that refusal exists for storage). It is structured content, with the body as one text
      block, where the negotiated revision admits the value: an object always, any value from 2026-07-28.
-   - Other textual types (`text/*`, XML, JavaScript, form-urlencoded), or a JSON body that does not
-     qualify, are one text block holding the body unchanged, when the body is valid UTF-8.
+   - Other textual types (`text/*`, XML, YAML, TOML, SQL, GraphQL, newline-delimited JSON, JavaScript,
+     form-urlencoded), or a JSON body that does not qualify, are one text block holding the body unchanged,
+     when the body is valid UTF-8.
    - Anything else is base64 of the exact bytes: an `image` block for `image/*`, an `audio` block for
      `audio/*`, otherwise an embedded `resource` with blob contents and the response's media type.
 2. **Undeclared media type.** When the verb declared none, the host marks the response (a private
