@@ -544,3 +544,120 @@ async fn a_shared_value_that_replaces_a_removed_one_is_compared_at_commit() {
 async fn a_shared_value_given_when_the_name_turns_shared_during_the_read_is_compared_at_commit() {
     check_removed_then_shared(Turns::DuringTheRead).await;
 }
+
+/// A verb bound to the service root reads its `shared` name again after a declaration change, and the commit
+/// compares what was read.
+#[tokio::test]
+async fn a_root_verbs_shared_name_read_after_a_change_is_compared_at_commit() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            for (changed, other_writer) in [(true, true), (false, true), (true, false), (false, false)] {
+                let fx = Fx::new(b.store.clone(), Cfg { atomic, ..Cfg::default() }).await;
+                // Root declarations and the root's shared record are common to every test on a store.
+                let (keep, shared) = (format!(":{}keep", fx.root), format!("{}cnt", fx.root));
+                deploy_declarer(&fx, &keep);
+                set_props(&fx, &keep, vec![prop(&shared, "shared", PUBLIC, WRITERS)]);
+                let write = |value: &str| {
+                    let (ended, out) = start(&fx, "", "", "alice", &[format!("set {shared} {value}")]).end();
+                    assert!(ended.is_ok() && out == ["ok"], "[{}] setup: shared value", b.name);
+                };
+                write("41");
+
+                let input = [
+                    fx.hold(),
+                    format!("get {shared}"),
+                    format!("getat  {shared}"),
+                    format!("hold {}", fx.gate2()),
+                    format!("set {shared} 7"),
+                ];
+                let (call, second) = at_gate(
+                    &fx,
+                    &fx.gate(),
+                    || start(&fx, "", "", "alice", &input),
+                    || async {
+                        if changed {
+                            set_props(&fx, &keep, vec![prop(&shared, "shared", WIDER, WRITERS)]);
+                        }
+                        fx.fault.park_next_get_attrs(&fx.gate2())
+                    },
+                )
+                .await;
+                assert!(second.wait_reached(Duration::from_secs(60)), "the second hold did not fire");
+                let parked = Instant::now();
+                if other_writer {
+                    write("42");
+                }
+                assert_still_parked(parked);
+                second.release();
+                let (ended, out) = call.end();
+                assert!(out.len() == 5 && out[4] == "ok", "[{}] the call ran", b.name);
+                let case = format!("[{}] atomic={atomic} changed={changed} other={other_writer}", b.name);
+                if out[1] != "41" {
+                    wrong.push(format!("{case}: the shared read"));
+                }
+                if out[2] != NONE {
+                    wrong.push(format!("{case}: get-at of the empty path"));
+                }
+                let stored = fx.st.store.get_attrs("@shared/").expect("read");
+                let (want_end, want_value) = match other_writer {
+                    true => (Err("conflict".to_string()), "42"),
+                    false => (Ok(()), "7"),
+                };
+                if ended != want_end || stored.get(&shared) != Some(&Value::from(want_value)) {
+                    wrong.push(format!("{case}: the commit"));
+                }
+                assert!(matches!(fx.exec.remove(&keep), Some(Ok(()))), "[{}] cleanup", b.name);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// After a bound delete a `shared` name is judged by what the call holds, whether the object was stored before or
+/// only created by the call.
+#[tokio::test]
+async fn a_shared_name_is_judged_by_the_deleted_object_the_call_holds() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for (created, by_member) in [(false, true), (true, false)] {
+            for changed in [true, false] {
+                let fx = Fx::new(b.store.clone(), Cfg::default()).await;
+                let keep = route(&fx, At::Pattern);
+                let named: &[&str] = &["prop:reader"];
+                let read = if by_member { named } else { PUBLIC };
+                let props = |also: &[&str]| {
+                    vec![
+                        prop("cnt", "shared", &[read, also].concat(), WRITERS),
+                        prop("reader", "instance", PUBLIC, WRITERS),
+                    ]
+                };
+                deploy_declarer(&fx, &keep);
+                set_props(&fx, &keep, props(&[]));
+                let o = if created { format!("{}/fresh", fx.root) } else { fx.o() };
+                fx.put(&fx.o(), json!({ "x": "1", "reader": "alice" })).await;
+                assert!(fx.run("alice", "run", "set cnt 41") == ["ok"], "setup: shared value");
+                let input = ["set reader alice".to_string(), "delete".to_string(), fx.hold(), "get cnt".to_string()];
+                let (call, ()) = at_gate(
+                    &fx,
+                    &fx.gate(),
+                    || start(&fx, &format!("{}/{{id}}", fx.root), &o, "alice", &input),
+                    || async {
+                        if changed {
+                            // Another reader is named, who is not the caller.
+                            set_props(&fx, &keep, props(&["sub:carol"]));
+                        }
+                    },
+                )
+                .await;
+                let (_ended, out) = call.end();
+                assert!(out.len() == 4 && out[0] == "ok" && out[1] == "ok", "[{}] the call ran", b.name);
+                let want = if by_member { NONE } else { "41" };
+                if out[3] != want {
+                    wrong.push(format!("[{}] created={created} by_member={by_member} changed={changed}", b.name));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
