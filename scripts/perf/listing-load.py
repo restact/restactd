@@ -129,8 +129,9 @@ def measure(host, objects, runs):
                 sys.exit(f"{folder}: the verb answered {body[:200]!r}, not {objects} names")
 
         def titles(body):
-            if body.count(b'"title"') != objects:
-                sys.exit(f"{folder}: the listing holds {body.count(b'\"title\"')} titles, not {objects}")
+            count = body.count(b'"title"')
+            if count != objects:
+                sys.exit(f"{folder}: the listing holds {count} titles, not {objects}")
 
         verb = median_ms(runs, lambda: host.expect("GET", f"/act/bench:names?input={folder}"), names)
         page = f"/act?prefix={folder}/&readMask=title&pageSize={objects}"

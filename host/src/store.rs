@@ -1873,8 +1873,8 @@ fn state_error(e: serde_json::Error) -> io::Error {
 }
 
 /// A state file read without building every value: the members `keep` accepts, and for each other one whether
-/// its value names `subject`. It takes and refuses the same syntax as a whole parse, and the last of two equal
-/// names wins, as in the map.
+/// its value names `subject`. The last of two equal names wins, as in the map. A file with broken syntax is refused
+/// as in a whole parse; other damage inside a skipped value, which no write stores, is met when that value is read.
 fn parse_members(
     data: &[u8],
     keep: impl Fn(&str) -> bool,
@@ -1913,7 +1913,7 @@ impl<'de, F: Fn(&str) -> bool> Visitor<'de> for Members<'_, F> {
 }
 
 /// Whether a value names `subject` by the `prop:` rule of ADR-0042: a text equal to it, or a list with an own
-/// text element equal to it. Nothing is kept.
+/// text element equal to it. Nothing is kept. The rule itself is `named_subjects` in `policy.rs`.
 #[derive(Clone, Copy)]
 struct NamesSubject<'a> {
     subject: Option<&'a str>,

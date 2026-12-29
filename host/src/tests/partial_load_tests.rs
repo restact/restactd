@@ -186,13 +186,13 @@ fn text_written_with_escapes_in_a_state_file_is_decoded_first() {
     let paths = ["e/r".to_string()];
     store.put_attrs(&paths[0], &record(&[("a", json!(1))])).expect("seed");
     let file = dir.path().join("state").join(format!("{}.json", sha256_hex(paths[0].as_bytes())));
-    let raw = r#"{"\u0024owner":"al\u0069ce","\u0074itle":"x","one":"\u0062\u006f\u0062",
+    let raw = r#"{"\u0024owner":"al\u0069ce","title":"first","\u0074itle":"x","twice":"bob","tw\u0069ce":"eve","one":"\u0062\u006f\u0062",
         "list":["\u0078","b\u006fb"],"slash":["a\/b"],"literal":["b\\u006fb"]}"#;
     std::fs::write(&file, raw).expect("write the record");
     let rows = load(&store, &paths, &set(&["title"]), Some("bob"));
     assert_eq!(*rows[0].attrs, record(&[("$owner", json!("alice")), ("title", json!("x"))]));
     let named: Vec<(&str, bool)> = rows[0].left_out.0.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    assert_eq!(named, [("list", true), ("literal", false), ("one", true), ("slash", false)]);
+    assert_eq!(named, [("list", true), ("literal", false), ("one", true), ("slash", false), ("twice", false)]);
     let rows = load(&store, &paths, &set(&["title"]), Some("a/b"));
     assert_eq!(rows[0].left_out.0.get("slash"), Some(&true));
 }

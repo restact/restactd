@@ -482,13 +482,16 @@ fn a_page_that_needs_a_left_out_value_fails() {
     ) -> Result<usize, PageTokenError> {
         query(exec, r, Q { order, select: Some(select), ..Q::default() }, None, "bob").map(|p| p.0.len())
     }
-    let cases: [(&str, &str, Read); 6] = [
+    let cases: [(&str, &str, Read); 9] = [
         ("a masked value", "title", |e, r| listed(e, r, None, &["title"])),
         ("a filtered value", "title", |e, r| listed(e, r, Some(("title", "t83")), &[])),
         ("a list a rule also names", "readers", |e, r| listed(e, r, None, &["readers"])),
         ("a selected value", "title", |e, r| selected(e, r, None, &["title"])),
         ("the order value", "title", |e, r| selected(e, r, Some("title"), &["body"])),
         ("the order value of a row-judged order", "secret", |e, r| selected(e, r, Some("secret"), &[])),
+        ("the owner of a listed row", "$owner", |e, r| listed(e, r, None, &[])),
+        ("the policy of a listed row", "$policy", |e, r| listed(e, r, None, &[])),
+        ("the policy of a selected row", "$policy", |e, r| selected(e, r, None, &["title"])),
     ];
     let mut wrong = Vec::new();
     for (what, name, read) in cases {
@@ -505,6 +508,20 @@ fn a_page_that_needs_a_left_out_value_fails() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_shape_that_needs_a_left_out_value_fails() {
+    for name in ["$owner", "$policy"] {
+        let fault = FaultStore::new(Arc::new(MemStore::new()));
+        let (exec, r) = world(fault.clone());
+        let shape = || exec.ctx().object_shape_checked(&r, &who("bob")).map(|s| s.children.len());
+        assert!(shape().expect("the control") > 0);
+        fault.leave_out_asked(name);
+        let got = shape();
+        assert!(fault.left_out_count() > 0, "{name} was not left out");
+        assert!(matches!(got, Err(crate::wasm_exec::InvokeError::Unavailable(_))), "{name}: answered {got:?}");
+    }
 }
 
 /// Three pets and a toy, on a store that leaves out every member not asked for; pets are judged.

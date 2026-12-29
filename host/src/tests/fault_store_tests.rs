@@ -74,9 +74,8 @@ impl Leaving {
             let mut kept = Attrs::clone(&row.attrs);
             let mut left = row.left_out.0.clone();
             kept.retain(|name, value| {
-                let asked = names.contains(name);
-                let take = !name.starts_with('$')
-                    && ((self.unasked && !asked) || (asked && self.asked.as_ref() == Some(name)));
+                let asked = names.contains(name) || name.starts_with('$');
+                let take = (self.unasked && !asked) || (asked && self.asked.as_ref() == Some(name));
                 if take {
                     let names_them = !crate::policy::naming(&who, std::iter::once((name, &*value))).is_empty();
                     left.insert(name.clone(), names_them);
