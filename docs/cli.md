@@ -71,8 +71,10 @@ signs `restact` in as the grant’s client actor and saves a context named
 `AGENT` for the agent.
 
 Use your own credential (a stored context token, `RESTACT_TOKEN` or
-`--token-stdin`). If the server doesn’t advertise `delegated-client-actors`,
-the command exits 3 without creating a grant.
+`--token-stdin`). The server advertises
+`delegated-client-actors` when `RESTACT_JWT_SECRET` is set and
+`RESTACT_DELEGATION` isn’t `off`. Without it, the command exits 3 and creates
+no grant.
 
 This example first lists verbs using the agent’s context. The last two
 commands grant write access for two hours and then revoke the grant.
@@ -96,7 +98,11 @@ restact grant rm agent --yes
 
 ### Deploy
 
+The examples below use these two files.
+
 ```sh
+echo 'function invoke(name) { return "Hello, " + name; }' > hello.js
+echo 'function invoke(note) { obj.set("text", JSON.parse(note).text); }' > save.js
 restact deploy hello.js --verb greeter:hello --kind function
 restact deploy save.js --verb 'notes/{id}:save' --kind action
 ```
@@ -179,7 +185,8 @@ A deploy sends its options in the request target, and a target over 65,534 bytes
 
 ```sh
 restact call greeter:hello --input Ada
-restact call greeter:hello --input-file big.json
+echo Grace > name.txt
+restact call greeter:hello --input-file name.txt
 restact call notes/todo:save --input '{"text":"call Sam"}'
 restact call greeter:hello -o greeting.txt
 ```
@@ -281,6 +288,7 @@ When stdout is piped or redirected, the response body goes out byte for byte, wi
 ### Objects
 
 ```sh
+echo '{"text":"call Sam"}' > data.json
 restact put notes/x data.json
 restact get notes/x
 restact ls objects --prefix notes/ --limit 20

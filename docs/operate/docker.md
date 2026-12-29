@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
   "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
-`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. Add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
 
@@ -106,7 +106,7 @@ docker run --rm -v restact-data:/data restactd:dev restore \
   --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
 ```
 
-If the volume contains data from before pairwise caller identity, create its key once before starting this version or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
+If the volume holds data but no identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
 
 Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
@@ -123,11 +123,12 @@ The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds.
 
 The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a web page in your browser reaches the host under a name it controls.
 
-The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
+The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use. The first command removes the container from [Run it](#run-it), which holds the port and the volume; the data stays in the volume:
 
 ```sh
+docker rm -f restactd
 SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
-docker run -d -p 8080:8080 -v restact-data:/data \
+docker run -d --name restactd -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
   restactd:dev
@@ -150,7 +151,7 @@ docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd t
 docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd healthcheck --ready
 ```
 
-`token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
+`token mint` reads `RESTACT_JWT_SECRET` from the container's environment, so it needs a container started with that variable, as in [Allowed host names](#allowed-host-names).
 
 To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
 
