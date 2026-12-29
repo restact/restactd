@@ -70,6 +70,10 @@ package rest-act:plugin@0.1.0 {
 
     set-at-if: func(path: string, name: string, value: property-value, expected: option<property-value>) -> result<_, invocation-error>;
 
+    update-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
+
+    update-at-if: func(path: string, name: string, value: property-value, expected: option<property-value>, compare: option<string>) -> result<_, invocation-error>;
+
     remove: func(name: string) -> result<_, invocation-error>;
 
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
