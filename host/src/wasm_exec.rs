@@ -4229,35 +4229,43 @@ impl HostState {
         Ok(found)
     }
 
-    /// `get` of a name whose declaration changed since the frame loaded its copy: the call's own write from the
-    /// copy, anything else from the store.
+    /// `get` of a name whose declaration changed since the frame loaded its copy: what the call wrote, and what an
+    /// object nobody has stored yet shows, from the copy; anything else from the store. An answer from the copy
+    /// counts only if no declaration changed while it was made, so each further turn takes another change.
     fn get_redeclared(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let shared = self.is_shared_now(name);
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        let wrote = if shared {
-            d.wrote_shared.contains(name)
-        } else {
-            d.wrote_instance.contains(name) || d.swapped.contains(name)
-        };
-        if wrote {
-            // The call removed its own value: what shows in its place is resolved again.
+        loop {
+            let noted = self.ctx.registry.declaration_mark();
+            let shared = self.is_shared_now(name);
+            let Some(d) = self.data.as_ref() else { return Ok(None) };
+            let path = d.object_path.clone();
+            let wrote = if shared {
+                d.wrote_shared.contains(name)
+            } else {
+                d.wrote_instance.contains(name) || d.swapped.contains(name)
+            };
+            // A deleted object's own names read as absent; a `shared` one is not the object's.
+            if d.deleted && !shared && !wrote {
+                return Ok(None);
+            }
+            let creating = !wrote
+                && d.pending_create
+                && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
+            if !wrote && (shared || !creating) {
+                let as_held = creating || d.deleted;
+                return self.get_at_noted(&path, name, as_held);
+            }
+            // What shows in place of a value the call removed, or never had, is resolved again.
             if !shared && !d.instance_attrs.contains_key(name) {
                 #[cfg(test)]
-                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, name);
+                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
                 self.forget_inherited();
             }
             let (found, seen) = self.copy_value(name)?;
-            // A scope that moved meanwhile makes the copy's answer one of the other scope.
-            if self.is_shared_now(name) == shared {
+            if !self.ctx.registry.declaration_changed(&path, name, noted) {
                 self.note_seen(name, seen);
                 return Ok(found);
             }
         }
-        // A deleted object's own names read as absent; a `shared` one is not the object's.
-        if self.data.as_ref().is_some_and(|d| d.deleted) && !self.is_shared_now(name) {
-            return Ok(None);
-        }
-        self.reread_bound(name)
     }
 
     /// Whether the rule in force keeps the bound object's `name` in shared state.
@@ -4271,23 +4279,6 @@ impl HostState {
         if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
             d.note_shared(name, v);
         }
-    }
-
-    /// The bound object's `name` read from the store again under the rule in force.
-    fn reread_bound(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        let path = d.object_path.clone();
-        let shared = self.is_shared_now(name);
-        let creating =
-            d.pending_create && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
-        if creating && !shared {
-            // Nothing is stored: the copy holds what the call wrote, and what it inherits is resolved again.
-            self.forget_inherited();
-            let (found, seen) = self.copy_value(name)?;
-            self.note_seen(name, seen);
-            return Ok(found);
-        }
-        self.get_at_noted(&path, name, creating)
     }
 
     /// `get` from the frame's loaded copy. The second item is the shared value read, for the caller to keep if
@@ -4554,13 +4545,13 @@ impl HostState {
     }
 
     /// `get-at` past the bound object's buffer. A value from this definition's shared record is kept for the commit
-    /// to compare, through whichever object it was read (ADR-0020). `creating`: `path` is the bound one and this call
-    /// has yet to store its object, so the gates see it as the call is creating it.
+    /// to compare, through whichever object it was read (ADR-0020). `as_held`: `path` is the bound one, and this call
+    /// is creating or has deleted its object, so the gates see it as the call holds it.
     fn get_at_noted(
         &mut self,
         path: &str,
         name: &str,
-        creating: bool,
+        as_held: bool,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
@@ -4572,7 +4563,7 @@ impl HostState {
         let buffer = held.foreign.get(path);
         let view = match buffer {
             Some(buf) => Some((&buf.attrs, buf.pending_create)),
-            None => self.data.as_ref().filter(|_| creating).map(|d| (&d.instance_attrs, true)),
+            None => self.data.as_ref().filter(|_| as_held).map(|d| (&d.instance_attrs, d.pending_create)),
         };
         let found = match view {
             Some((attrs, pending)) => {
