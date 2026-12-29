@@ -2135,6 +2135,9 @@ struct ObjData {
     /// Every path this frame deleted, the bound one included. Closed to writes for the rest of the frame
     /// (`write_after_delete_refusal`) and read as absent.
     closed_paths: std::collections::BTreeSet<String>,
+    /// Paths a held `update-at` found stored at its call, the bound one included. The commit refuses the whole
+    /// write set when one is gone (ADR-0230 D4).
+    updated: std::collections::BTreeSet<String>,
 }
 
 impl ObjData {
@@ -2322,6 +2325,22 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
     Ok(())
 }
 
+/// ADR-0230 D4: a held update relied on a stored object, so one that is gone by the commit discards the whole
+/// write set. `records` holds the row of every path in `updated`, read under its lock. The text names no path,
+/// since the caller's right to read one may be gone with it.
+fn refuse_gone_updates(
+    updated: &std::collections::BTreeSet<String>,
+    records: &BTreeMap<&str, crate::store::Attrs>,
+) -> std::result::Result<(), InvokeError> {
+    if updated.iter().any(|p| records.get(p.as_str()).is_none_or(|r| r.is_empty())) {
+        return Err(InvokeError::Refused {
+            code: "conflict".into(),
+            detail: "an object was deleted before the invocation committed its update".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Persist an object-data verb's buffered writes (called only on a successful
 /// invocation). Every record the commit reads or writes is locked once, in sorted order, and
 /// reloaded: just the keys this invocation wrote are applied (so a concurrent writer of OTHER keys
@@ -2356,7 +2375,7 @@ fn persist_object_data_checked(
         return persist_atomic(ctx, d, principal);
     }
     let deleting = d.deleted && !d.pending_create;
-    if !deleting && d.wrote_instance.is_empty() && d.wrote_shared.is_empty() {
+    if !deleting && d.wrote_instance.is_empty() && d.wrote_shared.is_empty() && d.updated.is_empty() {
         return Ok(());
     }
     let own = SharedRecord::of(&d.def_path);
@@ -2381,6 +2400,8 @@ fn persist_object_data_checked(
     let mut deleted = None;
     let committed = commit_held(ctx, &locks, &mut |hold| {
         let mut records = reload_records(ctx, &rows)?;
+        // Before every gate below, and on each run of this body.
+        refuse_gone_updates(&d.updated, &records)?;
         let fresh = records.remove(d.object_path.as_str()).unwrap_or_default();
         // The delete is checked first: its refusal, a gone object included, answers whatever else the frame wrote.
         let delete = deleting.then(|| check_bound_delete(ctx, d, principal)).transpose()?;
@@ -3064,7 +3085,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     }
     doomed.extend(d.foreign.iter().filter(|(_, b)| b.deleted && !b.pending_create).map(|(p, _)| p.as_str()));
     doomed.sort_unstable();
-    if pending.is_empty() && doomed.is_empty() {
+    let updated: Vec<&str> = d.updated.iter().map(String::as_str).collect();
+    if pending.is_empty() && doomed.is_empty() && updated.is_empty() {
         return Ok(());
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
@@ -3092,6 +3114,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         .chain(judged_object)
         .chain(shared.iter().map(|s| s.lock.as_str()))
         .chain(doomed.iter().copied())
+        .chain(updated.iter().copied())
         .chain(cleared_locks.iter().map(String::as_str))
         .collect();
     keys.sort_unstable();
@@ -3110,6 +3133,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // A body that is run again starts from nothing (ADR-0209).
         staged.clear();
         checked.clear();
+        // Before every gate below, a re-judged delete and a creation included, and on each run of this body.
+        if !updated.is_empty() {
+            refuse_gone_updates(&d.updated, &reload_records(ctx, &updated)?)?;
+        }
         delete_failed.set(false);
         // Each object this set creates, with what its creation gate resolved.
         let mut born: Vec<(&str, Option<String>, Vec<String>)> = Vec::new();
@@ -4200,14 +4227,58 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
+        self.write_bound(name, value, check_only, false)
+    }
+
+    /// `remove` and `update-at` of the bound object need one stored in the invocation's view, which a `shared`
+    /// name of this verb's own state does not. `true`: it is stored and the caller may not read it, so every
+    /// refusal is `not-found`.
+    fn bound_stored_target(&self, name: &str) -> std::result::Result<bool, InvocationError> {
+        let d = match self.data.as_ref() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if crate::secrets::is_mount_reserved_member(self.ctx.secrets_mount_pattern.as_deref(), &d.object_path, name) {
+            return Err(ie("forbidden", format!("'{name}' is reserved on the secrets mount at '{}'", d.object_path)));
+        }
+        let own_shared = self
+            .ctx
+            .registry
+            .resolve_property(&d.object_path, name)
+            .is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()));
+        if own_shared {
+            return Ok(false);
+        }
+        if d.stored_instance.is_empty() && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+            return Err(ie("not-found", "object not found".into()));
+        }
+        Ok(!d.pending_create
+            && !d.stored_instance.is_empty()
+            && !self.ctx.write_policy(&d.object_path, &d.stored_instance, &self.principal).allows_read(&self.principal))
+    }
+
+    /// `set` of the bound object. With `update` it is `update-at` (ADR-0230): a stored object only, and the
+    /// held write is remembered for the commit.
+    fn write_bound(
+        &mut self,
+        name: String,
+        value: serde_json::Value,
+        check_only: bool,
+        update: bool,
+    ) -> std::result::Result<(), InvocationError> {
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
+        // Ahead of the existence check below, so a reserved name is refused alike at both paths.
+        if update && is_reserved_property(&name) {
+            return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
+        }
         self.bound_scope_refusal(&name)?;
         self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
-            return Err(write_after_delete_refusal());
+            return Err(if update { removal_after_delete_refusal() } else { write_after_delete_refusal() });
         }
+        let hidden_existing = update && self.bound_stored_target(&name)?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decide = |this: &Self| {
@@ -4215,15 +4286,28 @@ impl HostState {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            Ok(this.ctx.buffered_set_check(
-                &d.object_path,
-                &d.stored_instance,
-                &d.shared_attrs,
-                &d.def_path,
-                &this.principal,
-                &name,
-                d.pending_create,
-            ))
+            Ok(if hidden_existing {
+                let decided = this.ctx.buffered_prop_write_decide(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &this.principal,
+                    &name,
+                    d.pending_create,
+                );
+                decided.map(|shared| if shared { BoundDecision::Shared } else { BoundDecision::Object })
+            } else {
+                this.ctx.buffered_set_check(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &this.principal,
+                    &name,
+                    d.pending_create,
+                )
+            })
         };
         let mut decision = decide(self)?;
         if matches!(decision, Ok(BoundDecision::Shared)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
@@ -4242,6 +4326,9 @@ impl HostState {
         };
         if authorized {
             member_list::check(&d.stored_instance, &name, Some(&value)).map_err(invoke_error_to_ie)?;
+        }
+        if hidden_existing {
+            decision = decision.map_err(as_absent);
         }
         match decision {
             Ok(BoundDecision::Shared) => {
@@ -4281,6 +4368,9 @@ impl HostState {
                 self.ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
+                if update && !d.stored_instance.is_empty() {
+                    d.updated.insert(d.object_path.clone());
+                }
                 Ok(())
             }
             Ok(BoundDecision::Hidden) => {
@@ -4415,6 +4505,18 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
+        self.write_at(path, name, value, check_only, false)
+    }
+
+    /// `set-at`, or with `update` `update-at` (ADR-0230).
+    fn write_at(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+        check_only: bool,
+        update: bool,
+    ) -> std::result::Result<(), InvocationError> {
         // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
@@ -4426,11 +4528,11 @@ impl HostState {
         // FOREIGN object commit synchronously (ADR-0033).
         let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
         if is_bound {
-            return self.set_value(name, value, check_only);
+            return self.write_bound(name, value, check_only, update);
         }
         self.scope_refusal(&path)?;
         if self.path_closed(&path) {
-            return Err(write_after_delete_refusal());
+            return Err(if update { removal_after_delete_refusal() } else { write_after_delete_refusal() });
         }
         // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
         // write set (bound + foreign) commits together at frame success, and a
@@ -4438,7 +4540,12 @@ impl HostState {
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            self.buffer_foreign_set(path, name, value, check_only)?;
+            self.buffer_foreign_set(path, name, value, check_only, update)?;
+            self.forget_inherited();
+            return Ok(());
+        }
+        if update {
+            self.ctx.object_update_at(&path, &name, value, &self.principal).map_err(|e| self.write_error(e))?;
             self.forget_inherited();
             return Ok(());
         }
@@ -4462,6 +4569,19 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
+        self.swap_at(path, name, value, expected, Swap::Set)
+    }
+
+    /// `set-at-if` and `update-at-if`: one compare-and-swap, committed at the call.
+    fn swap_at(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+        swap: Swap,
+    ) -> std::result::Result<(), InvocationError> {
+        let called = swap.name();
         self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
         if !self.effective.data {
@@ -4475,6 +4595,9 @@ impl HostState {
         refuse_unstorable(Some(&path), &name, &[&value])?;
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
+        }
+        if let Swap::Update { compare: Some(c) } = &swap {
+            refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
         // ADR-0046 ("`set-at-if` at this level"): `set-at-if` is REFUSED while this
@@ -4492,18 +4615,16 @@ impl HostState {
         if self.http.as_ref().is_some_and(|h| h.is_http()) {
             return Err(ie(
                 "unsupported-consistency",
-                "set-at-if is not available in an HTTP verb's call tree: its writes commit together \
-                 when the root returns"
-                    .to_string(),
+                format!("{called} is not available in an HTTP verb's call tree: its writes commit together when the root returns"),
             ));
         }
         if self.ctx.atomic_invocation {
             return Err(ie(
                 "unsupported-consistency",
-                "set-at-if is not admitted under the atomic-invocation level; \
-                 a compare-and-swap commits synchronously and cannot join a \
-                 buffered frame"
-                    .to_string(),
+                format!(
+                    "{called} is not admitted under the atomic-invocation level; a compare-and-swap commits \
+                     synchronously and cannot join a buffered frame"
+                ),
             ));
         }
         // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
@@ -4515,14 +4636,27 @@ impl HostState {
         // (cross-object write-policy intersection).
         self.scope_refusal(&path)?;
         if self.path_closed(&path) {
-            return Err(write_after_delete_refusal());
+            return Err(match swap {
+                Swap::Set => write_after_delete_refusal(),
+                Swap::Update { .. } => removal_after_delete_refusal(),
+            });
         }
-        let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
-        let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-        let row = self
-            .ctx
-            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
-            .map_err(|e| self.write_error(e))?;
+        let swapped = match &swap {
+            Swap::Set => {
+                let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+                self.ctx.object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
+            }
+            Swap::Update { compare } => self.ctx.object_update_at_if(
+                &path,
+                &name,
+                value.clone(),
+                expected,
+                compare.as_deref(),
+                &self.principal,
+            ),
+        };
+        let row = swapped.map_err(|e| self.write_error(e))?;
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -4784,6 +4918,7 @@ impl HostState {
         name: String,
         value: serde_json::Value,
         check_only: bool,
+        update: bool,
     ) -> std::result::Result<(), InvocationError> {
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
@@ -4844,6 +4979,10 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
+        // An update needs an object stored in the invocation's view (the snapshot plus its writes).
+        if update && buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
+            return Err(ie("not-found", "object not found".into()));
+        }
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
         // A verb never writes `$policy`, so an ungoverned create by a verb always refuses (ADR-0085). Refused at
@@ -4859,7 +4998,7 @@ impl HostState {
             let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             ctx.check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
-                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, update, e))
                 .and_then(|()| {
                     ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
                         .and_then(|()| {
@@ -4876,6 +5015,9 @@ impl HostState {
                         // The same shaping the direct write applies: a non-reader is
                         // answered as the same write is at an empty path.
                         .map_err(|e| {
+                            if update {
+                                return ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e);
+                            }
                             ctx.hide_unreadable(&effective, &buf.attrs, &self.principal, e, || {
                                 let hidden = Creation {
                                     incoming: Some(&incoming),
@@ -4938,6 +5080,9 @@ impl HostState {
         }
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
+        if update && !buf.stored.is_empty() {
+            d.updated.insert(path);
+        }
         Ok(())
     }
 }
@@ -5067,9 +5212,34 @@ fn write_after_delete_refusal() -> InvocationError {
     ie("conflict", "the object was deleted earlier in this invocation".into())
 }
 
-/// A removal, delete or remove-bytes of a path this frame deleted finds nothing (the draft's removal rule).
+/// Which compare-and-swap a verb called.
+enum Swap {
+    Set,
+    /// `update-at-if`: never creates, and may compare another property.
+    Update { compare: Option<String> },
+}
+
+impl Swap {
+    fn name(&self) -> &'static str {
+        match self {
+            Swap::Set => "set-at-if",
+            Swap::Update { .. } => "update-at-if",
+        }
+    }
+}
+
+/// A removal, update, delete or remove-bytes of a path this frame deleted finds nothing (the draft's removal rule).
 fn removal_after_delete_refusal() -> InvocationError {
     ie("not-found", "object not found".into())
+}
+
+/// A refusal of a write that never creates, for a caller who may not read the object. A store fault is not a
+/// hidden object and stays visible.
+fn as_absent(e: Deny) -> Deny {
+    match e {
+        Deny::Refused { ref code, .. } if code == "unavailable" => e,
+        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+    }
 }
 
 /// No verb deletes an object in a secrets mount, whose delete purges a backend value. Judged from the path alone,
@@ -5549,42 +5719,17 @@ impl rest_act::plugin::object::Host for HostState {
             return Err(removal_after_delete_refusal());
         }
         let decide = |this: &Self| {
-            let d = match this.data.as_ref() {
-                Some(d) => d,
-                None => return Err(ie("forbidden", "object-data state unavailable".into())),
-            };
-            if crate::secrets::is_mount_reserved_member(
-                this.ctx.secrets_mount_pattern.as_deref(),
-                &d.object_path,
-                &name,
-            ) {
-                return Err(ie(
-                    "forbidden",
-                    format!("'{name}' is reserved on the secrets mount at '{}'", d.object_path),
-                ));
-            }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = this
-                .ctx
-                .registry
-                .resolve_property(&d.object_path, &name)
-                .is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()));
-            let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
-            if !own_shared && !in_view {
-                return Err(ie("not-found", "object not found".into()));
-            }
             // D1 step 5: the authority a `set` of the same name needs. At an existing object
             // the caller may not read, a removal's free-path answer is always `not-found`
             // (step 4), so EVERY refusal maps to it; the verb's own `shared` names keep the
             // authority decision itself, which is the same at both paths.
-            let hidden_existing = !own_shared
-                && !d.pending_create
-                && !d.stored_instance.is_empty()
-                && !this
-                    .ctx
-                    .write_policy(&d.object_path, &d.stored_instance, &this.principal)
-                    .allows_read(&this.principal);
+            let hidden_existing = this.bound_stored_target(&name)?;
+            let d = match this.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
             let decided = if hidden_existing {
                 this.ctx.buffered_prop_write_decide(
                     &d.object_path,
@@ -5615,15 +5760,7 @@ impl rest_act::plugin::object::Host for HostState {
             if authorized {
                 member_list::check(&d.stored_instance, &name, None).map_err(invoke_error_to_ie)?;
             }
-            Ok(if hidden_existing {
-                decided.map_err(|e| match e {
-                    // A store fault is not a hidden object: it must stay visible.
-                    Deny::Refused { ref code, .. } if code == "unavailable" => e,
-                    _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
-                })
-            } else {
-                decided
-            })
+            Ok(if hidden_existing { decided.map_err(as_absent) } else { decided })
         };
         let mut decision = decide(self)?;
         if matches!(decision, Ok(true)) && self.load_shared_late().map_err(invoke_error_to_ie)? {
@@ -8467,6 +8604,7 @@ fn try_load_frame_snapshot(
         inherit_checked,
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
+        updated: std::collections::BTreeSet::new(),
     };
     for (name, found) in seeded.into_iter().flatten() {
         // Together within the bound, so each is kept.
@@ -10779,6 +10917,7 @@ mod script_blob_read_tests {
                 inherit_checked: HashSet::new(),
                 deleted: false,
                 closed_paths: std::collections::BTreeSet::new(),
+                updated: std::collections::BTreeSet::new(),
             }),
             request: None,
             script_heap,
