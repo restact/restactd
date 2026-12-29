@@ -9,7 +9,8 @@
 //! The `vrw_` tests deploy `examples/obj-remove-probe` for the WIT imports.
 //! Every behaviour test loops `backends`. Process isolation is covered black-box.
 
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -940,42 +941,104 @@ async fn the_conflict_after_the_read_right_was_taken_away_names_nothing() {
 // A delete racing the write
 // ---------------------------------------------------------------------------------------------
 
+/// What bob's `op` on another object answers, on its own thread.
+fn update_on_a_thread(fx: &Fx, home: &str, op: &str) -> std::thread::JoinHandle<String> {
+    let (exec, route, ops) = (fx.exec.clone(), format!("{home}:run"), op.as_bytes().to_vec());
+    std::thread::spawn(move || {
+        let out = exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), ops).expect("invoke");
+        String::from_utf8_lossy(&out).into_owned()
+    })
+}
+
+const RACED: [&str; 2] = ["upd {p} only 2", "updif {p} only 2 - -"];
+
+/// How long the second of two calls gets to run into the lock the first one holds. No verdict needs it: a call that
+/// starts later still comes second.
+const OVERLAP: Duration = Duration::from_millis(50);
+
+/// The update is held at its store write, so the delete comes second.
+async fn a_delete_during_the_updates_write_waits_and_removes_the_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let home = fx.p("wf-home");
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (i, op) in RACED.into_iter().enumerate() {
+            let o = fx.p(&format!("wf-{i}"));
+            fx.seed(&o, json!({"keep":"1"})).await;
+            let park = fx.fault.park_next_put_attrs(&o);
+            let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
+            assert!(park.wait_reached(Duration::from_secs(60)), "[{n}] {op}: the update never reached its write");
+            let deleted = Arc::new(AtomicBool::new(false));
+            let seen = deleted.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(OVERLAP);
+                let early = seen.load(SeqCst);
+                park.release();
+                early
+            });
+            delete(&fx, &o).await;
+            deleted.store(true, SeqCst);
+            assert!(!release.join().expect("release thread"), "[{n}] {op}: the delete ended during the write");
+            assert_eq!(update.join().expect("update thread"), "ok", "[{n}] {op}");
+            assert_no_object(&fx, &o, n).await;
+        }
+    }
+}
+
+/// The delete is held before it removes the row, so the update comes second.
+async fn an_update_during_a_delete_waits_and_finds_no_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let home = fx.p("df-home");
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (i, op) in RACED.into_iter().enumerate() {
+            let o = fx.p(&format!("df-{i}"));
+            fx.seed(&o, json!({"keep":"1"})).await;
+            let park = fx.fault.park_next_delete_attrs(&o);
+            let out = std::thread::scope(|s| {
+                let second = s.spawn(|| {
+                    let reached = park.wait_reached(Duration::from_secs(60));
+                    let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
+                    std::thread::sleep(OVERLAP);
+                    let early = update.is_finished();
+                    park.release();
+                    (reached, early, update.join().expect("update thread"))
+                });
+                // The scope blocks this thread, so the delete runs on a runtime of its own.
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+                    rt.block_on(delete(&fx, &o));
+                });
+                second.join().expect("second call")
+            });
+            let (reached, early, answer) = out;
+            assert!(reached, "[{n}] {op}: the delete never reached the store");
+            assert!(!early, "[{n}] {op}: the update ended during the delete: {answer}");
+            assert_eq!(code(&answer), "not-found", "[{n}] {op}: {answer}");
+            assert_no_object(&fx, &o, n).await;
+        }
+    }
+}
+
+/// Both at once, in whichever order they come: the two orders are certain in the cases above.
 async fn a_racing_delete_never_leaves_an_object_made_by_the_update() {
-    const ROUNDS: usize = 40;
     for b in backends() {
         let n = b.name;
         let fx = fixture(b.store.clone(), false, None).await;
         let home = fx.p("race-home");
         fx.seed(&home, json!({"a":"1"})).await;
-        for op in ["upd {p} only 2", "updif {p} only 2 - -"] {
-            // The write starts later after it won and sooner after the delete won, so both orders happen.
-            let (mut delay, mut won, mut lost) = (Duration::ZERO, 0, 0);
-            for i in 0..ROUNDS {
-                let o = fx.p(&format!("race-{}-{i}", op.len()));
+        for (k, op) in RACED.into_iter().enumerate() {
+            for i in 0..40 {
+                let o = fx.p(&format!("race-{k}-{i}"));
                 fx.seed(&o, json!({"keep":"1"})).await;
-                let start = Arc::new(Barrier::new(2));
-                let (go, exec, route) = (start.clone(), fx.exec.clone(), format!("{home}:run"));
-                let ops = op.replace("{p}", &o).into_bytes();
-                let th = std::thread::spawn(move || {
-                    go.wait();
-                    std::thread::sleep(delay);
-                    exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), ops)
-                });
-                start.wait();
+                let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
                 delete(&fx, &o).await;
-                let out = th.join().expect("invocation thread").expect("invoke");
-                let out = String::from_utf8_lossy(&out);
+                let out = update.join().expect("update thread");
                 assert!(out == "ok" || code(&out) == "not-found", "[{n}] {op} round {i}: {out}");
                 assert!(fx.stored(&o).is_none(), "[{n}] {op} round {i}: the update left an object behind");
-                if out == "ok" {
-                    won += 1;
-                    delay = (delay * 2 + Duration::from_micros(20)).min(Duration::from_millis(50));
-                } else {
-                    lost += 1;
-                    delay /= 2;
-                }
             }
-            assert!(won > 0 && lost > 0, "[{n}] {op}: only one order ran (write first {won}, delete first {lost})");
         }
     }
 }
@@ -1001,6 +1064,8 @@ fn gone_before_the_commit_cases() {
         a_final_property_set_before_the_commit_is_named_to_a_writer_who_may_not_read,
         an_object_deleted_and_created_again_takes_the_held_write,
         the_conflict_after_the_read_right_was_taken_away_names_nothing,
+        a_delete_during_the_updates_write_waits_and_removes_the_object,
+        an_update_during_a_delete_waits_and_finds_no_object,
         a_racing_delete_never_leaves_an_object_made_by_the_update,
     );
 }
