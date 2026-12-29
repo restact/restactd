@@ -397,6 +397,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - An id in the path of `/operations/{id}`, `/act/schedules/{id}`, `/act/subscriptions/{id}` or `/act/tokens/grants/{id}` that is not valid UTF-8 is refused `400` `invalid-input` with a problem body, as an object path already was. It used to answer in plain text.
 - A request body that breaks off or has invalid chunked framing is refused `400` `invalid-input` with a problem body on every `/act` route that takes a body, on `/admin/reown`, on `/mcp` and on an embedding application's own routes. Most `/act` routes and `/admin/reown` used to answer in plain text, and `/mcp` and an application's own routes answered `413` `payload-too-large`.
 - The `413` of a body over the size limit on the grants routes carries `Cache-Control: no-store`.
+- With `RESTACT_LOG_FORMAT=json`, the `route` field of a failed-task event is escaped like the `path` field of the access log.
 
 ### Compatibility
 
