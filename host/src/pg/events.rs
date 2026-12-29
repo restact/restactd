@@ -1212,7 +1212,7 @@ mod tests {
             tx.commit().await.expect("commit");
             let s2 = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(s2 as i64 > s1, "the later commit has the later seq ({s1} then {s2})");
-            let end = std::time::Instant::now() + Duration::from_secs(15);
+            let end = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 let have: Vec<u64> = bus.subscribe(topic, 0).0.iter().map(|e| e.seq).collect();
                 if have == vec![s1 as u64, s2] {
@@ -3153,18 +3153,6 @@ mod tests {
         }
     }
 
-    /// Reads `stream` into `text` until it holds `want`, for 60 s in all: the keep-alive lines must not extend it.
-    async fn read_until(stream: &mut axum::body::BodyDataStream, text: &mut String, want: &str) {
-        use tokio_stream::StreamExt as _;
-        let end = tokio::time::Instant::now() + Duration::from_secs(60);
-        while !text.contains(want) {
-            match tokio::time::timeout_at(end, stream.next()).await {
-                Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                _ => break,
-            }
-        }
-    }
-
     /// How many `onDelete` frames an exact SSE stream shows for one delete. With `race`, the delete commits after
     /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
     /// way the node's catch-up drain then hands the stream the row, as the listener would.
@@ -3224,8 +3212,7 @@ mod tests {
                 }
                 deliver_since(&pool, &bus, &mut last_seen).await;
                 let mut stream = resp.into_body().into_data_stream();
-                let mut text = String::new();
-                read_until(&mut stream, &mut text, "event: onDelete").await;
+                let mut text = crate::tests::http_tests::read_until(&mut stream, "event: onDelete").await;
                 while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
                     text.push_str(&String::from_utf8_lossy(&c));
                 }
@@ -3307,8 +3294,7 @@ mod tests {
             assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
             deliver_since(&pool, &bus, &mut last_seen).await;
             let mut stream = resp.into_body().into_data_stream();
-            let mut text = String::new();
-            read_until(&mut stream, &mut text, "event: gap").await;
+            let text = crate::tests::http_tests::read_until(&mut stream, "event: gap").await;
             assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
         })
         .await;

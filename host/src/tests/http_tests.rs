@@ -5012,7 +5012,7 @@ const SSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Poll `stream` until its accumulated text contains `want`. Returns as soon as it does;
 /// gives up only at `SSE_WAIT` (or end of stream), never on a short idle gap.
-async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> String {
+pub(crate) async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> String {
     use tokio_stream::StreamExt;
     let deadline = tokio::time::Instant::now() + SSE_WAIT;
     let mut text = String::new();
