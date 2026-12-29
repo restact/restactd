@@ -44,7 +44,7 @@ pub(super) fn got(v: Option<&Value>) -> Got {
 
 fn refusal(e: &InvokeError) -> Got {
     match e {
-        InvokeError::Busy { retry_after_secs: 1, .. } | InvokeError::Unavailable(_) => Got::Unavailable,
+        InvokeError::Busy { retry_after_secs: 1, .. } => Got::Unavailable,
         _ => Got::Other,
     }
 }
@@ -146,7 +146,7 @@ pub(super) fn reader(s: &Set) -> Box<dyn FnOnce() -> Got + Send> {
             Place::Repr => match ctx.object_get_repr(&asked, &bob) {
                 ObjectRepr::Json(a, _) => got(a.get(MEMBER)),
                 ObjectRepr::Absent => Got::Nothing,
-                ObjectRepr::Fault => Got::Unavailable,
+                ObjectRepr::Fault => Got::Other,
                 ObjectRepr::Refused(e) => refusal(&e),
                 _ => Got::Other,
             },

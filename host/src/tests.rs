@@ -357,7 +357,13 @@ mod plain_read_rules_page_tests;
 #[cfg(test)]
 mod plain_read_rules_places_tests;
 #[cfg(test)]
+mod plain_read_rules_reference_tests;
+#[cfg(test)]
+mod plain_read_rules_scan_tests;
+#[cfg(test)]
 mod plain_read_rules_tests;
+#[cfg(test)]
+mod plain_read_rules_trees_tests;
 #[cfg(test)]
 mod plain_read_rules_turns_tests;
 #[cfg(test)]

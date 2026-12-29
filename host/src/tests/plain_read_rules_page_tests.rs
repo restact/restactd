@@ -1,6 +1,8 @@
-//! A batch of a listing or a query is read again after a declaration change, and after three changes in a row the
-//! page is refused (`503`, `Retry-After: 1` over HTTP). Only that batch is read again.
+//! A row of a listing or a query is read again after a declaration change that its judging met, and after three
+//! changes in a row met by one row the page is refused (`503`, `Retry-After: 1` over HTTP). The other rows of the
+//! batch are loaded once.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -19,6 +21,18 @@ use crate::tests::running_read_rules_case_tests::{declare, deploy_declarer, set_
 use crate::tests::running_read_rules_change_tests::prop;
 use crate::tests::running_read_rules_tests::{principal, Cfg, Fx, MEMBER, VALUE};
 
+/// Holds the reader after its batch load, then after each further read of `row`.
+fn batch_then_row<'a>(fx: &'a Fx, row: &'a str) -> impl Fn(Box<dyn FnOnce() + Send>) + 'a {
+    let batch = Cell::new(true);
+    move |hook| {
+        if batch.replace(false) {
+            fx.fault.after_next_load(hook);
+        } else {
+            fx.fault.after_next_get_attrs(row, hook);
+        }
+    }
+}
+
 /// The first page's rows and the last row, for a caller the rule in force admits or not.
 fn pages(open: bool) -> (Vec<Row>, Vec<Row>) {
     let (kept, given) = if open { (Got::Kept, Got::Value) } else { (Got::Nothing, Got::Nothing) };
@@ -26,25 +40,28 @@ fn pages(open: bool) -> (Vec<Row>, Vec<Row>) {
 }
 
 #[tokio::test]
-async fn a_page_is_refused_after_three_changes_during_one_batch() {
+async fn a_page_is_refused_after_three_changes_during_one_row() {
     let mut wrong = Vec::new();
     for b in backends() {
         for plane in PLANES {
             for t in &TURNS {
                 let fx = Fx::new(b.store.clone(), Cfg::default()).await;
                 let keep = set_up(&fx, t.read).await;
-                let loads = fx.fault.load_log().len();
+                let (first_row, second_row) = (row(&fx, "a"), row(&fx, "b"));
+                let before = (reads(&fx, &first_row), reads(&fx, &second_row));
                 let read = page_reader(&fx, plane, Ask::default());
                 let (page, made) = under(
-                    |hook| fx.fault.after_next_load(hook),
+                    batch_then_row(&fx, &first_row),
                     || std::thread::spawn(read),
                     t.changes,
                     |list| declare(&fx, &keep, "instance", false, list, OWNER),
                 );
                 let at = format!("[{}] {plane:?} {}", b.name, t.name);
-                let made_loads = fx.fault.load_log().len() - loads;
-                if made != t.changes.len() || made_loads != 3 {
-                    wrong.push(format!("{at}: {made} holds, {made_loads} loads"));
+                // The first row meets every change. The second is read again only where the page goes on.
+                let second = if t.want == Got::Unavailable { 1 } else { 2 };
+                let made_reads = (reads(&fx, &first_row) - before.0, reads(&fx, &second_row) - before.1);
+                if made != t.changes.len() || made_reads != (3, second) {
+                    wrong.push(format!("{at}: {made} holds, reads {made_reads:?}"));
                 }
                 if t.want == Got::Unavailable {
                     if !page.refused {
@@ -106,15 +123,16 @@ fn list(st: Arc<AppState>, root: String) -> impl FnOnce() -> Listed {
 }
 
 #[tokio::test]
-async fn an_http_listing_is_refused_503_after_three_changes_during_one_batch() {
+async fn an_http_listing_is_refused_503_after_three_changes_during_one_row() {
     let mut wrong = Vec::new();
     for b in backends() {
         for t in &TURNS {
             let fx = Fx::new(b.store.clone(), Cfg::default()).await;
             let keep = set_up(&fx, t.read).await;
             let read = list(fx.st.clone(), fx.root.clone());
+            let first_row = row(&fx, "a");
             let ((status, after, listed, more), made) = under(
-                |hook| fx.fault.after_next_load(hook),
+                batch_then_row(&fx, &first_row),
                 || std::thread::spawn(read),
                 t.changes,
                 |list| declare(&fx, &keep, "instance", false, list, OWNER),
