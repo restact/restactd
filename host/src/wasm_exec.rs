@@ -4221,36 +4221,55 @@ impl HostState {
             return Ok(None);
         }
         let (found, seen) = self.copy_value(&name)?;
-        let Some(d) = self.data.as_ref() else { return Ok(found) };
         // Judged first, then the marks: a copy older than a change answers only for what the call wrote.
-        if self.ctx.registry.declaration_changed(&d.object_path, &name, d.noted) {
-            if !self.call_wrote(d, &name) {
-                // A deleted object reads as absent.
-                if d.deleted {
-                    return Ok(None);
-                }
-                return self.reread_bound(&name);
-            }
-            // The call removed its own value: what shows in its place is resolved again.
-            if d.wrote_instance.contains(&name) && !d.instance_attrs.contains_key(&name) && !d.deleted {
-                #[cfg(test)]
-                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, &name);
-                self.forget_inherited();
-                return Ok(self.copy_value(&name)?.0);
-            }
+        if self.data.as_ref().is_some_and(|d| self.ctx.registry.declaration_changed(&d.object_path, &name, d.noted)) {
+            return self.get_redeclared(&name);
         }
-        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
-            d.note_shared(&name, v);
-        }
+        self.note_seen(&name, seen);
         Ok(found)
     }
 
-    /// Whether the frame wrote `name` of the bound object under the scope the name has now.
-    fn call_wrote(&self, d: &ObjData, name: &str) -> bool {
-        if self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared()) {
+    /// `get` of a name whose declaration changed since the frame loaded its copy: the call's own write from the
+    /// copy, anything else from the store.
+    fn get_redeclared(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        let shared = self.is_shared_now(name);
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        let wrote = if shared {
             d.wrote_shared.contains(name)
         } else {
             d.wrote_instance.contains(name) || d.swapped.contains(name)
+        };
+        if wrote {
+            // The call removed its own value: what shows in its place is resolved again.
+            if !shared && !d.instance_attrs.contains_key(name) {
+                #[cfg(test)]
+                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, name);
+                self.forget_inherited();
+            }
+            let (found, seen) = self.copy_value(name)?;
+            // A scope that moved meanwhile makes the copy's answer one of the other scope.
+            if self.is_shared_now(name) == shared {
+                self.note_seen(name, seen);
+                return Ok(found);
+            }
+        }
+        // A deleted object's own names read as absent; a `shared` one is not the object's.
+        if self.data.as_ref().is_some_and(|d| d.deleted) && !self.is_shared_now(name) {
+            return Ok(None);
+        }
+        self.reread_bound(name)
+    }
+
+    /// Whether the rule in force keeps the bound object's `name` in shared state.
+    fn is_shared_now(&self, name: &str) -> bool {
+        let rule = self.data.as_ref().and_then(|d| self.ctx.registry.resolve_property(&d.object_path, name));
+        rule.is_some_and(|r| r.is_shared())
+    }
+
+    /// Keeps the shared value an answer was given from, for the commit to compare.
+    fn note_seen(&mut self, name: &str, seen: Option<Option<serde_json::Value>>) {
+        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
+            d.note_shared(name, v);
         }
     }
 
@@ -4258,13 +4277,15 @@ impl HostState {
     fn reread_bound(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         let Some(d) = self.data.as_ref() else { return Ok(None) };
         let path = d.object_path.clone();
-        let shared = self.ctx.registry.resolve_property(&path, name).is_some_and(|r| r.is_shared());
+        let shared = self.is_shared_now(name);
         let creating =
             d.pending_create && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
         if creating && !shared {
             // Nothing is stored: the copy holds what the call wrote, and what it inherits is resolved again.
             self.forget_inherited();
-            return Ok(self.copy_value(name)?.0);
+            let (found, seen) = self.copy_value(name)?;
+            self.note_seen(name, seen);
+            return Ok(found);
         }
         self.get_at_noted(&path, name, creating)
     }
@@ -4568,9 +4589,7 @@ impl HostState {
         } else {
             (found, seen)
         };
-        if let (Some(v), Some(d)) = (seen, self.data.as_mut()) {
-            d.note_shared(name, v);
-        }
+        self.note_seen(name, seen);
         found
     }
 

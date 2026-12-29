@@ -540,54 +540,68 @@ impl ExecCtx {
                 {
                     continue;
                 }
-                // A buffer older than a change of this declaration answers only for what the frame wrote.
-                let from_buffer = buffered.is_some_and(|b| !b.outdated(&self.registry, &ancestor, rule.name()));
-                let source = if from_buffer {
-                    copy.as_mut()
-                } else {
-                    if stored.is_none() {
+                let mut from_buffer = buffered.is_some();
+                // `None`: the record holds no value of the name.
+                let judged = loop {
+                    if !from_buffer && stored.is_none() {
                         stored = found.record.as_deref().map(|record| Holding::new(record, None));
                     }
-                    stored.as_mut()
-                };
-                let Some(Holding { attrs, creator, owner, named, own }) = source else { continue };
-                let attrs: &crate::store::Attrs = attrs;
-                let Some(value) = attrs.get(rule.name()) else { continue };
-                // What names the caller here, for every rule asked below.
-                let name_all = || {
-                    let kept = found.record.as_ref().filter(|_| !from_buffer);
-                    kept.and_then(|record| super::memoised_naming(record, principal))
-                        .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
-                };
-                #[cfg(test)]
-                inherit_test_hooks::reached(inherit_test_hooks::Point::HolderVerdict, &ancestor, rule.name());
-                if *own == Some(Some(false))
-                    || !self.holder_admits(&ancestor, owner, named.get_or_init(name_all), rule, principal)
-                {
-                    slot.hide(&ancestor);
-                    continue;
-                }
-                // Condition 1, once per record.
-                let verdict = match *own {
-                    Some(verdict) => verdict,
-                    None => {
-                        let parsed = found.policy.clone().filter(|_| !from_buffer);
-                        let judged = as_created(attrs, *creator);
-                        *own.insert(self.holder_verdict(
-                            path,
-                            &ancestor,
-                            &judged,
-                            named.get_or_init(name_all),
-                            parsed,
-                            principal,
-                        )?)
+                    let source = if from_buffer { copy.as_mut() } else { stored.as_mut() };
+                    let holding = source.filter(|h| h.attrs.contains_key(rule.name()));
+                    let judged = match holding {
+                        None => None,
+                        Some(Holding { attrs, creator, owner, named, own }) => {
+                            let attrs: &crate::store::Attrs = attrs;
+                            // What names the caller here, for every rule asked below.
+                            let name_all = || {
+                                let kept = found.record.as_ref().filter(|_| !from_buffer);
+                                kept.and_then(|record| super::memoised_naming(record, principal))
+                                    .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
+                            };
+                            #[cfg(test)]
+                            inherit_test_hooks::reached(
+                                inherit_test_hooks::Point::HolderVerdict,
+                                &ancestor,
+                                rule.name(),
+                            );
+                            if *own == Some(Some(false))
+                                || !self.holder_admits(&ancestor, owner, named.get_or_init(name_all), rule, principal)
+                            {
+                                Some(0)
+                            } else {
+                                // Condition 1, once per record.
+                                let verdict = match *own {
+                                    Some(verdict) => verdict,
+                                    None => {
+                                        let parsed = found.policy.clone().filter(|_| !from_buffer);
+                                        let judged = as_created(attrs, *creator);
+                                        *own.insert(self.holder_verdict(
+                                            path,
+                                            &ancestor,
+                                            &judged,
+                                            named.get_or_init(name_all),
+                                            parsed,
+                                            principal,
+                                        )?)
+                                    }
+                                };
+                                Some(match verdict {
+                                    Some(true) => possible,
+                                    Some(false) => 0,
+                                    None => unjudged(owner, principal) & possible,
+                                })
+                            }
+                        }
+                    };
+                    // Judged first, then the marks: a buffer older than a change of this declaration answers only
+                    // for what the frame wrote, and the stored record is judged in its place.
+                    if from_buffer && buffered.is_some_and(|b| b.outdated(&self.registry, &ancestor, rule.name())) {
+                        from_buffer = false;
+                        continue;
                     }
+                    break judged;
                 };
-                let admits = match verdict {
-                    Some(true) => possible,
-                    Some(false) => 0,
-                    None => unjudged(owner, principal) & possible,
-                };
+                let Some(admits) = judged else { continue };
                 if admits == 0 {
                     slot.hide(&ancestor);
                     continue;
@@ -596,6 +610,8 @@ impl ExecCtx {
                 if wins == 0 {
                     continue;
                 }
+                let source = if from_buffer { &copy } else { &stored };
+                let Some(value) = source.as_ref().and_then(|h| h.attrs.get(rule.name())) else { continue };
                 let size = size_of(value);
                 let value = totals.add(wins, size, bound).then(|| kept(rule.name(), value));
                 slot.holders.push(Holder { path: ancestor.clone(), admits, value });

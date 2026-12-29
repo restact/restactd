@@ -67,8 +67,7 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "bound_write_target", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_below_mount_refusal", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "copy_value", calls: &["rules_if_shared_at"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "call_wrote", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "reread_bound", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "is_shared_now", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
     Reviewed {
