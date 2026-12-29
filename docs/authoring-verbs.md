@@ -210,7 +210,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
   own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
-  still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
+  still held, and after a successful `set-at-if` or `update-at-if` on the bound object's own path `get` returns the new
   value, which replaces an earlier `set` or `remove` of that name by this call. In a verb that runs as
   its caller, the host loads the inherited values the verb declares before it runs. When those the caller
   may read take more than 32 MiB once parsed together, it loads none and each `get` resolves its own
@@ -234,8 +234,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
   does and under the same read gate, and every other name is a fresh read of the stored object, so a
-  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
-  reading the buffered value until a `set-at-if` of it succeeds, so such a loop converges only for names
+  `set-at-if` or `update-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value until a `set-at-if` or `update-at-if` of it succeeds, so such a loop converges only for names
   the call has not written. The
   exception: while the call is creating the object and the store does not hold it yet, an inherited member
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
@@ -284,7 +284,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
   `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
-  committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
+  committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
   an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
   puts is discarded silently). A write that a declared property's `final` or `acl` refuses at commit answers `409` `property-final` or `403`
@@ -795,8 +795,8 @@ required (`None` included), an extra positional argument or an unknown keyword r
 `invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`,
 `verb`, `input`, `topic`, `data`; `req` for `llm.complete`). The last argument of `compose`
 (`input`) and of `publish` (`data`) may be left out, and then reads as empty. If it is given
-it must be a string, and `None` is not a string: unlike `set_at_if`, `update_at_if`, `query` and `query_select`, which read
-`None` as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
+it must be a string, and `None` is not a string: unlike the optional arguments of `set_at_if`, `update_at_if`, `query` and `query_select`,
+where `None` reads as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
 object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
 also throws on a missing or non-string argument.
 

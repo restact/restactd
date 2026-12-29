@@ -105,8 +105,8 @@ features. See the Rust SDK README for those combinations.
 | `compose,event` | `plugin-object-compose-event` | all the capabilities above |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
-`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at` and
-the paginated `query`.
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `update_at`, `update_at_if`, `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at` and
+the paginated `query` and `query_select`.
 
 Use `restact_sdk::caller` to read the identity the verb runs as. It exposes `subject`,
 `is_anonymous`, `roles`, `scopes`, `groups`, `claim` and `subject_kind`. By default,

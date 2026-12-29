@@ -348,8 +348,8 @@ In Python the call is `obj.query_select("docs/", ["title"], limit=100, cursor=cu
 // finish.js, deployed as tasks/{id}:finish (kind=action)
 function invoke(input) {
   const me = obj.path();
-  obj.updateAtIf(me, "status", "done", "open");   // only an open task can be finished
-  obj.updateAt(me, "note", input);                // never re-creates a deleted task
+  obj.updateAt(me, "note", input);                // held; never re-creates a deleted task
+  obj.updateAtIf(me, "status", "done", "open");   // commits now; only an open task can be finished
   return { status: "done" };
 }
 ```
@@ -364,7 +364,7 @@ def invoke(input):
 
 An error that the verb does not catch ends the call with that code.
 
-Like `setAt`, `updateAt` on another object commits at the call. On the verb's own object, and for every path under `atomic-invocation` or in an HTTP verb, it is held until the verb returns and checked again at the commit. If the object is gone by then, the call answers `409` `conflict` and none of its held writes is stored. The check is on existence, not identity: an object that was deleted and created again passes. An object this call created exists for `updateAt`. One this call deleted does not exist for either function, which answer `not-found`.
+Like `setAt`, `updateAt` on another object commits at the call. On the verb's own object, and for every path under `atomic-invocation` or in an HTTP verb, it is held until the verb returns and checked again at the commit. If the object is gone by then, the call answers `409` `conflict` and none of its held writes is stored. The check is on existence, not identity: an object that was deleted and created again passes. An object this call created exists for `updateAt`. It does not exist for `updateAtIf` while its creation is still held, so on a bound object that the call is creating `updateAtIf` answers `not-found`. An object this call deleted does not exist for either function.
 
 ### Remove a property
 
@@ -372,13 +372,13 @@ Like `setAt`, `updateAt` on another object commits at the call. On the verb's ow
 
 ### Delete an object
 
-`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape`, `query` and `query_select` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`, except `updateAt` and `updateAtIf`, which answer `not-found`. `shape`, `query` and `query_select` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 
 `setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
-A `prop:<name>` property can also hold a list of names, such as the members of a folder. Each text element names one subject, spelled exactly; any other element names nobody. A verb cannot change that list while the object's own `$policy` names the property: `set`, `setAt`, `setAtIf`, `setSubject`, `remove` and their counterparts fail with `forbidden`, for the owner too. Change it from a client with a `PUT` of the object and `If-Match`, so that two editors do not overwrite each other. A property that holds one name or none may still be given one name by a verb.
+A `prop:<name>` property can also hold a list of names, such as the members of a folder. Each text element names one subject, spelled exactly; any other element names nobody. A verb cannot change that list while the object's own `$policy` names the property: `set`, `setAt`, `setAtIf`, `updateAt`, `updateAtIf`, `setSubject`, `remove` and their counterparts fail with `forbidden`, for the owner too. Change it from a client with a `PUT` of the object and `If-Match`, so that two editors do not overwrite each other. A property that holds one name or none may still be given one name by a verb.
 
 ### Count in a shared property
 
@@ -424,7 +424,7 @@ A lifecycle hook, a schedule or a subscription has no caller that could send the
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `updateAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
 The level does not check that a value the verb read is still current when its writes commit, except for a [`shared` property](#count-in-a-shared-property). If two overlapping calls read the same property of an object and each writes a new value based on what it read, both can answer `200` and one of the updates is lost. With a verb that only reads two balances and writes two new ones, the balances would no longer add up.
 
@@ -510,7 +510,7 @@ A `503`, a `504` or a lost connection can mean that the outcome is unknown, so r
 
 Each transfer also costs one delete and one create for each account, and calls that keep overlapping on one account have to be sent again many times. For a collection, such as the posts of a room, no marker is needed: store each item as its own object, under a name no other call uses, instead of keeping a list in one property.
 
-Two things change at this level. `setAtIf` is refused with `unsupported-consistency` (`501`), because a compare-and-swap commits immediately and cannot join a buffered set, and the host stops advertising `object-cas`. Check `consistency` in the [discovery document](../concepts/discovery.md) to see which level a host runs.
+Two things change at this level. `setAtIf` and `updateAtIf` are refused with `unsupported-consistency` (`501`), because a compare-and-swap commits immediately and cannot join a buffered set, and the host stops advertising `object-cas`. It still advertises `object-update`, because `updateAt` works at this level. Check `consistency` in the [discovery document](../concepts/discovery.md) to see which level a host runs.
 
 ## Next steps
 

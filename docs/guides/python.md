@@ -224,7 +224,7 @@ yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
 
 On the bound object, the host holds `set`, `remove`, `delete` and `remove_bytes`
-until the call succeeds. On another object, `set_at`, `remove_at`, `delete_at`
+until the call succeeds. On another object, `set_at`, `update_at`, `remove_at`, `delete_at`
 and `remove_bytes_at` normally commit immediately, so a later `query` can see
 them. With `atomic-invocation` or an HTTP verb, the host holds those writes too.
 

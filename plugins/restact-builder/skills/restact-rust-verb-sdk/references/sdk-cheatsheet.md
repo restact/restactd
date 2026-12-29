@@ -108,14 +108,14 @@ object::shape_at("docs/intro")     -> ObjectShape
 object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
 object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch (always, uncompared, for a caller who may write but not read the property: bound retries)
 object::update_at(p, n, v)         -> Result<(), Error> // set_at that never creates: `not-found` for an absent object; a held write whose object is gone at the commit fails `conflict`; feature `object-update`
-object::update_at_if(p, n, v, Some(e), None) -> Result<(), Error> // update_at plus a comparison of property `compare` (last argument, None = n; expected None = not set): `not-found` or `precondition-failed`; commits at the call; feature `object-update`
+object::update_at_if(p, n, v, Some(e), None) -> Result<(), Error> // update_at plus a comparison of property `compare` (last argument, None = n; expected None = not set): `not-found` or `precondition-failed` (always, uncompared, for a property the caller may not read: bound retries); commits at the call; `unsupported-consistency` under `atomic-invocation` and in an HTTP verb; feature `object-update`
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged until it is None (a short page is not the end); past the wall-clock limit the invocation ends with `timeout`
 object::query_select(prefix, Some("ord"), false, None, 200, cursor, &["title"]) -> QueryPage // query whose rows carry only the named properties (&[] = none; over 1024 names `invalid-input`); feature `verb-object-query-select`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
 object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read and remove, never write); needs host feature `object-binary-write`; capped by the blob limit, the per-object caps and quota
 object::remove_bytes() / object::remove_bytes_at(path) -> Result<(), Error>  // remove the binary value only; ok when none; needs `object-binary-write`
-object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path
+object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path (`not-found` from `update_at`/`update_at_if`)
 object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>
 ```
 
