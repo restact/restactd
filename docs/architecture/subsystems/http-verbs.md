@@ -334,7 +334,7 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
   (`claim_limiter.rs`): `429` `quota` past the account's share, `503` `unavailable` with `Retry-After: 1` when the limiter
   stays full, both before anything is claimed. Its `Err` is the answer, so a refused delivery never reaches the executor. One
   read-limiter permit (ADR-0175) is taken after step 2 and held across the execute check (step 3) and the
-  secret-reference read (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
+  read of the secret's record (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
   full anonymous share `429` `quota`, before either read.
   `invoke_http_action` then swaps the principal for the anonymous sender and drops the actor and any
   `Idempotency-Key` (`dispatch.rs` skips parsing one on such a route), and sets the mark.

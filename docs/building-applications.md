@@ -664,8 +664,8 @@ A preparation may cover `:get`. Storage runs no predicate, so a plain read of st
 and a listing withholds the object's values.
 
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
-subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
-mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+subject you name owns the object. It never returns an inherited, default or shared value, or a secret, and its path has no
+leading slash. A read that fails refuses the call whatever the hook does next, and the error
 does not say why. Returning `None` refuses the call too.
 
 A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it

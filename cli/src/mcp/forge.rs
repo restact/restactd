@@ -74,7 +74,7 @@ pub struct DeployArgs {
     pub request_query: Option<Vec<String>>,
     pub http_produces: Option<Vec<String>>,
     pub redirects: Option<String>,
-    /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
+    /// ADR-0161 D22: the signature scheme and the name of the secret gating the verb; `none` clears it.
     pub verify: Option<String>,
     pub verify_secret: Option<String>,
 }

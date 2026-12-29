@@ -31,7 +31,7 @@ model {
     postgres = softwareSystem "PostgreSQL" "Optional shared storage for objects, blobs and verb deployments." { #External }
     origins = softwareSystem "External HTTP services" "Services that verbs can reach through a configured connector." { #External }
     otel = softwareSystem "OTLP collector" "Receives traces and metrics when telemetry is enabled." { #External }
-    secrets = softwareSystem "Secrets store" "OpenBao or a mounted directory holds credentials for outbound requests." { #External }
+    secrets = softwareSystem "Secrets store" "OpenBao or a local file holds credentials for outbound requests." { #External }
     conformance = softwareSystem "Conformance suite" "Checks the features the server advertises." { #External }
 
     restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." { #Focus
