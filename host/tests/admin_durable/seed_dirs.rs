@@ -1024,34 +1024,7 @@ fn symlinks_inside_the_root_resolve_including_a_configmap_layout() {
     }
 }
 
-// ---- 10, 11: the secrets mount and size caps ---------------------------------------------------
-
-fn objects_and_verbs_under_the_secrets_mount_are_refused_at_plan() {
-    for (kind, e) in [
-        ("object", json!({ "object": "vault/leak", "members": { "value": "plain text" } })),
-        ("verb anchor", json!({ "verb": "vault/x:go", "module": "ok.js" })),
-    ] {
-        let b = bundle(&man(vec![probe_entry(), e]), &[("ok.js", JS_HELLO.as_bytes())]);
-        let sec = scratch();
-        let url = format!("file:{}", sec.path().join("secrets.json").display());
-        let env = [("RESTACT_SECRETS_URL", url.as_str()), ("RESTACT_SECRETS_MOUNT", "vault")];
-        // Control: the same entry outside the mount is accepted, so the refusal is the mount.
-        let outside = bundle(
-            &man(vec![if kind == "object" {
-                json!({ "object": "novault/leak", "members": { "value": "x" } })
-            } else {
-                json!({ "verb": "novault/x:go", "module": "ok.js" })
-            }]),
-            &[("ok.js", JS_HELLO.as_bytes())],
-        );
-        let d = scratch();
-        boot(d.path(), &Opts { dirs: Some(&one(&outside)), env: &env, ..Default::default() });
-        let d = scratch();
-        let out = refused(d.path(), &Opts { dirs: Some(&one(&b)), env: &env, ..Default::default() });
-        assert!(out.contains("vault"), "the {kind} refusal names the mount:\n{out}");
-        assert!(!store_mentions(d.path(), "sdprobe"), "nothing is written");
-    }
-}
+// ---- 10: size caps -----------------------------------------------------------------------------
 
 fn a_script_over_256_kib_and_a_module_over_10_mib_are_refused_at_plan() {
     let pad = |n: usize| {
@@ -1403,7 +1376,6 @@ fn seed_dirs_batch_03() {
 fn seed_dirs_batch_04() {
     batch!(
         symlinks_inside_the_root_resolve_including_a_configmap_layout,
-        objects_and_verbs_under_the_secrets_mount_are_refused_at_plan,
         a_script_over_256_kib_and_a_module_over_10_mib_are_refused_at_plan,
         optional_entries_with_a_missing_file_or_an_absent_tier_skip_and_the_boot_is_healthy,
     );

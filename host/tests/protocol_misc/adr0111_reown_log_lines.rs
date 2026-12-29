@@ -351,7 +351,7 @@ fn reown_audit_line_is_one_escaped_record() {
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: admin reown by 'op': 'bob' -> 'alice' at '{FORGED_PATH_ESC}' (subtree=false): 0 verbs, 0 objects, 0 secret slots skipped"
+            "warning: admin reown by 'op': 'bob' -> 'alice' at '{FORGED_PATH_ESC}' (subtree=false): 0 verbs, 0 objects, 0 secrets skipped"
         ),
     );
 }

@@ -13,8 +13,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::store::AttrsExt;
-use crate::tests::test_support::{seal, seal_request};
+use crate::tests::secrets_rig::Vault;
 use crate::tests::BlobUnbounded;
+use crate::wasm_exec::secret_records::record_key;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -137,7 +138,6 @@ pub(crate) fn mk_state_bound(
         policy_inheritance: false,
         governed_creation: false,
         ancestry_guard: false,
-        secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
@@ -192,16 +192,13 @@ pub(crate) fn mk_state_bound(
     })
 }
 
-/// The same state with a secrets mount + backend in service (ADR-0087 D3), which
-/// ADR-0094's splice resolves through. Call BEFORE any router/request holds a
+/// The same state with a secrets backend in service (ADR-0087), which ADR-0094's splice resolves through. Call BEFORE any router/request holds a
 /// second `Arc` reference — the `with_mcp_enabled` idiom below.
 pub(crate) fn with_secrets(
     state: Arc<AppState>,
-    mount: &str,
     backend: std::sync::Arc<dyn crate::secrets::SecretsBackend>,
 ) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
-    st.secrets_mount = Some(mount.to_string());
     st.secrets_backend = Some(backend);
     Arc::new(st)
 }
@@ -564,7 +561,6 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         policy_inheritance: false,
         governed_creation: false,
         ancestry_guard: false,
-        secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
@@ -9966,7 +9962,6 @@ fn js_governed_state() -> Option<Arc<AppState>> {
 
 const LLM_JS_CONN: &str = "ws/1/connectors/anthropic";
 const LLM_JS_SECRET: &str = "ws/1/secrets/key";
-const LLM_JS_MOUNT: &str = "ws/{ws}/secrets/{name}";
 const LLM_JS_CREDENTIAL: &str = "sk-ant-http-test-credential-0123456789";
 const LLM_JS_BUDGET: &str = "ws/1/budget";
 
@@ -10032,39 +10027,6 @@ fn llm_ok_reply(body: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A minimal `SecretsBackend` resolving exactly the ONE key `llm.complete`'s
-/// splice needs — `llm.rs`'s own `FakeSecretsBackend`, duplicated for the
-/// same "no shared test seam across sibling private modules" reason as
-/// `LlmStub` above.
-struct LlmFakeSecretsBackend {
-    key: String,
-    value: Vec<u8>,
-}
-impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        unreachable!("the splice never writes")
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, key: &str, version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        if key == self.key && version == "1" {
-            Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
-        } else {
-            Ok(None)
-        }
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "fake(http-llm-test)"
-    }
-}
-
 fn llm_connector_attrs(port: u16) -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
     m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
@@ -10117,15 +10079,7 @@ fn llm_budget_state_attrs() -> crate::store::Attrs {
 }
 
 fn llm_secret_attrs() -> crate::store::Attrs {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-    m.insert(
-        "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
-    );
-    m.insert("version".to_string(), serde_json::Value::from("1"));
-    m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
-    m
+    crate::tests::secrets_rig::planted("alice", &[LLM_JS_CONN])
 }
 
 fn llm_egress_config() -> crate::egress::EgressConfig {
@@ -10146,9 +10100,9 @@ fn llm_egress_config() -> crate::egress::EgressConfig {
 
 /// An HS256-auth, JS-tier state with a REAL `llm` connector wired end to
 /// end: the (bumped, `llm`-importing) js-runner registered, the connector +
-/// its secret seeded, the secrets mount/backend and egress config set via
+/// its secret seeded, the secrets backend and egress config set via
 /// the executor's own test seams (`set_egress_config`/
-/// `set_secrets_mount_pattern`/`set_secrets_backend` — no process-env
+/// `set_secrets_backend` — no process-env
 /// mutation, which would race parallel tests), mirroring `js_auth_state`
 /// and `llm.rs`'s own `executor_with` combined.
 /// Fix round 1 (I-8): the ADR-0095 part 4 conformance tests below silently
@@ -10175,15 +10129,12 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port)).expect("seed connector");
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs()).expect("seed secret");
+    crate::store::Store::put_attrs(store.as_ref(), &record_key(LLM_JS_SECRET), &llm_secret_attrs())
+        .expect("seed secret");
     crate::store::Store::put_attrs(store.as_ref(), &format!("{LLM_JS_BUDGET}/state"), &llm_budget_state_attrs())
         .expect("seed budget state");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
-    exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
-        key: LLM_JS_SECRET.to_string(),
-        value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
-    }));
+    exec.set_secrets_backend(Vault::holding(&[(LLM_JS_SECRET, LLM_JS_CREDENTIAL)]));
     // The state carries the config too: a script verb is granted `llm` only on a host
     // that advertises the connector, which the upload handler reads off `state.egress`.
     let cfg = Arc::new(llm_egress_config());
@@ -10888,15 +10839,12 @@ fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port)).expect("seed connector");
-    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs()).expect("seed secret");
+    crate::store::Store::put_attrs(store.as_ref(), &record_key(LLM_JS_SECRET), &llm_secret_attrs())
+        .expect("seed secret");
     crate::store::Store::put_attrs(store.as_ref(), &format!("{LLM_JS_BUDGET}/state"), &llm_budget_state_attrs())
         .expect("seed budget state");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
-    exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
-        key: LLM_JS_SECRET.to_string(),
-        value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
-    }));
+    exec.set_secrets_backend(Vault::holding(&[(LLM_JS_SECRET, LLM_JS_CREDENTIAL)]));
     // The state carries the config too: a script verb is granted `llm` only on a host
     // that advertises the connector, which the upload handler reads off `state.egress`.
     let cfg = Arc::new(llm_egress_config());
@@ -11645,7 +11593,6 @@ fn oidc_state() -> Arc<AppState> {
         policy_inheritance: false,
         governed_creation: false,
         ancestry_guard: false,
-        secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
@@ -14700,88 +14647,6 @@ async fn authenticated_async_flow_cases() {
     );
 }
 
-// =========================================================================
-// The mediated secrets mount, over real HTTP (ADR-0087 D4-D8, tranche c)
-// =========================================================================
-
-const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
-const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";
-const SENTINEL: &str = "sk_live_PLANTED_SENTINEL_never_persisted_or_returned";
-
-/// A minimal in-memory `SecretsBackend` for HTTP-level tests. Duplicated (not
-/// shared) from `wasm_exec::data::tests::MockBackend` — the two are sibling
-/// private test modules with no common exposed seam, and it is a handful of
-/// lines; see that module for the same shape at the engine level.
-struct TestSecretsBackend {
-    versions: std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
-    fail: std::sync::atomic::AtomicBool,
-}
-impl TestSecretsBackend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            versions: std::sync::Mutex::new(std::collections::HashMap::new()),
-            fail: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
-    fn set_fail(&self, fail: bool) {
-        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl crate::secrets::SecretsBackend for TestSecretsBackend {
-    fn put(&self, key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(std::io::Error::other("mock backend failure"));
-        }
-        let mut v = self.versions.lock().unwrap();
-        let created_at_unix = v.get(key).map(|&(_, c)| c).unwrap_or(1_700_000_000);
-        let version = v.get(key).map(|&(ver, _)| ver + 1).unwrap_or(1);
-        v.insert(key.to_string(), (version, created_at_unix));
-        Ok(crate::secrets::SecretMeta { version, created_at_unix, updated_at_unix: created_at_unix + version - 1 })
-    }
-    fn meta(&self, key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(self.versions.lock().unwrap().get(key).map(|&(version, created_at_unix)| crate::secrets::SecretMeta {
-            version,
-            created_at_unix,
-            updated_at_unix: created_at_unix + version - 1,
-        }))
-    }
-    fn delete(&self, key: &str) -> std::io::Result<()> {
-        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(std::io::Error::other("mock backend failure"));
-        }
-        self.versions.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "mock (http_tests)"
-    }
-}
-
-/// An HS256-auth state with the secrets mount configured — the executor test
-/// seam (`set_secrets_mount_pattern`/`set_secrets_backend`, no process-global
-/// env, which would race parallel tests) plus the matching `AppState` mirror
-/// (production sets both from the SAME env pair at boot), mirroring
-/// `auth_state_governed`'s established pattern.
-fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
-    let store = Arc::new(MemStore::new());
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    // Share the executor's bus, so a test can read what the host published on a mount topic.
-    let bus = exec.event_bus();
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
-    (st, backend)
-}
-
 #[tokio::test]
 async fn self_path_is_unchanged_cases() {
     async fn self_path_is_unchanged_by_runs_as_owner() {
@@ -14818,897 +14683,12 @@ async fn self_path_is_unchanged_cases() {
             "the frame's subject"
         );
     }
-    /// D7: the `secrets-management` token is advertised iff a mount is configured.
-    async fn secrets_management_token_gated_by_mount() {
-        let off = auth_state();
-        let (_, disc_off) = get(&off, "/.well-known/restact").await;
-        assert!(!disc_off.contains("secrets-management"), "token absent with no mount configured: {disc_off}");
-
-        let (on, _backend) = secrets_state();
-        let (_, disc_on) = get(&on, "/.well-known/restact").await;
-        assert!(disc_on.contains("secrets-management"), "token advertised once a mount is in service: {disc_on}");
-    }
-    /// R1/D1/D5: the value-absence proof — a mediated create's HTTP response body,
-    /// the reference's own GET representation, and the raw stored attrs never
-    /// contain the planted sentinel value anywhere, byte-grepped, not just by key
-    /// name.
-    async fn secret_mount_put_never_returns_or_persists_the_value() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let (status, write_body) = seal(&st, Some(&alice), MOUNT_PATH, SENTINEL).await;
-        assert!(status.is_success(), "{status} {write_body}");
-        assert!(!write_body.contains(SENTINEL), "the write's response body must never carry the value");
-
-        let (get_status, get_body) = get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await;
-        assert_eq!(get_status, StatusCode::OK);
-        assert!(!get_body.contains(SENTINEL), "GET metadata must never carry the value: {get_body}");
-        assert!(!get_body.contains("\"value\""), "the representation must never carry a 'value' member: {get_body}");
-        // The founding system fields + the mediation-owned `version` member ARE
-        // part of the representation (D5's "for free" metadata).
-        assert!(get_body.contains("\"version\":\"1\""), "{get_body}");
-        assert!(get_body.contains("\"$create_time\""), "{get_body}");
-        assert!(get_body.contains("\"$update_time\""), "{get_body}");
-
-        // The FULL representation is exactly the three metadata members — not
-        // merely "no key named 'value'", but no unexpected key at all.
-        let repr: serde_json::Value = serde_json::from_str(&get_body).unwrap();
-        let mut keys: Vec<&str> = repr.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort();
-        assert_eq!(keys, vec!["$create_time", "$update_time", "version"], "{get_body}");
-
-        // The strongest form of the proof lives at the engine level
-        // (`wasm_exec::data::tests::secret_mount_put_never_persists_the_value`),
-        // which byte-greps the RAW stored attrs directly (no ACL filter in the
-        // way) — `AppState::store` here is a separate bookkeeping handle
-        // (`/readyz`/checkpoint), not the executor's own object store, so it
-        // cannot repeat that proof from this side.
-    }
-    /// R1: `version` is mediation-owned — a data-plane PUT naming it (without
-    /// `value`) is refused outright, on a mount path only.
-    async fn secret_mount_put_version_without_value_is_refused() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let status = put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, br#"{"version":"99"}"#).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        // Off a mount path, `version` remains an ordinary undeclared property name.
-        let status2 = put_json_as(&st, "/act/ws/w1/pages/p1", &alice, br#"{"version":"99"}"#).await;
-        assert_eq!(status2, StatusCode::CREATED, "off-mount: 'version' is unaffected");
-    }
-    crate::tests::test_support::run_async_cases!(
-        self_path_is_unchanged_by_runs_as_owner,
-        secrets_management_token_gated_by_mount,
-        secret_mount_put_never_returns_or_persists_the_value,
-        secret_mount_put_version_without_value_is_refused,
-    );
-}
-
-#[tokio::test]
-async fn secret_mount_cases() {
-    /// An `@`-prefixed member is reserved like a `$` one: a mount PUT carrying one is refused as the ordinary object
-    /// write it is, and creates nothing.
-    async fn secret_mount_put_at_member_is_refused() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        for (label, body) in
-            [("@x alone", serde_json::json!({"@x": "y"})), ("@x null alone", serde_json::json!({"@x": null}))]
-        {
-            let (status, text) = put_json_body(&st, &uri, &alice, body.to_string().as_bytes()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {text}");
-            assert!(text.contains("invalid-input"), "{label}: {text}");
-            // Nothing was created by the refused attempt.
-            assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "{label}: object exists");
-        }
-        // Control: the slot itself takes a value.
-        assert!(seal(&st, Some(&alice), &uri, "x").await.0.is_success());
-    }
-    /// R1: a non-JSON (blob) PUT on a mount path is refused.
-    async fn secret_mount_put_blob_is_refused() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let req = Request::builder()
-            .method("PUT")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(Body::from(SENTINEL.as_bytes().to_vec()))
-            .unwrap();
-        let (status, _, body) = send(&st, req).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            !body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
-            "a refused blob PUT must never echo the body back"
-        );
-    }
-    /// R1 (load-bearing): a non-value PUT on a mount path remains an ORDINARY
-    /// object write of non-reserved members — the grant flow's `$policy` PUT (a
-    /// SEPARATE request from the value-bearing create) keeps working unchanged.
-    async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
-        // bob cannot read yet (born owner-only).
-        assert_eq!(get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND);
-        // alice grants bob read (a manage act on the reference's OWN write policy —
-        // the ordinary $policy channel, untouched by the mediation since this PUT
-        // carries no `value`).
-        let grant =
-            serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}})
-                .to_string();
-        assert_eq!(
-            put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, grant.as_bytes()).await,
-            StatusCode::NO_CONTENT
-        );
-        let (status, body) = get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await;
-        assert_eq!(status, StatusCode::OK, "bob can now read the metadata: {body}");
-        assert!(!body.contains("value"), "still metadata only: {body}");
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_mount_put_at_member_is_refused,
-        secret_mount_put_blob_is_refused,
-        secret_mount_grant_flow_policy_put_after_creation_keeps_working,
-    );
-}
-
-// ---- Secret slots are born owner-only, whatever the creating write carries ----
-//
-// Defect: a value-less `PUT ws/<id>/secrets/<name> {}` is an ORDINARY object
-// write (R1), which sets `$owner` and NO `$policy`; the slot then inherits the
-// workspace anchor's grant (editors read+write), and the first `value` write is
-// classed a rotate (`$owner` present) so the born-owner-only stamp never lands.
-// Spec: "A reference created this way MUST be born with an explicit owner-only
-// `$policy` established in its creating write, so it is never world-readable
-// for an instant" (draft-byrd-restact-protocol-00.md, secrets-management).
-
-/// A mount + inheritance state, with `ws/w1` an inherited anchor whose grant
-/// admits `bob` as an EDITOR (read+write, never delete) — the workspace shape
-/// an embedder's editor gets. Alice owns the anchor and everything she creates.
-async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
-    let store = Arc::new(MemStore::new());
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_policy_inheritance(true);
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    {
-        let m = Arc::get_mut(&mut st).expect("sole owner");
-        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-        m.policy_inheritance = true;
-    }
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor =
-        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/act/ws/w1", &alice, anchor).await, StatusCode::CREATED);
-    (st, backend, alice, bob)
-}
-
-/// What the same write gets at an ABSENT slot under the same anchor (the answer a write to an
-/// existing slot the caller may not read must equal).
-async fn r4_absent_slot_status(st: &Arc<AppState>, who: &str, body: &[u8]) -> StatusCode {
-    put_json_as(st, "/act/ws/w1/secrets/r4-absent-sibling", who, body).await
-}
-
-/// The status a value write gets at an absent slot.
-async fn r4_absent_slot_seal(st: &Arc<AppState>, who: &str, value: &str) -> StatusCode {
-    seal(st, Some(who), "ws/w1/secrets/r4-absent-sibling", value).await.0
-}
-
-/// The editor sees nothing of the slot: 404 on read, and a `value` write answered as at an absent slot
-/// (and the refused write never reaches the backend), absent from the listing.
-async fn assert_slot_owner_only_for_editor(st: &Arc<AppState>, backend: &TestSecretsBackend, bob: &str, what: &str) {
-    let uri = format!("/act/{MOUNT_PATH}");
-    let (rs, rb) = get_as(st, &uri, bob).await;
-    assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
-    let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
-    let ws = seal(st, Some(bob), &uri, "sk_editor_substitution").await.0;
-    assert_eq!(
-        ws,
-        r4_absent_slot_seal(st, bob, "sk_editor_substitution").await,
-        "{what}: an ungranted editor's value write is answered as the same write on an absent slot"
-    );
-    assert!(!ws.is_success(), "{what}: an ungranted editor must not write the slot's value");
-    assert_eq!(
-        backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
-        before,
-        "{what}: a refused write must never reach the backend"
-    );
-    let (ls, lb) = get_as(st, "/act", bob).await;
-    assert_eq!(ls, StatusCode::OK, "{lb}");
-    assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
-}
-
-#[tokio::test]
-async fn secret_slot_cases() {
-    /// A write-only grantee of an ungoverned (self-marked) secrets slot rotates it and writes its members: the
-    /// non-reader presentation changes the refusal's shape, never who may write.
-    async fn secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members() {
-        let store = Arc::new(MemStore::new());
-        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-        exec.set_policy_inheritance(true);
-        let backend = TestSecretsBackend::new();
-        exec.set_secrets_backend(backend.clone());
-        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-        {
-            let m = Arc::get_mut(&mut st).expect("sole owner");
-            m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-            m.policy_inheritance = true;
-        }
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "sk_one").await.0.is_success());
-        let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-        attrs.insert(
-            "$policy".into(),
-            serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#),
-        );
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "vacuity: bob cannot read the slot");
-        let v0 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"note":"n"}"#).await, StatusCode::NO_CONTENT, "member write");
-        assert_eq!(
-            store.get_attrs(MOUNT_PATH).unwrap().get("note"),
-            Some(&serde_json::json!("n")),
-            "the member landed"
-        );
-        assert!(seal(&st, Some(&bob), &uri, "sk_two").await.0.is_success(), "rotation");
-        assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
-    }
-    /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
-    async fn secret_slot_valueless_put_is_born_owner_only() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
-        assert_slot_owner_only_for_editor(&st, &backend, &bob, "value-less create").await;
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads her own slot");
-    }
-    /// `PUT {}` then `PUT {value}`: still owner-only after the value lands.
-    async fn secret_slot_valueless_put_then_value_stays_owner_only() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
-        assert!(seal(&st, Some(&alice), &uri, "sk_live_x").await.0.is_success());
-        assert_slot_owner_only_for_editor(&st, &backend, &bob, "create-then-fill").await;
-        let (s, b) = get_as(&st, &uri, &alice).await;
-        assert_eq!(s, StatusCode::OK, "{b}");
-        assert!(b.contains("\"version\":\"1\""), "the owner's fill is the first version: {b}");
-    }
-    /// The credential-substitution case, stated directly: an editor's `PUT {value}`
-    /// on an owner's EMPTY slot is refused, and the owner's later value stands.
-    async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
-        let status = seal(&st, Some(&bob), &uri, "sk_attacker_chosen").await.0;
-        assert_eq!(
-            status,
-            r4_absent_slot_seal(&st, &bob, "sk_attacker_chosen").await,
-            "editor substitution into an empty slot is answered as the same write on an absent slot"
-        );
-        assert!(!status.is_success(), "editor substitution into an empty slot must be refused");
-        assert!(
-            !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
-            "the refused substitution must never have reached the backend"
-        );
-        assert!(seal(&st, Some(&alice), &uri, "sk_owner").await.0.is_success());
-        let (_, b) = get_as(&st, &uri, &alice).await;
-        assert!(b.contains("\"version\":\"1\""), "only the owner's write ever reached the backend: {b}");
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members,
-        secret_slot_valueless_put_is_born_owner_only,
-        secret_slot_valueless_put_then_value_stays_owner_only,
-        secret_slot_editor_cannot_substitute_value_into_owners_empty_slot,
-    );
-}
-
-#[tokio::test]
-async fn secret_slot_create_with_other_members_cases() {
-    /// A value-less create carrying OTHER (non-`$`) members is born owner-only too.
-    async fn secret_slot_create_with_other_members_is_born_owner_only() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::CREATED);
-        assert_slot_owner_only_for_editor(&st, &backend, &bob, "create with notes").await;
-    }
-    /// One-shot `PUT {value}`: unchanged, owner-only (regression guard: owner-only
-    /// by design).
-    async fn secret_slot_one_shot_value_put_stays_owner_only() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "sk_live_x").await.0.is_success());
-        assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
-    }
-    /// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
-    /// reference stays unreadable to an editor the anchor would otherwise admit.
-    async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        let explicit = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-    }
-    /// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
-    async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        let body = br#"{"notes":"shared","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-        let (s, b) = get_as(&st, &uri, &alice).await;
-        assert_eq!(s, StatusCode::OK, "{b}");
-        assert!(b.contains("shared"), "{b}");
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_create_with_other_members_is_born_owner_only,
-        secret_slot_one_shot_value_put_stays_owner_only,
-        secret_slot_creating_write_with_explicit_owner_only_policy_stands,
-        secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands,
-    );
-}
-
-// ---- A creating write at the mount may not carry a policy broader than owner-only ----
-//
-// "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
-// only the `owner` matcher. An omitted `write` or `delete` list takes the owner-only default, so it is not
-// broader; a rule without `read`, or with an empty list, is invalid. Any other matcher (`public`, `sub:x`,
-// `role:x`, `*`) is broader.
-
-/// Policies a creating write at the mount must be refused for.
-const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
-    ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
-    ("star read", r#"{"read":["*"],"write":["owner"],"delete":["owner"]}"#),
-    ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
-    ("role read", r#"{"read":["owner","role:ops"],"write":["owner"],"delete":["owner"]}"#),
-    ("subject write", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
-    ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
-    ("subject read only", r#"{"read":["sub:bob"]}"#),
-    ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
-    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
-    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
-];
-
-/// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
-/// nor the would-be reader finds the reference, and the backend never heard of it.
-async fn assert_birth_refused(
-    st: &Arc<AppState>,
-    backend: &TestSecretsBackend,
-    alice: &str,
-    bob: &str,
-    uri: &str,
-    body: &str,
-    what: &str,
-) {
-    let (s, text) = put_json_body(st, uri, alice, body.as_bytes()).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {text}");
-    assert!(text.contains("invalid-input"), "{what}: {text}");
-    assert_eq!(get_as(st, uri, alice).await.0, StatusCode::NOT_FOUND, "{what}: the owner finds a reference");
-    assert_eq!(get_as(st, uri, bob).await.0, StatusCode::NOT_FOUND, "{what}: the grantee finds a reference");
-    assert!(backend.versions.lock().unwrap().is_empty(), "{what}: the backend was written");
-}
-
-#[tokio::test]
-async fn secret_slot_valueless_create_with_broader_cases() {
-    /// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
-    /// inheritance on.
-    async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        for (label, policy) in BROADER_BIRTH_POLICIES {
-            assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
-            let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
-            assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member"))
-                .await;
-        }
-    }
-    /// The same refusal on a host with no anchor and no inheritance.
-    async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
-        let (st, backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        for (label, policy) in BROADER_BIRTH_POLICIES {
-            assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
-        }
-    }
-    /// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
-    async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_valueless_create_with_broader_policy_is_refused,
-        secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance,
-        secret_slot_create_with_an_owner_only_inherit_marked_policy_stands,
-    );
-}
-
-#[tokio::test]
-async fn secret_slot_a_non_cases() {
-    /// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
-    /// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
-    /// one stays `404` at the existing reference: the answer does not tell which names exist.
-    async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
-        let absent = format!("/act/{MOUNT_PATH}-absent");
-        for (label, policy) in BROADER_BIRTH_POLICIES {
-            let body = format!(r#"{{"$policy":{policy}}}"#);
-            let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
-            let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
-            assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
-            assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
-            assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
-            assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
-        }
-        let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(
-            put_json_body(&st, &uri, &bob, owner_only).await.0,
-            StatusCode::NOT_FOUND,
-            "an owner-only write at a stored reference"
-        );
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
-    }
-    /// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
-    async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-    }
-    /// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
-    /// it afterwards through the ordinary `$policy` write.
-    async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-        for (label, policy) in BROADER_BIRTH_POLICIES.iter().take(1) {
-            let grant = format!(r#"{{"$policy":{policy}}}"#);
-            assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
-        }
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
-    }
-    /// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
-    async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
-        assert_eq!(put_json_as(&st, "/act/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
-        assert_eq!(get_as(&st, "/act/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal,
-        secret_slot_create_with_a_partial_owner_only_policy_stands,
-        secret_slot_born_owner_only_then_widened_by_the_owner_after_birth,
-        a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected,
-    );
+    crate::tests::test_support::run_async_cases!(self_path_is_unchanged_by_runs_as_owner,);
 }
 
 // ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----
 
-/// Build the editor state (inherit anchor ws/w1: alice owns, bob read+write) with
-/// native verbs registered, optionally in atomic-invocation mode.
-async fn secret_slot_probe_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
-    let (st, b, a, bb, _store) = secret_slot_probe_state_s(atomic).await;
-    (st, b, a, bb)
-}
-async fn secret_slot_probe_state_s(
-    atomic: bool,
-) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
-    let store = Arc::new(MemStore::new());
-    let keep = store.clone();
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_policy_inheritance(true);
-    exec.set_atomic_invocation(atomic);
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    // A verb bound ON the mount that writes ordinary instance data (bound object.set).
-    let touch: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-        ctx.set("notes", "touched")?;
-        Ok(b"ok".to_vec())
-    });
-    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
-        crate::wasm_exec::VerbKind::Action,
-        crate::policy::Policy::default_for("alice"),
-    );
-    spec.granted_data = true;
-    exec.register_native_verb("ws/{ws}/secrets/{name}:touch", spec, touch);
-    // A verb elsewhere that does a FOREIGN set-at onto the mount path.
-    let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-        ctx.set_at("ws/w1/secrets/stripe-key", "notes", "planted")?;
-        Ok(b"ok".to_vec())
-    });
-    let mut spec2 = crate::wasm_exec::NativeVerbSpec::new(
-        crate::wasm_exec::VerbKind::Action,
-        crate::policy::Policy::default_for("alice"),
-    );
-    spec2.granted_data = true;
-    exec.register_native_verb("ws/{ws}/pages/{id}:plant", spec2, plant);
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    {
-        let m = Arc::get_mut(&mut st).expect("sole owner");
-        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-        m.policy_inheritance = true;
-    }
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor =
-        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/act/ws/w1", &alice, anchor).await, StatusCode::CREATED);
-    (st, backend, alice, bob, keep)
-}
-
-#[tokio::test]
-async fn secret_slot_patch_cannot_create_cases() {
-    /// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
-    /// create a reference with a policy of its own.
-    async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
-        let (st, _backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        let req = Request::builder()
-            .method("PATCH")
-            .uri(&uri)
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
-            .unwrap();
-        let (s, _, _) = send(&st, req).await;
-        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
-        assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
-    }
-    /// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
-    /// reference it creates a policy of its own: the write is refused and nothing is created.
-    async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
-        for atomic in [false, true] {
-            let store = Arc::new(MemStore::new());
-            let mut exec = WasmtimeExecutor::new(store).expect("exec");
-            exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-            exec.set_atomic_invocation(atomic);
-            exec.set_secrets_backend(TestSecretsBackend::new());
-            let plant: crate::wasm_exec::NativeHandler =
-                std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-                    ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
-                    Ok(b"ok".to_vec())
-                });
-            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
-                crate::wasm_exec::VerbKind::Action,
-                crate::policy::Policy::default_for("alice"),
-            );
-            spec.granted_data = true;
-            exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
-            let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-            Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-            let r = st.exec.invoke(
-                "ws/w1/pages/p1:plantpolicy",
-                Some(crate::wasm_exec::VerbKind::Action),
-                &subj("alice"),
-                Vec::new(),
-            );
-            assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
-            let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-            let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-            assert_eq!(
-                get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0,
-                StatusCode::NOT_FOUND,
-                "atomic={atomic}"
-            );
-            assert_eq!(
-                get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await.0,
-                StatusCode::NOT_FOUND,
-                "atomic={atomic}"
-            );
-        }
-    }
-    /// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
-    async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
-        let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
-        let cmd = format!(r#"setat {MOUNT_PATH} $policy {{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
-        let (_, b) = post_as(&st, "/act/tool:probe", &alice, cmd.as_bytes()).await;
-        assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
-        assert_eq!(get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
-    }
-    /// PROBE A (conditional mode): a bound `object.set` from a verb bound on the mount
-    /// creates the slot. Desired: born owner-only (bob 404).
-    async fn secret_slot_probe_a_bound_object_set_create_is_born_owner_only() {
-        let (st, _b, _alice, bob) = secret_slot_probe_state(false).await;
-        let r = st.exec.invoke(
-            "ws/w1/secrets/stripe-key:touch",
-            Some(crate::wasm_exec::VerbKind::Action),
-            &subj("alice"),
-            Vec::new(),
-        );
-        assert!(r.is_err(), "a bound set creating a mount object must error at the call: {r:?}");
-        let (s, b) = get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "bound object.set create must be born owner-only: {b}");
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_patch_cannot_create_a_reference_with_a_broader_policy,
-        secret_slot_verb_tier_cannot_create_a_reference_with_a_policy,
-        secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused,
-        secret_slot_probe_a_bound_object_set_create_is_born_owner_only,
-    );
-}
-
-#[tokio::test]
-async fn secret_slot_probe_cases() {
-    /// PROBE A2 (conditional mode): the chain — bound set leaves an OWNERLESS slot; an
-    /// editor's value-less PUT then claims `$owner` WITHOUT a stamp (write_object_props_as's
-    /// was_created is fresh.is_empty()); the anchor owner then fills it.
-    async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
-        let (st, backend, alice, bob) = secret_slot_probe_state(false).await;
-        // The bound set can no longer leave an ownerless slot behind (F1)...
-        st.exec
-            .invoke(
-                "ws/w1/secrets/stripe-key:touch",
-                Some(crate::wasm_exec::VerbKind::Action),
-                &subj("alice"),
-                Vec::new(),
-            )
-            .unwrap_err();
-        let uri = format!("/act/{MOUNT_PATH}");
-        // ...so an editor's claim is a governed CREATE and is refused (F2).
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await, StatusCode::FORBIDDEN);
-        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-        let sub = seal(&st, Some(&bob), &uri, "sk_bob_substituted").await.0;
-        assert_eq!(
-            sub,
-            r4_absent_slot_seal(&st, &bob, "sk_bob_substituted").await,
-            "an editor's substitution is answered as the same write on an absent slot"
-        );
-        assert!(!sub.is_success(), "an editor must never be able to substitute the owner's value");
-        assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-    }
-    /// PROBE B (atomic-invocation mode): bob's verb plants the slot via a buffered
-    /// foreign set-at; alice then fills it.
-    async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
-        let (st, _backend, alice, bob) = secret_slot_probe_state(true).await;
-        let r =
-            st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
-        assert!(r.is_err(), "a buffered foreign set-at creating a mount object must error at the call: {r:?}");
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was planted");
-        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-        let sub = seal(&st, Some(&bob), &uri, "sk_bob_substituted").await.0;
-        assert_eq!(
-            sub,
-            r4_absent_slot_seal(&st, &bob, "sk_bob_substituted").await,
-            "an editor's substitution is answered as the same write on an absent slot"
-        );
-        assert!(!sub.is_success(), "an editor must never be able to substitute the owner's value");
-    }
-    /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
-    async fn secret_slot_probe_b_control_conditional_foreign_set_at_plant_refused() {
-        let (st, _backend, _alice, _bob) = secret_slot_probe_state(false).await;
-        let r =
-            st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
-        assert!(r.is_err(), "sync set-at plant by an editor must be refused");
-    }
-    /// PROBE C: an editor's VALUE-LESS create under a governed anchor is refused (the
-    /// implementer's claim) and leaves nothing behind.
-    async fn secret_slot_probe_c_editor_valueless_create_refused() {
-        let (st, _backend, _alice, bob) = secret_slot_probe_state(false).await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &bob, b"{}").await, StatusCode::FORBIDDEN);
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"x"}"#).await, StatusCode::FORBIDDEN);
-        assert_eq!(seal(&st, Some(&bob), &uri, "x").await.0, StatusCode::FORBIDDEN);
-        let (s, b) = get_as(&st, &uri, &bob).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled,
-        secret_slot_probe_b_atomic_foreign_set_at_plant,
-        secret_slot_probe_b_control_conditional_foreign_set_at_plant_refused,
-        secret_slot_probe_c_editor_valueless_create_refused,
-    );
-}
-
 // ---- Fix round 2: re-review probes, kept as pins (I1, m7) ----
-async fn rv2_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
-    let store = Arc::new(MemStore::new());
-    let keep = store.clone();
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_policy_inheritance(true);
-    exec.set_atomic_invocation(atomic);
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    let plant2: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-        ctx.set_at("ws/w1/pages/other", "notes", "kept")?;
-        ctx.set_at("ws/w1/secrets/stripe-key", "notes", "planted")?;
-        Ok(b"ok".to_vec())
-    });
-    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
-        crate::wasm_exec::VerbKind::Action,
-        crate::policy::Policy::default_for("alice"),
-    );
-    spec.granted_data = true;
-    exec.register_native_verb("ws/{ws}/pages/{id}:plant2", spec, plant2);
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    {
-        let m = Arc::get_mut(&mut st).expect("sole owner");
-        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-        m.policy_inheritance = true;
-    }
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    let anchor =
-        br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/act/ws/w1", &alice, anchor).await, StatusCode::CREATED);
-    (st, backend, alice, bob, keep)
-}
-
-#[tokio::test]
-async fn secret_slot_probe_d_editor_first_cases() {
-    /// PROBE D: bob FIRST onto a legacy policy-less slot (alice owns) is refused — the
-    /// legacy-order substitution. Legacy shape seeded through the store.
-    async fn secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused() {
-        let (st, backend, _alice, bob, store) = secret_slot_probe_state_s(false).await;
-        // Seed the legacy shape: $owner only, no $policy (what pre-fix PUT {} left).
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let uri = format!("/act/{MOUNT_PATH}");
-        let w = seal(&st, Some(&bob), &uri, "sk_bob").await.0;
-        assert_eq!(w, StatusCode::FORBIDDEN, "editor's value write onto a legacy slot must be refused");
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-    }
-    /// RV2-P1 (atomic): the ANCHOR OWNER's verb writes an unrelated page and a mount slot.
-    /// The mount create is refused AT THE CALL (the invoke errors), never silently
-    /// discarding the unrelated write at commit while reporting success.
-    async fn secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call() {
-        let (st, _b, _alice, _bob, _s) = rv2_state(true).await;
-        let r = st.exec.invoke(
-            "ws/w1/pages/p1:plant2",
-            Some(crate::wasm_exec::VerbKind::Action),
-            &subj("alice"),
-            Vec::new(),
-        );
-        assert!(r.is_err(), "a mount create in a verb must error, not report success: {r:?}");
-    }
-    /// RV2-P3: a legacy slot OWNED BY THE EDITOR (bob) under alice's governed anchor.
-    async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
-        let (st, backend, alice, bob, store) = rv2_state(false).await;
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let uri = format!("/act/{MOUNT_PATH}");
-        let bob_fill = seal(&st, Some(&bob), &uri, "sk_bob").await.0;
-        assert_eq!(
-            bob_fill,
-            StatusCode::FORBIDDEN,
-            "slot owner but not anchor owner: the manage gate must refuse the restamp"
-        );
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
-        // The anchor owner is not locked out of (or unable to remove) the slot.
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
-    }
-    /// an OWNERLESS non-empty legacy slot (what an earlier bound set left).
-    async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
-        let (st, backend, alice, bob, store) = rv2_state(false).await;
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("notes".to_string(), serde_json::Value::from("touched".to_string()));
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let uri = format!("/act/{MOUNT_PATH}");
-        let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
-        assert_eq!(bob_claim, StatusCode::FORBIDDEN, "an editor's claim of an ownerless slot is a governed create");
-        let alice_fill = seal(&st, Some(&alice), &uri, "sk_alice").await.0;
-        // restact#275 / ADR-0111 D1: filling an ownerless slot would have to record the
-        // filler as owner (the owner-only restamp has no other owner to satisfy), and no write
-        // claims an existing ownerless object, so the fill fails closed; the slot is unchanged
-        // and the anchor owner can delete and recreate it.
-        assert_eq!(alice_fill, StatusCode::FORBIDDEN);
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
-        assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "still ownerless");
-        assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused,
-        secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call,
-        secret_slot_rv2_p3_editor_owned_legacy_slot,
-        secret_slot_rv2_p4_ownerless_nonempty_legacy_slot,
-    );
-}
-
-#[tokio::test]
-async fn secret_slot_rv2_p6_cases() {
-    /// RV2-P6: GOVERNED anchor; legacy slot owned by bob (editor); the ANCHOR OWNER
-    /// fills it. The rule-2 owner check is the only thing that refuses this (the
-    /// manage gate authorizes the anchor owner).
-    async fn secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused() {
-        let (st, backend, alice, _bob, store) = rv2_state(false).await;
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let uri = format!("/act/{MOUNT_PATH}");
-        let alice_fill = seal(&st, Some(&alice), &uri, "sk_alice").await.0;
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice keeps read of the slot");
-        assert_eq!(alice_fill, StatusCode::FORBIDDEN, "the planter must never end up owning the anchor owner's value");
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
-    }
-    /// R5: DELETE purges the backend then removes the reference.
-    async fn secret_mount_delete_over_http() {
-        let (st, backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
-        assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-        assert_eq!(delete_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT);
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
-        assert_eq!(get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
-    }
-    /// R5: the backend unreachable at runtime → `503`, and the response body never
-    /// carries the value that failed to persist.
-    async fn secret_mount_put_backend_failure_is_503() {
-        let (st, backend) = secrets_state();
-        backend.set_fail(true);
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let (status, resp_body) = seal(&st, Some(&alice), MOUNT_PATH, SENTINEL).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!resp_body.contains(SENTINEL), "a 503 must never echo the value that failed to persist");
-        assert_eq!(
-            get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0,
-            StatusCode::NOT_FOUND,
-            "no partial write"
-        );
-    }
-    /// R1: an uploaded verb granted the `object` capability can never write
-    /// `value`/`version` on a mount path — the shared write core's refusal
-    /// (`wasm_exec::data`'s tests exercise the same core directly; this pins it
-    /// reachable from a REAL deployed verb over `object.set-at`, using the
-    /// project's own `obj-probe` example (`setat <path> <key> <value...>`,
-    /// mirroring `object_capability_set_at_rejects_reserved_and_shared_namespaces`'s
-    /// established deploy/invoke shape) if it is built.
-    async fn secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb() {
-        let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
-
-        let cmd = format!("setat {MOUNT_PATH} value {SENTINEL}");
-        let (_, b1) = post_as(&st, "/act/tool:probe", &alice, cmd.as_bytes()).await;
-        assert!(b1.contains("forbidden"), "'value' set-at on a mount path must be rejected: {b1}");
-        assert!(!b1.contains(SENTINEL), "{b1}");
-
-        let cmd2 = format!("setat {MOUNT_PATH} version 99");
-        let (_, b2) = post_as(&st, "/act/tool:probe", &alice, cmd2.as_bytes()).await;
-        assert!(b2.contains("forbidden"), "'version' set-at on a mount path must be rejected: {b2}");
-
-        // Neither refused write created the reference.
-        assert_eq!(
-            get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0,
-            StatusCode::NOT_FOUND,
-            "nothing was created"
-        );
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused,
-        secret_mount_delete_over_http,
-        secret_mount_put_backend_failure_is_503,
-        secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb,
-    );
-}
 
 // =========================================================================
 // ADR-0092: path-scoped sub-tokens (`POST /act/tokens/sub`)
@@ -16600,8 +15580,8 @@ async fn the_birth_rule_costs_cases() {
         assert!(body.contains("connector-birth-ungoverned"), "{body}");
     }
     /// ADR-0094 D4 end-to-end over the REAL surfaces: a real
-    /// `FileSecretsBackend` on a temp mount, a governed connector and a governed
-    /// secret reference bound to each other, the call driven through an embedder's
+    /// `FileSecretsBackend` on a temp file, a governed connector and a governed
+    /// secret bound to each other, the call driven through an embedder's
     /// own route as an authenticated principal — and the planted value must reach
     /// the send seam spliced into the owner's header while appearing NOWHERE in the
     /// response the caller sees.
@@ -16611,7 +15591,7 @@ async fn the_birth_rule_costs_cases() {
         let tmp = crate::secrets::test_dirs::private_tempdir();
         let file = tmp.path().join("secrets.json");
         let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
-        crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
+        crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", "1", PLANTED.as_bytes())
             .expect("plant the secret");
 
         let store = Arc::new(MemStore::new());
@@ -16633,18 +15613,9 @@ async fn the_birth_rule_costs_cases() {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .map(|(k, v)| (k, serde_json::Value::from(v)))
         .collect();
-        let reference: crate::store::Attrs = [
-            ("$owner", "alice"),
-            ("$policy", owner_only),
-            ("version", "1"),
-            ("connectors", r#"["ws/1/connectors/api"]"#),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .map(|(k, v)| (k, serde_json::Value::from(v)))
-        .collect();
+        let reference = crate::tests::secrets_rig::planted("alice", &["ws/1/connectors/api"]);
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
-        crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
+        crate::store::Store::put_attrs(store.as_ref(), &record_key("ws/1/secrets/key"), &reference).unwrap();
         let exec = WasmtimeExecutor::new(store).expect("exec");
         let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
         let cfg = match crate::egress::decide_egress_boot(
@@ -16662,7 +15633,7 @@ async fn the_birth_rule_costs_cases() {
             other => panic!("expected the feature to configure, got {other:?}"),
         };
         let st = with_egress(st, cfg);
-        let st = with_secrets(st, "ws/{ws}/secrets/{name}", std::sync::Arc::new(backend));
+        let st = with_secrets(st, std::sync::Arc::new(backend));
 
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let app = egress_probe_app(st);
@@ -25454,23 +24425,7 @@ async fn if_match_star_cases() {
     );
 }
 
-// ---- #182 / #245 round-3 review: the secrets mount and the cascade honour authority first ----
-
-/// Create the mount value as alice and return the state, backend and both tokens.
-async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, String) {
-    let (st, backend) = secrets_state();
-    let (alice, bob) = alice_bob();
-    let uri = format!("/act/{MOUNT_PATH}");
-    assert!(seal(&st, Some(&alice), &uri, "sk_live_r3").await.0.is_success());
-    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
-    // Bob may read the reference but neither write nor delete it, so a refusal is an
-    // honest 403 rather than the absent-looking 404 a stranger gets.
-    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}})
-        .to_string();
-    assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT);
-    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "setup: bob reads the reference");
-    (st, backend, alice, bob, uri)
-}
+// ---- The cascade honours authority first ----
 
 #[tokio::test]
 async fn method_mismatch_405_cases() {
@@ -25478,34 +24433,6 @@ async fn method_mismatch_405_cases() {
         let st = fresh_state();
         // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
         assert_405_allow_matches_options(&st, "POST", "/act/al245/obj").await;
-    }
-    /// A mount DELETE by its owner refuses a malformed, stale or `If-None-Match: *`
-    /// precondition and the secret survives each refusal.
-    async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() {
-        let (st, backend, alice, _bob, uri) = mount_with_value().await;
-        let cases: [(&str, &[u8], StatusCode); 3] = [
-            ("if-match", b"abc", StatusCode::BAD_REQUEST),
-            ("if-match", b"\"stale\"", StatusCode::BAD_REQUEST),
-            ("if-none-match", b"*", StatusCode::PRECONDITION_FAILED),
-        ];
-        for (name, val, want) in cases {
-            let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[(name, val)])).await;
-            assert_eq!(status_of(&r), want, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
-            assert!(
-                backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
-                "{name}: {}: a refused DELETE must not purge the secret",
-                String::from_utf8_lossy(val)
-            );
-            // restact#983: the onDelete boundary is recorded only for a delete that is not refused.
-            let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
-            assert!(
-                replay.iter().all(|e| e.name != "onDelete"),
-                "{name}: {}: a refused DELETE must not publish an onDelete: {:?}",
-                String::from_utf8_lossy(val),
-                replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
-            );
-        }
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
     }
     /// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
     /// and the object survives.
@@ -25542,42 +24469,14 @@ async fn method_mismatch_405_cases() {
         assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
         assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
     }
-    /// Guard: an unconditional mount DELETE by the owner still purges.
-    async fn secrets_mount_delete_without_a_header_still_204s() {
-        let (st, backend, alice, _bob, uri) = mount_with_value().await;
-        let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
-        assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
-        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
-        // Positive control for the refusal test above: a real delete does record its boundary.
-        let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
-        assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
-    }
     crate::tests::test_support::run_async_cases!(
         method_mismatch_405_on_an_object_path_carries_allow,
-        secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret,
         delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary,
-        secrets_mount_delete_without_a_header_still_204s,
     );
 }
 
 #[tokio::test]
-async fn secrets_mount_delete_cases() {
-    /// Negative: a caller with no delete authority gets 403 for a malformed header, and
-    /// the secret survives.
-    async fn secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header() {
-        let (st, backend, _alice, bob, uri) = mount_with_value().await;
-        for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"stale\""), ("if-none-match", b"*")] {
-            let r = send(&st, raw_req("DELETE", &uri, Some(&bob), "", b"", &[(name, val)])).await;
-            assert_eq!(
-                status_of(&r),
-                StatusCode::FORBIDDEN,
-                "{name}: {}: {}",
-                String::from_utf8_lossy(val),
-                body_str(&r)
-            );
-        }
-        assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the secret survives");
-    }
+async fn coupled_cascade_cases() {
     /// Negative: in coupled mode a caller who may delete the object but not its bound
     /// verb gets 403 for a malformed or stale precondition, never 400 or 412, and
     /// nothing is removed.
@@ -25615,10 +24514,7 @@ async fn secrets_mount_delete_cases() {
         }
         assert_eq!(get_as(&st, "/act/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
     }
-    crate::tests::test_support::run_async_cases!(
-        secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header,
-        coupled_cascade_checks_verb_authority_before_the_precondition,
-    );
+    crate::tests::test_support::run_async_cases!(coupled_cascade_checks_verb_authority_before_the_precondition,);
 }
 
 // =========================================================================
@@ -26369,103 +25265,6 @@ async fn r3_patch_cases() {
     );
 }
 
-// ---- Part C: the secrets mount ---------------------------------------------------------------
-
-/// A secrets-mount state whose workspace anchor `ws/w1` is owner-only, with a pre-existing slot at
-/// `MOUNT_PATH` that is alice's and has no own `$policy`: bob can neither read nor write it.
-async fn r3_mount_fixture(atomic: bool, js: bool) -> Option<(Arc<AppState>, Arc<TestSecretsBackend>, String, String)> {
-    if js && !artifact(JS_RUNNER).exists() {
-        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
-        return None;
-    }
-    let store = Arc::new(MemStore::new());
-    let keep = store.clone();
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_policy_inheritance(true);
-    exec.set_atomic_invocation(atomic);
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    {
-        let m = Arc::get_mut(&mut st).expect("sole owner");
-        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-        m.policy_inheritance = true;
-    }
-    if js {
-        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-    }
-    let (alice, bob) = (tok("alice"), tok("bob"));
-    let anchor = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/act/ws/w1", &alice, anchor).await, StatusCode::CREATED);
-    let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-    keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
-    assert_eq!(
-        get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await.0,
-        StatusCode::NOT_FOUND,
-        "bob cannot read the slot"
-    );
-    Some((st, backend, alice, bob))
-}
-
-const R3_OTHER_SLOT: &str = "ws/w1/secrets/other";
-
-/// Atomic invocation's buffered refusal to birth a mount object does not run ahead of authority: a
-/// non-reader's `set-at` is answered the same (not-found) for an existing slot and an absent path.
-async fn r3_mount_birth(atomic: bool) {
-    let Some((st, _backend, alice, bob)) = r3_mount_fixture(atomic, true).await else { return };
-    let (s, b) = upload_src_as(
-        &st,
-        "verb=r3mb:w&kind=action&exec=public&lang=text/javascript",
-        &alice,
-        "text/javascript",
-        r#"function invoke(i){ try { obj.setAt(String(i),"notes","x"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#,
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "{b}");
-    let call = |who: String, p: &'static str| {
-        let st = st.clone();
-        async move {
-            let (s, b) = post_as(&st, "/act/r3mb:w", &who, p.as_bytes()).await;
-            assert_eq!(s, StatusCode::OK, "{b}");
-            b.replace(p, "<P>")
-        }
-    };
-    if atomic {
-        let owner = call(alice.clone(), R3_OTHER_SLOT).await;
-        assert!(owner.starts_with("refused:"), "the intercept must fire for the anchor owner: {owner}");
-    }
-    let absent = call(bob.clone(), R3_OTHER_SLOT).await;
-    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
-    let hidden = call(bob.clone(), MOUNT_PATH).await;
-    assert_eq!(hidden, absent, "an existing unreadable slot is answered as an absent mount path");
-}
-
-#[tokio::test]
-async fn r3_secret_mount_put_cases() {
-    /// A non-reader's mediated `{"value"}` PUT on an existing slot is answered as at an absent sibling.
-    async fn r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling() {
-        let (st, backend, _alice, bob) = r3_mount_fixture(false, false).await.unwrap();
-        let absent = answer(&st, seal_request(Some(&bob), R3_OTHER_SLOT, "sk_bob"), R3_OTHER_SLOT).await;
-        assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline: {}", absent.body);
-        let hidden = answer(&st, seal_request(Some(&bob), MOUNT_PATH, "sk_bob"), MOUNT_PATH).await;
-        assert_eq!(hidden, absent, "the mount PUT must not tell a non-reader the slot exists");
-        assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-    }
-    async fn r3_atomic_mount_birth_refusal_does_not_precede_authority() {
-        r3_mount_birth(true).await;
-    }
-    async fn r3_conditional_mount_set_at_answers_alike_for_unreadable_and_absent() {
-        r3_mount_birth(false).await;
-    }
-    crate::tests::test_support::run_async_cases!(
-        r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling,
-        r3_atomic_mount_birth_refusal_does_not_precede_authority,
-        r3_conditional_mount_set_at_answers_alike_for_unreadable_and_absent,
-    );
-}
-
 // ---- Part B: the object-binding gate --------------------------------------------------------
 
 fn r3_upload_req(query: &str, token: &str, bytes: &[u8]) -> Request<Body> {
@@ -27070,49 +25869,6 @@ async fn r3p_json_put_cases() {
     );
 }
 
-/// A secrets-mount state like `r3_mount_fixture`, with a chosen binding mode and governed
-/// creation, an optional owner-only anchor at `ws/w1`, and the slot at `MOUNT_PATH` optionally
-/// carrying its own owner-only `$policy`.
-async fn r3p_mount_fixture(
-    binding: crate::policy::ObjectBinding,
-    governed: bool,
-    own_policy: bool,
-    anchor: bool,
-) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
-    let store = Arc::new(MemStore::new());
-    let keep = store.clone();
-    let mut exec = WasmtimeExecutor::new(store).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_policy_inheritance(true);
-    exec.set_governed_creation(governed);
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    let mut st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
-    {
-        let m = Arc::get_mut(&mut st).expect("sole owner");
-        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
-        m.policy_inheritance = true;
-        m.governed_creation = governed;
-    }
-    let (alice, bob) = (tok("alice"), tok("bob"));
-    let anchor_body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-    if anchor {
-        assert_eq!(put_json_as(&st, "/act/ws/w1", &alice, anchor_body).await, StatusCode::CREATED);
-    }
-    let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-    if own_policy {
-        attrs.insert("$policy".to_string(), serde_json::Value::from(R3_OWNER_ONLY.to_string()));
-    }
-    keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
-    assert_eq!(
-        get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await.0,
-        StatusCode::NOT_FOUND,
-        "bob cannot read the slot"
-    );
-    (st, backend, alice, bob)
-}
-
 #[tokio::test]
 async fn r3p_set_cases() {
     async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent() {
@@ -27136,25 +25892,9 @@ async fn r3p_set_cases() {
             assert_eq!(fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await, absent, "[{n}]");
         }
     }
-    /// Under governed creation, a slot that carries its own `$policy` is answered to a non-reader
-    /// with "there is nothing to write" (404), never with the creation gate's 403: a mediated
-    /// creation carries its own `$policy`, so the free path clears that gate.
-    async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
-        let (st, backend, _alice, bob) =
-            r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
-        let hidden = answer(&st, seal_request(Some(&bob), MOUNT_PATH, "sk_bob"), MOUNT_PATH).await;
-        assert_eq!(
-            hidden.status,
-            StatusCode::NOT_FOUND,
-            "a slot with its own policy answers a non-reader as an absent one: {}",
-            hidden.body
-        );
-        assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-    }
     crate::tests::test_support::run_async_cases!(
         r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent,
         r3p_set_at_if_wrong_expected_under_a_private_anchor_equals_absent,
-        r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader,
     );
 }
 
@@ -27196,10 +25936,8 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
 // =========================================================================
 // Round 4 (restact#583, restact#612): a refused write to an existing object the caller may not
 // read is answered exactly as the same request is where nothing is stored, in every case: a
-// secrets slot under a marked anchor, a write with no properties, and the host operator.
+// write with no properties, and the host operator.
 // =========================================================================
-
-const R4_ABSENT_SLOT: &str = "ws/w1/secrets/r4-absent-sibling";
 
 /// `updated.subject` of `path` as the owner reads it through the provenance facet.
 async fn r4_updated_subject(fx: &R3Fx, path: &str) -> String {
@@ -27224,30 +25962,7 @@ async fn r4_empty_put_changes_nothing(fx: &R3Fx, n: &str, hidden: &str, free: &s
 }
 
 #[tokio::test]
-async fn r3p_secret_mount_delete_cases() {
-    /// Under `strict` binding, deleting a secrets-mount object removes every verb definition
-    /// anchored at it, as the ordinary data-plane DELETE does.
-    async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
-        let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let binding = crate::policy::ObjectBinding::Strict;
-        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
-        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
-        assert_eq!(
-            get_as(&st, &format!("/act/{MOUNT_PATH}:m/meta"), &alice).await.0,
-            StatusCode::OK,
-            "the definition exists"
-        );
-        assert_eq!(
-            delete_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await,
-            StatusCode::NO_CONTENT,
-            "DELETE the slot"
-        );
-        let (s, b) = get_as(&st, &format!("/act/{MOUNT_PATH}:m/meta"), &alice).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
-        let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
-    }
+async fn r3p_refusal_answer_cases() {
     /// When the anchor's lock cannot be taken, a verb-property write answers 503 with a fixed
     /// message; the lock error's text never reaches the response body.
     async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text() {
@@ -27276,45 +25991,6 @@ async fn r3p_secret_mount_delete_cases() {
         assert!(h.contains_key(header::CONTENT_TYPE));
         assert!(!body.contains(R3P_INTERNAL_TEXT), "the 503 body must not carry the internal error text: {body}");
     }
-    /// An editor the anchor admits to write is refused for an existing owner-only slot exactly as for
-    /// an absent slot under the same anchor (a create under a marked anchor is the anchor owner's
-    /// act), whatever the body carries, and the slot is left as it was.
-    async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the editor cannot read the slot");
-        let before = get_as(&st, &uri, &alice).await;
-        let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
-        let mut mismatches = Vec::new();
-        for (what, body) in
-            [("value", None), ("notes", Some(&br#"{"notes":"x"}"#[..])), ("empty object", Some(&b"{}"[..]))]
-        {
-            // `None` is the value write.
-            let req = |path: &str| match body {
-                Some(b) => req_as("PUT", path, &bob, "application/json", b),
-                None => seal_request(Some(&bob), path, "sk_editor"),
-            };
-            let absent = answer(&st, req(R4_ABSENT_SLOT), R4_ABSENT_SLOT).await;
-            assert_eq!(
-                absent.status,
-                StatusCode::FORBIDDEN,
-                "{what}: the absent-slot baseline is the anchor's refusal: {}",
-                absent.body
-            );
-            let hidden = answer(&st, req(MOUNT_PATH), MOUNT_PATH).await;
-            if hidden != absent {
-                mismatches.push(format!("{what}: hidden {} vs absent {}", hidden.status, absent.status));
-            }
-        }
-        assert!(mismatches.is_empty(), "an existing hidden slot answers as an absent one: {mismatches:?}");
-        assert_eq!(get_as(&st, &uri, &alice).await, before, "the owner's slot is unchanged");
-        assert_eq!(
-            backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
-            versions,
-            "the backend was never reached"
-        );
-    }
     async fn r4_empty_put_by_a_non_reader_under_a_readable_anchor_equals_the_absent_path_answer() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27323,9 +25999,7 @@ async fn r3p_secret_mount_delete_cases() {
         }
     }
     crate::tests::test_support::run_async_cases!(
-        r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict,
         r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text,
-        r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer,
         r4_empty_put_by_a_non_reader_under_a_readable_anchor_equals_the_absent_path_answer,
     );
 }
@@ -28360,20 +27034,6 @@ async fn repeated_content_type_put_cases() {
 
 #[tokio::test]
 async fn unlabelled_put_cases() {
-    /// Ordering pin: on a secrets-mount path an unlabelled `{"value":...}` is the 415 and creates nothing.
-    async fn unlabelled_put_on_a_mount_path_is_415_and_creates_nothing() {
-        let (st, backend, alice, _bob) = r3_mount_fixture(false, false).await.unwrap();
-        let req = Request::builder()
-            .method("PUT")
-            .uri(format!("/act/{R3_OTHER_SLOT}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .body(Body::from(br#"{"value":"sk_x"}"#.to_vec()))
-            .unwrap();
-        let (s, _, body) = send(&st, req).await;
-        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", String::from_utf8_lossy(&body));
-        assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
-        assert_eq!(get_as(&st, &format!("/act/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
-    }
     /// A comma-joined or slash-less type is refused like a missing one, on both backends, and
     /// nothing is written; a plain parameterised JSON type still merges.
     async fn malformed_content_type_put_is_415_and_writes_nothing() {
@@ -28445,7 +27105,6 @@ async fn unlabelled_put_cases() {
         }
     }
     crate::tests::test_support::run_async_cases!(
-        unlabelled_put_on_a_mount_path_is_415_and_creates_nothing,
         malformed_content_type_put_is_415_and_writes_nothing,
         non_ascii_content_type_put_is_refused_and_writes_nothing,
         tab_in_content_type_put_is_422_and_stores_nothing,
@@ -28629,93 +27288,9 @@ async fn issue_815_cases() {
 }
 
 // =========================================================================
-// ADR-0127: `"$policy": null` and `null` members on the secrets mount and the connector
+// ADR-0127: `"$policy": null` and `null` members on the connector
 // prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
 // =========================================================================
-
-#[tokio::test]
-async fn pn_policy_null_cases() {
-    /// An existing mount slot cannot lose its policy: 422, and the slot stays owner-only.
-    async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "control: bob cannot read the slot");
-        let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
-        for body in [&br#"{"$policy":null}"#[..], &br#"{"notes":"x","$policy":null}"#[..]] {
-            let (s, b) = put_json_body(&st, &uri, &alice, body).await;
-            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-            assert!(b.contains("invalid-input"), "{b}");
-        }
-        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the slot is still owner-only");
-        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads it");
-        assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was not reached");
-        // Authority first: an editor who may not even read the slot gets the answer an absent slot gets.
-        let absent = r4_absent_slot_status(&st, &bob, br#"{"$policy":null}"#).await;
-        assert_eq!(
-            put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await,
-            absent,
-            "a non-reader gets the free-slot answer"
-        );
-    }
-    /// An all-null PUT at a free mount path is `PUT {}` there: a birth-stamped, owner-only, valueless slot.
-    async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
-        let (st, backend, alice, bob) = secrets_editor_state().await;
-        let uri = format!("/act/{MOUNT_PATH}");
-        for (i, body) in [&br#"{"$policy":null}"#[..], &br#"{"notes":null}"#[..]].into_iter().enumerate() {
-            let path = format!("ws/w1/secrets/pn-free-{i}");
-            let (s, b) = put_json_body(&st, &format!("/act/{path}"), &alice, body).await;
-            assert_eq!(s, StatusCode::CREATED, "{b}");
-            assert_eq!(
-                get_as(&st, &format!("/act/{path}"), &alice).await.0,
-                StatusCode::OK,
-                "the owner reads the empty slot"
-            );
-            assert_eq!(
-                get_as(&st, &format!("/act/{path}"), &bob).await.0,
-                StatusCode::NOT_FOUND,
-                "born owner-only, not inheriting the anchor's editor grant"
-            );
-            assert!(backend.versions.lock().unwrap().get(&path).is_none(), "no value was written to the backend");
-        }
-        let _ = uri;
-    }
-    /// An ownerless legacy slot (attributes, no `$owner`) sent `$policy: null` is answered as `PUT {}`
-    /// there: the owner-only birth policy lands, and the slot is hidden from an editor.
-    async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy() {
-        let mut results = Vec::new();
-        for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
-            let (st, backend, alice, bob, store) = rv2_state(false).await;
-            let mut attrs = std::collections::BTreeMap::new();
-            attrs.insert("notes".to_string(), "legacy".into());
-            store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-            assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "control: planted ownerless");
-            let uri = format!("/act/{MOUNT_PATH}");
-            let s = put_json_as(&st, &uri, &alice, body).await;
-            let after = store.get_attrs(MOUNT_PATH).unwrap();
-            let bob_read = get_as(&st, &uri, &bob).await.0;
-            assert!(
-                backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(),
-                "[{i}] no value was written to the backend"
-            );
-            results.push((s, after.contains_key("$policy"), after.get("$owner").cloned(), bob_read));
-        }
-        assert_eq!(
-            results[0], results[1],
-            "`$policy: null` is answered as `PUT {{}}` on an ownerless slot: {results:?}"
-        );
-        assert!(
-            results[1].1 || results[1].0 != StatusCode::NO_CONTENT,
-            "a success must leave the birth policy in place: {results:?}"
-        );
-        assert_ne!(results[1].3, StatusCode::OK, "an editor cannot read the slot afterwards: {results:?}");
-    }
-    crate::tests::test_support::run_async_cases!(
-        pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only,
-        pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot,
-        pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy,
-    );
-}
 
 #[tokio::test]
 async fn pn_null_beside_value_cases() {
@@ -28748,571 +27323,12 @@ async fn pn_null_beside_value_cases() {
     );
 }
 
-/// ADR-0127 D1 step 3: on a secrets-mount path a verb may not remove the mount-reserved names
-/// `value` and `version`, bound or by path, any more than it may set them. The refusal is the same
-/// `forbidden` a `set` gets, and the slot is untouched.
-#[test]
-fn verb_remove_refuses_the_mount_reserved_names() {
-    use crate::store::Store;
-    let store = Arc::new(MemStore::new());
-    let mut seed = std::collections::BTreeMap::new();
-    seed.insert("$owner".to_string(), "alice".into());
-    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.into());
-    seed.insert("notes".to_string(), "n".into());
-    store.put_attrs(MOUNT_PATH, &seed).unwrap();
-    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_secrets_backend(TestSecretsBackend::new());
-    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-        let mut codes = serde_json::Map::new();
-        let code = |r: Result<(), crate::InvocationError>| r.err().map(|e| e.code).unwrap_or_else(|| "ok".to_string());
-        for name in ["value", "version"] {
-            codes.insert(format!("set-at {name}"), code(ctx.set_at(MOUNT_PATH, name, "x")).into());
-            codes.insert(format!("remove-at {name}"), code(ctx.remove_at(MOUNT_PATH, name)).into());
-            codes.insert(format!("set {name}"), code(ctx.set(name, "x")).into());
-            codes.insert(format!("remove {name}"), code(ctx.remove(name)).into());
-        }
-        Ok(serde_json::to_vec(&codes).unwrap_or_default())
-    });
-    for route in ["ws/{ws}/pages/{id}:rm", "ws/{ws}/secrets/{name}:rm"] {
-        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Action,
-            crate::policy::Policy::default_for("alice"),
-        );
-        spec.granted_data = true;
-        exec.register_native_verb(route, spec, handler.clone());
-    }
-    for target in ["ws/w1/secrets/stripe-key:rm", "ws/w1/pages/p1:rm"] {
-        let out = exec
-            .invoke(target, Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new())
-            .expect("the script itself succeeds");
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        for name in ["value", "version"] {
-            assert_eq!(v[format!("remove-at {name}")], "forbidden", "{target}: remove-at {name}: {v}");
-            assert_eq!(
-                v[format!("remove-at {name}")],
-                v[format!("set-at {name}")],
-                "{target}: parity with set-at {name}: {v}"
-            );
-        }
-        if target.contains("secrets") {
-            for name in ["value", "version"] {
-                assert_eq!(v[format!("remove {name}")], "forbidden", "{target}: bound remove {name}: {v}");
-                assert_eq!(
-                    v[format!("remove {name}")],
-                    v[format!("set {name}")],
-                    "{target}: parity with set {name}: {v}"
-                );
-            }
-        }
-    }
-    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap(), seed, "the slot is untouched");
-}
-
-/// What the secrets-mount value pins observe: the accessors and hooks registered over a slot, the events
-/// the writes publish, and the store the writes land in.
-struct MountPins {
-    st: Arc<AppState>,
-    store: Arc<MemStore>,
-    backend: Arc<TestSecretsBackend>,
-    bus: Arc<crate::events::EventBus>,
-    accessor_runs: Arc<std::sync::Mutex<Vec<String>>>,
-    hook_seen: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-const ROTATED: &str = "sk_live_ROTATED_SENTINEL_never_persisted_or_returned";
-
-/// A mount host whose accessors (on the slot pattern and above it) and `onCreate`/`onChange` hooks (above it)
-/// are native verbs that record what they receive. The hooks are owned by `hook_owner`.
-fn mount_pins(hook_owner: &str) -> MountPins {
-    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
-    let store = Arc::new(MemStore::new());
-    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    let backend = TestSecretsBackend::new();
-    exec.set_secrets_backend(backend.clone());
-    let accessor_runs: Seen = Arc::default();
-    let hook_seen: Seen = Arc::default();
-    let native = |kind: crate::wasm_exec::VerbKind, owner: &str| {
-        let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for(owner));
-        spec.granted_data = true;
-        spec
-    };
-    for route in [
-        "ws/{ws}:update",
-        "ws/{ws}:set",
-        "ws/{ws}:create",
-        "ws/{ws}:get",
-        "ws/{ws}/secrets/{name}:update",
-        "ws/{ws}/secrets/{name}:set",
-        "ws/{ws}/secrets/{name}:create",
-        "ws/{ws}/secrets/{name}:get",
-    ] {
-        let runs = accessor_runs.clone();
-        let tag = route.to_string();
-        let kind = if route.ends_with(":get") {
-            crate::wasm_exec::VerbKind::Function
-        } else {
-            crate::wasm_exec::VerbKind::Action
-        };
-        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
-            runs.lock().unwrap().push(format!("{tag} {}", String::from_utf8_lossy(ctx.input())));
-            Ok(Vec::new())
-        });
-        exec.register_native_verb(route, native(kind, "alice"), handler);
-    }
-    for route in ["ws/{ws}:onCreate", "ws/{ws}:onChange"] {
-        let seen = hook_seen.clone();
-        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
-            // The hook's own reads of the bound slot are part of what it receives.
-            let own = format!("{:?}", ctx.get("value"));
-            let at = format!("{:?}", ctx.get_at(ctx.object_path().to_string().as_str(), "value"));
-            seen.lock().unwrap().push(format!("{} | {own} | {at}", String::from_utf8_lossy(ctx.input())));
-            Ok(Vec::new())
-        });
-        exec.register_native_verb(route, native(crate::wasm_exec::VerbKind::Action, hook_owner), handler);
-    }
-    let bus = exec.event_bus();
-    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
-    MountPins { st, store, backend, bus, accessor_runs, hook_seen }
-}
-
-impl MountPins {
-    /// The hook inputs seen so far (the part before the hook's own read results).
-    fn hook_inputs(&self) -> Vec<String> {
-        self.hook_seen.lock().unwrap().iter().map(|h| h.split(" | ").next().unwrap_or("").to_string()).collect()
-    }
-
-    /// Every channel the value could ride on holds neither marker, and each carries exactly the fields
-    /// the lifecycle payload defines (a value smuggled under an encoded or renamed key shows as an extra key).
-    async fn assert_value_absent(&self, token: &str, want_events: &[&str]) {
-        use crate::store::Store;
-        let markers = [SENTINEL, ROTATED];
-        let clean = |s: &str| markers.iter().all(|m| !s.contains(m));
-        let keys = |raw: &str, what: &str| -> Vec<String> {
-            let v: serde_json::Value =
-                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{what} is not JSON ({e}): {raw}"));
-            let mut k: Vec<String> =
-                v.as_object().unwrap_or_else(|| panic!("{what} is not an object: {raw}")).keys().cloned().collect();
-            k.sort();
-            k
-        };
-        let hooks = self.hook_seen.lock().unwrap().clone();
-        for h in &hooks {
-            assert!(clean(h), "a hook received the value: {h}");
-        }
-        // Exact fields and their values, so a copy under a new key or in place of a field fails too.
-        let fields = |raw: &str| -> (String, String) {
-            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
-            (v["event"].as_str().unwrap_or_default().to_owned(), v["object"].as_str().unwrap_or_default().to_owned())
-        };
-        for input in self.hook_inputs() {
-            assert_eq!(keys(&input, "hook input"), ["event", "object", "subject"], "hook input fields: {input}");
-            let (event, object) = fields(&input);
-            assert!(want_events.contains(&event.as_str()) && object == MOUNT_PATH, "hook input: {input}");
-        }
-        let (retained, _rx) = self.bus.subscribe(MOUNT_PATH, 0);
-        let names: Vec<&str> = retained.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, want_events, "the writes published these events: {retained:?}");
-        for e in &retained {
-            assert!(clean(&e.data), "an event carried the value: {}", e.data);
-            assert_eq!(
-                keys(&e.data, "event data"),
-                ["$publisher", "event", "object", "subject"],
-                "event fields: {}",
-                e.data
-            );
-            assert_eq!(fields(&e.data), (e.name.clone(), MOUNT_PATH.to_owned()), "event data: {}", e.data);
-        }
-        let want_last = want_events.last().copied().unwrap_or("onCreate");
-        let sse = sse_replay_as(&self.st, &format!("/act/{MOUNT_PATH}"), token, None, want_last).await;
-        // A policy change is a replay floor (ADR-0158), so the stream may start after the first events.
-        assert!(sse.contains(want_last) && clean(&sse), "SSE: {sse}");
-        let paths = self.store.list_objects().unwrap();
-        assert!(paths.iter().any(|p| p == MOUNT_PATH), "the scan reaches the slot's stored metadata: {paths:?}");
-        for path in paths {
-            let attrs = serde_json::to_string(&self.store.get_attrs(&path).unwrap()).unwrap();
-            assert!(clean(&attrs), "{path} stores the value: {attrs}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn secret_mount_slot_write_never_reaches_cases() {
-    /// No guest ever holds a secrets-mount slot's value (ADR-0087 D4/R1): an uploaded accessor deployed
-    /// at the slot pattern, or at an ancestor of it, must never receive a `{"value":..}` write aimed at a
-    /// slot. Either the deploy is refused, or the host refuses the write itself and the accessor does not run. The accessor here is the echo example, so an accessor that ran would
-    /// return the caller's body verbatim.
-    async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
-        let demo = require!(read_artifact(DEMO), "demo.wasm");
-        // (deployed route, HTTP method that resolves to it)
-        let cases = [
-            ("ws/{ws}/secrets/{name}:update", "PUT"),
-            ("ws/{ws}/secrets/{name}:update", "PATCH"),
-            ("ws/{ws}/secrets/{name}:set", "PATCH"),
-            ("ws/{ws}/secrets/{name}:create", "POST"),
-            ("ws/{ws}/secrets:update", "PUT"),
-            ("ws/{ws}:update", "PUT"),
-            ("ws/{ws}:update", "PATCH"),
-            ("ws/{ws}:set", "PATCH"),
-            ("ws/{ws}:create", "POST"),
-            ("{id}:update", "PUT"),
-        ];
-        let body = serde_json::json!({"value": SENTINEL}).to_string();
-        let mut fails: Vec<String> = Vec::new();
-        for (route, method) in cases {
-            let (st, backend) = secrets_state();
-            let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-            let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
-            if ds != StatusCode::CREATED {
-                // Refusing the deploy is an acceptable defence; it must be a client refusal, not a crash.
-                if !ds.is_client_error() {
-                    fails.push(format!("[{route} {method}] deploy status {ds}: {dbody}"));
-                }
-                continue;
-            }
-            let req = Request::builder()
-                .method(method)
-                .uri(format!("/act/{MOUNT_PATH}"))
-                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone().into_bytes()))
-                .unwrap();
-            let (s, _h, resp) = send(&st, req).await;
-            let out = String::from_utf8_lossy(&resp);
-            if out.contains(SENTINEL) || out.contains("\"restact_verb\":\":") {
-                fails.push(format!("[{route} {method}] the accessor ran or echoed the slot value ({s}): {out}"));
-            }
-            let want = if method == "PUT" { StatusCode::BAD_REQUEST } else { StatusCode::METHOD_NOT_ALLOWED };
-            if s != want {
-                fails.push(format!("[{route} {method}] answered {s}, wanted {want}: {out}"));
-            }
-            let held = backend.versions.lock().unwrap().contains_key(MOUNT_PATH);
-            if held {
-                fails.push(format!("[{route} {method}] backend holds the slot: {held}"));
-            }
-        }
-        assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
-    }
-    /// With `:set`/`:create` accessors deployed on and above the slot, OPTIONS on the slot omits PATCH
-    /// and POST, and a PATCH's 405 `Allow` omits PATCH.
-    async fn secret_mount_options_and_allow_ignore_accessors() {
-        let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        for route in ["ws/{ws}:set", "ws/{ws}:create", "ws/{ws}/secrets/{name}:update"] {
-            let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
-            assert_eq!(ds, StatusCode::CREATED, "{route}: {dbody}");
-        }
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .body(Body::empty())
-            .unwrap();
-        let (s, h, _) = send(&st, req).await;
-        let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        assert!(s.is_success(), "OPTIONS {s}");
-        assert!(!allow.contains("PATCH") && !allow.contains("POST"), "OPTIONS Allow: {allow}");
-        let req = Request::builder()
-            .method("PATCH")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(b"{}".to_vec()))
-            .unwrap();
-        let (s, h, _) = send(&st, req).await;
-        let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
-        assert!(!allow.contains("PATCH") && !allow.contains("POST"), "405 Allow: {allow}");
-        // A non-mount path under the same ancestors still advertises the accessor methods.
-        let req = Request::builder()
-            .method("OPTIONS")
-            .uri("/act/ws/w1/notes")
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .body(Body::empty())
-            .unwrap();
-        let (_, h, _) = send(&st, req).await;
-        let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        assert!(allow.contains("PATCH") && allow.contains("POST"), "control Allow: {allow}");
-    }
-    /// A GET on a slot is served by the data plane even when an ancestor `:get` accessor is deployed.
-    async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
-        let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let (st, _backend) = secrets_state();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
-        for route in ["ws/{ws}:get", "ws/{ws}/secrets/{name}:get"] {
-            let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=function&wall_ms=30000"), &alice, &demo).await;
-            assert!(ds == StatusCode::CREATED || ds.is_client_error(), "{route}: {ds} {dbody}");
-        }
-        let (s, out) = get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
-    }
-    /// ADR-0087 D4: no verb receives a mount slot's value. A create and a rotation under accessors on and
-    /// above the slot and an ancestor hook: no accessor runs, and no hook, event or stored object sees it.
-    async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
-        let p = mount_pins("alice");
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-
-        // Control: the same accessors serve a non-mount object under the same ancestors, so a run
-        // that never happens on the slot is the mount's doing and not a dead fixture.
-        assert!(put_json_as(&p.st, "/act/ws/w1/notes/n1", &alice, br#"{"k":"v"}"#).await.is_success());
-        assert!(
-            p.accessor_runs.lock().unwrap().iter().any(|r| r.starts_with("ws/{ws}:")),
-            "control: an ancestor accessor serves a non-mount path: {:?}",
-            p.accessor_runs.lock().unwrap()
-        );
-        p.accessor_runs.lock().unwrap().clear();
-        p.hook_seen.lock().unwrap().clear();
-
-        for (marker, want_hook) in [(SENTINEL, "onCreate"), (ROTATED, "onChange")] {
-            let (status, b) = seal(&p.st, Some(&alice), &uri, marker).await;
-            assert!(status.is_success(), "{status} {b}");
-            assert!(
-                p.hook_seen.lock().unwrap().iter().any(|h| h.contains(want_hook) && h.contains(MOUNT_PATH)),
-                "the {want_hook} hook fired for the slot: {:?}",
-                p.hook_seen.lock().unwrap()
-            );
-        }
-        let held = |p: &MountPins| p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v);
-        assert_eq!(held(&p), Some(2), "both writes reached the backend");
-
-        // Reads are the data plane's; PATCH and POST reach no accessor and change nothing.
-        let (s, out) = get_as(&p.st, &uri, &alice).await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(!out.contains(SENTINEL) && !out.contains(ROTATED), "a read returned the value: {out}");
-        let body = serde_json::json!({ "value": ROTATED }).to_string();
-        for method in ["PATCH", "POST"] {
-            let req = Request::builder()
-                .method(method)
-                .uri(&uri)
-                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone().into_bytes()))
-                .unwrap();
-            let (s, _, b) = send(&p.st, req).await;
-            assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{method}: {}", String::from_utf8_lossy(&b));
-        }
-        assert_eq!(held(&p), Some(2), "the refused methods left the backend alone");
-
-        let accessors = p.accessor_runs.lock().unwrap().clone();
-        assert!(accessors.is_empty(), "no accessor ran for the slot: {accessors:?}");
-        assert_eq!(
-            p.hook_seen.lock().unwrap().len(),
-            2,
-            "one hook firing per write: {:?}",
-            p.hook_seen.lock().unwrap()
-        );
-        p.assert_value_absent(&alice, &["onCreate", "onChange"]).await;
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_mount_slot_write_never_reaches_an_uploaded_accessor,
-        secret_mount_options_and_allow_ignore_accessors,
-        secret_mount_get_ignores_an_ancestor_get_accessor,
-        secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event,
-    );
-}
-
-#[tokio::test]
-async fn secret_mount_value_cases() {
-    /// The attack the Connectors draft's "No accessor dispatch" rule names: bob registers an ancestor `onChange` hook, alice grants bob read on her
-    /// reference and then rotates. Bob's hook fires (it could not before the grant) and never sees the value.
-    async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
-        let p = mount_pins("bob");
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-
-        assert!(seal(&p.st, Some(&alice), &uri, SENTINEL).await.0.is_success());
-        assert!(
-            p.hook_seen.lock().unwrap().is_empty(),
-            "bob cannot read the slot yet, so his hook does not fire: {:?}",
-            p.hook_seen.lock().unwrap()
-        );
-
-        let grant = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
-        let (s, b) = put_json_body(&p.st, &uri, &alice, grant).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "the grant: {b}");
-        assert_eq!(
-            p.hook_seen.lock().unwrap().len(),
-            1,
-            "the grant is a write bob can now read: {:?}",
-            p.hook_seen.lock().unwrap()
-        );
-
-        assert!(seal(&p.st, Some(&alice), &uri, ROTATED).await.0.is_success());
-        assert_eq!(
-            p.hook_seen.lock().unwrap().len(),
-            2,
-            "the rotation fired bob's hook: {:?}",
-            p.hook_seen.lock().unwrap()
-        );
-        assert!(
-            p.hook_inputs().iter().all(|i| i.contains("onChange") && i.contains(MOUNT_PATH)),
-            "{:?}",
-            p.hook_inputs()
-        );
-        assert_eq!(p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v), Some(2));
-        assert!(p.accessor_runs.lock().unwrap().is_empty(), "no accessor ran: {:?}", p.accessor_runs.lock().unwrap());
-        p.assert_value_absent(&alice, &["onCreate", "onChange", "onChange"]).await;
-    }
-    /// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
-    /// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
-    async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
-        if !artifact(JS_RUNNER).exists() {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
-            return;
-        }
-        let store = Arc::new(MemStore::new());
-        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-        exec.set_secrets_backend(TestSecretsBackend::new());
-        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "first").await.0.is_success());
-        let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-        attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let src = r#"function invoke(i){
-            var me = obj.path();
-            return JSON.stringify({
-                get: obj.get("value") || null,
-                getAt: obj.getAt(me, "value") || null,
-                shape: obj.shape(),
-                shapeAt: obj.shapeAt(me),
-                rows: obj.query({prefix: "ws/w1/secrets/", orderBy: "value", limit: 10}),
-                ctl: obj.get("version") || null
-            });
-        }"#;
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=ws/{ws}/secrets/{name}:probe&kind=action&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            src,
-        )
-        .await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, out) = post_as(&st, &format!("/act/{MOUNT_PATH}:probe"), &alice, b"{}").await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(!out.contains("LEGACY-PLAINTEXT"), "a verb read returned the stored value: {out}");
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
-        assert!(v.get("get").is_some_and(serde_json::Value::is_null), "bound get: {out}");
-        assert!(v.get("getAt").is_some_and(serde_json::Value::is_null), "get-at: {out}");
-        assert!(!out.contains("\"value\""), "a read surface names the value member: {out}");
-        assert_eq!(v.get("ctl").and_then(|x| x.as_str()), Some("1"), "control: version still readable: {out}");
-    }
-    /// A plaintext `value` member stored before the mount existed is never returned by a read path,
-    /// and the next mediated write drops it from storage.
-    async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dropped_on_put() {
-        let store = Arc::new(MemStore::new());
-        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-        exec.set_secrets_backend(TestSecretsBackend::new());
-        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "first").await.0.is_success());
-        // Plant the pre-mount state directly in the store.
-        let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-        attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let (s, out) = get_as(&st, &uri, &alice).await;
-        assert_eq!(s, StatusCode::OK);
-        assert!(!out.contains("LEGACY-PLAINTEXT"), "data-plane GET leaked a stored value member: {out}");
-        assert!(seal(&st, Some(&alice), &uri, "second").await.0.is_success());
-        assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("value"), "the put dropped the stored member");
-    }
-    /// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
-    /// or at an ancestor: the backend purge happens and the accessor does not run.
-    async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
-        let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let mut fails: Vec<String> = Vec::new();
-        for route in ["ws/{ws}/secrets/{name}:delete", "ws/{ws}/secrets:delete", "ws/{ws}:delete"] {
-            let (st, backend) = secrets_state();
-            let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-            let put = seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0;
-            if !put.is_success() {
-                fails.push(format!("[{route}] slot create answered {put}"));
-                continue;
-            }
-            let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
-            if ds != StatusCode::CREATED {
-                if !ds.is_client_error() {
-                    fails.push(format!("[{route}] deploy status {ds}: {dbody}"));
-                }
-                continue;
-            }
-            let s = delete_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await;
-            if s != StatusCode::NO_CONTENT {
-                fails.push(format!("[{route} DELETE] answered {s}, not the mediated 204"));
-            }
-            if backend.versions.lock().unwrap().contains_key(MOUNT_PATH) {
-                fails.push(format!("[{route} DELETE] the backend purge never ran"));
-            }
-        }
-        assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
-    }
-    crate::tests::test_support::run_async_cases!(
-        secret_mount_value_never_reaches_a_granted_readers_hook,
-        legacy_stored_value_member_is_never_returned_to_a_verb,
-        legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dropped_on_put,
-        secret_mount_delete_is_mediated_despite_a_delete_accessor,
-    );
-}
-
-// ---- a binary value stored at a slot before the mount existed -------------------------------------
-//
-// A slot's content lives only in the backend, so a `$blob` reference written before the mount was
-// configured must be neither served by any read path nor kept by the next mediated write (the same
-// rule a pre-mount `value` member already follows).
-
-const PRE_MOUNT_BLOB: &[u8] = b"\x89PNG\r\n\x1a\nPRE-MOUNT-BLOB-BYTES";
-
-/// A state whose mount covers `ws/w1/secrets/*`, with a `$blob` already stored at `path`, planted
-/// straight in the store the way a pre-mount binary PUT would have left it. Returns the store and
-/// the executor handle so a test can read the executor-level surface the verb tier and native
-/// `get_bytes` funnel through.
-fn state_with_pre_mount_blob(path: &str) -> (Arc<AppState>, Arc<MemStore>, Arc<WasmtimeExecutor>) {
-    let store = Arc::new(MemStore::new());
-    let sha = crate::store::sha256_hex(PRE_MOUNT_BLOB);
-    store.put_blob(&sha, PRE_MOUNT_BLOB).unwrap();
-    let attrs: crate::store::Attrs = [
-        ("$blob".to_string(), sha.into()),
-        ("$blob-type".to_string(), "image/png".into()),
-        ("$blob-size".to_string(), PRE_MOUNT_BLOB.len().to_string().into()),
-        ("$owner".to_string(), "alice".into()),
-    ]
-    .into_iter()
-    .collect();
-    store.put_attrs(path, &attrs).unwrap();
-    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-    exec.set_secrets_backend(TestSecretsBackend::new());
-    let exec = Arc::new(exec);
-    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
-    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-    (st, store, exec)
-}
-
-fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 #[tokio::test]
 async fn ancestor_accessor_still_serves_cases() {
-    /// Control: an ancestor accessor of the mount still serves a non-mount object under it.
-    async fn ancestor_accessor_still_serves_a_non_mount_object() {
+    /// An ancestor's accessor serves an object below it.
+    async fn ancestor_accessor_serves_an_object_below_it() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
-        let (st, _backend) = secrets_state();
+        let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let (ds, dbody) = upload_as(&st, "verb=ws/{ws}:update&kind=action&wall_ms=30000", &alice, &demo).await;
         assert_eq!(ds, StatusCode::CREATED, "{dbody}");
@@ -29328,87 +27344,7 @@ async fn ancestor_accessor_still_serves_cases() {
         // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
         assert!(
             out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""),
-            "the accessor served the non-mount object: {s} {out}"
-        );
-    }
-    /// A pre-mount `value` at a mount path is not inherited by a descendant that declares `value`
-    /// `inherit`, and `orderBy:"value"` never ranks the slot by it.
-    async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
-        if !artifact(JS_RUNNER).exists() {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
-            return;
-        }
-        let store = Arc::new(MemStore::new());
-        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
-        exec.set_secrets_backend(TestSecretsBackend::new());
-        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
-        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "first").await.0.is_success());
-        let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-        attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
-        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=ws/{ws}/secrets/{name}/{c}:rd&kind=action&exec=public&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            r#"function invoke(i){ return "rd=" + String(obj.get("value")) + "|at=" + String(obj.getAt(obj.path(), "value")); }"#,
-        )
-        .await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-        assert_eq!(
-            put_json_as(
-                &st,
-                "/act/ws/{ws}/secrets/{name}/{c}:rd/props",
-                &alice,
-                br#"{"dataProperties":[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#
-            )
-            .await,
-            StatusCode::NO_CONTENT
-        );
-        // Planted in the store: a request cannot create an object below a slot, but one can already be there.
-        let child: crate::store::Attrs =
-            [("$owner".to_string(), serde_json::json!("alice")), ("n".to_string(), serde_json::json!("1"))]
-                .into_iter()
-                .collect();
-        store.put_attrs(&format!("{MOUNT_PATH}/x"), &child).unwrap();
-        let child = format!("/act/{MOUNT_PATH}/x");
-        let (s, out) = get_as(&st, &child, &alice).await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(
-            out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"),
-            "the child inherited the slot's value: {out}"
-        );
-        let (s, out) = post_as(&st, &format!("{child}:rd"), &alice, b"{}").await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(out.starts_with("rd=") && !out.contains("LEGACY-PLAINTEXT"), "bound get / get-at inherited it: {out}");
-        assert_eq!(put_json_as(&st, "/act/ws/w1/a", &alice, br#"{"value":"Z"}"#).await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, "/act/ws/w1/z", &alice, br#"{"value":"A"}"#).await, StatusCode::CREATED);
-        let (s, b) = upload_src_as(
-            &st,
-            "verb=ws/{ws}:q&kind=action&exec=public&lang=text/javascript",
-            &alice,
-            "text/javascript",
-            r#"function invoke(i){ return JSON.stringify(obj.query({prefix: "ws/w1/", orderBy: "value", limit: 10})); }"#,
-        )
-        .await;
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, out) = post_as(&st, "/act/ws/w1:q", &alice, b"{}").await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
-        let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
-        // The slot orders as a row where `value` is absent: ahead of the valued rows, which keep their own order.
-        assert!(
-            at(MOUNT_PATH) < at("ws/w1/z") && at("ws/w1/z") < at("ws/w1/a"),
-            "orderBy value ranked the slot by its stored value, or the rows by path: {out}"
-        );
-        assert!(
-            out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{")
-                && out.contains("\"orderValue\":\"\""),
-            "{out}"
+            "the accessor served the object: {s} {out}"
         );
     }
     /// A placed ordering over more rows than one call may examine answers `501` `unsupported-feature`
@@ -29469,240 +27405,9 @@ async fn ancestor_accessor_still_serves_cases() {
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{out}");
         assert!(out.contains("unsupported-feature"), "{out}");
     }
-    /// Data-plane `GET` of a mount path never serves the stored bytes, under any `Accept`, and its ETag
-    /// can neither be learned nor used: a conditional `GET` with the content-hash ETag is not a `304`.
-    async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
-        let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let sha_etag = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
-        for accept in [None, Some("image/png"), Some("*/*")] {
-            let mut b = Request::builder()
-                .method("GET")
-                .uri(format!("/act/{MOUNT_PATH}"))
-                .header(header::AUTHORIZATION, format!("Bearer {alice}"));
-            if let Some(a) = accept {
-                b = b.header(header::ACCEPT, a);
-            }
-            let (s, h, body) = send(&st, b.body(Body::empty()).unwrap()).await;
-            let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-            assert!(!contains_bytes(&body, b"PRE-MOUNT-BLOB-BYTES"), "{accept:?}: bytes served: {s}");
-            assert!(!ct.starts_with("image/png"), "{accept:?}: served as the blob's content type: {ct}");
-            assert_ne!(
-                h.get(header::ETAG).and_then(|v| v.to_str().ok()),
-                Some(sha_etag.as_str()),
-                "{accept:?}: the content-hash ETag is an oracle for the hidden bytes"
-            );
-            assert!(!String::from_utf8_lossy(&body).contains("$blob"), "{accept:?}: reference leaked");
-        }
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::IF_NONE_MATCH, sha_etag)
-            .body(Body::empty())
-            .unwrap();
-        let (s, _h, _b) = send(&st, req).await;
-        assert_ne!(s, StatusCode::NOT_MODIFIED, "a blob ETag still validates on a mount path");
-    }
     crate::tests::test_support::run_async_cases!(
-        ancestor_accessor_still_serves_a_non_mount_object,
-        legacy_stored_value_member_is_neither_inherited_nor_ordered_on,
+        ancestor_accessor_serves_an_object_below_it,
         placed_ordering_past_the_scan_bound_is_501_through_a_verb,
-        pre_mount_blob_on_a_mount_path_is_not_served_by_get,
-    );
-}
-
-/// The `If-Match`/`If-None-Match` answers on a slot are those of a mount object with no blob: the
-/// slot's own GET ETag validates a write, and the blob's content hash is just a non-matching tag.
-async fn mount_slot_conditional_put(hdr: Option<(&'static str, String)>, use_get_etag: bool) -> StatusCode {
-    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let uri = format!("/act/{MOUNT_PATH}");
-    let req = Request::builder()
-        .method("GET")
-        .uri(&uri)
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .body(Body::empty())
-        .unwrap();
-    let (_s, h, _b) = send(&st, req).await;
-    let get_etag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let mut b = Request::builder()
-        .method("PUT")
-        .uri(&uri)
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .header(header::CONTENT_TYPE, "application/json");
-    if use_get_etag {
-        b = b.header(header::IF_MATCH, get_etag);
-    } else if let Some((n, v)) = hdr {
-        b = b.header(n, v);
-    }
-    let (s, _h, _b) = send(&st, b.body(Body::from(r#"{"note":"x"}"#)).unwrap()).await;
-    s
-}
-
-#[tokio::test]
-async fn pre_mount_blob_cases() {
-    /// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
-    /// (`object_get_blob_checked`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
-    /// path, for the owner too.
-    async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
-        use crate::executors::{Executor, ObjectRepr};
-        let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
-        let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        assert!(
-            Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice).unwrap().is_none(),
-            "get-bytes served the blob"
-        );
-        assert!(
-            !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
-            "the data plane's representation read is still binary"
-        );
-    }
-    /// The next mediated write drops the stored `$blob` reference (and its siblings), and nothing
-    /// binary is readable afterwards.
-    async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
-        use crate::executors::Executor;
-        let (st, store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        assert!(seal(&st, Some(&alice), &uri, "rotated").await.0.is_success());
-        let attrs = store.get_attrs(MOUNT_PATH).unwrap();
-        for k in ["$blob", "$blob-type", "$blob-size"] {
-            assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");
-        }
-        let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice_p).unwrap().is_none());
-        let (s, out) = get_as(&st, &uri, &alice).await;
-        assert_eq!(s, StatusCode::OK, "{out}");
-        assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
-    }
-    /// Guard: a blob outside the mount is untouched by any of this.
-    async fn blob_outside_the_mount_is_still_served() {
-        use crate::executors::Executor;
-        let path = "ws/w1/pages/logo";
-        let (st, _store, exec) = state_with_pre_mount_blob(path);
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("/act/{path}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .body(Body::empty())
-            .unwrap();
-        let (s, h, body) = send(&st, req).await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
-        assert_eq!(body, PRE_MOUNT_BLOB);
-        let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        assert_eq!(
-            Executor::object_get_blob_checked(&*exec, path, &alice_p).unwrap().map(|(_, b)| b),
-            Some(PRE_MOUNT_BLOB.to_vec())
-        );
-    }
-    async fn pre_mount_blob_slot_if_match_with_the_get_etag_succeeds() {
-        assert_eq!(mount_slot_conditional_put(None, true).await, StatusCode::NO_CONTENT);
-    }
-    crate::tests::test_support::run_async_cases!(
-        pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor,
-        mediated_put_on_a_slot_drops_a_pre_mount_blob_reference,
-        blob_outside_the_mount_is_still_served,
-        pre_mount_blob_slot_if_match_with_the_get_etag_succeeds,
-    );
-}
-
-#[tokio::test]
-async fn pre_mount_blob_slot_cases() {
-    async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match() {
-        let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
-        assert_eq!(mount_slot_conditional_put(Some(("if-match", sha)), false).await, StatusCode::PRECONDITION_FAILED);
-    }
-    async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match() {
-        let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
-        assert_eq!(mount_slot_conditional_put(Some(("if-none-match", sha)), false).await, StatusCode::NO_CONTENT);
-    }
-    /// The executor refuses to store a binary value on a mount path whoever calls it (the embedding
-    /// seam included), with the data plane's answer.
-    async fn executor_object_put_blob_is_refused_on_a_mount_path() {
-        use crate::executors::Executor;
-        let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
-        let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-        let r = Executor::object_put_blob_origin(
-            &*exec,
-            "ws/w1/secrets/new",
-            &alice,
-            "image/png",
-            b"x".to_vec(),
-            None,
-            crate::ancestry_guard::CreateOrigin::REQUEST,
-        );
-        assert!(matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))), "{r:?}");
-        assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
-        let ok = Executor::object_put_blob_origin(
-            &*exec,
-            "ws/w1/pages/other",
-            &alice,
-            "image/png",
-            b"x".to_vec(),
-            None,
-            crate::ancestry_guard::CreateOrigin::REQUEST,
-        );
-        assert!(ok.is_ok(), "{ok:?}");
-    }
-    /// ADR-0148, `etag_policy_tests` cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
-    /// conditional rules. Its `GET` tag is not the blob hash and not the
-    /// bare sha256 of the readable map either; on `DELETE`, `If-Match` is `400` and `If-None-Match: *` is `412` while
-    /// the slot exists.
-    async fn adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag() {
-        let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let uri = format!("/act/{MOUNT_PATH}");
-        let (s, h, body) = send(
-            &st,
-            Request::builder()
-                .method("GET")
-                .uri(&uri)
-                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
-        let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a slot GET carries an ETag").to_string();
-        assert_ne!(tag, format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB)), "not the blob hash");
-        let readable: crate::store::Attrs = serde_json::from_slice(&body).expect("the slot's readable map");
-        assert_ne!(
-            tag,
-            format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&readable))),
-            "ADR-0148 D2: the slot's tag is keyed, not a bare hash of its readable map"
-        );
-        let delete = |hdr: (&str, &str)| {
-            Request::builder()
-                .method("DELETE")
-                .uri(&uri)
-                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-                .header(hdr.0, hdr.1.to_string())
-                .body(Body::empty())
-                .unwrap()
-        };
-        let (s, _, b) = send(&st, delete(("if-match", &tag))).await;
-        assert_eq!(
-            s,
-            StatusCode::BAD_REQUEST,
-            "DELETE If-Match: a slot has no ETag to match: {}",
-            String::from_utf8_lossy(&b)
-        );
-        let (s, _, b) = send(&st, delete(("if-none-match", "*"))).await;
-        assert_eq!(
-            s,
-            StatusCode::PRECONDITION_FAILED,
-            "If-None-Match: * on an existing slot: {}",
-            String::from_utf8_lossy(&b)
-        );
-    }
-    crate::tests::test_support::run_async_cases!(
-        pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match,
-        pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match,
-        executor_object_put_blob_is_refused_on_a_mount_path,
-        adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag,
     );
 }
 

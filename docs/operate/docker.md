@@ -237,6 +237,8 @@ restact.example.com {
 }
 ```
 
+It forwards every path, [`/secrets`](../http-api.md#secrets) included. If you list paths or add `encode`, read [the proxy rules](production.md#running-behind-a-filtering-proxy) first.
+
 Create the secret and start the stack:
 
 ```sh

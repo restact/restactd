@@ -457,23 +457,24 @@ async fn rxs_refusal_log_names_class_not_subject() {
 /// The format-character table is pinned: 170 code points, with the boundaries of each range
 /// in and the neighbours out. A change to the table must change this test.
 fn rxs_format_character_table_is_pinned() {
-    let n = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| auth::is_format_char(*c)).count();
+    let n = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| crate::invisible::is_format_char(*c)).count();
     assert_eq!(n, 170);
     for (lo, hi) in
         [(0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xE0020, 0xE007F), (0x13430, 0x1343F)]
     {
         assert!(
-            auth::is_format_char(char::from_u32(lo).unwrap()) && auth::is_format_char(char::from_u32(hi).unwrap()),
+            crate::invisible::is_format_char(char::from_u32(lo).unwrap())
+                && crate::invisible::is_format_char(char::from_u32(hi).unwrap()),
             "{lo:#x}..{hi:#x}"
         );
         assert!(
-            !auth::is_format_char(char::from_u32(lo - 1).unwrap())
-                && !auth::is_format_char(char::from_u32(hi + 1).unwrap()),
+            !crate::invisible::is_format_char(char::from_u32(lo - 1).unwrap())
+                && !crate::invisible::is_format_char(char::from_u32(hi + 1).unwrap()),
             "{lo:#x}..{hi:#x} neighbours"
         );
     }
     for s in ["a", "\u{3a}", "\u{ff1a}", "\u{a0}", "\u{2065}"] {
-        assert!(!s.chars().any(auth::is_format_char), "{s:?}");
+        assert!(!s.chars().any(crate::invisible::is_format_char), "{s:?}");
     }
 }
 

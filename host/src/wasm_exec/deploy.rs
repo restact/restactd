@@ -559,11 +559,7 @@ impl WasmtimeExecutor {
                     let (op, v) = split_route(edge);
                     match crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v) {
                         Ok((dv, _, _)) => {
-                            // The pin's owner holds U+0000, which a stored record cannot (PostgreSQL jsonb), and
-                            // no lent-authority check reads a native's.
-                            if !self.ctx.registry.is_pin(&dv) {
-                                owners.insert(edge.clone(), dv.policy.owner.clone());
-                            }
+                            owners.insert(edge.clone(), dv.policy.owner.clone());
                             if kind == VerbKind::Action && dv.kind != VerbKind::Function {
                                 actions.insert(edge.clone());
                             }

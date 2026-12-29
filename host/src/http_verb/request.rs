@@ -122,7 +122,7 @@ pub(crate) fn warn_lowered_ceiling(verbs: &[crate::registry::VerbInfo], ceiling:
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_BOOT,
                 "warning: the stored verb '{}' answers 501: {}",
-                v.route,
+                crate::egress::escape_field(&v.route),
                 why.join("; ")
             );
         }

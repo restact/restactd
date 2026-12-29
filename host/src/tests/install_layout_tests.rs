@@ -50,7 +50,8 @@ fn case14_a_baked_pin_that_does_not_match_the_file_leaves_the_tier_off() {
     }
     let st = state();
     let wrong: &'static str = "0000000000000000000000000000000000000000000000000000000000000000";
-    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Explicit(js_runner_path()), &Pin::Release(wrong));
+    let registered =
+        bootstrap_tier(&st, Tier::Js, &RunnerChoice::Explicit(js_runner_path()), &Pin::Release(wrong)).is_ok();
     assert!(!registered, "a runner whose hash is not the baked pin is not registered");
     assert!(
         !st.exec.script_languages().iter().any(|l| l == JS_MEDIA),
@@ -66,7 +67,8 @@ fn case14_a_matching_baked_pin_registers_the_runner() {
     }
     let st = state();
     let good: &'static str = Box::leak(runner_sha(&js_runner_path()).into_boxed_str());
-    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Explicit(js_runner_path()), &Pin::Release(good));
+    let registered =
+        bootstrap_tier(&st, Tier::Js, &RunnerChoice::Explicit(js_runner_path()), &Pin::Release(good)).is_ok();
     assert!(registered, "the file matches the pin");
     assert!(st.exec.script_languages().iter().any(|l| l == JS_MEDIA), "the tier is on");
 }
@@ -77,7 +79,7 @@ fn case14_no_pin_registers_whatever_the_file_is() {
         return;
     }
     let st = state();
-    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::None);
+    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::None).is_ok();
     assert!(registered);
     assert!(st.exec.script_languages().iter().any(|l| l == JS_MEDIA));
 }
@@ -89,7 +91,8 @@ fn case14_an_env_pin_overrides_nothing_here_but_still_gates_the_file() {
         return;
     }
     let st = state();
-    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::Env("0".repeat(64)));
+    let registered =
+        bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::Env("0".repeat(64))).is_ok();
     assert!(!registered);
     assert!(!st.exec.script_languages().iter().any(|l| l == JS_MEDIA));
 }
@@ -101,9 +104,9 @@ fn case14_off_registers_nothing_and_withdraws_the_tier() {
     }
     let st = state();
     // The tier was registered earlier (a stored verb's runner would re-affirm it); `off` removes it.
-    assert!(bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::None));
+    assert!(bootstrap_tier(&st, Tier::Js, &RunnerChoice::Default(js_runner_path()), &Pin::None).is_ok());
     assert!(st.exec.script_languages().iter().any(|l| l == JS_MEDIA), "precondition: the tier is on");
-    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Off, &Pin::None);
+    let registered = bootstrap_tier(&st, Tier::Js, &RunnerChoice::Off, &Pin::None).is_ok();
     assert!(!registered);
     assert!(!st.exec.script_languages().iter().any(|l| l == JS_MEDIA), "off withdraws the tier");
 }

@@ -167,8 +167,8 @@ the attempts must throw, or the verb returns as if it had committed.
 
 ## Data-plane preconditions: one rule for every object write
 
-The HTTP data plane evaluates `If-Match` and `If-None-Match` for every object `PUT` (JSON values, binary
-values and the secrets mount), for `DELETE`, and for `GET`. The rules:
+The HTTP data plane evaluates `If-Match` and `If-None-Match` for every object `PUT` (JSON and binary
+values), for `DELETE`, and for `GET`. The rules:
 
 - **Inside the coordinator section.** Both headers are checked under the same per-object lock that
   serializes the write (`with_locks`: a process mutex, or a PostgreSQL advisory lock across nodes), so
@@ -185,10 +185,8 @@ values and the secrets mount), for `DELETE`, and for `GET`. The rules:
   not already tell them. A tag list compares against the ETag of a representation the caller can read.
 - **The ETag is the current representation's.** For a JSON object it is the hash of the caller-readable
   property map; for a binary value it is the content hash `GET` serves. `If-Match` compares strongly,
-  `If-None-Match` weakly. The secrets mount has no readable value and so no ETag: it accepts only
-  `If-None-Match: *` (refused `412` when the slot exists, before the backend is touched); a malformed
-  header or anything else is `400`. This holds for the mount's `PUT` and `DELETE` alike, after the authority
-  gates and, for `DELETE`, before the backend purge and under the same lock.
+  `If-None-Match` weakly. A secret has a tag over its members except the value,
+  and both headers work on it as on an object ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)).
 - **One parser.** `GET`, `PUT` and `DELETE` share a parser (`preconditions.rs`). Repeated lines combine as one comma
   list; a value that is not `*` or a list of quoted entity-tags, `*` mixed with tags, and non-visible-ASCII
   bytes are `400 invalid-input`. On these plain data-plane routes a precondition header is never ignored:
@@ -201,7 +199,7 @@ values and the secrets mount), for `DELETE`, and for `GET`. The rules:
   `GET` serves, and `If-None-Match: *` on an existing object is `412`.
 
 The executor takes the parsed preconditions on three write methods: `object_put` for JSON values,
-`object_put_blob` for binary values, and `object_delete`. The secrets mount's `PUT` and `DELETE` take
+`object_put_blob` for binary values, and `object_delete`. The `PUT` and `DELETE` of a secret take
 them too. No new feature token: `atomic-conditional` already covers the data plane.
 
 ## Channel reach

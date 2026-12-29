@@ -1,7 +1,7 @@
 //! The boot summary's quota line names the webhook account's effective caps (ADR-0161 D20): with
 //! `webhook-verification` on, it gains `webhook: calls=... fuel=... window=...s` and says which values are
 //! defaults; with the switch off it is the line it has always been. Spawns the REAL `restactd` binary on
-//! `127.0.0.1:0` over a filesystem store (the webhook feature needs a durable one) and a secrets mount.
+//! `127.0.0.1:0` over a filesystem store (the webhook feature needs a durable one) and a secrets file.
 
 use crate::drained;
 use crate::kill_on_drop::SpawnOwned;
@@ -42,7 +42,7 @@ fn text(b: &Log) -> String {
     String::from_utf8_lossy(&b.lock().unwrap()).into_owned()
 }
 
-/// A 0700 directory holding an empty 0600 secrets file, and the two variables that open it as a mount.
+/// A 0700 directory holding an empty 0600 secrets file, and the variable that opens it.
 fn secrets(dir: &Path) -> Vec<(String, String)> {
     use std::os::unix::fs::PermissionsExt;
     let sec = dir.join("sec");
@@ -51,10 +51,7 @@ fn secrets(dir: &Path) -> Vec<(String, String)> {
     let f = sec.join("secrets.json");
     std::fs::write(&f, "{}").unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-    vec![
-        ("RESTACT_SECRETS_URL".into(), format!("file:{}", f.display())),
-        ("RESTACT_SECRETS_MOUNT".into(), "ws/{ws}/secrets/{name}".into()),
-    ]
+    vec![("RESTACT_SECRETS_URL".into(), format!("file:{}", f.display()))]
 }
 
 /// Boot with the switch `on` (or off) over a filesystem store and `extra` variables; the stderr once serving.

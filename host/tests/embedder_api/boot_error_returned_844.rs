@@ -76,10 +76,10 @@ fn unauthenticated_non_loopback_bind_returns_err() {
     );
 }
 
-fn egress_allowlist_without_a_secrets_mount_returns_err() {
+fn egress_allowlist_without_secrets_returns_err() {
     expect_returned(
         &[("RESTACT_BIND", "127.0.0.1:9793"), ("RESTACT_EGRESS_ALLOW", "example.com:443")],
-        "no secrets mount is in service",
+        "no secrets are in service",
     );
 }
 
@@ -90,5 +90,5 @@ fn boot_error_returned_844_batch_01() {
 
 #[test]
 fn boot_error_returned_844_batch_02() {
-    batch!(egress_allowlist_without_a_secrets_mount_returns_err,);
+    batch!(egress_allowlist_without_secrets_returns_err,);
 }

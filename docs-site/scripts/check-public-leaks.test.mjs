@@ -100,7 +100,7 @@ const TROUBLE = 'operate/troubleshooting/index.html';
 // exercises the allow mechanism independently of what embargo.json ships.
 const MSGS = [
   'is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)',
-  'a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.',
+  'a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Set RESTACT_SECRETS_URL (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.',
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
 const FIXTURE_ALLOW = MSGS.map((text) => ({ file: '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$', text, max: 2, why: 'fixture' }));

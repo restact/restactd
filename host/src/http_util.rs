@@ -301,7 +301,6 @@ const REGISTERED_CODES: &[&str] = &[
     "placeholder-in-caller-data",
     "secret-not-declared",
     "secret-not-bound",
-    "secret-not-mount",
     "secret-denied",
     "secret-too-short",
     "secret-unresolvable",
@@ -391,7 +390,6 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("egress-blocked-address", 403, false),
     ("secret-not-declared", 403, false),
     ("secret-not-bound", 403, false),
-    ("secret-not-mount", 403, false),
     ("secret-denied", 403, false),
     ("secret-too-short", 403, false),
     ("placeholder-in-caller-data", 403, false),
@@ -550,7 +548,7 @@ macro_rules! task_failed {
         concat!("the ", $what, " task failed")
     }};
     ($target:expr, $what:literal, $route:expr, $join:expr) => {{
-        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        tracing::error!(target: $target, route = %crate::egress::escape_field(&$route), "{} task failed: {}", $what, $join);
         concat!("the ", $what, " task failed")
     }};
 }

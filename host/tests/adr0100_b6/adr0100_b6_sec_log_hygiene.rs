@@ -1238,6 +1238,10 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
 /// Each undriven needs-fix site: `(file under host/src, a unique fragment of
 /// its message literal, the value expression that must be escaped)`.
 const UNDRIVEN: &[(&str, &str, &str)] = &[
+    ("http_verb/request.rs", "warning: the stored verb '", "v.route"),
+    ("wasm_exec/data.rs", "blob pin release failed for", "path"),
+    ("wasm_exec/data.rs", "store refused to remove verb", "route"),
+    ("wasm_exec/data.rs", "object-binding: refused delete of '", "first"),
     ("wasm_exec.rs", "object-data persist skipped for '{key}' (reload failed", "key"),
     ("wasm_exec.rs", "object-data persist failed for '{key}'", "key"),
     ("wasm_exec.rs", "dropped a racing undeclared write to", "name"),
@@ -1889,8 +1893,6 @@ fn sec_b1_oidc_banner_without_userinfo_byte_identical() {
 mod openbao {
     use super::*;
 
-    const MOUNT: &str = "ws/{ws}/secrets/{name}";
-
     fn make_token_file() -> (tempfile::TempDir, String) {
         let dir = private_tempdir::private_tempdir();
         #[cfg(unix)]
@@ -1911,11 +1913,7 @@ mod openbao {
 
     fn boot_to_exit(url: &str, json: bool) -> (Option<i32>, String, String) {
         let (_dir, token) = make_token_file();
-        let mut env = vec![
-            ("RESTACT_SECRETS_URL", url),
-            ("RESTACT_SECRETS_MOUNT", MOUNT),
-            ("RESTACT_SECRETS_TOKEN_FILE", token.as_str()),
-        ];
+        let mut env = vec![("RESTACT_SECRETS_URL", url), ("RESTACT_SECRETS_TOKEN_FILE", token.as_str())];
         if json {
             env.push(("RESTACT_LOG_FORMAT", "json"));
         }
@@ -2065,11 +2063,7 @@ mod openbao {
 
     fn boot_healthy(url: &str) -> (HostProc, tempfile::TempDir) {
         let (dir, token) = make_token_file();
-        let host = HostProc::start(&[
-            ("RESTACT_SECRETS_URL", url),
-            ("RESTACT_SECRETS_MOUNT", MOUNT),
-            ("RESTACT_SECRETS_TOKEN_FILE", token.as_str()),
-        ]);
+        let host = HostProc::start(&[("RESTACT_SECRETS_URL", url), ("RESTACT_SECRETS_TOKEN_FILE", token.as_str())]);
         (host, dir)
     }
 
@@ -2130,23 +2124,18 @@ mod openbao {
         assert!(has_line(&stdout, &expected), "expected {expected:?}; stdout:\n{stdout}");
     }
 
-    /// Runtime: a caller's secret write reaches the stub, which answers 403
-    /// with a body. That error rides the 503 `detail` to the CALLER.
-    ///
-    /// Review m-4 (ADR-0100 D10): this
-    /// test used to ALSO assert `!stderr.contains("SENTINEL-BODY")` on the
-    /// `secrets-audit` line -- a barrier that can never fail, because the
-    /// runtime write path never puts `{e}` on that line at all (it carries
-    /// no error text), so the assertion proved nothing. Dropped, along with
-    /// the `_or_stderr` half of this test's name -- it now names, and
-    /// proves, only what it actually drives: the HTTP `detail`.
-    fn sec_p4_runtime_status_error_body_never_reaches_the_http_detail() {
+    /// Runtime: a caller's secret write reaches the stub, which answers 403 with a body. The caller gets a fixed 503,
+    /// and the log names only the kind of the failure (ADR-0100 D10).
+    fn sec_p4_runtime_status_error_body_never_reaches_the_caller_or_a_log() {
         let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
-        let (status, body) = crate::seal::seal(&host.base, "ws/w1/secrets/k1", "v", &[]);
-        assert!(status >= 400, "presence control: the write must fail ({status}): {body}");
-        assert!(names_status(&body, "403"), "the detail still names the upstream status (403): {body}");
-        assert!(!body.contains("SENTINEL-BODY"), "the upstream body must never reach the caller: {body}");
+        let (status, body) = crate::secret::put_secret(&host.base, "ws/w1/secrets/k1", "v", &[]);
+        assert_eq!(status, 503, "the write must fail");
+        assert!(body.contains("the secrets backend did not store the value"), "not the backend's 503");
+        assert!(!body.contains("SENTINEL-BODY"), "the upstream body must never reach the caller");
+        let stderr = host.stderr_when(|s| s.contains("secrets backend: storing a value failed"));
+        assert!(stderr.contains("secrets backend: storing a value failed"), "the failure is not logged:\n{stderr}");
+        assert!(!stderr.contains("SENTINEL-BODY"), "the upstream body reached a log:\n{stderr}");
     }
 
     #[test]
@@ -2183,7 +2172,7 @@ mod openbao {
     fn openbao_sec_batch_04() {
         batch!(
             sec_p4_stdout_boot_line_without_userinfo_byte_identical,
-            sec_p4_runtime_status_error_body_never_reaches_the_http_detail,
+            sec_p4_runtime_status_error_body_never_reaches_the_caller_or_a_log,
         );
     }
 }
@@ -2664,53 +2653,74 @@ fn adr0100_b6_sec_log_hygiene_batch_18() {
     );
 }
 
-/// Sends one `seal` request body and returns the status.
-fn raw_seal(host: &HostProc, body: &str) -> u16 {
-    status_of(
-        http()
-            .post(&format!("{}/act/ws/w1/secrets/stripe-key:seal", host.base))
-            .header("Content-Type", "application/json")
-            .header(ID_HEADER, "alice")
-            .send(body),
-    )
+/// Sends one `PUT` of a secret with this body and returns the status.
+fn raw_put(host: &HostProc, body: &str, if_match: Option<&str>) -> u16 {
+    let request = http()
+        .put(&format!("{}/secrets/ws/w1/stripe-key", host.base))
+        .header("Content-Type", "application/json")
+        .header(ID_HEADER, "alice");
+    let request = if_match.into_iter().fold(request, |r, tag| r.header("If-Match", tag));
+    status_of(request.send(body))
 }
 
-/// No accepted or refused `seal` puts the value in a log, at the most verbose level (ADR-0087).
+/// What a line that quotes a part of `value`, or its base64 form as a backend keeps it, would hold.
+fn traces_of(value: &str) -> [String; 3] {
+    use base64::Engine;
+    let coded = base64::engine::general_purpose::STANDARD.encode(value);
+    let middle = coded.len() / 2;
+    [value[..10].into(), value[value.len() - 10..].into(), coded[middle - 6..middle + 6].into()]
+}
+
 #[test]
-fn sec_seal_value_never_reaches_a_log() {
-    const PLANT: &str = "c7sealplant9x";
-    const CANARY: &str = "c7sealcanary4f27b3e6";
+fn sec_secret_value_never_reaches_a_log() {
+    secret_value_never_reaches_a_log(&[]);
+}
+
+#[test]
+fn sec_secret_value_never_reaches_a_log_under_isolation() {
+    secret_value_never_reaches_a_log(&[("RESTACT_ISOLATION", "process")]);
+}
+
+/// No accepted or refused write of a secret puts the value in a log, at the most verbose level (ADR-0087).
+fn secret_value_never_reaches_a_log(mode: &[(&str, &str)]) {
+    const PLANT: &str = "c7secretplant9x";
+    const CANARY: &str = "c7secretcanary4f27b3e6";
     let secrets = private_tempdir::private_tempdir();
     let url = format!("file:{}", secrets.path().join("secrets.json").display());
-    let host = HostProc::start(&[
+    let mut env = vec![
         ("RESTACT_SECRETS_URL", url.as_str()),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
         ("RESTACT_LOG", "trace"),
         ("RESTACT_ACCESS_LOG", "1"),
         ("RESTACT_ACCESS_LOG_INVOCATIONS", "1"),
-    ]);
+    ];
+    env.extend_from_slice(mode);
+    let host = HostProc::start(&env);
     // The capture sees what a request carries, before its silence about the value means anything.
-    host.get_with(&format!("/act/ws/{PLANT}/secrets/x"), Some((ID_HEADER, "alice")));
+    host.get_with(&format!("/secrets/ws/{PLANT}/x"), Some((ID_HEADER, "alice")));
     let planted = host.stderr_when(|s| s.contains(PLANT));
     assert!(planted.contains(PLANT), "the planted marker never reached stderr:\n{planted}");
 
     let cells = [
-        ("accepted", format!(r#"{{"value":"{CANARY}"}}"#), 200),
-        ("refused on ifVersion", format!(r#"{{"value":"{CANARY}","ifVersion":"9"}}"#), 412),
-        ("malformed", format!(r#"{{"value":"{CANARY}""#), 400),
-        ("a member named as the value", format!(r#"{{"value":"v","{CANARY}":1}}"#), 400),
+        ("accepted", format!(r#"{{"value":"{CANARY}"}}"#), None, 201),
+        ("refused on If-Match", format!(r#"{{"value":"{CANARY}"}}"#), Some("\"stale\""), 412),
+        ("malformed", format!(r#"{{"value":"{CANARY}""#), None, 400),
+        ("a member named as the value", format!(r#"{{"value":"v","{CANARY}":1}}"#), None, 400),
     ];
-    for (what, body, want) in &cells {
-        assert_eq!(raw_seal(&host, body), *want, "{what}");
+    for (what, body, if_match, want) in &cells {
+        assert_eq!(raw_put(&host, body, *if_match), *want, "{what}");
     }
     // A last marked request, so every earlier line has been written by the time it is read.
-    host.get_with(&format!("/act/ws/{PLANT}-end/secrets/x"), Some((ID_HEADER, "alice")));
+    host.get_with(&format!("/secrets/ws/{PLANT}-end/x"), Some((ID_HEADER, "alice")));
     let stderr = host.stderr_when(|s| s.contains(&format!("{PLANT}-end")));
     assert!(stderr.contains(&format!("{PLANT}-end")), "the closing marker is missing");
     let stdout = host.stdout_when(|_| true);
+    let traces = traces_of(CANARY);
+    // The file backend holds the base64 form, so that trace is one a leak would leave.
+    let kept = std::fs::read_to_string(secrets.path().join("secrets.json")).expect("the secrets file");
+    assert!(kept.contains(&traces[2]), "the backend keeps the value in another form");
     for (name, text) in [("stderr", &stderr), ("stdout", &stdout)] {
-        let hit: Vec<&str> = text.lines().filter(|l| l.contains(CANARY)).take(3).collect();
-        assert!(hit.is_empty(), "the value reached {name}: {hit:?}");
+        let hit: Vec<&str> = text.lines().filter(|l| traces.iter().any(|t| l.contains(t))).take(3).collect();
+        assert!(hit.is_empty(), "a part of the value reached {name}: {hit:?}");
     }
 }

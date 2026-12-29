@@ -560,10 +560,6 @@ fn plan_verb(
 ) -> Result<(bool, Body), String> {
     let route = f.str("verb")?.ok_or("'verb' must be a string")?;
     *label = route.to_string();
-    // Said first, so the reserved name is the reason given whatever else the route breaks.
-    if crate::registry::is_reserved_name(rules.secrets_mount.is_some(), crate::wasm_exec::split_route(route).1) {
-        return Err(crate::management::native_conflict_detail(crate::registry::NativeConflict::Reserved).into());
-    }
     rules.check_seed_route(route).map_err(refusal)?;
     let canonical = crate::registry::canonical_route(route);
     if !seen.routes.insert(canonical.clone()) {
@@ -1142,7 +1138,7 @@ mod tests {
     use serde_json::json;
 
     fn rules() -> WriteRules {
-        WriteRules::for_tests(ObjectBinding::Implicit, None)
+        WriteRules::for_tests(ObjectBinding::Implicit)
     }
 
     fn dir_with(manifest: &str, files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -1542,25 +1538,6 @@ mod tests {
         assert!(e.contains("declared twice"), "a route in another spelling is the same route: {e}");
         let e = plan(&rules(), &[canon(&a), canon(&c)]).err().unwrap().to_string();
         assert!(e.contains("declared twice"), "{e}");
-    }
-
-    #[test]
-    fn the_secrets_mount_is_refused_for_objects_and_anchors() {
-        let r = WriteRules::for_tests(ObjectBinding::Implicit, Some("vault/{name}"));
-        for (e, want) in [
-            (json!({ "object": "vault/a", "members": { "value": "x" } }), "secrets mount"),
-            (json!({ "object": "vault/a/child" }), "secrets mount"),
-            (json!({ "verb": "vault/a:go", "module": "ok.js" }), "secrets mount"),
-        ] {
-            let d = dir_with(&manifest(vec![e]), &[("ok.js", b"x")]);
-            let err = plan(&r, &[std::fs::canonicalize(d.path()).unwrap()]).err().unwrap().to_string();
-            assert!(err.contains(want), "{err}");
-        }
-        let d = dir_with(&manifest(vec![json!({ "object": "novault/a" }), json!({ "object": "vault" })]), &[]);
-        assert!(
-            plan(&r, &[std::fs::canonicalize(d.path()).unwrap()]).is_ok(),
-            "outside the mount, and the mount's parent, are fine"
-        );
     }
 
     #[test]

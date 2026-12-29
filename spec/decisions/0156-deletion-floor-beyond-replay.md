@@ -65,7 +65,7 @@ that was running when the boundary was recorded.
 - **D2 — Write events are recorded inside the write's critical section** (amends ADR-0039, as ADR-0143
   D2 did for onDelete). onCreate and onChange are published after the store write succeeded and before
   the object lock is released; the hook still fires after release. This covers the data-plane write and
-  `set-at`, the secrets mount PUT, the verb commit, and the `atomic-invocation` commit (published once the
+  `set-at`, the verb commit, and the `atomic-invocation` commit (published once the
   whole set has committed, still under the sorted locks). A binary-only commit publishes as a JSON one does
   ([ADR-0157](0157-binary-writes-fire-hooks-and-events.md)).
   These publishes stay best-effort: a failed write event does not refuse the write.

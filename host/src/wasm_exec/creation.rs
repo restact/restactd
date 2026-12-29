@@ -13,10 +13,9 @@ pub(super) enum CreationRule {
     Resolved,
     PolicyAuthority,
     WriteCheck,
-    HeldMount,
     Precondition,
     Connector,
-    MountBirth,
+    SecretBirth,
     Size,
     GovernorHold,
     Count,
@@ -34,10 +33,20 @@ pub(super) const AUTHORITY: &[CreationRule] = &[
     CreationRule::Resolved,
     CreationRule::PolicyAuthority,
     CreationRule::WriteCheck,
-    CreationRule::HeldMount,
     CreationRule::Precondition,
     CreationRule::Connector,
-    CreationRule::MountBirth,
+];
+
+/// [`AUTHORITY`] for a record behind `/secrets` (ADR-0087): the rules of an object at the secret's name, whose birth
+/// policy is judged with the authority and so before the precondition.
+pub(super) const SECRET_AUTHORITY: &[CreationRule] = &[
+    CreationRule::Depth,
+    CreationRule::Gate,
+    CreationRule::Resolved,
+    CreationRule::PolicyAuthority,
+    CreationRule::WriteCheck,
+    CreationRule::SecretBirth,
+    CreationRule::Precondition,
 ];
 
 /// Then: may what they create be stored? The order is ADR-0129 D4's (size, count, guard), with ADR-0209's hold,
@@ -80,6 +89,8 @@ pub(super) struct Creation<'a, 'h> {
     pub(super) principal: &'a Principal,
     pub(super) origin: CreateOrigin,
     pub(super) site: &'a str,
+    /// The rules that decide whether the caller may create here, which the hidden answer asks again.
+    pub(super) authority: &'static [CreationRule],
     /// The members the write carries, as `AUTHORITY` judges them; `None` for a binary write, which carries none
     /// (its hidden answer passes an empty map, judged the same).
     pub(super) incoming: Option<&'a crate::store::Attrs>,
@@ -87,8 +98,6 @@ pub(super) struct Creation<'a, 'h> {
     pub(super) removals: &'a BTreeSet<String>,
     /// The request's precondition.
     pub(super) pre: FreePre<'a>,
-    /// A write the invocation holds until commit.
-    pub(super) held: bool,
     /// A host-managed row, which the depth limit does not bind; never set for a hidden answer.
     pub(super) host_row: bool,
     /// Set by `Gate`, for the site's governor hold.
@@ -120,10 +129,10 @@ impl<'a> Creation<'a, '_> {
             principal,
             origin,
             site,
+            authority: AUTHORITY,
             incoming: None,
             removals: NO_REMOVALS,
             pre: None,
-            held: false,
             host_row: false,
             governors: (None, Vec::new()),
             creates: false,
@@ -193,14 +202,6 @@ impl ExecCtx {
                         )?;
                     }
                 }
-                CreationRule::HeldMount => {
-                    if c.held && self.is_secret_mount_path(c.path) {
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write",
-                            c.path
-                        )));
-                    }
-                }
                 CreationRule::Precondition => {
                     if let Some(check) = c.pre {
                         check(NO_ATTRS)?;
@@ -218,13 +219,11 @@ impl ExecCtx {
                         return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
                     }
                 }
-                // ADR-0087 R1: a secret reference is born owner-only.
-                CreationRule::MountBirth => {
-                    if self.is_secret_mount_path(c.path) {
-                        let own_policy = c.incoming.and_then(|m| m.str_of("$policy"));
-                        if let Some(detail) = crate::secrets::birth_policy_refusal(own_policy) {
-                            return Err(InvokeError::BadRequest(detail));
-                        }
+                // ADR-0087: a secret is born owner-only.
+                CreationRule::SecretBirth => {
+                    let own_policy = c.incoming.and_then(|m| m.str_of("$policy"));
+                    if let Some(detail) = crate::secrets::birth_policy_refusal(own_policy) {
+                        return Err(InvokeError::BadRequest(detail));
                     }
                 }
                 CreationRule::Size => {
@@ -294,12 +293,11 @@ impl ExecCtx {
         if let Some(incoming) = c.incoming {
             created.extend(incoming.clone());
         }
-        // A mount birth stamps `$policy` whether or not the write removes it.
-        created.retain(|k, _| k == "$policy" || !c.removals.contains(k));
+        created.retain(|k, _| !c.removals.contains(k));
         let sized = SizedRow { base: &created, extra: None, stamps_owner: true };
         let blob = c.blob.map(|b| BlobCharge { current: NO_ATTRS, ..b });
         let mut c = Creation { creates: true, hidden: true, sized: Some(sized), blob, ..c };
-        match self.admit(AUTHORITY, &mut c) {
+        match self.admit(c.authority, &mut c) {
             Ok(_) => self.hidden_admission(c),
             Err(e) => e,
         }

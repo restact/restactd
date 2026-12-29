@@ -261,38 +261,37 @@ fn the_webhook_sets_are_exactly_what_the_producers_can_record() {
     }
 }
 
-/// Every way a use of a secret is refused, with `text` wherever a refusal can hold any.
-fn lookup_refusals(text: &'static str) -> [Refused; 8] {
+/// Every way a use of a secret is refused, with `text` wherever a refusal can hold any, and the reason a webhook
+/// delivery and the outcome a connector call are counted under.
+fn lookup_refusals(text: &'static str) -> [(Refused, &'static str, &'static str); 7] {
     let _every = |r: Refused| match r {
-        Refused::NotMount | Refused::Fault(_) | Refused::Denied | Refused::NoValue | Refused::Failed => (),
+        Refused::Fault(_) | Refused::Denied | Refused::NoValue | Refused::Failed => (),
         Refused::NotBound(NotBound::Unlisted | NotBound::Malformed(_) | NotBound::ByLookup) => (),
     };
     [
-        Refused::NotMount,
-        Refused::Fault(InvokeError::Unavailable(text.to_string())),
-        Refused::Denied,
-        Refused::NotBound(NotBound::Unlisted),
-        Refused::NotBound(NotBound::Malformed(text)),
-        Refused::NotBound(NotBound::ByLookup),
-        Refused::NoValue,
-        Refused::Failed,
+        (Refused::Fault(InvokeError::Unavailable(text.to_string())), "secret-unavailable", "unavailable"),
+        (Refused::Denied, "secret-denied", "secret-denied"),
+        (Refused::NotBound(NotBound::Unlisted), "not-bound", "secret-not-bound"),
+        (Refused::NotBound(NotBound::Malformed(text)), "not-bound", "secret-not-bound"),
+        (Refused::NotBound(NotBound::ByLookup), "not-bound", "secret-not-bound"),
+        (Refused::NoValue, "secret-unavailable", "secret-unresolvable"),
+        (Refused::Failed, "secret-unavailable", "secret-unresolvable"),
     ]
 }
 
 #[test]
 fn a_refused_lookup_is_labelled_by_the_codes_own_words_and_never_by_a_name() {
     const PLANTED: &str = "planted/name";
-    let reasons = values(DELIVERIES_COUNTER, "reason");
-    for r in lookup_refusals(PLANTED) {
+    for (r, reason, _) in lookup_refusals(PLANTED) {
         let what = format!("{r:?}");
-        assert!(reasons.contains(lookup_refused(r).reason.as_str()), "{what}: a reason outside the list");
+        assert_eq!(lookup_refused(r).reason.as_str(), reason, "{what}");
     }
     // Mediated calls and `llm` share this one label.
-    for r in lookup_refusals(PLANTED) {
+    for (r, _, code) in lookup_refusals(PLANTED) {
         let what = format!("{r:?}");
         let outcome = facade::egress_outcome(&Err(secret_refused(PLANTED, PLANTED, r)));
         assert!(!matches!(outcome, EgressOutcome::Other(_)), "{what}: an outcome the enum does not name");
-        assert!(!outcome.as_str().contains(PLANTED), "{what}: the name is in the label");
+        assert_eq!(outcome.as_str(), code, "{what}");
     }
 }
 

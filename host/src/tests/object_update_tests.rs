@@ -21,9 +21,8 @@ use tower::ServiceExt;
 use super::object_remove_tests::{
     code, declared, have_probe, have_runner, line_of, pdef, principal, Fx, OPEN, OWNER_ONLY, PUBLIC_READ,
 };
-use super::secret_seal_tests::{rig_with, Opts};
 use crate::policy::{PropScope, PropertyDef, Subject};
-use crate::store::{Attrs, Store};
+use crate::store::Store;
 use crate::tests::grants_tests::backends;
 use crate::wasm_exec::{invoke_error_to_ie, InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 use crate::write_scope::{with_invoke_write_scope, WriteScope, REFUSAL};
@@ -1132,54 +1131,4 @@ fn vrw_wit_update_cases() {
         vrw_a_wasm_verb_updates_through_the_wit_imports,
         vrw_a_wasm_verb_commits_updates_per_level,
     );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Names reserved on the secrets mount
-// ---------------------------------------------------------------------------------------------
-
-/// `value` and `version` are the server's under the mount: neither written nor compared by a verb.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_name_reserved_on_the_secrets_mount_is_neither_written_nor_compared() {
-    for b in crate::tests::grants_tests::backends() {
-        let n = b.name;
-        let tag = crate::tests::grants_tests::uniq("upd-mount");
-        let _scratch = b.scratch(&tag);
-        let opts = Opts { store: Some(b.store.clone()), ..Default::default() };
-        let r = rig_with(opts, |e| {
-            for pattern in ["secrets", "plain"] {
-                let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
-                spec.granted_data = true;
-                e.register_native_verb(&format!("{tag}/{pattern}/{{id}}:run"), spec, interpreter());
-            }
-        });
-        let (slot, plain) = (format!("{tag}/secrets/s1"), format!("{tag}/plain/p1"));
-        let seeded: Attrs = [("$owner", "alice"), ("note", "n0"), ("value", "v0"), ("version", "1")]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), json!(v)))
-            .collect();
-        for p in [&slot, &plain] {
-            r.store.put_attrs(p, &seeded).expect("seed");
-        }
-        let run = |on: &str, ops: &str| -> Vec<String> {
-            let out = r
-                .exec
-                .invoke(&format!("{on}:run"), Some(VerbKind::Action), &principal("alice"), ops.as_bytes().to_vec())
-                .expect("invoke");
-            String::from_utf8_lossy(&out).lines().map(String::from).collect()
-        };
-        for on in [&slot, &plain] {
-            for (name, held) in [("value", "v0"), ("version", "1")] {
-                let ops =
-                    format!("upd {slot} {name} x\nupdif {slot} {name} x {held} -\nupdif {slot} note x {held} {name}");
-                let out = run(on, &ops);
-                assert_eq!(codes(&out), ["forbidden"; 3], "[{n}] from {on}, {name}: {out:?}");
-            }
-        }
-        assert_eq!(r.store.get_attrs(&slot).expect("slot"), seeded, "[{n}] the slot is unchanged");
-        // Controls: another name under the mount, and the same names off it.
-        assert_eq!(run(&plain, &format!("upd {slot} note n1")), ["ok"], "[{n}]");
-        let out = run(&slot, &format!("upd {plain} value v1\nupdif {plain} note n2 v1 value"));
-        assert_eq!(out, ["ok", "ok"], "[{n}] off the mount");
-    }
 }

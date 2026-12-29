@@ -25,11 +25,10 @@ pub(crate) fn is_presentation_type(ct: &str) -> bool {
 pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // ADR-0139 D2: the same identity chain as every other request. No credential is the anonymous
     // caller; a credential that fails is the helper's `401`, never a downgrade to anonymous.
-    let (principal, delegation) = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, _) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(v) => v,
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
-    let delegated = delegation.is_some();
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
     // ADR-0175: the read permit is taken here and moves into the blocking task.
@@ -39,7 +38,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     let (st, pr) = (state.clone(), principal.clone());
     let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
-        listed_descriptors(&st, &pr, delegated).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
+        visible_descriptors(&st, &pr).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
     })
     .await
     {
@@ -175,24 +174,6 @@ pub(crate) fn listed_to(
     requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str())))
         && policy.visible_to(principal, readers)
         && crate::policy::trusted_author_lists(trusted, principal, author)
-}
-
-/// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
-/// refuse outright: authenticated, with a credential that is neither path-scoped nor delegated (ADR-0087). The entry
-/// is a pattern, so no slot's own policy can be asked.
-pub(crate) fn listed_descriptors(
-    state: &AppState,
-    principal: &Principal,
-    delegated: bool,
-) -> Vec<crate::registry::VerbInfo> {
-    let mut list = visible_descriptors(state, principal);
-    let may_seal =
-        principal.subject.as_deref().is_some_and(|s| s != "anonymous") && principal.sub_scope.is_none() && !delegated;
-    if let Some(mount) = state.secrets_mount.as_deref().filter(|_| may_seal) {
-        list.extend(state.exec.verb_info(&format!("{mount}:seal")));
-        list.sort_by(|a, b| a.route.cmp(&b.route));
-    }
-    list
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -572,15 +553,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.exec.object_delete_supported() {
         features.push("object-delete");
     }
-    // ADR-0087 D7: a secrets mount is in service. Pushed iff `RESTACT_SECRETS_URL`
-    // + `RESTACT_SECRETS_MOUNT` are both configured AND the backend passed its
-    // boot-time `ping()` (D3 makes those the same condition — a misconfigured or
-    // unreachable backend is fatal at boot, so a live process only ever observes
-    // "fully configured" or "not configured at all"). Captured on `AppState` at
-    // construction from the SAME env source the engine's
-    // `ExecCtx::secrets_mount_pattern` reads, so the advert can't drift from the
-    // mediation's own behavior.
-    if state.secrets_mount.is_some() {
+    // ADR-0087 D7: read from the handle that mounts the routes, so the advert cannot drift from them.
+    if state.secrets_backend.is_some() {
         features.push("secrets-management");
     }
     // Path-scoped sub-tokens (ADR-0092 D7): advertised ONLY
@@ -640,8 +614,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // `RouteContext::mediated_call` itself reads, so this token can never
     // advertise a surface that would answer `None`, or vice versa (the house
     // pattern `mcp-facet` and `secrets-management` above already follow). The
-    // interlock is asymmetric: the mount WITHOUT an allowlist advertises
-    // nothing and boots unchanged; the allowlist without the mount never boots.
+    // interlock is asymmetric: secrets WITHOUT an allowlist advertise
+    // nothing here and boot unchanged; the allowlist without secrets never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
     }
@@ -1198,7 +1172,7 @@ mod tests {
     fn mediated_egress_is_advertised_iff_the_feature_exists() {
         // ADR-0094 D8, both halves of the asymmetry. Unconfigured (the default,
         // and every host that never sets RESTACT_EGRESS_ALLOW — including one
-        // with the ADR-0087 mount in service): no token at all.
+        // with `RESTACT_SECRETS_URL` set): no token at all.
         let state = fresh_state();
         assert!(
             !features(&state).contains(&"mediated-egress".to_string()),

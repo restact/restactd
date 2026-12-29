@@ -65,7 +65,6 @@ const SELF_JUDGED: &str = "`readers_can_read` judges its own read, which WRAPPED
 
 const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "bound_write_target", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "bound_below_mount_refusal", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_value", calls: &["rules_if_shared_at"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
@@ -138,7 +137,30 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["nearest_marked_anchor"],
         why: WRITE,
     },
-    Reviewed { file: "wasm_exec/data.rs", function: "secret_seal", calls: &["write_policy"], why: WRITE },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "may_write_secret",
+        calls: &["effective_object_policy_checked"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_put",
+        calls: &["effective_object_policy"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_delete",
+        calls: &["effective_object_policy_checked"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_page_judged",
+        calls: &["effective_object_policy"],
+        why: "`secret_page` calls it inside its `judged` closure",
+    },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "delete_authority",

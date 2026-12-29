@@ -29,6 +29,7 @@
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use boot_error::BootError;
+pub use bootstrap::ScriptTier;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use page_token::PageTokenError;
 pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
@@ -88,6 +89,7 @@ mod provenance;
 mod egress;
 mod events;
 mod identity;
+mod invisible;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 mod executors;
 mod failure;
@@ -139,18 +141,12 @@ mod registrations;
 mod registry;
 mod request;
 mod secret_lookup;
-// `SecretsBackend::meta` has no caller outside the tests: the mount reads the metadata the reference itself stores.
-#[allow(dead_code)]
 mod secrets;
 
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
 // `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
-// default build's dependency graph and binary are unchanged. Same `dead_code`
-// posture as `secrets` above — `put`/`resolve`/etc. gain a real caller once the
-// mediated mount (D4, tranche c) lands; today it's reached only via
-// `secrets::open_secrets_backend_from_env`'s boot-time construct-then-`ping()`.
+// default build's dependency graph and binary are unchanged.
 #[cfg(feature = "openbao")]
-#[allow(dead_code)]
 mod secrets_openbao;
 mod shared_state;
 mod store;
@@ -282,6 +278,7 @@ pub struct HostBuilder {
     // In registration order; `serve()` validates and freezes them (ADR-0221).
     site_checks: Vec<site_checks::Registration>,
     site_check_time_ms: u32,
+    required_script_tiers: Vec<ScriptTier>,
     // At most one; `serve()` refuses a second, and one beside the server's own secrets.
     secret_lookups: Vec<Arc<dyn SecretLookup>>,
 }
@@ -311,6 +308,14 @@ impl HostBuilder {
     /// fingerprint no longer matches.
     pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.compile_child_exe = Some(path.into());
+        self
+    }
+
+    /// Refuse to start unless the runner of `tier` registers from its file, as naming the tier in
+    /// `RESTACT_REQUIRE_SCRIPT_TIERS` does; the host requires what either of them names. A runner kept from the store does
+    /// not count. Chainable; naming a tier twice is naming it once.
+    pub fn require_script_tier(mut self, tier: ScriptTier) -> Self {
+        self.required_script_tiers.push(tier);
         self
     }
 
@@ -374,7 +379,10 @@ impl HostBuilder {
         // A route at or under `/act` would shadow the object plane. It is recorded
         // here and the host refuses to start (see `check_routes`), so a dropped
         // route's path never silently becomes an ordinary object path.
-        if path == "/act" || path.starts_with("/act/") {
+        if ["/act", "/secrets"]
+            .iter()
+            .any(|own| path.strip_prefix(own).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+        {
             self.rejected_routes.push(path);
             return self;
         }
@@ -451,11 +459,9 @@ impl HostBuilder {
     pub(crate) fn checked_secret_lookup(&self, built_in: bool) -> Result<Option<Arc<dyn SecretLookup>>, String> {
         match self.secret_lookups.as_slice() {
             [] => Ok(None),
-            [_] if built_in => {
-                Err("a secret lookup is registered and RESTACT_SECRETS_URL or RESTACT_SECRETS_MOUNT is \
+            [_] if built_in => Err("a secret lookup is registered and RESTACT_SECRETS_URL is \
                  set; a server takes its secrets from one of the two"
-                    .into())
-            }
+                .into()),
             [one] => Ok(Some(one.clone())),
             _ => Err("secret_lookup was called more than once; a server has one lookup".into()),
         }
