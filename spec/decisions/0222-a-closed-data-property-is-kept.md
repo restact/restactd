@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0222 — A closed data property is kept while objects it may cover are stored (restactd#2677)
 
-**Status.** Accepted. · **Amends:** ADR-0030, ADR-0031, ADR-0060, ADR-0079, ADR-0087, ADR-0155, ADR-0175, ADR-0206, ADR-0217,
+**Status.** Accepted. · **Amends:** ADR-0030, ADR-0031, ADR-0060, ADR-0079, ADR-0155, ADR-0175, ADR-0206, ADR-0217,
 ADR-0220 · **Feature token:** none, part of `data-properties` and `object-binding` · **Driven by:** restactd#2677 ·
 **Relates to:** ADR-0016, ADR-0020, ADR-0208, ADR-0219. No `wit/`, x-restact schema or stored-format change. The Objects
 draft and registry rows change in their own pull request.
@@ -54,7 +54,7 @@ rules overlap it gives the order of the steps, where there is one.
 
 **D6. Who may open a rule.** Whoever may write `props` (ADR-0060), and whoever may remove the verb. The second matters
 where the `props` gate refuses: under `strict`, when the object is missing and a `DELETE` of its
-path would remove the verb, its closed rules aside; for a verb whose name is reserved (ADR-0087); and for the operator at root scope (ADR-0031).
+path would remove the verb, its closed rules aside; and for the operator at root scope (ADR-0031).
 Such a write keeps every name and every other field, and needs `If-Match` with the current tag of `props`. `*` is not
 enough, a stale tag is `412`, and without a tag the gate's own refusal stands. Whoever may remove the
 verb in one of these cases may also `GET …:verb/props`; where the object is missing, only for a verb with a closed
@@ -88,7 +88,7 @@ itself.
 - Someone who may store an object below a verb's path can cost its owner that extra request. It gives them no access.
 - Code deletes and `props` writes on paths with as many segments wait for each other, on all nodes, for one write.
 - A `props` write needs the stored code (ADR-0016). Where that is missing, the owner uploads it again first. Where an
-  upload is refused too (a reserved name, or a path that begins with `{…}` under `strict`), the rule stays until the code
+  upload is refused too (a path that begins with `{…}` under `strict`), the rule stays until the code
   is restored.
 - The server process decides, so both executors behave alike, and all three stores answer the same few lookups.
 

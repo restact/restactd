@@ -35,8 +35,8 @@ operation that never settled.
   router-wide URL-path guard (`%00`); `is_addressable_object_path`; the upload query; the verb-tier
   and write-core property-name funnels; grant create and renew. Nothing in a `Store` impl, so every
   store and both executor backends answer alike. Because the body check is the JSON parser's, it
-  also refuses what is beyond store parity: a secrets-mount `value` and a `$policy` matcher holding
-  U+0000 are `400`.
+  also refuses what is beyond store parity: a `$policy` matcher holding
+  U+0000 is `400`.
 - **D3 — URL paths.** A path containing `%00` is `400` on all methods, reads and deletes included, before
   authentication. Only the path is checked, never the query string: verb input travels in `?input=` and is
   not covered.

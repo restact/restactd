@@ -120,7 +120,6 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         store: state.store.as_ref(),
         coordinator: state.coordinator.as_ref(),
         verbs: &ExecVerbs(state.exec.as_ref()),
-        secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
         lock_anchors: state.object_binding.is_coupled(),
         mark: crate::replay_floor::MarkSource::Bus(&state.event_bus),

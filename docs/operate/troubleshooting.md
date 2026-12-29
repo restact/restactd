@@ -236,10 +236,14 @@ The host keeps the cache bounded with a lock file in the cache directory, and th
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a destination allowlist with nothing to splice is a misconfiguration. Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that embeds the server, or unset RESTACT_EGRESS_ALLOW.
 ```
 
-Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
+Set `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json`, or an OpenBao URL on a build with the `openbao` feature. The secrets settings have refusals of their own:
+
+- `RESTACT_SECRETS_MOUNT is no longer used, so unset it.` The variable of an earlier release is still set. Follow [Upgrade from a secrets mount](storage.md#upgrade-from-a-secrets-mount).
+- `RESTACT_SECRETS_URL secrets file failed its boot check: it holds N entries of an earlier version of restactd`. Keep that file for a rollback, name a new one, and store each secret again, as the same page describes.
+- `cannot open RESTACT_SECRETS_URL=…`. The secrets file must be mode `0600` in a directory that is not group- or world-writable.
 
 ```text
 error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one. Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
@@ -259,7 +263,7 @@ Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` ex
 warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)
 ```
 
-The secrets mount is open, but the store is in-memory and `RESTACT_WEBHOOK_VERIFICATION` is unset. The replay guard has to survive a restart, so the host starts without `webhook-verification` and a deploy with `verify` is refused. Set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or set `RESTACT_WEBHOOK_VERIFICATION=off` if you do not want the feature and the line.
+`RESTACT_SECRETS_URL` is set, but the store is in-memory and `RESTACT_WEBHOOK_VERIFICATION` is unset. The replay guard has to survive a restart, so the host starts without `webhook-verification` and a deploy with `verify` is refused. Set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or set `RESTACT_WEBHOOK_VERIFICATION=off` if you do not want the feature and the line.
 
 ```text
 fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)
@@ -520,16 +524,16 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `missing-header` | `403` | A header field the scheme signs with is absent. A proxy that strips it, or Svix without its `webhook-` white label, are the usual causes. |
 | `malformed-header` | `403` | The field does not have the scheme's shape. Check the scheme name in `verify` against the sender. |
 | `stale-timestamp`, `future-timestamp` | `403` | The signed timestamp is more than 300 seconds from the host's clock. Check NTP on both ends. |
-| `mismatch` | `403` | The signature differs. The key stored at the reference is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
-| `not-bound` | `503` | The reference's `verifiers` no longer lists this route and owner. Add the entry. |
-| `secret-denied` | `503` | The owner can no longer read the reference. |
+| `mismatch` | `403` | The signature differs. The stored key is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
+| `not-bound` | `503` | The secret's `verifiers` no longer lists this route and owner. Add the entry. |
+| `secret-denied` | `503` | The owner can no longer read the secret. |
 | `secret-unavailable` | `503` | The secrets backend or the object store did not answer. Senders that retry recover on their own. |
-| `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
+| `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and store it with `PUT /secrets/<name>`. |
 | `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |
 | `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs (`request-in-flight`, with `Retry-After: 1`). Not a fault. |
 | `guard-full` | `503` | The host could not record the delivery, told apart by the audit line's `scope` and the response detail. With the detail `the replay guard could not record this delivery; retry later`, the guard could not record it: its store did not answer (PostgreSQL; the host log has `webhook replay guard ... failed`), the replay log could not be written (a filesystem host), the system gave no random bytes, or the claim was lost before the verb started. The response carries `Retry-After: 1` and the verb did not run. With a `scope`, the replay guard is full: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. With no `scope` and a detail that names the claim capacity, this node's claim capacity is full: it is starting too many deliveries and idempotent calls at once. That is transient, the response carries `Retry-After: 1`, and the sender's retry succeeds once the node drains. No variable is named, since the capacity follows the database pool size (`RESTACT_PG_POOL_SIZE`) on PostgreSQL and is 16 on the other stores. |
 | `quota` | `429` | The owner's webhook account is spent for the window, has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share), or has used its share of this node's claim capacity for deliveries still starting (a quarter of it; `Retry-After: 1`, nothing was claimed). The detail says which. |
-| `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
+| `rate-limited` | `503` | The key had to be loaded from the secrets backend while a load of another key for the same owner was running; the host allows one per owner at a time. Senders that retry recover on their own. |
 | none | `503`, `429` | No `reason`, no `webhook-audit:` line and no `restact.webhook.deliveries` count. The delivery's reads before its signature check could not take a blocking-read permit: `503` when every permit stayed taken for 1 s, `429` when the anonymous share is full under authentication, since a sender is anonymous until its signature verifies. Nothing ran. A sender that retries recovers; one that does not loses the delivery until it is redelivered. See [`too many reads in progress`](#budget-exhaustion) and raise `RESTACT_MAX_BLOCKING_READS` or its anonymous share if deliveries bunch up. |
 
 Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.

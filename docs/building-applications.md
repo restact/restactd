@@ -514,8 +514,8 @@ Both decisions are yours, and the server checks neither again. Whoever writes a 
 - The [metrics](operate/observability.md#metrics) count a refused call or delivery under the code in the table: the `reason` of `restact.webhook.deliveries`, and the outcome of `restact.egress.calls` and `restact.llm.calls`. No metric label holds the secret's name or any text of your lookup.
 - To test a lookup, build its input with `SecretRequest::new` and `SecretUse::connector` or `SecretUse::webhook`.
 - Never put a value in a log line or a panic message. The server drops the text of your errors, but it does not see what you print.
-- A lookup and `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT` together refuse the boot, and so do two lookups.
-- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`: there is nothing to manage here.
+- A lookup and `RESTACT_SECRETS_URL` together refuse the boot, and so do two lookups.
+- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`, and `/secrets` is `404`: there is nothing to manage here.
 - With `RESTACT_ISOLATION=process` only the server process asks. Build the lookup in `main` as usual; a worker never calls it, so connect to your service at the first lookup and not while you build it.
 
 ## Site checks
@@ -672,8 +672,8 @@ A preparation may cover `:get`. Storage runs no predicate, so a plain read of st
 and a listing withholds the object's values.
 
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
-subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
-mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+subject you name owns the object. It never returns an inherited, default or shared value, or a secret, and its path has no
+leading slash. A read that fails refuses the call whatever the hook does next, and the error
 does not say why. Returning `None` refuses the call too.
 
 A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it

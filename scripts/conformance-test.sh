@@ -33,6 +33,8 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+# A debug host can need more than the default 30 s of CPU to compile the Python runner into an empty cache, and then drops the tier.
+export RESTACT_COMPILE_CPU_SECONDS="${RESTACT_COMPILE_CPU_SECONDS:-300}"
 # The discovery-walking checks (CORE/DISC-03/04, OPT/OPENAPI-01) iterate the seeded verbs and pass vacuously on an empty host.
 test_host_seed_default   # a caller-set RESTACT_SEED_DIRS, even empty, wins
 test_host_preflight
@@ -407,35 +409,48 @@ if [ -n "$ALICE" ] && leg strict; then
   strict_leg "process-isolation worker" 1 ""
 fi
 
-# Webhook verification (HTTP Verbs extension) and the secrets mount. The other legs boot no secrets mount, so these
-# checks cannot run there. This leg boots one, on each backend, runs only them and the discovery check that lists the schemes,
+# Webhook verification (HTTP Verbs extension) and the secrets at /secrets. The other legs boot no secrets backend, so these
+# checks cannot run there: those legs check that nothing is at /secrets (OPT/SECRETS-ABSENT). This leg boots one, on each
+# executor, runs only them and the discovery check that lists the schemes,
 # and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
-# and so does a check that skips for want of the mount. Needs the tokens (openssl) and the http-probe fixture.
+# and so does a check that skips for want of the backend. Needs the tokens (openssl) and the http-probe fixture.
 webhook_leg() {
-  local label="$1" iso="$2" out sec data
+  local label="$1" iso="$2" out sec data llm_port=$((PORT + 40))
   say "Webhook verification ($label)"
+  # The runner plays the model provider on this port of localhost, which the host may reach (OPT/SECRETS-BIND-CONNECTOR).
+  while test_host_port_in_use "$llm_port"; do llm_port=$((llm_port + 1)); done
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-wh.XXXXXX")"
   mkdir -p "$data/sec" "$data/store"; chmod 700 "$data/sec"; printf '{}' > "$data/sec/secrets.json"; chmod 600 "$data/sec/secrets.json"
   sec="$data/sec/secrets.json"
   start_host "webhook $label" \
     env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
     RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
-    RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_SECRETS_URL="file:$sec" RESTACT_POLICY_INHERITANCE=1 \
+    RESTACT_EGRESS_ALLOW="localhost:$llm_port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
-    RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
-    RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
-    CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+    RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice RESTACT_CONFORMANCE_LLM_PORT="$llm_port" \
+    CONF_REQUIRE=llm-connector,webhook-verification,secrets-management,object-policy-inheritance,ancestor-creation-guard,inherited-matcher conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
-  for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
-      OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
-      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-COMPOSE OPT/SECRETS-SEAL-QUERY OPT/SECRETS-SEAL-REGISTRATION \
-      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS \
-      AUTHZ/DELEG-SECRET-VALUE AUTHZ/DELEG-SECRET-FACET AUTHZ/DELEG-SECRET-COMPOSE; do
+  for id in OPT/SECRETS-CRUD OPT/SECRETS-MERGE OPT/SECRETS-REFUSED-BODY OPT/SECRETS-NAMES OPT/SECRETS-METHODS \
+      OPT/SECRETS-QUERY OPT/SECRETS-WSCOPE OPT/SECRETS-SYNC OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-POLICY-FORMS \
+      OPT/SECRETS-CREATE-AUTHORITY OPT/SECRETS-LATER-ANCHOR OPT/SECRETS-OBJECT-APART OPT/SECRETS-PRECONDITION \
+      OPT/SECRETS-PRECONDITION-NONREADER OPT/SECRETS-HIDDEN OPT/SECRETS-CREDENTIALS OPT/SECRETS-SUBTOKEN \
+      OPT/SECRETS-LIST OPT/SECRETS-UNLISTED OPT/SECRETS-FACET OPT/SECRETS-CODE OPT/SECRETS-NO-HOOK \
+      OPT/SECRETS-LISTS-CONNECTORS OPT/SECRETS-LISTS-VERIFIERS OPT/SECRETS-BIND-WEBHOOK OPT/SECRETS-INHERITED-USE \
+      OPT/SECRETS-VALUE-HIDDEN \
+      AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
+  # Under process isolation restactd refuses every completion, so there the check can only skip for that.
+  if [ -z "$iso" ]; then
+    grep -qE '^ +PASS OPT/SECRETS-BIND-CONNECTOR ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must PASS"; RC=1; }
+  else
+    grep -qE '^ +SKIP OPT/SECRETS-BIND-CONNECTOR .*typed-call-unavailable-under-isolation' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIND-CONNECTOR must SKIP for typed-call-unavailable-under-isolation"; RC=1; }
+  fi
+  if grep -E '^ +PASS (OPT/SECRETS|AUTHZ/DELEG-SECRET)[^ ]* .*not advertised' "$out"; then echo "FAIL ($label webhook): a secrets check left a part out for want of a feature"; RC=1; fi
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"

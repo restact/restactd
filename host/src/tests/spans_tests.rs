@@ -2059,7 +2059,8 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     let tmp = crate::secrets::test_dirs::private_tempdir();
     let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
-    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes()).expect("plant the secret");
+    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", "1", PLANTED.as_bytes())
+        .expect("plant the secret");
 
     let store = Arc::new(MemStore::new());
     let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -2074,14 +2075,10 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .map(|(k, v)| (k, serde_json::Value::from(v)))
     .collect();
-    let reference: crate::store::Attrs =
-        [("$owner", "alice"), ("$policy", owner_only), ("version", "1"), ("connectors", r#"["ws/1/connectors/api"]"#)]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .map(|(k, v)| (k, serde_json::Value::from(v)))
-            .collect();
+    let record = crate::tests::secrets_rig::planted("alice", &["ws/1/connectors/api"]);
+    let record_key = crate::wasm_exec::secret_records::record_key("ws/1/secrets/key");
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
-    crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
+    crate::store::Store::put_attrs(store.as_ref(), &record_key, &record).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("exec");
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let cfg = match crate::egress::decide_egress_boot(
@@ -2095,7 +2092,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
         other => panic!("expected the feature to configure, got {other:?}"),
     };
     let st = crate::tests::http_tests::with_egress(st, cfg);
-    let st = crate::tests::http_tests::with_secrets(st, "ws/{ws}/secrets/{name}", Arc::new(backend));
+    let st = crate::tests::http_tests::with_secrets(st, Arc::new(backend));
 
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let app = egress_probe_app(st, "ws/1/connectors/api");

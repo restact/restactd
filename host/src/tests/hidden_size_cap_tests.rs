@@ -329,7 +329,7 @@ async fn over_a_cap(channels: &[Channel]) {
             }
             for &atomic in modes(channel) {
                 for above in EVERY_ABOVE {
-                    let r = rig_on(b.store.clone(), atomic, None, None);
+                    let r = rig_on(b.store.clone(), atomic, None);
                     let (root, home) = (name("sz"), name("hm"));
                     let _scratch = (scratch(&b, &root), scratch(&b, &home));
                     deploy(&r, wasm.as_deref(), &root, &home).await;
@@ -410,7 +410,7 @@ async fn removed_names_are_not_counted() {
     members.insert("k".to_string(), json!(1));
     let mut failures = Vec::new();
     for b in backends() {
-        let r = rig_on(b.store.clone(), false, None, None);
+        let r = rig_on(b.store.clone(), false, None);
         let root = name("rm");
         let _scratch = scratch(&b, &root);
         let cell = format!("[{}]", b.name);
@@ -458,7 +458,7 @@ async fn the_size_of_a_hidden_object_is_not_told() {
             }
             for &atomic in modes(channel) {
                 for above in [Above::Nothing, Above::Admits] {
-                    let r = rig_on(b.store.clone(), atomic, None, None);
+                    let r = rig_on(b.store.clone(), atomic, None);
                     let (root, home) = (name("hs"), name("hm"));
                     let _scratch = (scratch(&b, &root), scratch(&b, &home));
                     deploy(&r, wasm.as_deref(), &root, &home).await;
@@ -493,7 +493,6 @@ enum Also {
     Expected,
     OwnerRows,
     ConnectorBirth,
-    MountBirthPolicy,
 }
 
 pub(crate) struct Capped {
@@ -540,18 +539,13 @@ pub(crate) fn capped_with(objects: Option<u64>, storage: Option<u64>) -> Vec<Cap
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_that_breaks_a_cap_and_something_else_is_answered_alike() {
     let wasm = have_probe();
-    let cases = [
-        (Also::IfMatch, None),
-        (Also::Expected, None),
-        (Also::OwnerRows, Some(3)),
-        (Also::ConnectorBirth, None),
-        (Also::MountBirthPolicy, None),
-    ];
+    let cases =
+        [(Also::IfMatch, None), (Also::Expected, None), (Also::OwnerRows, Some(3)), (Also::ConnectorBirth, None)];
     let mut failures = Vec::new();
     for (also, objects) in cases {
         for c in capped(objects) {
             let channels: &[Channel] = match also {
-                Also::IfMatch | Also::ConnectorBirth | Also::MountBirthPolicy => &[Channel::Put],
+                Also::IfMatch | Also::ConnectorBirth => &[Channel::Put],
                 Also::Expected => &[Channel::SetAtIfStale],
                 _ => &[Channel::Put, Channel::Set, Channel::SetAt, Channel::SetAtIf],
             };
@@ -564,13 +558,8 @@ async fn a_write_that_breaks_a_cap_and_something_else_is_answered_alike() {
                     let bob = token(&bob_name);
                     let (root, home) = (name("or"), name("hm"));
                     let _scratch = (scratch(&c.b, &root), scratch(&c.b, &home));
-                    let mount = format!("{root}/{{name}}");
-                    let r = rig_on(
-                        c.store.clone(),
-                        atomic,
-                        (also == Also::MountBirthPolicy).then_some(mount.as_str()),
-                        (also == Also::ConnectorBirth).then_some(root.as_str()),
-                    );
+                    let connector = (also == Also::ConnectorBirth).then_some(root.as_str());
+                    let r = rig_on(c.store.clone(), atomic, connector);
                     // Bob already owns the three rows filled here.
                     let fill = if also == Also::OwnerRows { 3 } else { 0 };
                     let _rows = (fill > 0).then(|| scratch(&c.b, &bob_name));
@@ -581,10 +570,7 @@ async fn a_write_that_breaks_a_cap_and_something_else_is_answered_alike() {
                     deploy(&r, wasm.as_deref(), &root, &home).await;
                     for cap in EVERY_CAP.into_iter().filter(|c| channel.reaches(*c)) {
                         let cell = format!("[{} atomic={atomic}] {channel:?} {cap:?} and {also:?}", c.b.name);
-                        let mut members = cap.members(cap.over(&bob_name));
-                        if also == Also::MountBirthPolicy {
-                            members.insert("$policy".into(), json!({"read":["public"]}));
-                        }
+                        let members = cap.members(cap.over(&bob_name));
                         let [absent, owned, _] = leaves(&root);
                         let row = hidden(&r, &owned, Above::Nothing, true, &small());
                         let if_match = also == Also::IfMatch;
@@ -642,7 +628,7 @@ struct Limited {
 }
 
 async fn limited(c: &Capped, atomic: bool, wasm: Option<&[u8]>, held: u64) -> Limited {
-    let r = rig_on(c.store.clone(), atomic, None, None);
+    let r = rig_on(c.store.clone(), atomic, None);
     let (who, root, home) = (name("bob"), name("ct"), name("hm"));
     let scratches = [scratch(&c.b, &root), scratch(&c.b, &who)];
     deploy(&r, None, &root, &home).await;
@@ -947,7 +933,7 @@ async fn a_set_subject_over_a_cap_is_answered_alike() {
                 // Long enough that the subject is what brings the write over, and the hidden row's own content is not.
                 let who = format!("{}{}", name("bob"), "x".repeat(200));
                 let bob = consenting(&who);
-                let r = rig_on(b.store.clone(), atomic, None, None);
+                let r = rig_on(b.store.clone(), atomic, None);
                 let (root, home) = (name("su"), name("hm"));
                 let _scratch = (scratch(&b, &root), scratch(&b, &home));
                 deploy_scripted(&r, &root, &home);
@@ -1068,7 +1054,7 @@ async fn only_the_frames_own_values_are_sized() {
         // A default-mode foreign write is stored at its call, so a frame is this test's matter only where
         // its writes are held: bound, or foreign in atomic mode.
         for (bound, atomic) in [(true, false), (true, true), (false, true)] {
-            let r = rig_on(b.store.clone(), atomic, None, None);
+            let r = rig_on(b.store.clone(), atomic, None);
             let (root, home) = (name("fr"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             deploy_scripted(&r, &root, &home);
@@ -1121,7 +1107,7 @@ async fn a_refused_write_is_sized_with_the_admitted_ones() {
     let mut failures = Vec::new();
     for b in backends() {
         for (bound, atomic) in [(true, false), (true, true), (false, true)] {
-            let r = rig_on(b.store.clone(), atomic, None, None);
+            let r = rig_on(b.store.clone(), atomic, None);
             let (root, home) = (name("aw"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             deploy_scripted(&r, &root, &home);
@@ -1170,7 +1156,7 @@ async fn a_composed_bound_write_over_a_cap_is_answered_alike() {
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            let r = rig_on(b.store.clone(), atomic, None, None);
+            let r = rig_on(b.store.clone(), atomic, None);
             let (root, home) = (name("cc"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             deploy_scripted(&r, &root, &home);
@@ -1202,7 +1188,7 @@ async fn a_binary_write_over_a_cap_is_answered_alike() {
     let mut failures = Vec::new();
     for b in backends() {
         for (bound, atomic) in [(true, false), (true, true), (false, false), (false, true)] {
-            let r = rig_on(b.store.clone(), atomic, None, None);
+            let r = rig_on(b.store.clone(), atomic, None);
             let (root, home) = (name("bw"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
             deploy(&r, Some(&wasm), &root, &home).await;
@@ -1237,7 +1223,7 @@ async fn a_binary_write_is_sized_with_the_frames_own_values() {
     let (big, small) = ("x".repeat(900_000), "x".repeat(200_000));
     let writes = [("set", format!("set j {small}")), ("set-bytes", format!("setbytes text/plain;a={small} hello"))];
     for b in backends() {
-        let r = rig_on(b.store.clone(), false, None, None);
+        let r = rig_on(b.store.clone(), false, None);
         let root = name("ed");
         let _scratch = scratch(&b, &root);
         Verb::Guest(&wasm).deploy_as(&r, &format!("{root}/{{id}}"), "run", spec(&r.owner)).await;
@@ -1257,42 +1243,4 @@ async fn a_binary_write_is_sized_with_the_frames_own_values() {
             assert_eq!(r.stored(&path).get("editor"), Some(&Value::from("carol")), "{cell}: the swap");
         }
     }
-}
-
-// ---- a mount birth --------------------------------------------------------------------------------------
-
-/// A mount birth stamps `$policy` even where the write removes it, so it is counted: the sweep crosses the
-/// property cap.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_mount_policy_removal_at_the_property_cap_is_answered_alike() {
-    let bob = token(&name("bob"));
-    let mut failures = Vec::new();
-    for b in backends() {
-        let root = name("mn");
-        let _scratch = scratch(&b, &root);
-        let mount = format!("{root}/{{name}}");
-        let r = rig_on(b.store.clone(), false, Some(&mount), None);
-        let (mut admitted, mut too_large) = (0, 0);
-        for n in 1018..=1025 {
-            let cell = format!("[{}] {n} properties", b.name);
-            let mut members = Cap::Properties.members(n);
-            members.insert("$policy".into(), Value::Null);
-            let [absent, owned, _] = leaves(&root);
-            let row = hidden(&r, &owned, Above::Nothing, true, &small());
-            let free = send(&r, &bob, "", Channel::Put, &absent, &members, false).await;
-            let got = send(&r, &bob, "", Channel::Put, &owned, &members, false).await;
-            if free.ok() {
-                admitted += 1;
-                if got.status != 404 {
-                    failures.push(format!("{cell}: {}", got.brief()));
-                }
-            } else {
-                too_large += usize::from(free.status == 413);
-                differ(&cell, "owned", &free, &got, &mut failures);
-            }
-            untouched(&r, &cell, &owned, &row, &mut failures);
-        }
-        assert!(admitted > 0 && too_large > 0, "[{}] the sweep crosses the cap: {admitted} / {too_large}", b.name);
-    }
-    report(failures);
 }

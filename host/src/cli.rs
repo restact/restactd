@@ -100,10 +100,9 @@ enum Cmd {
     /// server and no bearer. On a filesystem store a real move holds the data directory (exit 6
     /// while a server or another command holds it); a dry run reads without the lock. On
     /// PostgreSQL it runs beside live servers as one more node and notifies them. It reads
-    /// RESTACT_DATA_DIR or RESTACT_DATABASE_URL and the secrets settings, never an authentication
-    /// setting; with RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT unset it refuses unless
-    /// --no-secrets says the server runs without a mount. Stdout has one line per item and a done
-    /// line. Exit codes: 0 done (including a dry run and a run that matched nothing); 1 could not
+    /// RESTACT_DATA_DIR or RESTACT_DATABASE_URL, never an authentication setting. Secrets never
+    /// move: the done line counts those the subject owns under the path. Stdout has one line per
+    /// item and a done line. Exit codes: 0 done (including a dry run and a run that matched nothing); 1 could not
     /// complete; 2 usage or configuration; 3 the filesystem cannot lock; 6 busy.
     Reown {
         /// The subject that owns what moves
@@ -127,9 +126,6 @@ enum Cmd {
         /// Print the HTTP 200 body on one line instead of item lines
         #[arg(long)]
         json: bool,
-        /// Declare that the server runs without a secrets mount
-        #[arg(long)]
-        no_secrets: bool,
     },
     /// Refuse a subject on this host, allow it again, or list who is refused
     Subject {
@@ -431,8 +427,8 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             reown::install_record_log();
             Ok(run_restore(restore::Args { from }, json))
         }
-        Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
-            Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
+        Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json }), .. }) => {
+            Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json }))
         }
         Ok(Cli { command: Some(Cmd::Subject { command }), .. }) => {
             reown::install_record_log();

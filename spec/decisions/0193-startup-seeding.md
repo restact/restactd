@@ -40,10 +40,9 @@ Each directory holds `restact-seed.json`: `{"restact_seed": 1, "entries": [...]}
 `calls`, `compose`, `object`, `event`, `llm`, `produces`, `fuel`, `mem_mb`, `wall_ms`, `description`) and a `module` path whose
 extension sets the media type and the cap (`MAX_MODULE_BYTES` for wasm, `MAX_SOURCE_BYTES` for scripts). Two defaults differ from
 HTTP: the policy is `default_for("anonymous")` with `exec` replacing `execute`, and every grant defaults to `deny`.
-`runs_as`, `invoker`, `input_schema`, `output_schema`, `requires`, `http` and `owner` are refused, and so are root scope and a
-route anchored at or below any object the secrets mount names (stricter than ADR-0087; seeds only). An object entry carries `members` (the data-plane PUT member rules; `$policy` allowed;
+`runs_as`, `invoker`, `input_schema`, `output_schema`, `requires`, `http` and `owner` are refused, and so is root scope. An object entry carries `members` (the data-plane PUT member rules; `$policy` allowed;
 `$owner`, other `$` names and `null` refused) and `text` (member name to a UTF-8 file); its path passes the data plane's path
-check and is never at or below any object the secrets mount names (stricter than ADR-0087; seeds only). A route or path declared twice is refused.
+check. A seed cannot create a secret (ADR-0087). A route or path declared twice is refused.
 
 ### D3 — Confinement
 Each directory is its own root. Paths are relative with normal components only. On Linux each file opens with `openat2`
@@ -90,7 +89,7 @@ The seed directory and the variable are operator authority. A caller, a verb or 
 A caller holding a route or anchor that a later entry names makes the entry fail and keeps what it holds. A third-party bundle
 acts within the anonymous principal's authority: it owns the accessors and hooks below the anchors it owns, and under `strict`
 binding it cannot bind to another owner's anchor. It cannot deploy at root scope, run as owner, take an invoker grant, declare an
-HTTP verb, name an owner, enter the `@` namespace, touch the secrets mount, or read outside its directory, and it has only the
+HTTP verb, name an owner, enter the `@` namespace, touch a secret, or read outside its directory, and it has only the
 grants it lists. Confinement is a security property: a `text` member publishes a file's contents: `anonymous` owns
 what is seeded, so everyone may read it unless the entry sets `$policy`.
 

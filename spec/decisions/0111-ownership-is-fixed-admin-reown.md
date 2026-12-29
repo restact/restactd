@@ -113,13 +113,12 @@ Consequences of the rule as stated:
 - On a host that admits anonymous writes, an anonymous creating write may still carry
   `"$owner":"anonymous"` (a no-op), but not `"$owner":"alice"`, so an
   unauthenticated caller cannot assign ownership.
-- On a secrets mount, a `value`-bearing `PUT` already refuses every `$`-member (`400`,
-  ADR-0087). A `PUT` there without `value` takes the ordinary path and this rule.
+- A `PUT` of a secret (ADR-0087) follows the same rule: `$owner` only restates the owner.
 - Verbs still cannot write `$owner`: `object.set`/`set-at` refuse every reserved name (ADR-0033).
 - A bound `object.set` that **creates** an object records the frame principal as its owner, as
   `set-at` does for the same frame: the invoker, or the deployer under `runs_as=owner`.
 - **No write records an owner on an existing ownerless object.** Ownerless data stays
-  ownerless whoever writes it, so a later writer can never claim it. This includes the mediated secrets-mount value write (restact#275: a birth there is an absent object, not an absent `$owner`). A consequence: nobody can fill an ownerless mount slot with no `$policy`; the anchor owner deletes and recreates it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
+  ownerless whoever writes it, so a later writer can never claim it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
 - An ownerless object's `$policy` and `$owner` writes are owner-only, and its owner is `anonymous`: no
   authenticated caller sets its `$policy`, whatever its `write` policy admits (below a governing anchor, the anchor's
   owner does, ADR-0062). The refusal is `403` to a caller who may read the object and `404` to one who may not.
@@ -168,7 +167,7 @@ No owner-only path may stay frozen or open. Each row is recovered by
 | `DELETE` and undeclared members under the default policy; the per-property `owner` matcher | the object's owner | yes |
 | A `DELETE` cascade that meets a verb owned by someone else (ADR-0030) | both owners | yes, when both are moved |
 | Schedules and subscriptions (registrant-owned, ADR-0045) | the registrant | **no.** They keep firing as the registrant (D5, residual risk 2) |
-| Secret-mount slots (ADR-0087) | the slot's owner | **no.** Skipped and reported (D5, residual risk 3) |
+| Secrets (ADR-0087) | the secret's owner | **no.** Skipped and reported (D5, residual risk 3) |
 | Grants and sub-tokens (ADR-0109, ADR-0092) | the subject | **no.** They are the subject's own credentials; they expire (D5) |
 | The whole host | the operator | `POST /admin/reset` remains the last resort |
 
@@ -248,7 +247,7 @@ open to a real owner.
   `path`, or with `subtree: true` begins with `path + "/"`, **and** whose policy owner equals
   `from`. A pattern route matches as written: `ws/acme/{id}:onCreate` is under `ws/acme`. Native
   (embedder-registered) verbs are not stored deployments and are never selected.
-- Items owned by anyone else are not touched and not reported. Secret-mount objects are skipped and
+- Items owned by anyone else are not touched and not reported. The secrets `from` owns there are not moved but
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
@@ -295,12 +294,12 @@ shape.
   "verbs": [ { "route": "ws/acme/{id}:onCreate", "runsAsCleared": false,
                "invokerCleared": false, "paused": true } ],
   "objects": 12,
-  "skipped": { "secretSlots": 1 } }
+  "skipped": { "secrets": 1 } }
 ```
 
 **Audit.** Each non-dry-run call writes one operator-log line on `restact.mgmt`:
 `warning: admin reown by '<operator>': '<from>' -> '<to>' at '<path>' (subtree=<b>): <v> verbs, <o>
-objects, <s> secret slots skipped[ (stopped part-way)]`. The suffix is present when the call failed
+objects, <s> secrets skipped[ (stopped part-way)]`. The suffix is present when the call failed
 part-way or the blocking work panicked (the panic is caught, audited, then resumed), and absent on a
 completed call. The line is written from the blocking work itself, inside the request span, so it
 is recorded (with its `http.server` ancestry, route `/admin/reown`) even if the client drops the
@@ -347,9 +346,9 @@ it carries no `actor`.
 - **Grants and sub-tokens** (ADR-0109, ADR-0092) are the subject's own credentials. They are
   evaluated live against current ownership, so a grant from `from` covers nothing that has moved,
   and they expire.
-- **Secret-mount slots** are skipped and counted in `skipped.secretSlots`. Moving one would let
+- **Secrets** are skipped and counted in `skipped.secrets`. Moving one would let
   `to`'s connectors splice `from`'s credential, using it without `from`'s consent. A connector
-  object does move, but its `secretRefs` still name `from`'s slots, which `to` cannot read, so
+  object does move, but its `secretRefs` still name `from`'s secrets, which `to` cannot read, so
   splicing is refused until the new owner rewires it.
 - **Explicit `sub:<from>` entries** inside policies and ACLs stay as written. Reown changes who the
   owner is, not who else is admitted.
@@ -455,7 +454,7 @@ The item numbers are cited by code and tests; they are stable labels.
 13. **An operator override on the ordinary data-plane write** (an `$owner` write admitted for the
     operator). It puts an override into the hottest write path and still needs a separate verb
     path. Rejected.
-14. **Reown moves secret slots.** `to` would gain the use of `from`'s credential. Rejected (D5).
+14. **Reown moves secrets.** `to` would gain the use of `from`'s credential. Rejected (D5).
 15. **Keep the invoker grant on reown.** The grant is descriptor-visible "precisely so a caller can
     trust who chose it" (`management.rs`'s ADR-0084 note). After a reown the current owner chose
     nothing. Clearing it costs the new owner one redeploy with `invoker=1`: a verb that calls
@@ -486,7 +485,7 @@ The item numbers are cited by code and tests; they are stable labels.
    refuses the registrant with `restactd subject refuse`
    ([ADR-0225](0225-an-operator-can-refuse-a-subject.md)). Reown does not stop them. Removing the
    registrations themselves needs `/admin/reset`. Tracked in restact#271.
-3. **A departed owner's secret slots stay frozen**, except through `/admin/reset`. A moved connector
+3. **A departed owner's secrets stay frozen**, except through `/admin/reset`. A moved connector
    cannot splice them until rewired. Also restact#271.
 4. **Reown is not atomic across items.** A failure part-way leaves a partial move; the response's
    counts say how far it got, and a retry completes it. No item is ever half-moved.
@@ -529,6 +528,6 @@ cell pins the bound: a partial write that fills the third action at the limit is
 - [restact#254](https://github.com/restact/restactd/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
-  peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),
+  peers), ADR-0060, ADR-0084, ADR-0087 (secrets),
   ADR-0089 (history), ADR-0092 (sub-tokens), ADR-0109, ADR-0110 (the required-companion token
   precedent).

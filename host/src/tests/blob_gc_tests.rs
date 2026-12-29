@@ -248,7 +248,7 @@ pub(crate) mod sc {
         s.delete_attrs(&path).unwrap();
         assert_gone(&*s, &h, "no-op diffs left the count at exactly one reference");
 
-        // A secrets-mount write replaces the whole map without `$blob`.
+        // A write replaces the whole map without `$blob`.
         commit(&*s, &q, &h2, &pin(tag, "t2"));
         release(&*s, tag, Some("t2"));
         s.put_attrs(&q, &plain()).unwrap();

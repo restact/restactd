@@ -24,6 +24,7 @@ use crate::quota::Quotas;
 use crate::store::{RegistrationRecord, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends_with_spare, token, uniq, Backend, SECRET};
+use crate::tests::secrets_rig::Vault;
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, StoreRole, WasmtimeExecutor};
 use crate::{InvokeError, VerbKind};
 
@@ -267,7 +268,7 @@ pub(crate) fn nodes(tag: &str) -> Vec<Node> {
 }
 
 /// Every path below a root that a case with two writers locks.
-const LOCKED: [&str; 30] = [
+const LOCKED: [&str; 28] = [
     "o",
     "o/x",
     "o/x/d",
@@ -278,8 +279,6 @@ const LOCKED: [&str; 30] = [
     "m1/m2/d",
     "o/x/b",
     "x/b",
-    "x/secrets/s",
-    "x/secrets",
     "x/m/d",
     "x/m",
     "a",
@@ -368,36 +367,8 @@ pub(crate) struct Fx {
     pub(crate) alice: String,
     pub(crate) bob: String,
     hooks: Arc<AtomicUsize>,
-    pub(crate) seals: Arc<Seals>,
+    pub(crate) vault: Arc<Vault>,
     delete_hooks: Arc<AtomicUsize>,
-}
-
-/// The secrets backend of a fixture's mount, `<root>/{p}/secrets/{name}`, counting its writes.
-#[derive(Default)]
-pub(crate) struct Seals {
-    pub(crate) puts: AtomicUsize,
-}
-
-impl crate::secrets::SecretsBackend for Seals {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        let n = self.puts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
-        Ok(crate::secrets::SecretMeta { version: n, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (test)"
-    }
 }
 
 /// Runs `set <name> <value>`, `setat <path> <name> <value>`, `delat <path>` and `rmbat <path>` lines,
@@ -508,9 +479,8 @@ impl Fx {
         exec.set_atomic_invocation(cfg.atomic);
         exec.set_events_enabled(true);
         exec.set_ancestry_guard(cfg.guard);
-        let seals = Arc::new(Seals::default());
-        exec.set_secrets_mount_pattern(Some(format!("{root}/{{p}}/secrets/{{name}}")));
-        exec.set_secrets_backend(seals.clone());
+        let vault = Arc::new(Vault::default());
+        exec.set_secrets_backend(vault.clone());
         // Unique per root: the owner object count is shared by every test on one database.
         let owner = format!("al{root}");
         let spec = || {
@@ -563,10 +533,11 @@ impl Fx {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
         st.policy_inheritance = cfg.inherit;
+        st.secrets_backend = Some(vault.clone());
         let alice = token(&owner);
         let bob = token(&format!("bo{root}"));
         let fx =
-            Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks, delete_hooks, seals });
+            Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks, delete_hooks, vault });
         if seed {
             // Keeps the scratch cleanup of a shared database from finding nothing.
             fx.must_put(&fx.p("keep"), &format!(r#"{{"$policy":{OWNER_ONLY}}}"#));

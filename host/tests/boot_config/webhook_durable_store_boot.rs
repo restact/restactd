@@ -123,7 +123,7 @@ fn features(port: u16) -> Vec<String> {
 
 const NO_STORE_WARNING: &str = "warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)";
 
-/// A 0700 directory holding an empty 0600 secrets file, and the two variables that open it as a mount.
+/// A 0700 directory holding an empty 0600 secrets file, and the variable that opens it.
 fn secrets(dir: &Path) -> Vec<(String, String)> {
     use std::os::unix::fs::PermissionsExt;
     let sec = dir.join("sec");
@@ -132,10 +132,7 @@ fn secrets(dir: &Path) -> Vec<(String, String)> {
     let f = sec.join("secrets.json");
     std::fs::write(&f, "{}").unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-    vec![
-        ("RESTACT_SECRETS_URL".into(), format!("file:{}", f.display())),
-        ("RESTACT_SECRETS_MOUNT".into(), "ws/{ws}/secrets/{name}".into()),
-    ]
+    vec![("RESTACT_SECRETS_URL".into(), format!("file:{}", f.display()))]
 }
 
 fn with<'a>(base: &'a [(String, String)], extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -158,7 +155,7 @@ fn assert_names_the_durable_stores(line: &str) {
     assert!(line.to_ascii_lowercase().contains("postgres"), "names PostgreSQL: {line}");
 }
 
-/// Explicitly on, on the in-memory store with a mount: refused, and the line names both ways out.
+/// Explicitly on, on the in-memory store with secrets: refused, and the line names both ways out.
 fn webhook_verification_explicitly_on_the_in_memory_store_refuses_boot() {
     let dir = private_tempdir::private_tempdir();
     let sec = secrets(dir.path());
@@ -170,7 +167,7 @@ fn webhook_verification_explicitly_on_the_in_memory_store_refuses_boot() {
     }
 }
 
-/// Unset, on the in-memory store with a mount: the host boots without the token, says so once, and refuses a `verify` deploy
+/// Unset, on the in-memory store with secrets: the host boots without the token, says so once, and refuses a `verify` deploy
 /// as any host without the token does.
 fn webhook_verification_unset_on_the_in_memory_store_boots_without_the_token_and_warns() {
     let dir = private_tempdir::private_tempdir();
@@ -218,18 +215,19 @@ fn webhook_verification_off_on_the_in_memory_store_boots() {
 }
 
 /// The rule fires only where verification would be offered: with the switch off, the in-memory store boots
-/// even with HTTP verbs on and a mount present.
+/// even with HTTP verbs on and secrets configured.
 fn http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store() {
     let dir = private_tempdir::private_tempdir();
     let sec = secrets(dir.path());
     serving(&with(&sec, &[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "0")]));
 }
 
-/// With no mount nothing is offered, so there is nothing to refuse: the no-mount warning stands.
-fn the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning() {
+/// With no secrets nothing is offered, so there is nothing to refuse: the no-secrets warning stands.
+fn the_switch_on_without_secrets_boots_on_the_in_memory_store_with_the_no_secrets_warning() {
     let err = serving(&[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1")]);
-    let want =
-        format!("warning: {SWITCH} is on but there is neither a secrets mount nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered");
+    let want = format!(
+        "warning: {SWITCH} is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered"
+    );
     assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
 }
 
@@ -298,7 +296,7 @@ fn a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect() {
     }
 }
 
-/// The switch on is not verification live: with no secrets mount the host offers none, so every sizing variable is
+/// The switch on is not verification live: with no secrets the host offers none, so every sizing variable is
 /// inert and says so.
 fn caps_warn_when_the_switch_is_on_but_verification_is_not_offered() {
     let err = serving(&[
@@ -346,7 +344,7 @@ fn webhook_durable_store_boot_batch_02() {
     batch!(
         webhook_verification_off_on_the_in_memory_store_boots,
         http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store,
-        the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning,
+        the_switch_on_without_secrets_boots_on_the_in_memory_store_with_the_no_secrets_warning,
         the_switch_on_with_http_verbs_off_boots_on_the_in_memory_store_with_the_inert_warning,
     );
 }

@@ -49,6 +49,7 @@ const UNASKED: &[&str] = &[
 
 /// Functions that return a principal and are, or end in, a place that must ask. Their uses are not scanned.
 const ASKED: &[&str] = &[
+    "admitted",
     "authenticate_in_span",
     "authenticate_request",
     "authenticate_request_inner",
@@ -83,6 +84,8 @@ const OIDC_STEP: &str = "a step of the OIDC verification, whose result the ident
 const ANONYMOUS: &str = "the anonymous principal, which no list can name";
 const BUDGET: &str =
     "reads or writes an `llm` budget row as the budget's owner: no code runs and the owner gets nothing";
+const WEBHOOK_KEY: &str =
+    "checks the owner's right to the webhook's key; the verb it admits is run by `invoke_core_resolved`, which asks";
 const BINDS: &str = "a live grant takes rights from its actor here, so a refused one still counts";
 const OWN_GRANTS: &str = "finds the signed-in caller's own grants, to list or revoke them";
 const SITE_CHECK: &str =
@@ -263,13 +266,7 @@ const PLACES: &[Place] = &[
         class: NoAuthority,
         why: BINDS,
     },
-    Place {
-        file: "grants.rs",
-        function: "gate",
-        holds: &[("binding_grants", 1)],
-        class: NoAuthority,
-        why: BINDS,
-    },
+    Place { file: "grants.rs", function: "gate", holds: &[("binding_grants", 1)], class: NoAuthority, why: BINDS },
     Place {
         file: "sub_tokens.rs",
         function: "mint_sub_token",
@@ -389,21 +386,21 @@ const PLACES: &[Place] = &[
         function: "check_reference",
         holds: &[("registrant_principal", 1)],
         class: NoAuthority,
-        why: "checks the owner's secret reference for the signature check; the verb it admits is run by `invoke_core_resolved`",
+        why: WEBHOOK_KEY,
     },
     Place {
         file: "http_verb/webhook/verify.rs",
         function: "ask_key",
         holds: &[("registrant_principal", 1)],
         class: NoAuthority,
-        why: "asks an embedder's lookup for the owner's key for the signature check; the verb it admits is run by `invoke_core_resolved`",
+        why: WEBHOOK_KEY,
     },
     Place {
         file: "secret_lookup.rs",
         function: "<no function>",
         holds: &[("an alias of Principal", 1)],
         class: NoAuthority,
-        why: "`RecordRead`, the type of a function that reads a record as a principal it is given; it returns none",
+        why: "the type of a function that takes a principal",
     },
     Place {
         file: "budget.rs",

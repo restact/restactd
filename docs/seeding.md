@@ -52,15 +52,15 @@ A verb entry takes the parameters of `POST /act/modules` under their HTTP names.
 | `produces`, `description`, `fuel`, `mem_mb`, `wall_ms` | As in an upload, under the same bounds and clamps. A `produces` of `application/vnd.restact.ui+json` needs `kind` `function`, since an action may not declare it. |
 | `optional` | See [failures](#failures). |
 
-A seed cannot set `runs_as`, `invoker`, `input_schema`, `output_schema`, `requires`, `http` or `owner`, cannot deploy at root
-scope, and cannot anchor a route at or below any object the [secrets mount](configuration.md) names. A route declared twice is
+A seed cannot set `runs_as`, `invoker`, `input_schema`, `output_schema`, `requires`, `http` or `owner`, and cannot deploy at root
+scope. A seed cannot create a [secret](http-api.md#secrets). A route declared twice is
 refused.
 
 ### Object entries
 
 | Field | Meaning |
 |---|---|
-| `object` | The path. It passes the data plane's path checks and may not be at or below an object the secrets mount names. Required. |
+| `object` | The path. It passes the data plane's path checks. Required. |
 | `members` | Member values, under the data-plane `PUT` rules. `$policy` is allowed. `$owner`, other `$` names and `null` (a removal) are refused. |
 | `text` | A map from member name to a UTF-8 file, read into that member. A name may not also appear in `members`. |
 | `optional` | See [failures](#failures). |

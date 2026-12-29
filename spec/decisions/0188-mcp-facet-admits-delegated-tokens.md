@@ -132,7 +132,7 @@ one predicate. So the facet makes no `deny_surface` call.
 ### D4 — `list_verbs` shows what discovery shows the same token
 
 `list_verbs` returns the `verbs` of the discovery document that `GET /.well-known/restact` returns for the same
-credential, without a secrets mount's `seal` (ADR-0211): the subject's view, filtered by the subject's read and
+credential: the subject's view, filtered by the subject's read and
 execute rights (ADR-0139), with the actions a read-only grant cannot run still listed. Discovery ignores the
 delegation, so this shows nothing the token cannot already fetch. Filtering the list by grant would make the facet
 the only surface that does so, and the agent learns of the bound from the first refused call, whose error says the

@@ -302,6 +302,10 @@ pub(crate) fn build_router_assembled(
     // object can never be created where they will live. Dark (every method,
     // `404`) until delegation is advertised.
     router = router.merge(if grants_live { grants::live_routes(&state) } else { grants::dark_routes(&state) });
+    // Without a backend of the server's own there is no such resource, and the fallback answers (ADR-0087).
+    if state.secrets_backend.is_some() {
+        router = crate::server::secrets::mount(router);
+    }
     // Every unrouted path, whatever the method, is the same 404 (ADR-0194 D2).
     router = router.fallback(not_found);
     // axum's body-limit rejection is a bare text 413; answer it as the problem document every

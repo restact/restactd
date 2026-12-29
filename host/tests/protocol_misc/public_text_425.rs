@@ -19,7 +19,6 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "public-text-425-secret-0123456789abcdef-xyz";
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const PREFIX: &str = "ws/{ws}/connectors";
 
 /// True when `s` carries a design-record id such as `ADR-0030`.
@@ -236,7 +235,7 @@ fn no_boot_mode_prints_a_design_record_id() {
         },
         BootCase {
             name: "secrets file backend",
-            env: vec![s("RESTACT_SECRETS_URL", &secrets_url), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", &secrets_url)],
             expect: &["secrets: file backend"],
         },
         BootCase {
@@ -245,7 +244,6 @@ fn no_boot_mode_prints_a_design_record_id() {
                 s("RESTACT_JWT_SECRET", SECRET),
                 s("RESTACT_POLICY_INHERITANCE", "1"),
                 s("RESTACT_SECRETS_URL", &secrets_url2),
-                s("RESTACT_SECRETS_MOUNT", MOUNT),
                 s("RESTACT_EGRESS_ALLOW", "example.com:443"),
                 s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX),
             ],
@@ -257,7 +255,6 @@ fn no_boot_mode_prints_a_design_record_id() {
                 s("RESTACT_JWT_SECRET", SECRET),
                 s("RESTACT_POLICY_INHERITANCE", "1"),
                 s("RESTACT_SECRETS_URL", &secrets_url3),
-                s("RESTACT_SECRETS_MOUNT", MOUNT),
                 s("RESTACT_EGRESS_ALLOW", "localhost:9"),
                 s("RESTACT_EGRESS_ALLOW_LOOPBACK", "1"),
                 s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX),
@@ -341,17 +338,13 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             expect: "RESTACT_ALLOW_UNAUTHENTICATED_BIND",
         },
         Refusal {
-            name: "egress allow without a secrets mount",
+            name: "egress allow without secrets",
             env: vec![s("RESTACT_EGRESS_ALLOW", "example.com:443"), s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX)],
-            expect: "RESTACT_SECRETS_MOUNT",
+            expect: "RESTACT_SECRETS_URL",
         },
         Refusal {
             name: "egress allow without a connector prefix",
-            env: vec![
-                s("RESTACT_EGRESS_ALLOW", "example.com:443"),
-                s("RESTACT_SECRETS_URL", &ok_secrets),
-                s("RESTACT_SECRETS_MOUNT", MOUNT),
-            ],
+            env: vec![s("RESTACT_EGRESS_ALLOW", "example.com:443"), s("RESTACT_SECRETS_URL", &ok_secrets)],
             expect: "RESTACT_EGRESS_CONNECTOR_PREFIX",
         },
         Refusal {
@@ -359,7 +352,6 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             env: vec![
                 s("RESTACT_EGRESS_ALLOW", "not a host!"),
                 s("RESTACT_SECRETS_URL", &ok_secrets),
-                s("RESTACT_SECRETS_MOUNT", MOUNT),
                 s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX),
             ],
             expect: "RESTACT_EGRESS_ALLOW entry",
@@ -369,29 +361,28 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             env: vec![
                 s("RESTACT_EGRESS_ALLOW", "127.0.0.1:9"),
                 s("RESTACT_SECRETS_URL", &ok_secrets),
-                s("RESTACT_SECRETS_MOUNT", MOUNT),
                 s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX),
             ],
             expect: "RESTACT_EGRESS_ALLOW_LOOPBACK",
         },
         Refusal {
-            name: "secrets url without a mount",
-            env: vec![s("RESTACT_SECRETS_URL", &ok_secrets)],
-            expect: "RESTACT_SECRETS_URL",
+            name: "the retired secrets mount",
+            env: vec![s("RESTACT_SECRETS_URL", &ok_secrets), s("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
+            expect: "RESTACT_SECRETS_MOUNT is no longer used, so unset it",
         },
         Refusal {
             name: "secrets url with an unknown scheme",
-            env: vec![s("RESTACT_SECRETS_URL", "ftp://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", "ftp://vault.internal/secret")],
             expect: "RESTACT_SECRETS_URL",
         },
         Refusal {
             name: "secrets file looser than 0600",
-            env: vec![s("RESTACT_SECRETS_URL", &perms_loose), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", &perms_loose)],
             expect: "looser than 0600",
         },
         Refusal {
             name: "secrets file in a writable directory",
-            env: vec![s("RESTACT_SECRETS_URL", &dir_writable), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", &dir_writable)],
             expect: "writable",
         },
     ];
@@ -400,7 +391,7 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
     #[cfg(not(feature = "openbao"))]
     rows.push(Refusal {
         name: "openbao url on a build without the feature",
-        env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+        env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret")],
         expect: "without the `openbao` Cargo feature",
     });
     // These three reach the OpenBao URL checks, so they need `--features openbao`.
@@ -408,17 +399,17 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
     rows.extend([
         Refusal {
             name: "secrets url with userinfo",
-            env: vec![s("RESTACT_SECRETS_URL", "https://u:p@vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", "https://u:p@vault.internal/secret")],
             expect: "carries userinfo",
         },
         Refusal {
             name: "secrets url with a query",
-            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret?x=1"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret?x=1")],
             expect: "query string or fragment",
         },
         Refusal {
             name: "openbao url without a token file",
-            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret")],
             expect: "RESTACT_SECRETS_TOKEN_FILE is not set",
         },
     ]);
@@ -551,7 +542,6 @@ fn problem_bodies_carry_no_design_record_id() {
         ("RESTACT_JWT_SECRET", SECRET),
         ("RESTACT_POLICY_INHERITANCE", "1"),
         ("RESTACT_SECRETS_URL", &secrets_url),
-        ("RESTACT_SECRETS_MOUNT", MOUNT),
     ]);
     let port = p.serving_port();
     let tok = mint("alice");
@@ -574,22 +564,19 @@ fn problem_bodies_carry_no_design_record_id() {
             "RESTACT_CORS_ALLOW_ORIGIN",
         ),
         (
-            "binary PUT on a secrets mount path",
+            "binary PUT of a secret",
             format!(
-                "PUT /act/ws/w1/secrets/s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\
+                "PUT /secrets/ws/w1/s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n\
                  Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
             ),
-            0,
-            "secrets mount",
+            415,
+            "a secret is written as one JSON object",
         ),
     ];
     let mut failures = Vec::new();
     for (name, req, want_status, proof) in cases {
         let (status, body) = http(port, &req);
-        assert!(status >= 400, "{name}: expected a refusal, got {status}: {body}");
-        if want_status != 0 {
-            assert_eq!(status, want_status, "{name}: {body}");
-        }
+        assert_eq!(status, want_status, "{name}: {body}");
         assert!(body.contains(proof), "{name}: the intended refusal did not fire (status {status}); body: {body}");
         let hits = adr_ids(&body);
         if !hits.is_empty() {

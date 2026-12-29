@@ -214,13 +214,6 @@ pub(crate) struct AppState {
     /// computed once by `serve()`, mirrored on the executor and handed to isolation workers. Drives the
     /// `ancestor-creation-guard` discovery token, so the advert cannot drift from the behaviour.
     pub(crate) ancestry_guard: bool,
-    /// The configured secrets mount's route PATTERN (ADR-0087 D3), or `None`
-    /// when the feature does not exist (the default). Captured ONCE at
-    /// construction from the SAME source (`secrets::secrets_mount_pattern_from_env`)
-    /// the engine's `ExecCtx::secrets_mount_pattern` reads, so the discovery
-    /// `secrets-management` token (D7) and the data plane's own mount check
-    /// (`data_plane.rs`) can't drift from each other or from the engine.
-    pub(crate) secrets_mount: Option<String>,
     /// Registered schedules + topic subscriptions (ADR-0045): the live registry
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.
@@ -290,8 +283,8 @@ pub(crate) struct AppState {
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The engine's frozen site checks (ADR-0221); `None` when the embedder registered none.
     pub(crate) site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
-    /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
-    /// is configured. The SAME handle `serve()` wired into the engine, held here
+    /// The boot-verified secrets backend (ADR-0087 D3), or `None` when `RESTACT_SECRETS_URL`
+    /// is unset. The SAME handle `serve()` wired into the engine, held here
     /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
@@ -336,15 +329,13 @@ impl AppState {
         &'a self,
         read: &'a crate::secret_lookup::RecordRead<'a>,
     ) -> crate::secret_lookup::SecretSource<'a> {
-        let mount = self.secrets_mount.as_deref();
-        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), mount, self.secrets_backend.as_ref(), read)
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), self.secrets_backend.as_ref(), read)
     }
 
     /// The same, owned, for a deployment that outlives the borrow.
     pub(crate) fn secret_parts(&self) -> crate::secret_lookup::SecretParts {
         crate::secret_lookup::SecretParts {
             embedder: self.secret_lookup.clone(),
-            mount: self.secrets_mount.clone(),
             backend: self.secrets_backend.clone(),
         }
     }

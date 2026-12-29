@@ -11,25 +11,22 @@
 //! Every behaviour test loops the store backends. Records are read as JSON, so a test pins what
 //! ADR-0161 D4 names (`http.verify`, its scheme and `accepted_by`) and not the Rust shape.
 
-use std::collections::HashMap;
-use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use zeroize::Zeroizing;
 
 use crate::app_state::AppState;
 use crate::http_verb::HttpVerbsConfig;
-use crate::secrets::{SecretMeta, SecretsBackend};
+use crate::secrets::SecretsBackend;
 use crate::store::Store;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
-use crate::tests::test_support::seal;
+use crate::tests::secrets_rig::Vault;
+use crate::wasm_exec::secret_records::record_key;
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const NOT_BOUND_PREFIX: &str = "secret-not-bound";
 const LLM_DETAIL: &str = "a verify-gated verb cannot be granted llm in this version; write a work item and drain it from a schedule (see the webhook guide)";
 const F5_DETAIL: &str = "verify=none removes the signature check from a verb that runs as its owner, so anyone could run it as the owner; add runs_as=owner to confirm that, or runs_as=caller to run it as each caller";
@@ -38,41 +35,12 @@ const ANON_STORAGE: &str = "this receiver's writes count against the shared anon
 const NOT_SUPPORTED: &str = "not supported by this server";
 const GOOD_VALUE: &str = "0123456789abcdef0123456789abcdef";
 
-// ---- a secrets backend that stores what the mount writes -----------------------------------
-
-#[derive(Default)]
-struct MemSecrets(Mutex<HashMap<String, Vec<u8>>>);
-
-impl SecretsBackend for MemSecrets {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        self.0.lock().unwrap().insert(key.to_string(), value.to_vec());
-        Ok(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        let has = self.0.lock().unwrap().contains_key(key);
-        Ok(has.then_some(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }))
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn resolve(&self, key: &str, _version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        Ok(self.0.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone())))
-    }
-    fn ping(&self) -> io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "mem (verify deploy tests)"
-    }
-}
-
 // ---- hosts and requests ---------------------------------------------------------------------
 
 const CEILING: [&str; 4] = ["x-a", "x-b", "x-github-event", "x-hub-signature-256"];
 
 /// A host over `store` with HTTP verbs `http` (and webhook verification when `webhooks`), a
-/// secrets mount over an in-memory backend and mediated egress, so a component may import `llm`.
+/// secrets over an in-memory backend and mediated egress, so a component may import `llm`.
 fn host_with(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool) -> Arc<AppState> {
     host_on(store, http, auth, On::InProcess)
 }
@@ -99,8 +67,7 @@ fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, on:
     };
     let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_egress_config(cfg.clone());
-    let backend: Arc<dyn SecretsBackend> = Arc::new(MemSecrets::default());
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+    let backend: Arc<dyn SecretsBackend> = Vault::holding(&[]);
     exec.set_secrets_backend(backend.clone());
     if let On::CompileChild = on {
         let bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
@@ -119,7 +86,6 @@ fn host_on(store: Arc<dyn Store>, http: Option<HttpVerbsConfig>, auth: bool, on:
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.egress = Some(cfg);
-    st.secrets_mount = Some(MOUNT.to_string());
     st.secrets_backend = Some(backend);
     st.http_verbs = http;
     let st = Arc::new(st);
@@ -225,18 +191,21 @@ fn entry(route: &str, owner: &str) -> String {
     format!(r#"{{"route":"{route}","owner":"{owner}"}}"#)
 }
 
-/// A secret reference under the mount, written by `who`. `verifiers` is the member's text as stored.
+/// A secret written by `who`. `verifiers` is the member's JSON.
 async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: Option<&str>) -> String {
     let path = format!("ws/1/secrets/{}", uniq("k"));
-    let tok = who.map(token);
+    let mut body = json!({ "value": value });
     if let Some(v) = verifiers {
-        let body = json!({ "verifiers": v }).to_string().into_bytes();
-        let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body).await;
-        assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+        body["verifiers"] = serde_json::from_str(v).expect("a JSON list");
     }
-    let (status, text) = seal(st, tok.as_deref(), &path, value).await;
-    assert!(status.is_success(), "setup: the value is written: {status} {text}");
+    write_ref(st, who, &path, body).await;
     path
+}
+
+async fn write_ref(st: &Arc<AppState>, who: Option<&str>, path: &str, body: Value) {
+    let (uri, tok) = (format!("/secrets/{path}"), who.map(token));
+    let r = send(st, "PUT", &uri, tok.as_deref(), "application/json", body.to_string().into_bytes()).await;
+    assert!(r.status.is_success(), "setup: the secret is written: {}", r.status);
 }
 
 /// A reference bound to `route` and `owner` with a key long enough to verify with.
@@ -495,26 +464,12 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
 
 // ---- the secret checks, in order ----------------------------------------------------------------
 
-async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else() {
-    for be in backends() {
-        let st = host(be.store.clone(), true);
-        let r = route("nm");
-        // The reference does not exist either; the first rule that applies answers.
-        let resp = deploy(&st, "alice", &gated_q(&r, "ws/1/pages/none", "")).await;
-        assert_secret_refusal(&resp, "secret-not-mount", &format!("[{}] outside the mount", be.name));
-        assert!(record_json(&st, &r).is_none(), "[{}]", be.name);
-        // The control: the same deploy with a reference on the mount succeeds.
-        gated_ok(&st, "alice", &route("nmok"), "").await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verify_deploy_owner_write_cases() {
     crate::tests::test_support::run_async_cases!(
         a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so,
         an_anonymous_owner_may_not_verify,
         a_policy_write_that_drops_public_execute_is_refused,
-        a_reference_outside_the_mount_is_secret_not_mount_before_anything_else,
     );
 }
 
@@ -576,7 +531,7 @@ async fn a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing()
         let st = host(fault.clone(), true);
         let r = route("flt");
         let reference = bound_ref(&st, "alice", &r).await;
-        fault.fail_get_attrs(&reference);
+        fault.fail_get_attrs(&record_key(&reference));
         let refused = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
         assert!(fault.injected() >= 1, "[{}] the fault fired", be.name);
         assert_eq!(
@@ -601,16 +556,24 @@ async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry
         let r = route("nb");
         let want = entry(&r, "alice");
         let other = entry(&route("elsewhere"), "alice");
-        let cases: Vec<(&str, Option<String>)> = vec![
+        let listed: Value = serde_json::from_str(&want).expect("an entry");
+        let elsewhere: Value = serde_json::from_str(&other).expect("an entry");
+        // The last two are no list a `PUT` accepts, so each is stored as it stands.
+        let cases: Vec<(&str, Option<Value>)> = vec![
             ("no verifiers member", None),
-            ("lists another route", Some(format!("[{other}]"))),
-            ("lists the route for another owner", Some(format!("[{}]", entry(&r, "bob")))),
-            ("a malformed member", Some("this is not json".to_string())),
-            ("not an array", Some(want.clone())),
+            ("lists another route", Some(json!([elsewhere]))),
+            ("lists the route for another owner", Some(json!([{ "route": r, "owner": "bob" }]))),
+            ("a malformed member", Some(json!(format!("[{want}]")))),
+            ("not an array", Some(listed)),
         ];
         let mut details: Vec<(&str, String)> = Vec::new();
         for (label, verifiers) in &cases {
-            let reference = put_ref(&st, Some("alice"), GOOD_VALUE, verifiers.as_deref()).await;
+            let reference = put_ref(&st, Some("alice"), GOOD_VALUE, None).await;
+            if let Some(v) = verifiers {
+                let mut attrs = st.store.get_attrs(&record_key(&reference)).expect("the record");
+                attrs.insert("verifiers".into(), v.clone());
+                st.store.put_attrs(&record_key(&reference), &attrs).expect("plant");
+            }
             let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
             assert_secret_refusal(&resp, "secret-not-bound", &format!("[{}] {label}", be.name));
             assert!(
@@ -657,26 +620,23 @@ async fn a_listing_the_reference_does_not_store_lists_no_route() {
         assert_eq!(set.status, StatusCode::NO_CONTENT, "[{}] setup: {}", be.name, set.text);
 
         let reference = format!("{folder}/{}", uniq("k"));
-        let (status, text) = seal(&st, Some(&tok), &reference, GOOD_VALUE).await;
-        assert!(status.is_success(), "[{}] setup: {status} {text}", be.name);
-        for from in ["default", "ancestor"] {
-            if from == "ancestor" {
+        write_ref(&st, Some("alice"), &reference, json!({ "value": GOOD_VALUE })).await;
+        for (from, object) in [("default", None), ("ancestor", Some(&folder)), ("namesake", Some(&reference))] {
+            if let Some(object) = object {
                 let body = json!({ "verifiers": listed }).to_string().into_bytes();
-                let put = send(&st, "PUT", &format!("/act/{folder}"), Some(&tok), "application/json", body).await;
+                let put = send(&st, "PUT", &format!("/act/{object}"), Some(&tok), "application/json", body).await;
                 assert!(put.status.is_success(), "[{}] setup: {}", be.name, put.text);
             }
             let shown =
-                send(&st, "GET", &format!("/act/{reference}"), Some(&tok), "application/json", Vec::new()).await;
-            assert_eq!(shown.status, StatusCode::OK, "[{} {from}] {}", be.name, shown.text);
-            assert!(shown.json.get("verifiers").is_none(), "[{} {from}] GET shows no list: {}", be.name, shown.text);
+                send(&st, "GET", &format!("/secrets/{reference}"), Some(&tok), "application/json", Vec::new()).await;
+            assert_eq!(shown.status, StatusCode::OK, "[{} {from}]", be.name);
+            assert_eq!(shown.json["verifiers"], json!([]), "[{} {from}] GET shows no list", be.name);
             let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
             assert_secret_refusal(&resp, "secret-not-bound", &format!("[{} {from}]", be.name));
             assert!(record_json(&st, &r).is_none(), "[{} {from}] nothing was stored", be.name);
         }
-        // Control: the same list stored on the reference.
-        let body = json!({ "verifiers": listed }).to_string().into_bytes();
-        let put = send(&st, "PUT", &format!("/act/{reference}"), Some(&tok), "application/json", body).await;
-        assert!(put.status.is_success(), "[{}] {}", be.name, put.text);
+        // Control: the same list stored on the secret.
+        write_ref(&st, Some("alice"), &reference, json!({ "verifiers": [{ "route": r, "owner": "alice" }] })).await;
         let ok = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
         assert_eq!(ok.status, StatusCode::CREATED, "[{}] control: {}", be.name, ok.text);
     }
@@ -709,9 +669,9 @@ async fn the_secret_checks_answer_the_first_that_applies() {
         let both = put_ref(&st, Some("alice"), "short", None).await;
         let resp = deploy(&st, "alice", &gated_q(&r, &both, "")).await;
         assert_secret_refusal(&resp, "secret-not-bound", &format!("[{}] not-bound before too-short", be.name));
-        // Not on the mount and unreadable: the mount comes first.
-        let resp = deploy(&st, "bob", &gated_q(&r, "ws/1/pages/x", "")).await;
-        assert_secret_refusal(&resp, "secret-not-mount", &format!("[{}] not-mount before denied", be.name));
+        // Unreadable too: bob is told nothing of the binding.
+        let resp = deploy(&st, "bob", &gated_q(&r, &both, "")).await;
+        assert_secret_refusal(&resp, "secret-denied", &format!("[{}] denied before not-bound", be.name));
     }
 }
 
@@ -904,16 +864,7 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
         let r = route("rebind");
         let reference = gated_ok(&st, "alice", &r, "").await;
         // The owner rewrites the reference so it no longer lists the route.
-        let unbound = send(
-            &st,
-            "PUT",
-            &format!("/act/{reference}"),
-            Some(&token("alice")),
-            "application/json",
-            json!({ "verifiers": "[]" }).to_string().into_bytes(),
-        )
-        .await;
-        assert!(unbound.status.is_success(), "setup: {}", unbound.text);
+        write_ref(&st, Some("alice"), &reference, json!({ "verifiers": [] })).await;
         let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public")).await;
         assert_secret_refusal(
             &resp,
@@ -1591,7 +1542,7 @@ async fn a_non_canonical_secret_reference_is_refused() {
         let reference = bound_ref(&st, "alice", &r).await;
         let sloppy = reference.replacen("secrets/", "secrets//", 1);
         let resp = deploy(&st, "alice", &gated_q(&r, &sloppy, "")).await;
-        assert_secret_refusal(&resp, "secret-not-mount", &format!("[{}] a path with an empty segment", be.name));
+        assert_invalid(&resp, &format!("[{}] a name with an empty segment", be.name));
         assert!(verify_of(&st, &r).is_none(), "[{}] nothing stored: {}", be.name, resp.text);
     }
 }
