@@ -4885,7 +4885,7 @@ impl ExecCtx {
         held: Held<'_>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if !is_addressable_object_path(path) || is_reserved_property(name) {
+        if !may_be_bound(path) || is_reserved_property(name) {
             return Ok(None);
         }
         // The target's attrs are loaded BEFORE the ACL gate: a `prop:` matcher in
@@ -4932,7 +4932,7 @@ impl ExecCtx {
         held: Held<'_>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if !is_addressable_object_path(path)
+        if !may_be_bound(path)
             || is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
@@ -7433,6 +7433,12 @@ pub(crate) fn object_write_grant_unrecorded(
     principal: &Principal,
 ) -> bool {
     object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
+}
+
+/// Whether a call may be bound to `path`: an addressable one, or the empty path of a verb at the root. A path that a
+/// caller names is checked with [`is_addressable_object_path`] before it gets here.
+fn may_be_bound(path: &str) -> bool {
+    path.is_empty() || is_addressable_object_path(path)
 }
 
 /// The record the read gate judges for an object the invocation is creating: `creator` stands as its `$owner`,

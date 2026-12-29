@@ -4230,8 +4230,8 @@ impl HostState {
     }
 
     /// `get` of a name whose declaration changed since the frame loaded its copy: what the call wrote, and what an
-    /// object nobody has stored yet shows, from the copy; anything else from the store. An answer from the copy
-    /// counts only if no declaration changed while it was made, so each further turn takes another change.
+    /// object nobody has stored yet shows, from the copy; anything else from the store. An answer counts only if no
+    /// declaration changed while it was made, so each further turn takes another change.
     fn get_redeclared(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         loop {
             let noted = self.ctx.registry.declaration_mark();
@@ -4248,19 +4248,21 @@ impl HostState {
                 return Ok(None);
             }
             let creating = !wrote
+                && !d.deleted
                 && d.pending_create
                 && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
-            if !wrote && (shared || !creating) {
+            let (found, seen) = if !wrote && (shared || !creating) {
                 let as_held = creating || d.deleted;
-                return self.get_at_noted(&path, name, as_held);
-            }
-            // What shows in place of a value the call removed, or never had, is resolved again.
-            if !shared && !d.instance_attrs.contains_key(name) {
-                #[cfg(test)]
-                data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
-                self.forget_inherited();
-            }
-            let (found, seen) = self.copy_value(name)?;
+                self.get_at_seen(&path, name, as_held)?
+            } else {
+                // What shows in place of a value the call removed, or never had, is resolved again.
+                if !shared && !d.instance_attrs.contains_key(name) {
+                    #[cfg(test)]
+                    data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
+                    self.forget_inherited();
+                }
+                self.copy_value(name)?
+            };
             if !self.ctx.registry.declaration_changed(&path, name, noted) {
                 self.note_seen(name, seen);
                 return Ok(found);
@@ -4530,15 +4532,13 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // A path this frame deleted reads as absent, whatever the store holds.
-        if self.path_closed(&path) {
+        // A path this frame deleted reads as absent, whatever the store holds, and so does one no caller may name:
+        // the empty path of a verb at the root is read by `get` alone.
+        if !is_addressable_object_path(&path) || self.path_closed(&path) {
             return Ok(None);
         }
-        // The bound object's own path: this call's writes over a fresh store read (ADR-0080). An
-        // unaddressable path never matches, so it still reads the store's refusal.
-        if self.data.as_ref().is_some_and(|d| !d.object_path.is_empty() && d.object_path == path)
-            && is_addressable_object_path(&path)
-        {
+        // The bound object's own path: this call's writes over a fresh store read (ADR-0080).
+        if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             return self.get_at_bound(&path, name);
         }
         self.get_at_noted(&path, &name, false)
@@ -4553,6 +4553,13 @@ impl HostState {
         name: &str,
         as_held: bool,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        let (found, seen) = self.get_at_seen(path, name, as_held)?;
+        self.note_seen(name, seen);
+        Ok(found)
+    }
+
+    /// [`get_at_noted`](Self::get_at_noted) that hands the shared value to the caller, to keep if it gives the answer.
+    fn get_at_seen(&self, path: &str, name: &str, as_held: bool) -> std::result::Result<Copied, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view, as does an ancestor of the path.
@@ -4580,8 +4587,7 @@ impl HostState {
         } else {
             (found, seen)
         };
-        self.note_seen(name, seen);
-        found
+        Ok((found?, seen))
     }
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
