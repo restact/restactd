@@ -129,6 +129,8 @@ pub(crate) struct FaultStore {
     before_query: Mutex<Option<QueryHook>>,
     after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_load: Mutex<Option<QueryHook>>,
+    /// Runs once, after the next `load_rows` has its rows, before it returns.
+    after_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
@@ -212,6 +214,7 @@ impl FaultStore {
             after_snapshot: Mutex::new(None),
             snapshots_hooked: AtomicUsize::new(0),
             after_blob: Mutex::new(None),
+            after_load: Mutex::new(None),
             before_wipe: Mutex::new(None),
             before_query: Mutex::new(None),
             after_page_keys: Mutex::new(None),
@@ -533,6 +536,9 @@ impl FaultStore {
     /// Arm a one-shot hook that runs inside the query that follows `skip` others, before it reads.
     pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_query.lock().unwrap() = Some((skip, f));
+    }
+    pub(crate) fn after_next_load(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_load.lock().unwrap() = Some(f);
     }
     pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) {
         *self.after_blob.lock().unwrap() = Some(f);
@@ -1056,6 +1062,10 @@ impl Store for FaultStore {
         self.loads.lock().unwrap().push(loaded);
         if let Some(names) = &names {
             self.leaving.lock().unwrap().apply(&mut rows, names, subject.as_deref());
+        }
+        let hook = self.after_load.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
         }
         Ok((rows, covered))
     }

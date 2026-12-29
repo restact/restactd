@@ -349,6 +349,13 @@ pub(crate) mod code_put_tests;
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
 // A running verb answers a read by the declaration in force.
+// A plain read answers by the declaration in force.
+#[cfg(test)]
+mod plain_read_rules_batch_tests;
+#[cfg(test)]
+mod plain_read_rules_tests;
+#[cfg(test)]
+mod plain_read_rules_turns_tests;
 #[cfg(test)]
 mod running_read_rules_case_tests;
 #[cfg(test)]
