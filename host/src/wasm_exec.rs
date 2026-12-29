@@ -4567,6 +4567,7 @@ impl HostState {
             return Ok(());
         }
         if update {
+            let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
             self.ctx.object_update_at(&path, &name, value, &self.principal).map_err(|e| self.write_error(e))?;
             self.forget_inherited();
             return Ok(());
@@ -4670,6 +4671,7 @@ impl HostState {
                 self.ctx.object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             }
             Swap::Update { compare } => {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
                 self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare.as_deref(), &self.principal)
             }
         };
