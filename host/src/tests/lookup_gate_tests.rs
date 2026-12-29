@@ -9,7 +9,8 @@ use axum::http::StatusCode;
 use crate::app_state::AppState;
 use crate::http_verb::HttpVerbsConfig;
 use crate::policy::ObjectBinding;
-use crate::secret_lookup::{SecretLookup, SecretRefusal, SecretRequest, SecretValue};
+use crate::secret_lookup::{SecretLookup, SecretRefusal, SecretRequest};
+use crate::secrets::SecretValue;
 use crate::store::Store;
 use crate::tests::grants_tests::{backends, backends_own_db, token, uniq, SECRET};
 
