@@ -131,6 +131,7 @@ Other new limits and refusals are marked **Breaking**, above and below. Two entr
 
 ### Added
 
+- `RESTACT_REQUIRE_SCRIPT_TIERS` (`js`, `python` or both) makes the server refuse to start when the runner of a named script tier does not load from its file, and say why. A program that embeds restactd can ask for the same with `HostBuilder::require_script_tier`. Without either, a missing runner only turns its tier off.
 - The documentation has one page on [access control](docs/concepts/access-control.md): who can be named in a rule, which list decides, and recipes for sharing with one person, sharing with a group and blocking a sender.
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
 - An object's `$policy` accepts `list`, who finds the object in listings, apart from `read` (feature `object-list-policy`). `{"read":["owner"],"list":["public"]}` shows everyone that the object exists, `{"read":["public"],"list":["owner"]}` keeps it out of listings, and `"inherit":["list"]` on a folder shows the names of what is below. An entry of `GET /act` for an object the caller may only list has no `properties`.

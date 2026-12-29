@@ -250,7 +250,7 @@ restact --url http://127.0.0.1:8080 discover
 
 ### Optional pieces
 
-The server starts even if a runner is missing. It leaves that language out of discovery and returns `415` for uploads in that language. When loading a seed bundle, the server skips `optional` entries whose modules are missing. See [Seed content at startup](../seeding.md).
+The server starts even if a runner is missing, unless [`RESTACT_REQUIRE_SCRIPT_TIERS`](../configuration.md#seeding-and-runners) names its language. It leaves that language out of discovery and returns `415` for uploads in that language. When loading a seed bundle, the server skips `optional` entries whose modules are missing. See [Seed content at startup](../seeding.md).
 
 | You want | Run | Notes |
 |---|---|---|

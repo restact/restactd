@@ -576,6 +576,8 @@ warning: the Python runner at <path> was stopped at the compile wall-clock limit
 
 A refused or unreadable runner withdraws the tier: discovery drops the language and a new deploy returns `415`, while verbs already deployed keep running with the runner they were deployed with. That holds on the filesystem store and on PostgreSQL alike. The boot line is `javascript: off (<reason>)` when the tier is gone and `javascript: stored runner kept (<reason>)` only when no pin is set, the default file is absent or cannot be registered, and a stored runner still serves it. If the layout line reads `checkout` for a binary you installed, the executable could not be resolved at start (for example it was replaced while running); the warning above the line gives the reason, and restarting the process fixes it.
 
+To find out at start instead of at the first upload, set `RESTACT_REQUIRE_SCRIPT_TIERS=js,python` (or only the one you need). A server whose required runner does not register then exits with status 1, and its `fatal:` line gives the reason. See [Seeding and runners](../configuration.md#seeding-and-runners).
+
 ### `422 invalid-source` on a JavaScript or Python upload
 
 The script failed the syntax check at deploy time:
