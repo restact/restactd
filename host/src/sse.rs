@@ -595,7 +595,10 @@ pub(crate) async fn sse_subscribe(
         futures_util::stream::select(topic_stream, subtree_live),
         Box::pin(futures_util::future::select(
             Box::pin(tokio::time::sleep(max)),
-            Box::pin(opener_refused(crate::refused_subjects::changes(), principal.subject.clone())),
+            Box::pin(futures_util::future::select(
+                Box::pin(opener_refused(crate::refused_subjects::changes(), principal.subject.clone())),
+                Box::pin(crate::server::listen::when_set(state.draining.clone())),
+            )),
         )),
     );
     let stream = bounded.map(move |ev| {

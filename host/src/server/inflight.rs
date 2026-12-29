@@ -109,7 +109,7 @@ struct Held {
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return response
 async fn admit(shared: &Shared, req: &mut Request) -> Result<Held, Response> {
     let Some(slots) = &shared.slots else {
-        return Ok(Held { _slot: None, _permit: permit(shared).await });
+        return Ok(Held { _slot: None, _permit: permit(shared).await? });
     };
     // The probes carry no credential and must answer while a share is full; they take no permit
     // either, so a probe flood cannot hold the authenticated half's.
@@ -131,11 +131,31 @@ async fn admit(shared: &Shared, req: &mut Request) -> Result<Held, Response> {
     } else {
         None
     };
-    Ok(Held { _slot: slot, _permit: permit(shared).await })
+    Ok(Held { _slot: slot, _permit: permit(shared).await? })
 }
 
-async fn permit(shared: &Shared) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    shared.permits.clone().acquire_owned().await.ok()
+/// A permit, or the refusal once the host is stopping: a request that started then could be cut at the drain deadline
+/// with its caller unable to tell whether it ran (ADR-0166).
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return response
+async fn permit(shared: &Shared) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
+    tokio::select! {
+        biased;
+        () = super::listen::when_set(shared.state.draining.clone()) => Err(crate::http_util::draining_problem()),
+        p = shared.permits.clone().acquire_owned() => Ok(p.ok()),
+    }
+}
+
+/// The same refusal on a host whose request cap is off.
+pub(crate) async fn refuse_while_draining(
+    axum::extract::State(draining): axum::extract::State<tokio::sync::watch::Receiver<bool>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let stopping = *draining.borrow();
+    if stopping {
+        return crate::http_util::draining_problem();
+    }
+    next.run(req).await
 }
 
 /// `RESTACT_MAX_INFLIGHT_ANONYMOUS`: unset is half the permits (at least 1; none when there are no

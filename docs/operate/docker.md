@@ -198,6 +198,7 @@ services:
   restactd:
     build: .
     restart: unless-stopped
+    stop_grace_period: 75s
     environment:
       RESTACT_ALLOWED_HOSTS: restact.example.com
       RESTACT_JWT_SECRET: ${RESTACT_JWT_SECRET:?set RESTACT_JWT_SECRET in .env}
@@ -243,6 +244,22 @@ echo "RESTACT_JWT_SECRET=$(openssl rand -base64 48)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```
+
+### Stop a host
+
+On the first `SIGTERM` or `SIGINT` the host accepts no new connection, ends every event stream, so that a client reconnects with `Last-Event-ID`, and finishes the requests in progress. A request that has not started, because it waits for a `RESTACT_MAX_INFLIGHT` permit or its head is still arriving, gets `503` `unavailable` with `Retry-After: 1` and does nothing.
+
+Usually the host exits as soon as the running requests are answered. A slow client can hold it for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 seconds, 65 seconds by default. The host then closes the connections still open and logs how many. A second signal closes them at once. A checkpoint or a reset that is running still completes before the exit, and so does a verb that is already executing.
+
+Set the grace period above that wait. Docker kills a container 10 seconds after `docker stop`, and Kubernetes a pod after 30 seconds, unless you say otherwise:
+
+| Where | Setting |
+|---|---|
+| Docker | `docker stop -t 75 restactd` |
+| Compose | `stop_grace_period: 75s` |
+| Kubernetes | `terminationGracePeriodSeconds: 75` in the pod spec |
+
+A running checkpoint has no cap. If you take checkpoints of a large store, [allow for the copy too](storage.md#containers-and-kubernetes).
 
 Clients send `Authorization: Bearer <HS256 JWT>` signed with that secret; see [Authentication](../configuration.md#authentication--authorization) for the claims. With authentication on, anonymous callers can read and invoke public verbs but cannot deploy or write data (`401`).
 

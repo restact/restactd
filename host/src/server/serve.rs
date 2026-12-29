@@ -884,7 +884,10 @@ pub(crate) async fn serve(
         .map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
     let claim_capacity = shared.claim_capacity();
+    // One watch stops both accept loops, ends the event streams and refuses requests that have not started.
+    let (stop_tx, draining) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
+        draining: draining.clone(),
         max_route_bytes,
         public_origin,
         host_allowlist,
@@ -1175,7 +1178,7 @@ pub(crate) async fn serve(
             grants_live,
         ))
     } else {
-        app
+        app.layer(axum::middleware::from_fn_with_state(draining, server::inflight::refuse_while_draining))
     };
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
@@ -1282,13 +1285,14 @@ pub(crate) async fn serve(
     let stopping_lock = data_dir_lock.clone();
     // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
     // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let (first_signal, second_signal) = shutdown_signals();
     let main_loop = listen::serve_with_limits(
         listener,
         app,
-        conn_limits,
+        listen::ConnLimits { drain: Some(drain_deadline(request_timeout_ms)), ..conn_limits },
         Arc::new(listen::ConnStats::default()),
         listen::when_stopped(stop_tx.subscribe()),
+        listen::when_set(second_signal.clone()),
     );
     let probe_loop = match (probe_listener, probe_app) {
         (Some(l), Some(app)) => Some(listen::serve_with_limits(
@@ -1297,10 +1301,11 @@ pub(crate) async fn serve(
             listen::probe_limits(probe_send_buffer),
             Arc::new(listen::ConnStats::default()),
             listen::when_stopped(stop_tx.subscribe()),
+            listen::when_set(second_signal),
         )),
         _ => None,
     };
-    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
@@ -1435,31 +1440,49 @@ fn install_compile_ceiling(
     Ok(parallel)
 }
 
-/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
-/// k8s rollout), so in-flight requests drain instead of being killed mid-flight.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
+/// How long a stopping host waits for its connections, from the signal: the longest a request may run, and 5 s for its
+/// answer to go out. With the request timeout off its default stands in (ADR-0166).
+pub(crate) fn drain_deadline(request_timeout_ms: u64) -> std::time::Duration {
+    let ms = if request_timeout_ms == 0 { wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
+    std::time::Duration::from_millis(ms).saturating_add(std::time::Duration::from_secs(5))
+}
+
+/// Two watches, set on the first and on the second SIGINT (Ctrl-C) or SIGTERM (container stop, k8s rollout): the first
+/// starts the drain, the second ends it. The handlers live in one task, so a signal between the two is not lost.
+fn shutdown_signals() -> (tokio::sync::watch::Receiver<bool>, tokio::sync::watch::Receiver<bool>) {
+    let (first_tx, first) = tokio::sync::watch::channel(false);
+    let (second_tx, second) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        #[cfg(unix)]
+        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        for (tx, line) in [
+            (first_tx, "shutdown signal received; draining in-flight requests"),
+            (second_tx, "second shutdown signal received; closing the connections still open"),
+        ] {
+            #[cfg(unix)]
+            tokio::select! {
+                () = next_signal(&mut term) => {}
+                () = next_signal(&mut int) => {}
             }
-            Err(_) => std::future::pending::<()>().await,
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "{line}");
+            let _ = tx.send(true);
         }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = term => {}
+    });
+    (first, second)
+}
+
+#[cfg(unix)]
+async fn next_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending().await,
     }
-    tracing::info!(
-        target: telemetry::facade::TARGET_LIFECYCLE,
-        "shutdown signal received; draining in-flight requests"
-    );
 }
 
 #[cfg(test)]
