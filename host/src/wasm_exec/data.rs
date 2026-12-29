@@ -3231,7 +3231,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: &crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
         origin: CreateOrigin,
@@ -3244,7 +3244,8 @@ impl ExecCtx {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
         // too). Before any store read, so an absent and an existing object answer alike.
-        if verb_remove {
+        // `never_creates` is the verb tier's removal and update: `not-found` where nothing is stored.
+        if never_creates {
             if let Some(n) = removals.iter().find(|n| is_reserved_property(n)) {
                 return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
             }
@@ -3261,9 +3262,9 @@ impl ExecCtx {
         write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
-        // A verb-tier removal (ADR-0127 D1) never creates: no object stored is `not-found`,
-        // decided before authority, as the free path answers.
-        if verb_remove && was_created {
+        // A verb-tier removal or update (ADR-0127 D1, ADR-0230) never creates: no object stored is
+        // `not-found`, decided before authority, as the free path answers.
+        if never_creates && was_created {
             return Err(InvokeError::NotFound);
         }
         // What the same request's precondition answers at a path with nothing stored.
@@ -3311,7 +3312,7 @@ impl ExecCtx {
             // Creation-admission (ADR-0062 rule 5, ADR-0085), for a stored object decided as a creation: a
             // no-op for any other. Placed before the precondition's comparison, so a CAS create under a
             // governed anchor still passes the admission gate.
-            let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
+            let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, never_creates, e);
             let governors = self
                 .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"), false)
                 .map_err(gated)?;
@@ -3322,10 +3323,10 @@ impl ExecCtx {
             let effective = self.write_policy(object_path, &fresh, principal);
             effective.require_resolved().map_err(gated)?;
             // A refusal to a caller who may not read a stored object is answered as at an empty path.
-            // For a verb-tier removal that is `not-found`, since a removal never creates.
+            // For a write that never creates that is `not-found`.
             let hide = |e: InvokeError| -> InvokeError {
                 let e = gated(e);
-                if verb_remove {
+                if never_creates {
                     e
                 } else {
                     self.hide_unreadable(&effective, &fresh, principal, e, || met.refuse())
@@ -3401,7 +3402,7 @@ impl ExecCtx {
             }
             // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
             // no event, no hook (ADR-0127 D5).
-            if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
+            if never_creates && !removals.is_empty() && !removals.iter().any(|n| fresh.contains_key(n)) {
                 return Ok((false, None));
             }
             // ADR-0087 R1: a reference is born owner-only. `mount_birth` was read
@@ -3585,7 +3586,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3595,7 +3596,7 @@ impl ExecCtx {
             principal,
             incoming,
             removals,
-            verb_remove,
+            never_creates,
             precondition,
             origin,
             pending,
@@ -3611,7 +3612,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3622,7 +3623,7 @@ impl ExecCtx {
             principal,
             incoming,
             removals,
-            verb_remove,
+            never_creates,
             precondition,
             origin,
             pending,
@@ -3640,7 +3641,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3723,7 +3724,7 @@ impl ExecCtx {
                 principal,
                 &incoming,
                 removals,
-                verb_remove,
+                never_creates,
                 precondition.as_ref(),
                 actor.as_deref(),
                 origin,
@@ -5419,6 +5420,23 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
     ) -> std::result::Result<(), InvokeError> {
+        self.object_write_at(path, name, value, principal, pending, check_only, false)
+    }
+
+    /// `object.update-at` (ADR-0230): [`Self::object_set_at`] on a stored object only,
+    /// `not-found` where there is none.
+    pub(crate) fn object_update_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_write_at(path, name, value, principal, 0, false, true)
+    }
+
+    /// The refusals of a foreign path and name that need no store read.
+    fn refuse_foreign_name(&self, path: &str, name: &str) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -5436,6 +5454,21 @@ impl ExecCtx {
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name) {
             return Err(InvokeError::Forbidden(format!("'{name}' is reserved on the secrets mount at '{path}'")));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn object_write_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+        pending: u64,
+        check_only: bool,
+        never_creates: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
@@ -5444,7 +5477,7 @@ impl ExecCtx {
             principal,
             incoming,
             &BTreeSet::new(),
-            false,
+            never_creates,
             None,
             CreateOrigin::VerbFrame,
             pending,
@@ -5463,16 +5496,7 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        refuse_over_cap(path)?;
-        if !is_addressable_object_path(path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        if is_reserved_property(name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is in a reserved namespace")));
-        }
-        if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is reserved on the secrets mount at '{path}'")));
-        }
+        self.refuse_foreign_name(path, name)?;
         let removals: BTreeSet<String> = std::iter::once(name.to_string()).collect();
         self.write_object_props_as(path, principal, BTreeMap::new(), &removals, true, None, CreateOrigin::VerbFrame, 0)
             .map(|_| ())
@@ -6605,7 +6629,7 @@ impl ExecCtx {
     }
 
     /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same
-    /// write is told with nothing stored: `not-found` for a removal, and past the depth limit, which a
+    /// write is told with nothing stored: `not-found` for a write that never creates, and past the depth limit, which a
     /// creating write meets before any gate, the limit (ADR-0028). Everything else stands, as does a store
     /// fault told to the row's recorded owner: their object is not new and the fault may pass.
     pub(crate) fn hidden_gate_refusal(
@@ -6613,16 +6637,16 @@ impl ExecCtx {
         object_path: &str,
         current: &crate::store::Attrs,
         principal: &Principal,
-        removal: bool,
+        never_creates: bool,
         refused: InvokeError,
     ) -> InvokeError {
         let reshaped = match &refused {
             InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
-            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if removal => true,
+            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if never_creates => true,
             InvokeError::NotFound
             | InvokeError::Forbidden(_)
             | InvokeError::PropertyForbidden(_)
-            | InvokeError::Unavailable(_) => !removal && past_new_object_depth(object_path),
+            | InvokeError::Unavailable(_) => !never_creates && past_new_object_depth(object_path),
             _ => false,
         };
         // The policy is resolved only for a refusal that could change, so no other write reads more.
@@ -6630,7 +6654,7 @@ impl ExecCtx {
         {
             return refused;
         }
-        if removal {
+        if never_creates {
             InvokeError::NotFound
         } else {
             InvokeError::BadRequest(new_object_depth_detail())

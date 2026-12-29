@@ -1973,7 +1973,7 @@ fn removing(name: &str) -> std::collections::BTreeSet<String> {
     std::iter::once(name.to_string()).collect()
 }
 
-/// The write core, called as the verb tier calls it (`verb_remove = true`).
+/// The write core, called as the verb tier calls it (`never_creates = true`).
 fn core_verb_remove(fx: &Fx, who: &str, path: &str, name: &str) -> Result<bool, InvokeError> {
     fx.exec.ctx().write_object_props_as(
         path,
@@ -2051,7 +2051,7 @@ async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
     }
 }
 
-/// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
+/// The data plane's `"$policy": null` (`never_creates = false`) still removes the policy.
 async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     for b in backends() {
         let n = b.name;
