@@ -25,7 +25,7 @@ These entries are newer than that candidate, and the sections after them describ
 
 ### Upgrading from an earlier release candidate
 
-This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking** below as well: some of them are new since then.
+This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking**, above and below, as well: some of them are new since then.
 
 - **Filesystem store, a Docker volume included:** coming from v0.1.0-rc.1, start v0.1.0-rc.3 on an empty data directory, because it refuses the old directory and its snapshots. Save what you need over HTTP with v0.1.0-rc.1 first. A v0.1.0-rc.2 directory has the format that v0.1.0-rc.3 reads; back it up first.
 - **PostgreSQL:** back up the database first. A schema migration runs at boot and there is no downgrade.
@@ -49,7 +49,7 @@ This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries ma
 - **Rust programs that embed restactd:** `RouteExecutor::object_get` returns a `Result`, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`, and `Preconditions` has a new public field, `refused_parameter`.
 - **Servers with authentication:** an object without a `$policy` can be read by its owner only. For a collection that others read, store `{"$policy":{"read":["public"],"inherit":["read"]}}` on the object above it, or name its readers. A written `"inherit": true` is refused unless `RESTACT_POLICY_INHERITANCE` is on.
 
-Other new limits and refusals are marked **Breaking** below. Two entries with that mark, the `/act` API root and the layout of `:verb/meta`, already applied to v0.1.0-rc.1.
+Other new limits and refusals are marked **Breaking**, above and below. Two entries with that mark, the `/act` API root and the layout of `:verb/meta`, already applied to v0.1.0-rc.1.
 
 ### Changed
 
