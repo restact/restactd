@@ -53,6 +53,8 @@ struct Rec {
     hold: Mutex<Option<String>>,
     /// Hold the next operation create at the gate.
     op_armed: AtomicBool,
+    /// Hold the next key commit at the gate.
+    commit_armed: AtomicBool,
     /// Operation creates by an owner whose label starts with this prefix are held until released.
     op_hold: Mutex<Option<String>>,
     ops_created: AtomicUsize,
@@ -82,6 +84,7 @@ impl Rec {
             wh_start_down: AtomicBool::new(false),
             hold: Mutex::new(None),
             op_armed: AtomicBool::new(false),
+            commit_armed: AtomicBool::new(false),
             op_hold: Mutex::new(None),
             ops_created: AtomicUsize::new(0),
             ops_settled: AtomicUsize::new(0),
@@ -197,11 +200,18 @@ impl SharedState for RecShared {
     }
     fn idem_commit(&self, ck: &str, result: Vec<u8>) {
         self.0.note("idem_commit");
+        if self.0.commit_armed.swap(false, Ordering::SeqCst) {
+            self.0.park();
+        }
         self.0.inner.idem_commit(ck, result)
     }
     fn idem_release(&self, ck: &str) {
         self.0.note("idem_release");
         self.0.inner.idem_release(ck)
+    }
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        self.0.note("idem_forget");
+        self.0.inner.idem_forget(ck, result)
     }
     fn op_create(&self, owner: &str) -> OpCreate {
         let r = &self.0;
@@ -1144,6 +1154,153 @@ fn keyed_action_and_claim_limiter_off_runtime_thread_cases() {
         a_keyed_call_aborted_mid_claim_leaves_its_key_free,
         the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503,
         a_principal_past_its_claim_share_gets_429_and_others_are_unaffected,
+    );
+}
+
+fn op_name(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("a 202 body is JSON: {body}"));
+    v["name"].as_str().unwrap_or_else(|| panic!("the 202 body names its operation: {body}")).to_string()
+}
+
+/// The stop's wait as the server runs it, with the last start `window` after the signal.
+fn stop(st: &Arc<AppState>, window: Duration) -> tokio::task::JoinHandle<usize> {
+    let ops = st.accepted_ops.clone();
+    let until = tokio::time::Instant::now() + window;
+    tokio::spawn(async move {
+        let mut unstarted = None;
+        ops.drain(until, std::future::pending(), std::future::ready(()), |n| unstarted = Some(n)).await;
+        unstarted.expect("the count is told")
+    })
+}
+
+/// ADR-0166: an operation the stop came before never runs, ends as failed, and its key is new again.
+async fn an_operation_the_stop_came_before_is_settled_and_its_key_is_new_again() {
+    let rt = std::thread::current().id();
+    for leg in LEGS {
+        let fx = host(leg, None, 1);
+        let held = fx.st.wasm_limiter.clone().try_acquire_owned().expect("the only permit");
+        let (s, _, b) = async_post(&fx.st, "alice", Some("k-stop")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
+        let (s, _, replay) = async_post(&fx.st, "alice", Some("k-stop")).await;
+        assert_eq!((s, &replay), (StatusCode::ACCEPTED, &b), "[{leg}] the key replays while the operation waits");
+
+        let unstarted = tokio::time::timeout(WAIT, stop(&fx.st, Duration::ZERO)).await.expect("the stop ends").unwrap();
+        assert_eq!(unstarted, 1, "[{leg}]");
+        // Settled by the time the wait returns: nothing after it keeps the process alive.
+        let (s, op) = send(&fx.st, request_as("alice", "GET", &format!("/{}", op_name(&b)), None, false)).await;
+        assert_eq!(s, StatusCode::OK, "[{leg}] {op}");
+        assert!(op.contains("\"done\":true") && op.contains("\"unavailable\"") && op.contains("503"), "[{leg}] {op}");
+        assert_off_runtime(&fx.rec, rt, leg, &["idem_commit", "idem_forget", "op_settle"]);
+
+        drop(held);
+        // Another node on the same shared state, so a retry there runs.
+        let mut next = host(leg, None, 1);
+        Arc::get_mut(&mut next.st).expect("sole owner").shared = Arc::new(RecShared(fx.rec.clone()));
+        let (s, _, again) = async_post(&next.st, "alice", Some("k-stop")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {again}");
+        assert_ne!(op_name(&again), op_name(&b), "[{leg}] the retry replayed a 202 for a run that never happened");
+        wait_op_done(&next.st, "alice", &again, "the retry").await;
+        let runs = (fx.runs.load(Ordering::SeqCst), next.runs.load(Ordering::SeqCst));
+        assert_eq!(runs, (0, 1), "[{leg}] only the retry ran");
+    }
+}
+
+/// An operation that has not started at the signal still gets its turn, and the stop waits for it.
+async fn an_operation_waiting_at_the_signal_runs_before_the_stop_ends() {
+    for leg in LEGS {
+        let fx = host(leg, None, 1);
+        let held = fx.st.wasm_limiter.clone().try_acquire_owned().expect("the only permit");
+        let (s, _, b) = async_post(&fx.st, "alice", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
+        let stopping = stop(&fx.st, Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!stopping.is_finished(), "[{leg}] the stop ended with an accepted operation waiting");
+        drop(held);
+        assert_eq!(tokio::time::timeout(WAIT, stopping).await.expect("the stop ends").unwrap(), 0, "[{leg}]");
+        assert_eq!(fx.runs.load(Ordering::SeqCst), 1, "[{leg}]");
+        let (_, op) = send(&fx.st, request_as("alice", "GET", &format!("/{}", op_name(&b)), None, false)).await;
+        assert!(op.contains("\"done\":true") && op.contains("run-0"), "[{leg}] {op}");
+    }
+}
+
+/// Once the stop has closed the door a start is refused before an operation exists, and its key is free.
+async fn a_start_after_the_door_closed_is_refused_and_creates_nothing() {
+    for leg in LEGS {
+        let fx = host(leg, None, 256);
+        assert_eq!(stop(&fx.st, Duration::ZERO).await.unwrap(), 0);
+        let (s, h, b) = async_post(&fx.st, "alice", Some("k-late")).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "[{leg}] {b}");
+        assert!(b.contains("\"unavailable\"") && h.contains_key("retry-after"), "[{leg}] {b}");
+        assert!(!fx.rec.has("op_create"), "[{leg}] an operation was created");
+        assert!(fx.rec.has("idem_release"), "[{leg}] the key stayed claimed");
+        assert_eq!(fx.runs.load(Ordering::SeqCst), 0, "[{leg}]");
+    }
+}
+
+/// A start holds its key as pending while it commits, so an operation closed out in that moment waits for the commit
+/// before it takes the key back. A key given back too early would then be committed, for a run that never happens.
+async fn an_operation_closed_out_during_its_starts_commit_still_frees_the_key() {
+    let fx = host("mem", None, 1);
+    let _free = ReleaseOnDrop(fx.rec.clone());
+    let _held = fx.st.wasm_limiter.clone().try_acquire_owned().expect("the only permit");
+    fx.rec.commit_armed.store(true, Ordering::SeqCst);
+    let start = tokio::spawn(async_post(&fx.st, "alice", Some("k-commit")));
+    wait_for("the commit to reach the gate", || fx.rec.entered() >= 1).await;
+    let stopping = stop(&fx.st, Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.rec.timed_out(), "the machine stalled: the gate opened by itself");
+    assert!(!fx.rec.has("idem_forget"), "the key was given back before its start committed it");
+    assert!(!stopping.is_finished(), "the stop ended before the operation was settled");
+    fx.rec.release();
+    let (s, _, b) = start.await.unwrap();
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(tokio::time::timeout(WAIT, stopping).await.expect("the stop ends").unwrap(), 1);
+    assert_key_is_new_again(&fx, "k-commit", &b).await;
+}
+
+/// The retry on another node of the same shared state starts a second operation, and only that one runs.
+async fn assert_key_is_new_again(fx: &Fx, key: &str, first: &str) {
+    let mut next = host("mem", None, 1);
+    Arc::get_mut(&mut next.st).expect("sole owner").shared = Arc::new(RecShared(fx.rec.clone()));
+    let (s, _, again) = async_post(&next.st, "alice", Some(key)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{again}");
+    assert_ne!(op_name(&again), op_name(first), "the retry replayed a 202 for a run that never happened");
+    wait_op_done(&next.st, "alice", &again, "the retry").await;
+    assert_eq!((fx.runs.load(Ordering::SeqCst), next.runs.load(Ordering::SeqCst)), (0, 1), "only the retry runs");
+}
+
+/// An operation that has its permit and waits for a blocking thread when the door closes does not run. The one blocking
+/// thread is held by its own start's commit, so the run is queued behind it.
+#[test]
+fn an_operation_that_gets_its_thread_after_the_door_closed_does_not_run() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+        let fx = host("mem", None, 1);
+        let _free = ReleaseOnDrop(fx.rec.clone());
+        fx.rec.commit_armed.store(true, Ordering::SeqCst);
+        let start = tokio::spawn(async_post(&fx.st, "alice", Some("k-queued")));
+        wait_for("the commit to reach the gate", || fx.rec.entered() >= 1).await;
+        wait_for("the operation to take the permit", || fx.st.wasm_limiter.available_permits() == 0).await;
+        let stopping = stop(&fx.st, Duration::ZERO);
+        wait_for("the door to close", || fx.st.accepted_ops.accept().is_none()).await;
+        assert!(!fx.rec.timed_out(), "the machine stalled: the gate opened by itself");
+        fx.rec.release();
+        let (s, _, b) = start.await.unwrap();
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        assert_eq!(tokio::time::timeout(WAIT, stopping).await.expect("the stop ends").unwrap(), 1);
+        assert_eq!(fx.runs.load(Ordering::SeqCst), 0, "it ran after the door closed");
+        assert_key_is_new_again(&fx, "k-queued", &b).await;
+    });
+}
+
+#[test]
+fn accepted_operations_at_a_stop_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_operation_the_stop_came_before_is_settled_and_its_key_is_new_again,
+        an_operation_closed_out_during_its_starts_commit_still_frees_the_key,
+        an_operation_waiting_at_the_signal_runs_before_the_stop_ends,
+        a_start_after_the_door_closed_is_refused_and_creates_nothing,
     );
 }
 

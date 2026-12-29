@@ -120,6 +120,9 @@ pub(crate) trait SharedState: Send + Sync {
     /// Release a still-`Pending` claim under `ck` (the verb failed, or never started).
     /// A `Done` result a racing path already committed is left untouched.
     fn idem_release(&self, ck: &str);
+    /// Take back the outcome `result` committed under `ck`, so the key is new again. Any other state of the key, a
+    /// later outcome included, is left untouched.
+    fn idem_forget(&self, ck: &str, result: &[u8]);
 
     // --- Async operations (AIP-151), owner-scoped ---
 
@@ -315,6 +318,13 @@ impl SharedState for InProcessSharedState {
         // Only clear a still-`Pending` claim — never a `Done` result a racing path
         // may have already committed under the same key.
         if matches!(cache.get(ck), Some(IdemEntry::Pending)) {
+            cache.remove(ck);
+        }
+    }
+
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        let mut cache = self.idempotency.lock_safe();
+        if matches!(cache.get(ck), Some(IdemEntry::Done(r)) if r == result) {
             cache.remove(ck);
         }
     }
@@ -552,6 +562,19 @@ pub(crate) mod tests {
         assert!(matches!(s.idem_claim("ck2"), IdemOutcome::Claimed));
         s.idem_release("ck2");
         assert!(matches!(s.idem_claim("ck2"), IdemOutcome::Claimed));
+    }
+
+    #[test]
+    fn idem_forget_takes_back_only_the_outcome_it_names() {
+        let s = InProcessSharedState::new();
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Claimed));
+        s.idem_forget("ck", b"one");
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::InProgress), "a pending claim is left");
+        s.idem_commit("ck", b"one".to_vec());
+        s.idem_forget("ck", b"two");
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Replay(_)), "another outcome is left");
+        s.idem_forget("ck", b"one");
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Claimed), "the key is new again");
     }
 
     #[test]

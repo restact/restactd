@@ -11,10 +11,21 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal, postgres or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal|postgres) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal, postgres or all)"; exit 2 ;; esac
 done
+# The PostgreSQL leg runs only when it is named: `all` leaves it out, since it needs a server. RESTACT_DATABASE_URL is an
+# admin URL on it, and is taken out of the environment so that no other leg's host opens a database.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_PREFIX=conf; unset RESTACT_DATABASE_URL
+. ./scripts/lib/pg-db.sh
+PG_LEG=; HOST_FEATURES=()
+case ",$LEGS," in *,postgres,*)
+  [ -n "$PG_ADMIN_URL" ] || { echo "the postgres leg needs RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server)"; exit 2; }
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "the postgres leg needs psql or docker"; exit 2; }
+  PG_LEG=1; HOST_FEATURES=(--features restactd/postgres) ;;
+esac
+[ -z "$PG_ADMIN_URL" ] || [ -n "$PG_LEG" ] || echo "NOTE: RESTACT_DATABASE_URL is set, but the postgres leg runs only when RESTACT_CONFORMANCE_LEGS names it"
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
@@ -42,7 +53,7 @@ PORT="$RESTACT_TEST_PORT"
 HOST=
 SECRET="conf-secret-$$-padding-to-32-bytes"
 
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; pg_drop_db; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
 trap cleanup EXIT
 
 # Mint HS256 test tokens (so the suite can exercise authorization). If openssl
@@ -93,7 +104,7 @@ if [ -n "$ALICE" ]; then JWT_SECRET_VAL="$SECRET"; else JWT_SECRET_VAL=""; fi
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 say "Build host, conformance runner, and fixtures"
-cargo build -p restactd -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
+cargo build -p restactd -p restact-conformance ${HOST_FEATURES[@]+"${HOST_FEATURES[@]}"} >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component word-count || { echo "word-count build failed"; exit 2; }
 build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
@@ -312,7 +323,7 @@ core_minimal() {
 export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
-# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal, default all) picks the legs so scripts/ci/lanes.sh
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal|postgres, default all, which leaves postgres out) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled. The suite runs twice on this host.
 if leg inproc; then
@@ -512,6 +523,22 @@ identreal_leg() {
 if [ -n "$ALICE" ] && leg identreal; then
   identreal_leg "in-process executor" ""
   identreal_leg "process-isolation worker" 1
+fi
+
+# A host on PostgreSQL, on each executor backend, each on an empty database of its own. The suite runs once per host: that it
+# can run twice on one host is the inproc leg's to prove.
+if [ -n "$PG_LEG" ]; then
+  pg_fresh_db || exit 2
+  run_against "PostgreSQL, in-process executor" \
+    env $MCP_ON RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
+    RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
+  # The next host overwrites $LOG.
+  [ "$RC" -eq 0 ] || { cp "$LOG" "$LOG.inproc"; echo "in-process host log kept: $LOG.inproc"; }
+  pg_fresh_db || exit 2
+  run_against "PostgreSQL, process-isolation worker" \
+    env $MCP_ON RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process \
+    ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
+  pg_drop_db
 fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"

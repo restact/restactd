@@ -36,6 +36,7 @@ model {
 
     restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." { #Focus
         host = container "Host" "Serves the HTTP API and runs verbs under fuel, memory and time limits." "Rust · Wasmtime 52.0.1" { #Focus
+            accepted_ops = component "accepted_ops" "The asynchronous operations this host has answered 202 and not finished." "Rust module" { #HostHttpSurface }
             app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" { #HostHttpSurface }
             body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" { #HostHttpSurface }
             boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" { #HostHttpSurface }
@@ -712,7 +713,8 @@ views {
 
     view HostHttpSurface1 of restactd.host {
         title "HTTP surface (1 of 3)"
-        description "Modules from app_state through edge_auth and their dependencies."
+        description "Modules from accepted_ops through edge_auth and their dependencies."
+        include restactd.host.accepted_ops
         include restactd.host.app_state
         include restactd.host.body_budget
         include restactd.host.boot_error
@@ -729,7 +731,7 @@ views {
 
     view HostHttpSurface2 of restactd.host {
         title "HTTP surface (2 of 3)"
-        description "Modules from egress through principal_inflight and their dependencies."
+        description "Modules from egress through read_limiter and their dependencies."
         include restactd.host.compile_cache
         include restactd.host.egress
         include restactd.host.events
@@ -743,6 +745,7 @@ views {
         include restactd.host.management
         include restactd.host.object_list
         include restactd.host.principal_inflight
+        include restactd.host.read_limiter
         include restactd.host.registrations
         include restactd.host.registry
         include restactd.host.server
@@ -766,10 +769,9 @@ views {
 
     view HostHttpSurface3 of restactd.host {
         title "HTTP surface (3 of 3)"
-        description "Modules from read_limiter through write_scope and their dependencies."
+        description "Modules from registrations through write_scope and their dependencies."
         include restactd.host.http_util
         include restactd.host.http_verb
-        include restactd.host.read_limiter
         include restactd.host.registrations
         include restactd.host.replay_floor
         include restactd.host.response_budget

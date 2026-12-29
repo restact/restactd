@@ -33,6 +33,8 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * a postgres step runs the whole admin_durable test target with a required database, for the same reason;
   * postgres-lib (nightly and manual runs) runs the whole restactd library suite, no filter, with a database URL and every
     REQUIRE_ variable set, so a library test no filter names still runs with a database every night;
+  * postgres-conformance (nightly and manual runs) runs the conformance suite's postgres leg with a database URL and both
+    runners required;
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -40,7 +42,7 @@ import yaml
 
 REQUIRED_NAME = "spike-smoke + conformance (JS + Python required)"
 VERDICT_NEEDS = {"classify", "gate", "suites-host", "suites-lanes"}
-HEAVY = ("suites-host", "suites-lanes", "postgres-lib", "postgres", "otel", "wasm-runner")
+HEAVY = ("suites-host", "suites-lanes", "postgres-lib", "postgres-conformance", "postgres", "otel", "wasm-runner")
 SUITES = ("suites-host", "suites-lanes")
 GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
 UNGATED = ("static", "plugins-static", "supply-chain")
@@ -55,6 +57,9 @@ PG_ADMIN_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_RE
 PG_LIB_IF = ("${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && "
              "github.event_name != 'pull_request' && github.event_name != 'push' }}")
 PG_LIB_REQUIRE = ("RESTACT_TEST_REQUIRE_PG", "RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_PY", "RESTACT_REQUIRE_DEMO", "RESTACT_REQUIRE_SDK")
+PG_CONF_RUN = "scripts/conformance-test.sh"
+PG_CONF_NARROW = ("RESTACT_CONFORMANCE_ONLY", "RESTACT_CONFORMANCE_NO_SETUP")
+PG_CONF_ENV = {"RESTACT_CONFORMANCE_LEGS": "postgres", "RESTACT_REQUIRE_JS": "1", "RESTACT_REQUIRE_PY": "1"}
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
 NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
@@ -443,6 +448,23 @@ def check(wf):
             if str(env.get(var)) != "1":
                 errs.append(f"postgres-lib: the test step must set {var}=1 (without it a test that lacks its database or guest skips and passes)")
 
+    if str(job("postgres-conformance").get("if", "")).strip() != PG_LIB_IF:
+        errs.append(f"postgres-conformance: if must be exactly {PG_LIB_IF} (it runs in the nightly and on a manual run)")
+    pg_conf = [st for st in steps_of(job("postgres-conformance")) if str(st.get("run", "")).strip() == PG_CONF_RUN]
+    if not pg_conf:
+        errs.append(f"postgres-conformance: a step's run must be exactly '{PG_CONF_RUN}'")
+    for st in pg_conf:
+        key_step("postgres-conformance suite step", st)
+        env = st.get("env") or {}
+        if not env.get("RESTACT_DATABASE_URL"):
+            errs.append("postgres-conformance: the suite step must set RESTACT_DATABASE_URL")
+        for var, want in PG_CONF_ENV.items():
+            if str(env.get(var)) != want:
+                errs.append(f"postgres-conformance: the suite step must set {var}={want} (without it the suite runs on another store, or skips a tier and passes)")
+        for var in PG_CONF_NARROW:
+            if any(var in (e.get("env") or {}) for e in (st, job("postgres-conformance"), wf)):
+                errs.append(f"postgres-conformance: {var} must not be set (it narrows the suite)")
+
     # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
     # pushes still wait in the group, where the newest pending run replaces older pending ones.
     conc = wf.get("concurrency") or {}
@@ -490,6 +512,7 @@ def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
 def db_step(w): return next(s for s in steps_of(w["jobs"]["postgres"]) if " pg:: " in str(s.get("run", "")) and s.get("env"))
 def admin_step(w): return step_by(w, "postgres", "--test admin_durable")
 def lib_step(w): return step_by(w, "postgres-lib", "cargo test")
+def conf_step(w): return step_by(w, "postgres-conformance", PG_CONF_RUN)
 def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
 def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCREMENTAL" in str(s.get("run", "")))
 
@@ -560,6 +583,18 @@ def mutations():
     def m_lib_no_url(w): lib_step(w)["env"].pop("RESTACT_DATABASE_URL")
     def m_lib_no_require(w): lib_step(w)["env"].pop("RESTACT_TEST_REQUIRE_PG")
     def m_lib_no_js(w): lib_step(w)["env"].pop("RESTACT_REQUIRE_JS")
+    def m_conf_dropped(w): w["jobs"].pop("postgres-conformance")
+    def m_conf_every_run(w): w["jobs"]["postgres-conformance"]["if"] = w["jobs"]["otel"]["if"]
+    def m_conf_job_coe(w): w["jobs"]["postgres-conformance"]["continue-on-error"] = True
+    def m_conf_step_if(w): conf_step(w)["if"] = "${{ false }}"
+    def m_conf_or_true(w): conf_step(w)["run"] += " || true"
+    def m_conf_no_url(w): conf_step(w)["env"].pop("RESTACT_DATABASE_URL")
+    def m_conf_other_leg(w): conf_step(w)["env"]["RESTACT_CONFORMANCE_LEGS"] = "all"
+    def m_conf_no_js(w): conf_step(w)["env"].pop("RESTACT_REQUIRE_JS")
+    def m_conf_only_step(w): conf_step(w)["env"]["RESTACT_CONFORMANCE_ONLY"] = "CORE/DISC-01"
+    def m_conf_only_job(w): w["jobs"]["postgres-conformance"]["env"] = {"RESTACT_CONFORMANCE_ONLY": "CORE/DISC-01"}
+    def m_conf_no_setup_wf(w): w.setdefault("env", {})["RESTACT_CONFORMANCE_NO_SETUP"] = "1"
+    def m_conf_no_py(w): conf_step(w)["env"].pop("RESTACT_REQUIRE_PY")
     def m_no_build(w): drop_step(w, "suites-lanes", "build-py-runner")
     def m_build_coe(w): step_by(w, "suites-host", "build-js-runner")["continue-on-error"] = True
     def m_build_if(w): step_by(w, "suites-lanes", "build-examples")["if"] = "${{ false }}"

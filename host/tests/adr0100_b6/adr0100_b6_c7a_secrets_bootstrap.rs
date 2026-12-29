@@ -868,7 +868,7 @@ fn b6c7a_a_secrets_file_of_an_earlier_version_is_refused_and_left_as_it_was() {
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let said = "failed its boot check: it holds 1 entries of an earlier version of restactd";
     assert!(stderr.contains(said) && stderr.contains("set RESTACT_SECRETS_URL to a new file"), "stderr:\n{stderr}");
-    for held in ["ws/1/secrets/key", "b2xkLXNla3JpdA", "old-sekrit"] {
+    for held in ["old-sekrit", "b2xkLXNla3JpdA", "ws/1/secrets/key"] {
         assert!(!stderr.contains(held), "the refusal names {held}:\n{stderr}");
     }
     assert_eq!(std::fs::read_to_string(&path).expect("read it back"), old, "the refused start changed the file");
