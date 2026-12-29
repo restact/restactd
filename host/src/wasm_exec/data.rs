@@ -1947,6 +1947,7 @@ impl ExecCtx {
             &ReadLimits { page: page_bytes, window: page_bytes, ..ReadLimits::default() },
             MAX_QUERY_ANCESTOR_READS,
             deadline,
+            None,
         )
     }
 
@@ -1982,6 +1983,7 @@ impl ExecCtx {
             &ReadLimits::default(),
             MAX_QUERY_ANCESTOR_READS,
             None,
+            None,
         )
     }
 
@@ -2016,6 +2018,38 @@ impl ExecCtx {
             &ReadLimits::default(),
             max_ancestor_reads,
             deadline,
+            None,
+        )
+    }
+
+    /// A verb query of `select`'s members, with the other limits of [`query_objects`](Self::query_objects).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_selected(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        select: Option<&BTreeSet<String>>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            TokenPlane::Query,
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            limit,
+            token,
+            principal,
+            MAX_QUERY_SCAN,
+            &ReadLimits::default(),
+            MAX_QUERY_ANCESTOR_READS,
+            None,
+            select,
         )
     }
 
@@ -2043,7 +2077,12 @@ impl ExecCtx {
         limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
+        select: Option<&BTreeSet<String>>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let project = match select {
+            None => Projection::All,
+            Some(returned) => Projection::Only { returned, filter: predicate.map(|(key, _)| key), order: order_by },
+        };
         let (rows, next) = self.registry.judged(|| {
             self.query_page(
                 plane,
@@ -2058,7 +2097,7 @@ impl ExecCtx {
                 limits,
                 max_ancestor_reads,
                 deadline,
-                Projection::All,
+                project,
                 None,
             )
         })??;
@@ -2099,7 +2138,7 @@ impl ExecCtx {
                 &ReadLimits::default(),
                 MAX_QUERY_ANCESTOR_READS,
                 deadline,
-                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key) },
+                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key), order: None },
                 checks,
             )
         })??;
@@ -2110,8 +2149,8 @@ impl ExecCtx {
         Ok((listed, next))
     }
 
-    /// The page loop. `project` is what each row keeps of its members; only an unordered scan narrows it, and
-    /// only there do the site's `checks` judge a row.
+    /// The page loop. `project` is what each row keeps of its members; only the listing has the site's `checks`
+    /// judge a row.
     #[allow(clippy::too_many_arguments)]
     fn query_page(
         &self,
@@ -2191,6 +2230,7 @@ impl ExecCtx {
                     max_ancestor_reads,
                     deadline,
                     reads_at_start,
+                    project,
                 );
             }
         }
@@ -2223,6 +2263,8 @@ impl ExecCtx {
         // One load asks for up to a batch of rows, and about twice what was used after it stopped early.
         let most = if batch == 0 { usize::MAX } else { batch };
         let mut ask = most;
+        let mut names = BTreeSet::new();
+        let want = project.want(&mut names, principal.subject.as_deref());
         ancestor_memo_clear();
         ancestor_memo_bound(limits.memo);
         let mut out: Vec<PageRow> = Vec::new();
@@ -2251,7 +2293,7 @@ impl ExecCtx {
             let mut rest = keys.as_slice();
             while !rest.is_empty() {
                 let (examined, after, rows, _held) =
-                    self.load_keys(plane_label, rest, &mut ask, most, load_bytes, deadline)?;
+                    self.load_keys(plane_label, rest, &mut ask, most, want, checks.as_ref(), load_bytes, deadline)?;
                 rest = after;
                 let mut rows = rows.into_iter().peekable();
                 for key in examined {
@@ -2275,28 +2317,35 @@ impl ExecCtx {
                     scanned += 1;
                     let before = last_seen.replace(key.clone());
                     let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    // The order value places the row, so a page cannot do without it.
+                    let has_col = match order_by {
+                        Some(col) => Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, want)
+                            .value(col)
+                            .map_err(|_| left_out_fault(plane_label))?
+                            .is_some(),
+                        None => false,
+                    };
                     // A record that moved in the order since its key was read is a later page's, or none's.
                     if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key {
                         continue;
                     }
-                    if !is_addressable_object_path(&row.path) {
-                        continue;
-                    }
-                    let has_col = order_by.is_some_and(|col| row.attrs.contains_key(col));
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                     let route = checks.as_ref().map(|_| format!("{}:get", row.path));
                     let judge = checks.as_ref().zip(route.as_deref()).and_then(|(c, route)| c.row(route));
                     // A judged row is read whole, within the bound of a plain read. One past it is never shown.
                     let whole = judge.as_ref().map(|_| {
-                        let attrs = Cow::Borrowed(&*row.attrs);
-                        self.read_members(&row.path, attrs, principal, Keep::Bounded, Projection::All)
+                        let stored = Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, crate::store::Want::All);
+                        self.read_members(&row.path, stored, principal, Keep::Bounded, Projection::All)
                     });
-                    let oversized = matches!(whole, Some(Err(InvokeError::Refused { .. })));
+                    let oversized = matches!(whole, Some(Err(Unread::Failed(InvokeError::Refused { .. }))));
                     let read = match whole {
                         Some(read) if !oversized => read,
                         _ => {
-                            let attrs = row.attrs.take_or_borrow();
-                            self.read_members(&row.path, attrs, principal, Keep::Unbounded, project)
+                            let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, want);
+                            self.read_members(&row.path, stored, principal, Keep::Unbounded, project)
                         }
                     };
                     // A row whose walk faulted is omitted (the fault is logged); the page is a
@@ -2312,22 +2361,23 @@ impl ExecCtx {
                                 more = true;
                                 break 'fetch;
                             }
-                            let object = crate::store::QueryObject {
+                            let mut object = crate::store::QueryObject {
                                 order_value: row.path.clone(),
                                 path: row.path,
                                 readable: crate::store::Attrs::new(),
                                 order_rank: 1,
                             };
-                            let weight = page_weight(&object, order_by);
+                            let weight = weigh_row(&mut object, order_by, project);
                             if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                                 more = true;
                                 reason = "bytes";
                                 break 'fetch;
                             }
                             page_bytes.add(weight);
-                            out.push(PageRow { object, members: None });
+                            out.push(PageRow { object, members: None, weight });
                             continue;
                         }
+                        Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
                         _ => continue,
                     };
                     if !row_is_listed(listed, members, owner_is_caller) {
@@ -2390,9 +2440,8 @@ impl ExecCtx {
                     } else {
                         order_value
                     };
-                    project.after_filter(&mut readable);
-                    let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let weight = page_weight(&object, order_by);
+                    let mut object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
+                    let weight = weigh_row(&mut object, order_by, project);
                     // The first row always fits.
                     if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                         more = true;
@@ -2400,7 +2449,7 @@ impl ExecCtx {
                         break 'fetch;
                     }
                     page_bytes.add(weight);
-                    out.push(PageRow { object, members: Some(members) });
+                    out.push(PageRow { object, members: Some(members), weight });
                 }
             }
             if next.is_none() {
@@ -2465,25 +2514,29 @@ impl ExecCtx {
     fn load_prefix(
         &self,
         paths: &[String],
+        want: crate::store::Want<'_>,
         bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<(usize, Vec<crate::store::QueryRow>, HeldBytes)> {
-        let (rows, covered) = self.store.load_rows(paths, bytes, deadline)?;
+        let (rows, covered) = self.store.load_rows(paths, want, bytes, deadline)?;
         // A held record or note never judges a row loaded after it.
         ancestor_memo_drop_held();
-        let loaded = HeldBytes::of(rows.iter().map(|r| r.attrs.parsed_size()).sum());
+        let loaded = HeldBytes::of(rows.iter().map(|r| crate::store::loaded_row_size(want, r)).sum());
         Ok((covered, rows, loaded))
     }
 
     /// One load of a listing, asking for up to `ask` records, which then follows what this load covered.
-    /// Returns the keys it covers, the keys still to load, the records and what they hold.
-    #[allow(clippy::type_complexity)]
+    /// Returns the keys it covers, the keys still to load, the records and what they hold. A row one of `checks`
+    /// judges is shown whole to it, so its load is of whole records.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn load_keys<'k>(
         &self,
         plane: &'static str,
         keys: &'k [crate::store::PageKey],
         ask: &mut usize,
         most: usize,
+        want: crate::store::Want<'_>,
+        checks: Option<&PageChecks<'_>>,
         bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<
@@ -2492,7 +2545,10 @@ impl ExecCtx {
     > {
         wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
         let paths: Vec<String> = keys.iter().take(*ask).map(|k| k.path.clone()).collect();
-        let (covered, rows, held) = self.listing_call(plane, deadline, || self.load_prefix(&paths, bytes, deadline))?;
+        let judged = |path: &String| checks.is_some_and(|c| c.row(&format!("{path}:get")).is_some());
+        let want = if paths.iter().any(judged) { crate::store::Want::All } else { want };
+        let (covered, rows, held) =
+            self.listing_call(plane, deadline, || self.load_prefix(&paths, want, bytes, deadline))?;
         *ask = if covered < paths.len() { covered.saturating_mul(2) } else { ask.saturating_mul(2).min(most) };
         let (examined, rest) = keys.split_at(covered);
         Ok((examined, rest, rows, held))
@@ -2554,6 +2610,7 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
         reads_at_start: usize,
+        project: Projection<'_>,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         let after: Option<RowPlace> = match token {
             Some(t) => {
@@ -2585,6 +2642,8 @@ impl ExecCtx {
         let mut cur: Option<crate::store::Cursor> = None;
         let mut scanned = 0usize;
         let mut ask = PLACED_BATCH;
+        let mut names = BTreeSet::new();
+        let load = project.want(&mut names, principal.subject.as_deref());
         ancestor_memo_clear();
         ancestor_memo_bound(limits.memo);
         loop {
@@ -2602,7 +2661,7 @@ impl ExecCtx {
             let mut rest = keys.as_slice();
             while !rest.is_empty() {
                 let (examined, later, rows, _held) =
-                    self.load_keys("placed", rest, &mut ask, PLACED_BATCH, limits.path_batch, deadline)?;
+                    self.load_keys("placed", rest, &mut ask, PLACED_BATCH, load, None, limits.path_batch, deadline)?;
                 rest = later;
                 let mut rows = rows.into_iter().peekable();
                 for key in examined {
@@ -2625,17 +2684,21 @@ impl ExecCtx {
                     if !is_addressable_object_path(&row.path) {
                         continue;
                     }
-                    let has_col = row.attrs.contains_key(col);
+                    // The order value places the row, so a page cannot do without it.
+                    let has_col = Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, load)
+                        .value(col)
+                        .map_err(|_| left_out_fault(plane_label))?
+                        .is_some();
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                    let Ok(Members::Readable { attrs: readable, holders, count, listed, .. }) = self.read_members(
-                        &row.path,
-                        row.attrs.take_or_borrow(),
-                        principal,
-                        Keep::Unbounded,
-                        Projection::All,
-                    ) else {
-                        continue;
-                    };
+                    let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, load);
+                    let (readable, holders, count, listed) =
+                        match self.read_members(&row.path, stored, principal, Keep::Unbounded, project) {
+                            Ok(Members::Readable { attrs, holders, count, listed, .. }) => {
+                                (attrs, holders, count, listed)
+                            }
+                            Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
+                            _ => continue,
+                        };
                     if !row_is_listed(listed, count, owner_is_caller) {
                         continue;
                     }
@@ -2648,7 +2711,7 @@ impl ExecCtx {
                     // read is absent.
                     let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
                     let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                    let row = PageRow { object, members: Some(count) };
+                    let mut row = PageRow { object, members: Some(count), weight: 0 };
                     let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
                     if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
                         || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
@@ -2656,12 +2719,13 @@ impl ExecCtx {
                         continue;
                     }
                     let at = window.partition_point(|kept| cmp(kept.place(), row.place()) == std::cmp::Ordering::Less);
-                    window_bytes.add(page_weight(&row.object, Some(col)));
+                    row.weight = weigh_row(&mut row.object, Some(col), project);
+                    window_bytes.add(row.weight);
                     window.insert(at, row);
                     // At least one row stays.
                     while window.len() > want || (window.len() > 1 && window_bytes.bytes() > limits.window) {
                         let Some(last) = window.pop() else { break };
-                        window_bytes.give_back(page_weight(&last.object, Some(col)));
+                        window_bytes.give_back(last.weight);
                         dropped = Some((last.object.order_rank, last.object.order_value, last.object.path));
                     }
                 }
@@ -2678,7 +2742,7 @@ impl ExecCtx {
             .take(if limit == 0 { usize::MAX } else { limit })
             .enumerate()
             .take_while(|(at, row)| {
-                total = total.saturating_add(page_weight(&row.object, Some(col)));
+                total = total.saturating_add(row.weight);
                 *at == 0 || total <= limits.page
             })
             .count();
@@ -2767,18 +2831,38 @@ impl ExecCtx {
         })?
     }
 
+    /// What the read core names for one loaded row: members, holders, withheld names, how many members the caller
+    /// reads and whether they may list it. `None` where they may not read it.
+    #[cfg(test)]
+    pub(crate) fn names_of_row(
+        &self,
+        row: &crate::store::QueryRow,
+        want: crate::store::Want<'_>,
+        principal: &Principal,
+    ) -> Option<String> {
+        let stored = || Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, want);
+        let read = self.read_members(&row.path, stored(), principal, Keep::Unbounded, Projection::Names);
+        let Ok(Members::Readable { attrs, holders, count, hidden, listed }) = read else { return None };
+        let mut withheld = self.withheld_members(&row.path, &stored(), &attrs);
+        withheld.extend(hidden);
+        let members: Vec<&String> = attrs.keys().collect();
+        let withheld: Vec<&str> = withheld.iter().map(|w| w.name.as_str()).collect();
+        Some(format!("{members:?} held {holders:?} withheld {withheld:?} count {count} listed {listed:?}"))
+    }
+
     fn read_withheld_from(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        let stored = Stored::whole(Cow::Borrowed(attrs));
         let Members::Readable { attrs: readable, hidden, .. } =
-            self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?
+            self.read_members(object_path, stored, principal, Keep::Bounded, Projection::All)?
         else {
             return Ok(None);
         };
-        let mut withheld = self.withheld_members(object_path, attrs, &readable);
+        let mut withheld = self.withheld_members(object_path, &Stored::whole(Cow::Borrowed(attrs)), &readable);
         withheld.extend(hidden);
         Ok(Some((readable, withheld)))
     }
@@ -2788,11 +2872,12 @@ impl ExecCtx {
     fn withheld_members(
         &self,
         object_path: &str,
-        attrs: &crate::store::Attrs,
+        stored: &Stored<'_>,
         readable: &crate::store::Attrs,
     ) -> Vec<Withheld> {
-        attrs
-            .keys()
+        stored
+            .names()
+            .into_iter()
             .filter(|name| {
                 !readable.contains_key(*name)
                     && !is_reserved_property(name)
@@ -3069,8 +3154,8 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
-        let members =
-            self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?;
+        let stored = Stored::whole(Cow::Borrowed(attrs));
+        let members = self.read_members(object_path, stored, principal, Keep::Bounded, Projection::All)?;
         Ok(members.readable())
     }
 
@@ -3079,11 +3164,11 @@ impl ExecCtx {
     fn read_members(
         &self,
         object_path: &str,
-        attrs: Cow<'_, crate::store::Attrs>,
+        stored: Stored<'_>,
         principal: &Principal,
         keep: Keep,
         project: Projection<'_>,
-    ) -> std::result::Result<Members, InvokeError> {
+    ) -> std::result::Result<Members, Unread> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /act` listing (`list_objects`, which only enumerates objects
@@ -3092,33 +3177,36 @@ impl ExecCtx {
         // properties; it must never make a never-created path readable just because
         // some ancestor/prototype declares an `inherit` default. (`object_policy`
         // and `object_delete` apply the same `attrs.is_empty()` existence test.)
-        if attrs.is_empty() {
+        if stored.is_empty() {
             return Ok(Members::Denied { unresolvable: false, listed: false });
         }
+        // The owner and the gate are read from these, whatever the load was asked for.
+        stored.value("$owner")?;
+        stored.value("$policy")?;
         // F1: the `owner` matcher in a property ACL is the OBJECT's
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
-        let acl_owner = acl_owner_of(&attrs, None);
+        let acl_owner = acl_owner_of(&stored.attrs, None);
         // Value inheritance (ADR-0031, ADR-0112 A1): a declared `inherit`
         // property this object does NOT store takes the nearest ancestor value that
         // `principal` could read on that ancestor (gated at the holder), else the
         // declared `default`, which is gated by the rule in effect at this object.
         let rules = self.registry.effective_properties(object_path);
-        let wanted: Vec<&PropertyRule> =
-            rules.iter().filter(|r| r.inherits() && !attrs.contains_key(r.name())).collect();
+        let wanted: Vec<&PropertyRule> = rules.iter().filter(|r| r.inherits() && !stored.holds(r.name())).collect();
         // Object-level read gate (ADR-0062, ADR-0226): the effective `$policy.read` gates the whole object,
         // above the per-property ACLs below. A denial reads as absent (`404`, and left out of `GET /act`), so
         // it is no existence oracle.
         // What the rules below ask of a `prop:` name, each list read once.
         let asked: BTreeSet<&str> = rules.iter().flat_map(PropertyRule::read_prop_names).collect();
-        let named = crate::policy::naming(principal, asked.into_iter().filter_map(|n| attrs.get_key_value(n)));
+        let named = stored.naming(principal, &asked);
+        let gate = stored.gate(principal);
         let ask = Ask {
             path: object_path,
             principal,
             held: Held::NOTHING,
             keep,
             project,
-            gate: Some(&attrs),
+            gate: Some(&gate),
             defaults: Some((&named, &acl_owner)),
         };
         let (inherited, hidden, listed) = match self.inherit_pass(ask, &wanted)? {
@@ -3151,10 +3239,25 @@ impl ExecCtx {
             // [`Self::member_read_permitted`] over the rules this read already holds.
             rule_named(&rules, name).is_none_or(|r| r.admits_member_read(principal, &acl_owner, &named))
         };
-        // One verdict per stored member, in key order.
-        let admitted: Vec<bool> = attrs.keys().map(|name| admits(name)).collect();
-        let count = admitted.iter().filter(|a| **a).count() + inherited.len();
+        // A left-out member counts as any other. An answer that names one has no value to give, unless names are all
+        // it gives.
+        let mut names_alone = Vec::new();
+        let mut left_count = 0;
+        for name in stored.valueless().filter(|name| admits(name)) {
+            left_count += 1;
+            if project.lists(name) {
+                if !matches!(project, Projection::Names) {
+                    return Err(Unread::LeftOut);
+                }
+                names_alone.push((name.clone(), serde_json::Value::Null));
+            }
+        }
+        // One verdict per value held, in key order.
+        let admitted: Vec<bool> = stored.attrs.keys().map(|name| stored.want.builds(name) && admits(name)).collect();
+        let count = admitted.iter().filter(|a| **a).count() + left_count + inherited.len();
         let mut admitted = admitted.into_iter();
+        drop(gate);
+        let attrs = stored.attrs;
         let mut readable: crate::store::Attrs = match attrs {
             Cow::Owned(mut own) => {
                 #[cfg(test)]
@@ -3181,6 +3284,7 @@ impl ExecCtx {
                 })
                 .collect(),
         };
+        readable.extend(names_alone);
         let mut holders: Vec<String> = Vec::new();
         for member in inherited {
             if let Some(holder) = member.holder {
@@ -4499,8 +4603,10 @@ impl ExecCtx {
                     }
                     // One read gate and one tag for both kinds (ADR-0148 D1/D6), taken on THIS pass's attrs so
                     // a re-resolved read tags the value it serves. A mount slot answers as one with no blob.
-                    let members =
-                        self.read_members(path, Cow::Borrowed(&attrs), principal, Keep::Bounded, Projection::All);
+                    let stored = Stored::whole(Cow::Borrowed(&attrs));
+                    let members = self
+                        .read_members(path, stored, principal, Keep::Bounded, Projection::All)
+                        .map_err(InvokeError::from);
                     let (readable, etag) = match members {
                         Ok(Members::Readable { attrs: readable, .. }) => self.tagged(path, &attrs, readable),
                         // restact#205: a denial caused by an unresolvable governing policy (store
@@ -4603,7 +4709,8 @@ impl ExecCtx {
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
             wall_check(deadline)?;
-            self.read_members(object_path, Cow::Owned(attrs), principal, Keep::Unbounded, Projection::Names)?
+            let stored = Stored::whole(Cow::Owned(attrs));
+            self.read_members(object_path, stored, principal, Keep::Unbounded, Projection::Names)?
                 .readable()
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
@@ -4675,10 +4782,12 @@ impl ExecCtx {
     ) -> std::result::Result<(), InvokeError> {
         let _memo = AncestorMemoScope::open();
         ancestor_memo_bound(limits.memo);
+        let mut names = BTreeSet::new();
+        let want = Projection::Names.want(&mut names, principal.subject.as_deref());
         let mut rest = chunk;
         while !rest.is_empty() {
             wall_check(deadline)?;
-            let (covered, rows, _held) = self.load_prefix(rest, limits.shape_chunk, deadline).map_err(|e| {
+            let (covered, rows, _held) = self.load_prefix(rest, want, limits.shape_chunk, deadline).map_err(|e| {
                 // A load the deadline cut short is a timeout, not a store fault.
                 wall_check(deadline).err().unwrap_or_else(|| store_fault(object_path, "read", &e))
             })?;
@@ -4686,9 +4795,9 @@ impl ExecCtx {
             for mut row in rows {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                let attrs = row.attrs.take_or_borrow();
+                let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, want);
                 if let Members::Readable { holders, count, listed, .. } =
-                    self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
+                    self.read_members(&row.path, stored, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if row_is_listed(listed, count, owner_is_caller) {
                         observe_read(&row.path);
@@ -7317,21 +7426,26 @@ pub(crate) fn verb_page_bytes(memory: usize, divisor: usize) -> usize {
     (memory / divisor).min(PAGE_BYTES)
 }
 
-/// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A
-/// number's text is left out, since the stores may spell it differently. An array or object order value crosses to a verb a second time, so it counts as it does among the values.
-fn page_weight(row: &crate::store::QueryObject, order_by: Option<&str>) -> usize {
+/// Drops the members kept only to filter and place the row, and returns what it weighs in its page: what the caller
+/// is given, and nothing a hidden record can move. A number's text is left out, since the stores may spell it
+/// differently. An array or object order value crosses to a verb a second time, so it counts as it does among the
+/// values, also when `project` does not return it.
+fn weigh_row(row: &mut crate::store::QueryObject, order_by: Option<&str>, project: Projection<'_>) -> usize {
     let order = match row.order_rank {
         1 => row.order_value.len(),
         4 | 5 => order_by.and_then(|col| row.readable.get(col)).map_or(0, crate::strict_json::parsed_size),
         _ => 0,
     };
+    project.after_filter(&mut row.readable);
     crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
 }
 
-/// One row of a page, and how many members the caller reads on its object: `None` where they may only list it.
+/// One row of a page, how many members the caller reads on its object (`None` where they may only list it) and
+/// what it weighs.
 struct PageRow {
     object: crate::store::QueryObject,
     members: Option<usize>,
+    weight: usize,
 }
 
 impl PageRow {
@@ -7419,6 +7533,118 @@ impl Members {
             Members::Denied { .. } => None,
         }
     }
+}
+
+/// Why the read core answered nothing.
+enum Unread {
+    /// Something needs a value the load left out. It fails the whole page, where a row that cannot be read is
+    /// skipped.
+    LeftOut,
+    Failed(InvokeError),
+}
+
+impl From<inherit_pass::PassError> for Unread {
+    fn from(e: inherit_pass::PassError) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+impl From<Unread> for InvokeError {
+    fn from(e: Unread) -> Self {
+        match e {
+            Unread::LeftOut => InvokeError::Unavailable("a stored value this read needs was not loaded".to_string()),
+            Unread::Failed(e) => e,
+        }
+    }
+}
+
+/// One object's record as a read holds it: the values it has, and of the stored members it has none for, their
+/// names and whether each value names the caller the load was made for. Ask it, not the values alone, whether a
+/// member is stored.
+struct Stored<'a> {
+    attrs: Cow<'a, crate::store::Attrs>,
+    left_out: &'a crate::store::LeftOut,
+    /// What the load asked for. A value it did not ask for is not the read's to use, also where a store gave it.
+    want: crate::store::Want<'a>,
+}
+
+impl<'a> Stored<'a> {
+    fn whole(attrs: Cow<'a, crate::store::Attrs>) -> Self {
+        static NOTHING: crate::store::LeftOut = crate::store::LeftOut(BTreeMap::new());
+        Self { attrs, left_out: &NOTHING, want: crate::store::Want::All }
+    }
+
+    fn of(
+        attrs: Cow<'a, crate::store::Attrs>,
+        left_out: &'a crate::store::LeftOut,
+        want: crate::store::Want<'a>,
+    ) -> Self {
+        Self { attrs, left_out, want }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.attrs.is_empty() && self.left_out.0.is_empty()
+    }
+
+    fn holds(&self, name: &str) -> bool {
+        self.attrs.contains_key(name) || self.left_out.0.contains_key(name)
+    }
+
+    /// Every stored name, in key order.
+    fn names(&self) -> BTreeSet<&String> {
+        self.attrs.keys().chain(self.left_out.0.keys()).collect()
+    }
+
+    /// The value of `name`; `None` where it is not stored.
+    fn value(&self, name: &str) -> Result<Option<&serde_json::Value>, Unread> {
+        match self.attrs.get(name).filter(|_| self.want.builds(name)) {
+            None if self.holds(name) => Err(Unread::LeftOut),
+            value => Ok(value),
+        }
+    }
+
+    /// The stored names this read has no value for.
+    fn valueless(&self) -> impl Iterator<Item = &String> {
+        self.left_out.0.keys().chain(self.attrs.keys().filter(|name| !self.want.builds(name)))
+    }
+
+    /// The left-out members whose values name `p`, as [`crate::policy::naming`] gives a member.
+    fn left_out_naming<'s>(&'s self, p: &'s Principal) -> impl Iterator<Item = (String, serde_json::Value)> + 's {
+        p.subject.iter().flat_map(move |subject| {
+            let named = self.left_out.0.iter().filter(|(_, names_them)| **names_them);
+            named.map(move |(name, _)| (name.clone(), serde_json::Value::from(subject.as_str())))
+        })
+    }
+
+    /// What names `p` among the members `asked`: judged from a value here, else as the load answered.
+    fn naming(&self, p: &Principal, asked: &BTreeSet<&str>) -> crate::store::Attrs {
+        let mut named = crate::policy::naming(p, asked.iter().filter_map(|n| self.attrs.get_key_value(*n)));
+        named.extend(self.left_out_naming(p).filter(|(name, _)| asked.contains(name.as_str())));
+        named
+    }
+
+    /// The record the object's own gate reads. A `$policy` asks of a member's value only whether it names the
+    /// caller, so where a left-out one does, the `$` members and what names `p` stand for the record.
+    fn gate(&self, p: &Principal) -> Cow<'_, crate::store::Attrs> {
+        if !self.left_out.0.values().any(|names_them| *names_them) {
+            return Cow::Borrowed(&self.attrs);
+        }
+        let (system, members): (Vec<_>, Vec<_>) = self.attrs.iter().partition(|(name, _)| is_reserved_property(name));
+        let mut gate = crate::policy::naming(p, members.into_iter());
+        gate.extend(system.into_iter().map(|(name, value)| (name.clone(), value.clone())));
+        gate.extend(self.left_out_naming(p));
+        Cow::Owned(gate)
+    }
+}
+
+/// A load left out a value the page needs: the store's fault, so there is no page.
+fn left_out_fault(plane: &'static str) -> PageTokenError {
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "{} store_error plane={plane} err=a value the page needs was left out of its load",
+        crate::telemetry::facade::LOG_QUERY,
+    );
+    PageTokenError::StoreUnavailable
 }
 
 #[cfg(test)]
@@ -11430,6 +11656,7 @@ mod tests {
                         10_000,
                         &ReadLimits::default(),
                         50,
+                        None,
                         None,
                     )
                     .expect("page");
