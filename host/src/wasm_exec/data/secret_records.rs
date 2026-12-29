@@ -542,15 +542,15 @@ impl ExecCtx {
                     last_seen = Some(key.clone());
                     let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
                     let Some(name) = row.path.strip_prefix(RECORD_PREFIX) else { continue };
-                    if row.attrs.is_empty() {
+                    let record = judged_record(row.attrs.take_or_borrow().into_owned());
+                    if record.is_empty() {
                         continue;
                     }
-                    row.attrs.entry("$policy".into()).or_insert_with(|| birth_policy_json().into());
                     // A record whose policy cannot be resolved is left out, as from the object listing.
-                    if !self.effective_object_policy(name, &row.attrs).allows_read(principal) {
+                    if !self.effective_object_policy(name, &record).allows_read(principal) {
                         continue;
                     }
-                    let members = shown_members(&row.attrs);
+                    let members = shown_members(&record);
                     let weight = crate::store::row_parsed_size(&members).saturating_add(name.len());
                     let full = held.bytes().saturating_add(weight) > limits.page;
                     if page.len() == limit || (!page.is_empty() && full) {
