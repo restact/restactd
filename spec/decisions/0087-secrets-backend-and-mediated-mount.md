@@ -275,6 +275,8 @@ server to be asked it. It can now answer the question itself.
 - **A deployment asks before it takes a lock.** The lookup can be as slow as the service it asks, and the deployment's lock covers
   the object the verb hangs from and, on PostgreSQL, a pooled connection. Under the lock the answer counts only if the secret, scheme,
   route and owner are still the ones asked about; otherwise the deployment is `503` and can be repeated. Each delivery asks again.
+  A deployer whom the root-scope rule or the object gate refuses is not asked for, because the time the lookup takes would tell
+  them whether a verb is there. Both are decided again under the lock.
 - **A call nobody waits for is not sent.** Where the lookup outlasts the request, the connector call is refused before the send.
 - **One source per server.** Two lookups, or one beside `RESTACT_SECRETS_URL`, refuse the boot.
 - **Discovery.** `webhook-verification`, `mediated-egress` and `llm-connector` need a source of secrets, of either form.
