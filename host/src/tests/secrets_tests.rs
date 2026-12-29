@@ -14,11 +14,13 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
+use crate::policy::Subject;
 use crate::secret_lookup::{Refused, SecretParts, SecretRequest, SecretUse};
 use crate::store::{Attrs, AttrsExt, MemStore};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, backends_own_db, uniq};
 use crate::tests::secrets_rig::*;
+use crate::tests::test_support::declare_members;
 use crate::wasm_exec::secret_records::record_key;
 
 const NAME: &str = "ws/stripe";
@@ -1092,7 +1094,8 @@ async fn a_record_is_no_object() {
 }
 
 /// Every listing passes over a record: by path or by a property, up and down, filtered or not, and a row at a time, so
-/// that a page also ends next to one. The filter's value is the record's own, and its owner asks.
+/// that a page also ends next to one. The filter's value is the record's own, and its owner asks. Once a property's read
+/// depends on the row, an ordering by it has a page loop of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_listing_or_shape_names_a_record() {
     let alice = who("alice");
@@ -1105,24 +1108,32 @@ async fn no_listing_or_shape_names_a_record() {
             let object = Attrs::from([("$owner".into(), json!("alice")), ("version".into(), json!(held))]);
             r.store.put_attrs(path, &object).unwrap();
         }
-        for order_by in [None, Some("version"), Some("connectors")] {
-            for descending in [false, true] {
-                for predicate in [None, Some(("version", held.as_str()))] {
-                    let what = format!("{}: {order_by:?} {descending} {}", b.name, predicate.is_some());
-                    let (mut paths, mut token) = (Vec::new(), None);
-                    for _ in 0..10 {
-                        let (rows, next) = r
-                            .exec
-                            .query_objects("", order_by, descending, predicate, 1, token.as_deref(), &alice)
-                            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                        paths.extend(rows.into_iter().map(|row| row.path));
-                        token = next;
-                        if token.is_none() {
-                            break;
-                        }
+        let walk = |order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, what: &str| {
+            let what = format!("{}, {what}: {order_by:?} {descending} {}", b.name, predicate.is_some());
+            let (mut paths, mut token) = (Vec::new(), None);
+            for _ in 0..10 {
+                let (rows, next) = r
+                    .exec
+                    .query_objects("", order_by, descending, predicate, 1, token.as_deref(), &alice)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                paths.extend(rows.into_iter().map(|row| row.path));
+                token = next;
+                if token.is_none() {
+                    break;
+                }
+            }
+            paths.sort();
+            assert_eq!((paths, token), (vec!["0/a".to_string(), "zz/a".to_string()], None), "{what}");
+        };
+        for what in ["undeclared", "declared"] {
+            if what == "declared" {
+                declare_members(&r.exec, "zz/{id}:decl", &["version"], vec![Subject::Owner]);
+            }
+            for order_by in [None, Some("version"), Some("connectors")] {
+                for descending in [false, true] {
+                    for predicate in [None, Some(("version", held.as_str()))] {
+                        walk(order_by, descending, predicate, what);
                     }
-                    paths.sort();
-                    assert_eq!((paths, token), (vec!["0/a".to_string(), "zz/a".to_string()], None), "{what}");
                 }
             }
         }
