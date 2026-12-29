@@ -841,6 +841,16 @@ remove_matrix() {
     exact "[$p] updatif writes when the compared property matches" 'ok' -H "$BH" -X POST -H 'Content-Type: text/plain' --data-binary "updatif $other z 1 7 y" "$B/act/$o:wrun"
     body  "[$p] ...z is written" '"z":"1"' -H "$AH" "$B/act/$other"
     body  "[$p] ...the compared property is unchanged" '"y":"7"' -H "$AH" "$B/act/$other"
+    # A composed verb commits first, so its delete lands between the root's held update and the root's commit.
+    local kept="$p/held-kept" gone="$p/held-gone" dpol='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}'
+    code "[$p] deploy the probe as $p/{id}:hroot, calling the two objects" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" "$B/act/modules?verb=$p/%7Bid%7D:hroot&kind=action&exec=public&object=allow&calls=$kept:wrun,$gone:wrun&$WALL"
+    code "[$p] seed $kept" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$dpol}" "$B/act/$kept"
+    code "[$p] seed $gone" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$dpol}" "$B/act/$gone"
+    exact "[$p] control: a held update and set, with a composed read, answer ok" $'ok\nok\n1' -H "$BH" -X POST -H 'Content-Type: text/plain' --data-binary "updat $kept a 2"$'\n'"set b 9"$'\n'"call $kept:wrun getat $gone a" "$B/act/$kept:hroot"
+    body  "[$p] ...the update is stored" '"a":"2"' -H "$AH" "$B/act/$kept"
+    body  "[$p] ...and the held set" '"b":"9"' -H "$AH" "$B/act/$kept"
+    rw_call "[$p] a held update whose object a composed verb deleted is a conflict" 409 '"restact_code":"conflict"' -H "$BH" -X POST -H 'Content-Type: text/plain' --data-binary "updat $gone a 2"$'\n'"set b 9"$'\n'"call $gone:wrun delat $gone" "$B/act/$gone:hroot"
+    code  "[$p] ...the object is not made again" 404 -H "$AH" "$B/act/$gone"
     code "[$p] seed $p/t1" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/act/$p/t1"
     code "[$p] seed $p/t2" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/act/$p/t2"
     c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary $'rm a\nrmat '"$p/t2"$' a\nfail' "$B/act/$p/t1:wrun")"
