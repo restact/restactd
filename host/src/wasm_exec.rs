@@ -2294,7 +2294,8 @@ impl ForeignBuf {
         {
             return false;
         }
-        let stale = |n: &str| !self.wrote.contains(n) && registry.declaration_changed(path, n, self.noted);
+        // A `prop:` name the frame wrote counts too: it wrote the value, not who may read it.
+        let stale = |n: &str| registry.declaration_changed(path, n, self.noted);
         registry.any_read_name(path, name, self.noted, stale) || by.is_some_and(|r| r.read_prop_names().any(stale))
     }
 }

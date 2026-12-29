@@ -999,8 +999,12 @@ impl Registry {
         noted: u64,
         mut stale: impl FnMut(&str) -> bool,
     ) -> bool {
-        self.declaration_mark() != noted
-            && (stale(name) || self.resolve_property(object_path, name).is_some_and(|r| r.read_prop_names().any(stale)))
+        if self.declaration_mark() == noted {
+            return false;
+        }
+        // The rule first, then `name`: a rule that replaced the one the read was judged by has marked `name`.
+        let rule = self.resolve_property(object_path, name);
+        rule.is_some_and(|r| r.read_prop_names().any(&mut stale)) || stale(name)
     }
 
     /// [`Self::declaration_changed`] for all that judges a read of `name`.
