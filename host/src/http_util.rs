@@ -548,7 +548,7 @@ macro_rules! task_failed {
         concat!("the ", $what, " task failed")
     }};
     ($target:expr, $what:literal, $route:expr, $join:expr) => {{
-        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        tracing::error!(target: $target, route = %crate::egress::escape_field(&$route), "{} task failed: {}", $what, $join);
         concat!("the ", $what, " task failed")
     }};
 }
