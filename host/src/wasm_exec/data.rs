@@ -5893,21 +5893,30 @@ impl ExecCtx {
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
+                // Noted before any holder's row is read.
+                let noted = self.registry.declaration_mark();
                 // A principal who may not read the property is told only that the swap did not
                 // apply, whatever `expected` is: a comparison would otherwise leak the value.
-                if !current.is_empty() && !self.may_read_property(object_path, compare, principal, current)? {
-                    return Err(cas_unmet(called, compare, object_path));
+                let readable =
+                    current.is_empty() || self.may_read_property(object_path, compare, principal, current)?;
+                let met = readable && {
+                    let observed = self.object_get_at_in(
+                        object_path,
+                        compare,
+                        principal,
+                        current,
+                        false,
+                        Held::NOTHING,
+                        &mut |_, _| (),
+                    )?;
+                    &observed == expected
+                };
+                // An unstored member is what the declarations give, so one of them changing during the look-up
+                // answers `unavailable`. A write lock is held, so the look-up is not repeated.
+                if !current.contains_key(compare) && self.registry.read_changed(object_path, compare, noted) {
+                    return Err(super::redeclared());
                 }
-                let observed = self.object_get_at_in(
-                    object_path,
-                    compare,
-                    principal,
-                    current,
-                    false,
-                    Held::NOTHING,
-                    &mut |_, _| (),
-                )?;
-                if &observed != expected {
+                if !met {
                     return Err(cas_unmet(called, compare, object_path));
                 }
                 Ok(())
