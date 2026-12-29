@@ -430,10 +430,8 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
     })
 }
 
-/// Runs `work` to its end while `held` keeps its rows locked: whether a statement waited for one of those rows,
-/// and what `work` returned. The server says who waits, so a slow machine is not taken for a wait. `held` is
-/// rolled back when a wait shows, and before the panic for work that does neither in 60 s (it may wait for the
-/// table lock of `held`), so a failure cannot hang the suite.
+/// Whether `work` waited for a row `held` locks, and what it returned. The server says who waits, so a slow machine
+/// is not taken for a wait; the 60 s bound work stuck on anything else.
 pub(crate) async fn waited_on_held_rows<T>(
     mut held: sqlx::Transaction<'_, sqlx::Postgres>,
     work: tokio::task::JoinHandle<T>,
