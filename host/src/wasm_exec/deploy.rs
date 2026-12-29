@@ -395,10 +395,6 @@ pub(crate) fn take_validation_spend() -> Option<u64> {
     VALIDATION_SPEND.with(|c| c.take())
 }
 
-/// Contract functions the linker provides for the script runners while their feature tokens are not advertised
-/// (`object-update`). An uploaded component importing one is refused.
-const UNSUPPORTED_FUNCTIONS: &[(&str, &[&str])] = &[("rest-act:plugin/object", &["update-at", "update-at-if"])];
-
 impl WasmtimeExecutor {
     /// The lock-free half of a replacement, for a caller that takes the object and verb locks
     /// before it commits: compile `bytes` against the options the verb is registered with now.
@@ -660,12 +656,6 @@ impl WasmtimeExecutor {
         // always linked, so only the function names tell. Wasm components only, as for `llm` above.
         if !self.ctx.object_delete_supported {
             if let Some(bad) = self.function_import(&component, "rest-act:plugin/object", &["delete", "delete-at"]) {
-                return Err(DeployError::DisallowedImport(bad));
-            }
-        }
-        // The same for the functions whose feature tokens this host does not advertise.
-        for (interface, functions) in UNSUPPORTED_FUNCTIONS {
-            if let Some(bad) = self.function_import(&component, interface, functions) {
                 return Err(DeployError::DisallowedImport(bad));
             }
         }

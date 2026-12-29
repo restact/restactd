@@ -136,11 +136,9 @@ const CONTRACT_TYPES: &str = r#"
   (export "call-limits" (type $limits (eq $l0)))
 "#;
 
-/// A contract function whose feature token this host does not advertise is refused at upload by its name, although the
-/// linker provides it for the script runners. The imports have their contract types, so the linker accepts them and
-/// only the gate can refuse; the first three cases show that the fixture's types link.
+/// The contract functions behind their own feature tokens are accepted at upload, imported with their contract types.
 #[test]
-fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
+fn a_function_behind_an_advertised_token_deploys() {
     let set_at = r#"(param "path" string) (param "name" string) (param "value" $value)"#;
     let query = r#"(param "prefix" string) (param "order-by" (option string)) (param "descending" bool)
       (param "predicate" (option (tuple string string))) (param "limit" u32) (param "cursor" (option $cursor))"#;
@@ -148,31 +146,25 @@ fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
     let written = "(result (result (error $error)))";
     let answered = "(result (result (list u8) (error $error)))";
     let cases = [
-        ("object", "set-at", format!("{set_at} {written}"), true),
-        ("object", "query", format!("{query} (result $page)"), true),
-        ("compose", "invoke", format!("{invoke} {answered}"), true),
-        ("object", "update-at", format!("{set_at} {written}"), false),
+        ("object", "set-at", format!("{set_at} {written}")),
+        ("object", "query", format!("{query} (result $page)")),
+        ("compose", "invoke", format!("{invoke} {answered}")),
+        ("object", "update-at", format!("{set_at} {written}")),
         (
             "object",
             "update-at-if",
             format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
-            false,
         ),
-        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#), true),
-        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#), true),
+        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#)),
+        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#)),
     ];
-    for (interface, function, signature, provided) in cases {
+    for (interface, function, signature) in cases {
         let name = format!("rest-act:plugin/{interface}@0.1.0");
         let import =
             format!(r#"(import "{name}" (instance {CONTRACT_TYPES} (export "{function}" (func {signature}))))"#);
         let bytes = crate::tests::link_at_deploy_tests::verb_component(&import);
-        match (exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)), provided) {
-            (Ok(_), true) => {}
-            (Err(DeployError::DisallowedImport(i)), false) => {
-                assert_eq!(i, format!("{name} (function '{function}')"));
-            }
-            (Err(other), _) => panic!("{function}: provided={provided}, got {other:?}"),
-            (Ok(_), false) => panic!("{function}: granted without its token"),
+        if let Err(e) = exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)) {
+            panic!("{function}: {e:?}");
         }
     }
 }
