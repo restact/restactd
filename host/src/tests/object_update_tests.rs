@@ -5,6 +5,7 @@
 //! that also knows the two writes. Script lines, one result line each:
 //! `upd path name value`, `updif path name value expected compare` (`-` is none), `big|setbig path name`,
 //! `set name value`, `setat path name value`, `get name`, `getat path name`, `del`, `delat path`, `fail`.
+//! The `vrw_` tests deploy `examples/obj-remove-probe` for the WIT imports.
 //! Every behaviour test loops `backends`. Process isolation is covered black-box.
 
 use std::sync::{Arc, Barrier};
@@ -16,10 +17,11 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::object_remove_tests::{
-    code, declared, have_runner, line_of, pdef, principal, Fx, OPEN, OWNER_ONLY, PUBLIC_READ,
+    code, declared, have_probe, have_runner, line_of, pdef, principal, Fx, OPEN, OWNER_ONLY, PUBLIC_READ,
 };
+use super::secret_seal_tests::{rig_with, Opts};
 use crate::policy::{PropScope, PropertyDef, Subject};
-use crate::store::Store;
+use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::backends;
 use crate::wasm_exec::{invoke_error_to_ie, InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 use crate::write_scope::{with_invoke_write_scope, WriteScope, REFUSAL};
@@ -749,4 +751,118 @@ fn gone_before_the_commit_cases() {
         the_conflict_after_the_read_right_was_taken_away_names_nothing,
         a_racing_delete_never_leaves_an_object_made_by_the_update,
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The WIT surface: a wasm component importing `update-at` and `update-at-if`
+// ---------------------------------------------------------------------------------------------
+
+/// `deploy_probe` asserts the upload is admitted by `POST /act/modules`.
+async fn vrw_a_wasm_verb_updates_through_the_wit_imports() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
+        fx.deploy_probe(&wasm, "wrun", "action", None).await;
+        let (home, o, free) = (fx.p("wu-home"), fx.p("wu-obj"), fx.p("wu-free"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&o, json!({"a":"1","state":"open","title":"t"})).await;
+        let ops = format!(
+            "updat {o} a 2\nupdat {home} a 3\nupdat {free} a 1\nupdatif {free} a 1 -\nupdatif {o} a 9 nope\n\
+             updatif {o} a 4 2\nupdatif {o} b 5 -\nupdatif {o} title x closed state\nupdatif {o} title t2 open state"
+        );
+        let out = fx.probe("bob", "wrun", VerbKind::Action, &home, &ops).expect("invoke");
+        assert_eq!(
+            codes(&out),
+            ["ok", "ok", "not-found", "not-found", "precondition-failed", "ok", "ok", "precondition-failed", "ok"],
+            "[{n}] {out:?}"
+        );
+        assert_eq!(fx.members(&o).await, json!({"a":"4","b":"5","state":"open","title":"t2"}), "[{n}]");
+        assert_eq!(fx.members(&home).await, json!({"a":"3"}), "[{n}]");
+        assert_no_object(&fx, &free, n).await;
+    }
+}
+
+async fn vrw_a_wasm_verb_commits_updates_per_level() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::for_probe(b.store.clone(), atomic).await;
+            fx.deploy_probe(&wasm, "wrun", "action", None).await;
+            let (home, far) = (fx.p("wl-home"), fx.p("wl-far"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"a":"1"})).await;
+            let err =
+                fx.probe("bob", "wrun", VerbKind::Action, &home, &format!("updat {home} a 2\nupdat {far} a 2\nfail"));
+            assert!(err.is_err(), "[{n}] the component ends in an error");
+            assert_eq!(fx.members(&home).await, json!({"a":"1"}), "[{n}] the bound update is discarded");
+            let want = if atomic { "1" } else { "2" };
+            assert_eq!(fx.members(&far).await, json!({"a": want}), "[{n}] the foreign update");
+            if atomic {
+                let out =
+                    fx.probe("bob", "wrun", VerbKind::Action, &home, &format!("updatif {far} a 3 1")).expect("invoke");
+                assert_eq!(codes(&out), ["unsupported-consistency"], "[{n}] {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vrw_wit_update_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vrw_a_wasm_verb_updates_through_the_wit_imports,
+        vrw_a_wasm_verb_commits_updates_per_level,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names reserved on the secrets mount
+// ---------------------------------------------------------------------------------------------
+
+/// `value` and `version` are the server's under the mount: neither written nor compared by a verb.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_reserved_on_the_secrets_mount_is_neither_written_nor_compared() {
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        let tag = crate::tests::grants_tests::uniq("upd-mount");
+        let _scratch = b.scratch(&tag);
+        let opts = Opts { store: Some(b.store.clone()), ..Default::default() };
+        let r = rig_with(opts, |e| {
+            for pattern in ["secrets", "plain"] {
+                let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+                spec.granted_data = true;
+                e.register_native_verb(&format!("{tag}/{pattern}/{{id}}:run"), spec, interpreter());
+            }
+        });
+        let (slot, plain) = (format!("{tag}/secrets/s1"), format!("{tag}/plain/p1"));
+        let seeded: Attrs = [("$owner", "alice"), ("note", "n0"), ("value", "v0"), ("version", "1")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        for p in [&slot, &plain] {
+            r.store.put_attrs(p, &seeded).expect("seed");
+        }
+        let run = |on: &str, ops: &str| -> Vec<String> {
+            let out = r
+                .exec
+                .invoke(&format!("{on}:run"), Some(VerbKind::Action), &principal("alice"), ops.as_bytes().to_vec())
+                .expect("invoke");
+            String::from_utf8_lossy(&out).lines().map(String::from).collect()
+        };
+        for on in [&slot, &plain] {
+            for (name, held) in [("value", "v0"), ("version", "1")] {
+                let ops =
+                    format!("upd {slot} {name} x\nupdif {slot} {name} x {held} -\nupdif {slot} note x {held} {name}");
+                let out = run(on, &ops);
+                assert_eq!(codes(&out), ["forbidden"; 3], "[{n}] from {on}, {name}: {out:?}");
+            }
+        }
+        assert_eq!(r.store.get_attrs(&slot).expect("slot"), seeded, "[{n}] the slot is unchanged");
+        // Controls: another name under the mount, and the same names off it.
+        assert_eq!(run(&plain, &format!("upd {slot} note n1")), ["ok"], "[{n}]");
+        let out = run(&slot, &format!("upd {plain} value v1\nupdif {plain} note n2 v1 value"));
+        assert_eq!(out, ["ok", "ok"], "[{n}] off the mount");
+    }
 }

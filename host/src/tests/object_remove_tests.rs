@@ -66,7 +66,7 @@ pub(super) fn have_runner() -> Option<String> {
 /// The probe component. When the other example verbs are built but the probe is not, the build was
 /// partial, and that must fail, not skip. A checkout with no example verbs at all skips, as every
 /// example test does.
-fn have_probe() -> Option<Vec<u8>> {
+pub(super) fn have_probe() -> Option<Vec<u8>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Ok(b) = std::fs::read(root.join(PROBE_REL)) {
         return Some(b);
@@ -231,7 +231,7 @@ impl Fx {
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
-    async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
+    pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
         Fx::build(store, atomic, None, None, false, false).await
     }
     /// A fixture with the governed-creation gate on.
@@ -344,7 +344,7 @@ impl Fx {
     }
     /// Store an object directly (owner alice, the OPEN policy), for members the data plane would refuse
     /// to write, such as one behind a write ACL nobody satisfies.
-    fn seed_raw(&self, path: &str, members: Value) {
+    pub(super) fn seed_raw(&self, path: &str, members: Value) {
         self.seed_raw_policy(path, members, OPEN)
     }
     pub(super) fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
@@ -1752,7 +1752,7 @@ async fn vr_a_removal_survives_a_restart_on_the_filesystem_store() {
 impl Fx {
     /// Deploy the probe component as `<root>/{id}:<verb>` (kind `action` or `function`) and declare
     /// `props` on it. Bob deploys, so the verb runs as its caller.
-    async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
+    pub(super) async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
         self.deploy_probe_on("{id}", wasm, verb, kind, props).await;
     }
     /// The same, on the route pattern `<root>/<pattern>` (`{id}` or `{p}/{c}`).
@@ -1780,7 +1780,14 @@ impl Fx {
         }
     }
     /// Invoke a deployed probe through the executor as `who`.
-    fn probe(&self, who: &str, verb: &str, kind: VerbKind, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+    pub(super) fn probe(
+        &self,
+        who: &str,
+        verb: &str,
+        kind: VerbKind,
+        path: &str,
+        ops: &str,
+    ) -> Result<Vec<String>, InvokeError> {
         let out = self.exec.invoke(&format!("{path}:{verb}"), Some(kind), &principal(who), ops.as_bytes().to_vec())?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }

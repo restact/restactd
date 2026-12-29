@@ -616,6 +616,59 @@ fn remove_and_remove_at_are_buffered_under_isolation() {
     }
 }
 
+/// Kills: an `update-at` that commits from a discarded frame or creates an object in the worker, and a
+/// compare-and-swap from an HTTP frame.
+#[test]
+fn update_at_is_held_and_never_creates_under_isolation() {
+    for be in backends() {
+        for level in LEVELS {
+            for (code, value) in [(409u16, "v0"), (201, "u1")] {
+                let r = Rig::new(be, level);
+                let w = world(&r, Some(decl()), &[]);
+                let free = format!("{}-free", w.foreign);
+                let ops = [
+                    json!({"op": "update-at", "value": "u1"}),
+                    json!({"op": "update-at", "path": w.foreign, "value": "u1"}),
+                    json!({"op": "update-at", "path": free, "value": "u1"}),
+                    json!({"op": "update-at-if", "path": w.foreign, "value": "u2", "expected": "v0"}),
+                    status(code),
+                ];
+                let o = r.http(&w.route, &ops, "POST").expect("runs");
+                let t = text(&o);
+                assert!(t.starts_with("ERR:not-found:"), "[{be:?}/{level}] the free path: {t}");
+                assert!(t.contains(";ERR:unsupported-consistency:"), "[{be:?}/{level}] update-at-if: {t}");
+                assert_eq!(
+                    (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+                    (Some(value), Some(value)),
+                    "[{be:?}/{level}] {code}"
+                );
+                assert!(r.store.get_attrs(&free).unwrap_or_default().is_empty(), "[{be:?}/{level}] nothing made");
+            }
+        }
+    }
+}
+
+/// An object deleted after the parent resolved the call and before the worker ran it is not made again.
+#[test]
+fn an_object_deleted_before_the_worker_starts_is_not_found_to_update_at() {
+    for level in LEVELS {
+        let r = Rig::held(Be::Proc, level);
+        let w = world(&r, Some(decl()), &[]);
+        let hold = r.hold.clone().expect("held");
+        let (exec, route) = (r.exec.clone(), w.route.clone());
+        let ops = [json!({"op": "update-at", "path": w.foreign, "value": "u1"})];
+        let h = std::thread::spawn(move || {
+            exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST"))
+        });
+        hold.wait_started();
+        r.exec.object_delete(&w.foreign, &who("alice"), false, None).expect("delete");
+        hold.release();
+        let o = h.join().unwrap().expect("runs");
+        assert!(text(&o).starts_with("ERR:not-found:"), "[{level}] {}", text(&o));
+        assert!(r.store.get_attrs(&w.foreign).unwrap_or_default().is_empty(), "[{level}] nothing made");
+    }
+}
+
 /// `set-at-if` in an HTTP frame is `unsupported-consistency` and writes nothing, at every level.
 #[test]
 fn set_at_if_is_unsupported_in_an_http_frame_under_isolation() {
