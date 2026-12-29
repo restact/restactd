@@ -984,7 +984,8 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`).
 only if the route is free: when a registration already exists at that exact route (the reference
 host refuses an object path with an empty segment, `400`, and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
+you could not have replaced that verb (under `strict` object binding `409` `object-binding`, as for an absent object, if you may
+not read the object either). Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
 across all nodes; see the paragraph on conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
@@ -1106,7 +1107,7 @@ ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreow
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
 code bytes); it needs `write` on the verb. It also lists [overlapping data-property declarations](#overlapping-declarations) in `propertyOverlaps`, when there are any. The current code, and each entry whose code was written through a delegated credential, carries `deployedVia`, the delegation's actor, beside `deployedBy`. `POST …:verb/rollback`, naming a history entry by its full
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
-kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
+kept). It is gated like `PUT …/code`. Under `strict` object binding a caller whom the verb's rules refuse and who may not read the object gets `409` `object-binding`, as for an absent object. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
 A policy write also checks the stored code. Where that check fails, the write answers as a deploy of the code does, for example `400` `invalid-call-graph` (a function whose callee has since become an action) or `403` `disallowed-import` (an import the host no longer offers), with no `Retry-After`, and changes nothing. Deploy the verb again with code and calls the host accepts.
 

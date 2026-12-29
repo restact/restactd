@@ -519,6 +519,28 @@ pub(crate) enum GateDecision {
     Hidden { status: StatusCode, code: &'static str, detail: String },
 }
 
+impl GateDecision {
+    /// Whether this refusal is given before what the verb's own rules say: always, but for the `403`. The gate gives that
+    /// only to the object's owner and to a caller who may read it, and the verb's refusal would tell anyone else that the
+    /// object is there.
+    fn precedes_verb_rules(&self) -> bool {
+        match self {
+            GateDecision::Proceed => false,
+            GateDecision::Hidden { .. } => true,
+            GateDecision::Reject { status, .. } => *status != StatusCode::FORBIDDEN,
+        }
+    }
+
+    fn refusal(self) -> Option<(StatusCode, &'static str, String)> {
+        match self {
+            GateDecision::Proceed => None,
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
+                Some((status, code, detail))
+            }
+        }
+    }
+}
+
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
 /// service root, or a leading-wildcard route such as `{id}:get`) is operator-only;
 /// the reserved names below are the sharpest case. A reserved representation
@@ -841,14 +863,23 @@ fn gate_refusal(
     route: &str,
     enforce_ancestor_ownership: bool,
 ) -> Option<Response> {
-    let gate =
-        object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership);
-    match gate {
-        GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-            Some(refusal(status, code, detail, route))
-        }
-        GateDecision::Proceed => None,
+    object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership)
+        .refusal()
+        .map(|(status, code, detail)| refusal(status, code, detail, route))
+}
+
+/// `refused`, the verb's own refusal of a rollback, or the gate's where the object is absent, the caller may not read
+/// it, or that could not be decided: a rollback's gate asks for no ownership (ADR-0089 D4), so it has not asked who may
+/// read. A `503` stays, since it decided nothing.
+fn rollback_refusal(state: &AppState, principal: &Principal, route: &str, refused: Response) -> Response {
+    if !matches!(refused.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return refused;
     }
+    let gate = object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, true);
+    if !gate.precedes_verb_rules() {
+        return refused;
+    }
+    gate.refusal().map_or(refused, |(status, code, detail)| refusal(status, code, detail, route))
 }
 
 /// On an auth-on host the operator may remove ANY verb at root scope (a planted accessor, hook or other): removal
@@ -1862,6 +1893,14 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
+        // The gate is asked once, before the stored verb's rules. Only its 403 waits for them, so a caller who may read
+        // the object keeps their answer and any other learns nothing from it.
+        let gate = object_binding_gate(binding, exec.as_ref(), &who, &verb, true);
+        let gate_first = gate.precedes_verb_rules();
+        let gate_refusal = match gate.refusal() {
+            Some((status, code, detail)) if gate_first => return Err(GateOrDeploy::Gate { status, code, detail }),
+            other => other,
+        };
         // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
         // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
@@ -1978,12 +2017,8 @@ async fn upload_module_inner(
                 }
             }
         }
-        match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
-            // A hidden object answers as an absent one: the refusal the same request gets for it.
-            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-                return Err(GateOrDeploy::Gate { status, code, detail })
-            }
-            GateDecision::Proceed => {}
+        if let Some((status, code, detail)) = gate_refusal {
+            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -3621,7 +3656,7 @@ fn property_op_locked(
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
             if let Some(r) = code_write_refusal(state, &policy, principal, route, "roll back its code") {
-                return r;
+                return rollback_refusal(state, principal, route, r);
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.
