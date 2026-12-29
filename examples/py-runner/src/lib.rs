@@ -856,6 +856,9 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
+/// One past the host's limit on `query_select`'s names: it refuses that list, and the runner holds no more of a longer one.
+const PROPERTY_NAMES_READ_MAX: usize = 1025;
+
 /// `query_select`'s `properties`: a list or tuple of str, which may be empty.
 fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
     let bad = || "`properties` must be a list or tuple of str".to_string();
@@ -863,7 +866,7 @@ fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
         return Err(bad());
     }
     let items = v.items().ok_or_else(bad)?;
-    items.into_iter().map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
+    items.into_iter().take(PROPERTY_NAMES_READ_MAX).map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
 }
 
 /// `query`'s arguments with `prefix` and `properties` required.
@@ -2566,6 +2569,11 @@ mod tests {
             ),
             ("select_empty", "obj.query_select('', [])", select(["", "<none>", "false", "<none>", "0", "<none>", "[]"])),
             (
+                "select_tuple",
+                "obj.query_select('a/', ('x', 'y'))",
+                select(["a/", "<none>", "false", "<none>", "0", "<none>", r#"["x", "y"]"#]),
+            ),
+            (
                 "select_positional",
                 "obj.query_select('a/', ['x'], 'n', True, {'key': 'k', 'value': 'v'}, 3, {'order_value': 'o', 'path': 'a/b'})",
                 select(["a/", "n", "true", "k=v", "3", "o|a/b", r#"["x"]"#]),
@@ -2586,6 +2594,32 @@ mod tests {
         }
     }
 
+    /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a str.
+    #[test]
+    fn query_select_reads_at_most_one_name_past_the_host_limit() {
+        let passed = |names: &str| {
+            take_calls();
+            let src = format!("def invoke(i):\n    obj.query_select('', {names})\n    return 'ok'\n");
+            let result = run(src.as_bytes(), b"").map(|_| ());
+            (result, take_calls())
+        };
+        let want = |names: Vec<String>| {
+            let names = format!("{names:?}");
+            vec![call("object::query_select", &["", "<none>", "false", "<none>", "0", "<none>", &names])]
+        };
+        for (n, read) in [(1024, 1024), (1025, 1025), (5000, 1025)] {
+            let (result, calls) = passed(&format!("['p' + str(j) for j in range({n})]"));
+            result.unwrap_or_else(|e| panic!("{n} names: {e:?}"));
+            assert_eq!(calls, want((0..read).map(|j| format!("p{j}")).collect()), "{n} names");
+        }
+        let (result, calls) = passed("['x'] * 1024 + [1]");
+        assert_eq!(result.expect_err("the 1025th name is checked").code, "invalid-input");
+        assert_eq!(calls, vec![]);
+        let (result, calls) = passed("['x'] * 1025 + [1]");
+        result.unwrap_or_else(|e| panic!("a name past the bound is not read: {e:?}"));
+        assert_eq!(calls, want(vec!["x".to_string(); 1025]));
+    }
+
     /// A bad argument of the same four calls is a catchable `invalid-input` raised before any import.
     #[test]
     fn limited_compose_update_and_select_calls_refuse_bad_arguments() {
@@ -2597,6 +2631,9 @@ mod tests {
             ("limited_input_none", "compose_limited('v', None)"),
             ("limited_fuel_negative", "compose_limited('v', fuel=-1)"),
             ("limited_fuel_fraction", "compose_limited('v', fuel=1.5)"),
+            ("limited_fuel_bool", "compose_limited('v', fuel=True)"),
+            ("limited_fuel_whole_float", "compose_limited('v', fuel=5.0)"),
+            ("limited_wall_bool", "compose_limited('v', wall_ms=True)"),
             ("limited_fuel_nan", "compose_limited('v', fuel=float('nan'))"),
             ("limited_fuel_str", "compose_limited('v', fuel='5')"),
             ("limited_fuel_list", "compose_limited('v', fuel=[5])"),

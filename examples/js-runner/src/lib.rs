@@ -611,6 +611,9 @@ fn js_call_limits<'js>(ctx: &Ctx<'js>, limits: Option<Value<'js>>) -> rquickjs::
     Ok(compose::CallLimits { fuel, wall_ms })
 }
 
+/// One past the host's limit on `querySelect`'s names: it refuses that list, and the runner holds no more of a longer one.
+const PROPERTY_NAMES_READ_MAX: usize = 1025;
+
 /// `querySelect`'s `properties`: required, an array of strings, which may be empty.
 fn js_property_names<'js>(ctx: &Ctx<'js>, opts: &Object<'js>) -> rquickjs::Result<Vec<String>> {
     let bad = || throw(ctx, "invalid-input", "`properties` must be an array of strings");
@@ -619,7 +622,7 @@ fn js_property_names<'js>(ctx: &Ctx<'js>, opts: &Object<'js>) -> rquickjs::Resul
         return Err(bad());
     };
     let mut names = Vec::new();
-    for item in array.iter::<Value>() {
+    for item in array.iter::<Value>().take(PROPERTY_NAMES_READ_MAX) {
         names.push(item?.as_string().ok_or_else(bad)?.to_string()?);
     }
     Ok(names)
@@ -2461,6 +2464,15 @@ mod tests {
             "obj.querySelect({properties: ['x', 1]})",
             "obj.querySelect({properties: [null]})",
             "obj.querySelect({properties: ['x', , 'y']})",
+            "composeLimited('v', 'i')",
+            "composeLimited('v', 'i', null)",
+            "composeLimited('v', 'i', 5)",
+            "composeLimited('v', null, {fuel: 5})",
+            "composeLimited('v', 1, {fuel: 5})",
+            "composeLimited('v', 'i', {fuel: true})",
+            "composeLimited('v', 'i', {fuel: 5n})",
+            "composeLimited('v', 'i', {wallMs: Infinity})",
+            "obj.updateAtIf('p', 'n', 'v', 'e', 1)",
         ];
         for src in cases {
             let script = format!("function invoke(){{ {src}; return 'no-error'; }}");
@@ -2473,6 +2485,27 @@ mod tests {
             let out = String::from_utf8(out).unwrap();
             assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
         }
+    }
+
+    /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a string.
+    #[test]
+    fn query_select_reads_at_most_one_name_past_the_host_limit() {
+        let (rt, _, _) = crate::new_runtime(1_000, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            let names = |script: &str| {
+                let opts: rquickjs::Object = c.eval(script).unwrap();
+                crate::js_property_names(&c, &opts)
+            };
+            for (n, want) in [(1024, 1024), (1025, 1025), (5000, 1025)] {
+                let got = names(&format!("({{properties: Array.from({{length: {n}}}, (_, i) => 'p' + i)}})")).unwrap();
+                assert_eq!(got.len(), want, "{n} names");
+                assert_eq!(got.last(), Some(&format!("p{}", want - 1)), "{n} names");
+            }
+            assert!(names("({properties: Array(1024).fill('x').concat([1])})").is_err());
+            c.catch();
+            assert_eq!(names("({properties: Array(1025).fill('x').concat([1])})").unwrap().len(), 1025);
+        });
     }
 
     /// Parse a JSON array of plain strings (no escapes in global names) without a dependency.
