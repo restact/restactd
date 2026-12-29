@@ -417,7 +417,7 @@ async fn a_swap_compared_with_an_inherited_value_is_not_repeated() {
 
 /// Declaration reads a call makes with the write `op`.
 async fn declaration_reads(a: &Node, gate: &str, route: &str, op: &str) -> usize {
-    let count = || a.fault.route_scans() + a.fault.deployment_reads();
+    let count = || a.fault.route_scans() + a.fault.deployment_reads() + a.fault.declaration_visits();
     let before = count();
     let ops = format!("{op}\nhold {gate}");
     let out = a.held(gate, route, &ops, || {}).await;
@@ -442,7 +442,7 @@ async fn an_unchanged_commit_adds_no_declaration_read() {
             let instance =
                 PropertyDefRecord { name: "beside".to_string(), ..record("instance", &["owner"], &["public"]) };
             set_props(&fx.exec, &format!("{}/{{id}}:keepn", fx.root), vec![instance]);
-            let count = || fx.fault.route_scans() + fx.fault.deployment_reads();
+            let count = || fx.fault.route_scans() + fx.fault.deployment_reads() + fx.fault.declaration_visits();
             let mut reads = Vec::new();
             for op in ["get x".to_string(), format!("set beside {NEW}"), format!("set {MEMBER} {NEW}")] {
                 let before = count();
@@ -463,7 +463,13 @@ async fn an_unchanged_commit_adds_no_declaration_read() {
             deploy_declarer(&a.exec, &keep);
             set_props(&a.exec, &keep, vec![record("instance", &["owner"], &["public"])]);
             let (gate, route) = (format!("{root}g"), format!("{root}/o:w"));
+            let apart = PropertyDefRecord { name: "apart".to_string(), ..record("shared", &["owner"], &["public"]) };
+            let keepn = format!("{root}/{{id}}:keepn");
+            deploy_declarer(&a.exec, &keepn);
+            set_props(&a.exec, &keepn, vec![apart]);
             let none = declaration_reads(&a, &gate, &route, "get x").await;
+            let shared = declaration_reads(&a, &gate, &route, &format!("set apart {NEW}")).await;
+            assert!(shared > none, "{n}: control: a shared write reads the declarations: {shared} and {none}");
             let instance = declaration_reads(&a, &gate, &route, &format!("set {MEMBER} {NEW}")).await;
             assert_eq!(instance, none, "{n}: an instance write on several nodes");
         }

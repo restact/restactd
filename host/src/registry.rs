@@ -2466,6 +2466,53 @@ mod tests {
         assert!(r.declaration_changed("", "x", before), "the root itself");
     }
 
+    /// Every way a definition goes records the names it declared; a changed or added declaration records none.
+    #[test]
+    fn the_trail_records_the_names_no_longer_declared() {
+        use crate::policy::Subject::{Owner, Public};
+        type Change = fn(&Registry);
+        let ways: [(&str, bool, Change); 5] = [
+            ("clear", false, |r| r.clear()),
+            ("insert over a definition", false, |r| {
+                r.insert("docs/{id}", "v", dv(VerbKind::Action));
+            }),
+            ("remove_native", true, |r| assert!(r.remove_native("docs/{id}", "v"))),
+            ("remove_exact_gone", false, |r| assert!(r.remove_exact_gone("docs/{id}", "v").0)),
+            ("remove_exact_unless_newer_gone", false, |r| {
+                assert!(r.remove_exact_unless_newer_gone("docs/{id}", "v", u64::MAX).0)
+            }),
+        ];
+        for (what, native, change) in ways {
+            let r = Registry::new();
+            if native {
+                let handler = dv_native(VerbKind::Action).native;
+                let declared = DeployedVerb { native: handler, ..declaring("a", "x", Public) };
+                r.insert_native("docs/{id}", "v", declared, false);
+            } else {
+                r.insert("docs/{id}", "v", declaring("a", "x", Public));
+            }
+            let since = r.removal_mark();
+            assert!(!since.removed("x", |_| true), "{what}: control: nothing removed yet");
+            change(&r);
+            assert!(since.removed("x", |_| true), "{what}");
+        }
+
+        let r = Registry::new();
+        r.insert("docs/{id}", "v", dv_with_props(VerbKind::Action, vec![pdef("x"), pdef("y")]));
+        let since = r.removal_mark();
+        let gone = |name: &str| since.removed(name, |_| true);
+        let mut changed = pdef("x");
+        changed.scope = crate::policy::PropScope::Shared;
+        changed.final_ = true;
+        changed.acl.read = vec![Owner];
+        let mut dv = dv_with_props(VerbKind::Action, vec![changed, pdef("y"), pdef("z")]);
+        dv.policy.owner = "another".to_string();
+        r.insert("docs/{id}", "v", dv);
+        assert!(!gone("x") && !gone("y") && !gone("z"), "changed or added");
+        r.insert("docs/{id}", "v", declaring("a", "x", Public));
+        assert!(gone("y") && gone("z") && !gone("x"), "no longer declared");
+    }
+
     /// `native_conflict_by_kind_of_write`: A policy write creates a definition at a route with no exact upload, so it is a shadow there; an edit
     /// of an existing definition (`DELETE code`, `PUT props`) conflicts only at a native's own key.
     ///

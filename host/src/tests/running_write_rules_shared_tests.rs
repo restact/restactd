@@ -2,7 +2,8 @@
 //! (ADR-0030): the commit asks under the shared lock.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -15,9 +16,9 @@ use super::{
 use crate::app_state::AppState;
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::policy::{ObjectBinding, PropScope};
-use crate::store::{MemStore, Store};
+use crate::store::{MemStore, RegistrationRecord, Store};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, backends_own_db, SECRET};
+use crate::tests::grants_tests::{backends, backends_own_db, uniq, SECRET};
 use crate::tests::multi_node_mem_tests::SpanningCoord;
 use crate::tests::running_read_rules_tests::{open_rules, principal, Cfg, Fx, MEMBER};
 use crate::wasm_exec::{InvokeError, NativeCtx, VerbKind, WasmtimeExecutor};
@@ -160,32 +161,106 @@ async fn a_shared_write_needs_a_definition() {
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
 }
 
-/// The delete holds the shared lock while the call goes on to its commit, so the write never lands before it.
+/// An in-process coordinator that reports who asks for one key, and the order its bodies run in.
+struct Watching {
+    inner: InProcessCoordinator,
+    key: Mutex<String>,
+    asked: Mutex<Sender<()>>,
+    bodies: Mutex<Vec<&'static str>>,
+}
+
+impl Coordinator for Watching {
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
+    fn snapshot_locks_exclude_writers(&self) -> bool {
+        self.inner.snapshot_locks_exclude_writers()
+    }
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        let watched = self.key.lock().expect("key").clone();
+        if !keys.contains(&watched.as_str()) {
+            return self.inner.with_locks(keys, body);
+        }
+        let _ = self.asked.lock().expect("sender").send(());
+        self.inner.with_locks(keys, &mut || {
+            self.bodies.lock().expect("bodies").push("in");
+            let r = body();
+            self.bodies.lock().expect("bodies").push("out");
+            r
+        })
+    }
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
+        self.inner.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.inner.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
+}
+
+/// The delete holds the shared lock while the call goes on to its commit, and the commit asks for that lock, so
+/// the write never lands before the delete.
 #[tokio::test]
 async fn a_shared_write_that_meets_a_delete_in_progress_is_refused() {
     let mut wrong = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
             let n = format!("[{}] atomic={atomic}", b.name);
-            let fx = Fx::new(b.store.clone(), Cfg { atomic, strict: true, ..Cfg::default() }).await;
-            let s = shared(&fx).await;
-            let gate = fx.fault.park_next_get_attrs(&fx.gate());
-            let (exec, route) = (fx.exec.clone(), format!("{}:w", s.child));
-            let input = format!("set {MEMBER} {NEW}\n{}", fx.hold()).into_bytes();
+            let (asked_tx, asked) = std::sync::mpsc::channel();
+            let watching = Arc::new(Watching {
+                inner: InProcessCoordinator::new(b.store.clone()).expect("coordinator"),
+                key: Mutex::new(String::new()),
+                asked: Mutex::new(asked_tx),
+                bodies: Mutex::new(Vec::new()),
+            });
+            let a = node(b.store.clone(), watching.clone(), atomic);
+            let root: String =
+                uniq("sl").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+            let (o, gate) = (format!("{root}/o"), format!("{root}g"));
+            let (child, def) = (format!("{o}/k"), format!("{o}/{{id}}"));
+            a.put(&o);
+            a.put(&child);
+            let keep = format!("{def}:keep");
+            deploy_declarer(&a.exec, &keep);
+            set_props(&a.exec, &keep, vec![record("shared", &["owner"], &["public"])]);
+            let seen = register_writer(&a.exec, &format!("{def}:w"));
+            let park = a.fault.park_next_get_attrs(&gate);
+            let (exec, route) = (a.exec.clone(), format!("{child}:w"));
+            let input = format!("set {MEMBER} {NEW}\nhold {gate}").into_bytes();
             let th = std::thread::spawn(move || {
                 exec.invoke(&route, Some(VerbKind::Action), &principal("alice"), input).map(|_| ())
             });
-            assert!(gate.wait_reached(Duration::from_secs(60)), "{n}: the gate read never came");
-            open_rules(&fx.exec, &s.keep);
-            let held = fx.fault.park_next_delete_attrs(&s.o);
-            let delete = request(&fx.st, "DELETE", format!("/act/{}", s.o), String::new(), None);
+            assert!(park.wait_reached(Duration::from_secs(60)), "{n}: the gate read never came");
+            open_rules(&a.exec, &keep);
+            *watching.key.lock().expect("key") = crate::registry::shared_lock_key(&def);
+            let held = a.fault.park_next_delete_attrs(&o);
+            let delete = request(&a.st, "DELETE", format!("/act/{o}"), String::new(), None);
             assert!(held.wait_reached(Duration::from_secs(60)), "{n}: the delete never reached the object's row");
-            gate.release();
+            assert_eq!(*watching.bodies.lock().expect("bodies"), ["in"], "{n}: the delete holds the shared lock");
+            while asked.try_recv().is_ok() {}
+            park.release();
+            assert!(asked.recv_timeout(Duration::from_secs(60)).is_ok(), "{n}: the commit never asked for the lock");
+            assert_eq!(*watching.bodies.lock().expect("bodies"), ["in"], "{n}: the commit waits");
             held.release();
             let (status, body) = delete.join().expect("request thread");
             assert!(status.is_success(), "{n}: delete: {status} {body}");
             let out = th.join().expect("invocation thread");
-            if !refused_at_commit(&out) || row(&fx, &s.key).contains_key(MEMBER) {
+            assert_eq!(
+                *watching.bodies.lock().expect("bodies"),
+                ["in", "out", "in", "out"],
+                "{n}: one, then the other"
+            );
+            assert_eq!(answers(&seen)[0], "ok", "{n}: the write was made");
+            let left = a.st.store.get_attrs(&format!("@shared/{def}")).expect("read");
+            if !refused_at_commit(&out) || left.contains_key(MEMBER) {
                 wrong.push(n);
             }
         }
@@ -337,7 +412,7 @@ async fn a_failed_declaration_read_refuses_the_shared_write() {
         let ops = format!("set {MEMBER} {NEW}\nhold frg");
         let out = a.held("frg", "fr/o/k:w", &ops, || a.fault.fail_deployment_routes()).await;
         assert_eq!(answers(&seen)[0], "ok", "atomic={atomic}: the write was made");
-        let refused = matches!(out, Err(InvokeError::Unavailable(_) | InvokeError::Busy { .. }));
+        let refused = matches!(out, Err(InvokeError::Unavailable(_)));
         assert!(refused, "atomic={atomic}: the commit answers {out:?}");
         assert!(a.fault.injected() > 0, "atomic={atomic}: the declarations were read");
         a.fault.heal();

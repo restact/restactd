@@ -24,6 +24,10 @@ use crate::InvocationError;
 pub(super) const NEW: &str = "fixture-new-3";
 const LEVELS: [bool; 2] = [false, true];
 
+#[path = "running_write_rules_cas_tests.rs"]
+mod cas;
+#[path = "running_write_rules_isolation_tests.rs"]
+mod isolation;
 #[path = "running_write_rules_more_tests.rs"]
 mod more;
 #[path = "running_write_rules_shared_tests.rs"]
@@ -821,6 +825,47 @@ async fn a_removal_while_the_object_is_read_refuses_the_write() {
         }
     }
     assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn the_log_line_of_a_refused_commit_escapes_the_property_name() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    const NAME: &str = "two\nlines";
+    for (scope, says) in [(PropScope::Instance, "was removed during the call"), (PropScope::Shared, "declares")] {
+        let fx = Fx::new(Arc::new(crate::store::MemStore::new()), Cfg::default()).await;
+        fx.put(&fx.o(), json!({ "x": "1" })).await;
+        let keepn = format!("{}/{{id}}:keepn", fx.root);
+        let declared = PropertyDef { name: NAME.to_string(), ..native_prop(scope) };
+        fx.exec.register_native_verb(&keepn, action_spec(vec![declared]), writer(Seen::default()));
+        // The verb removes the declaration itself, so the whole call stays on this thread and its subscriber.
+        let exec = Arc::downgrade(&fx.exec);
+        fx.exec.register_native_verb(
+            &format!("{}/{{id}}:w", fx.root),
+            action_spec(Vec::new()),
+            Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.set(NAME, NEW)?;
+                let exec = exec.upgrade().expect("executor");
+                exec.register_native_verb(&keepn, action_spec(Vec::new()), writer(Seen::default()));
+                Ok(Vec::new())
+            }),
+        );
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let out = {
+            let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+            let route = format!("{}:w", fx.o());
+            fx.exec.invoke(&route, Some(VerbKind::Action), &principal("alice"), Vec::new()).map(|_| ())
+        };
+        assert!(refused_at_commit(&out), "{scope:?}: the commit answers {out:?}");
+        let lines: Vec<String> = logs
+            .events()
+            .into_iter()
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.contains("commit refused"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{scope:?}: one line says the commit was refused");
+        let line = &lines[0];
+        assert!(line.contains(says) && !line.contains('\n') && line.contains("two\\x0alines"), "{scope:?}: {line:?}");
+    }
 }
 
 /// A name declared only for a while during the call was removed since the object was loaded.
