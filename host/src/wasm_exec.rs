@@ -2286,11 +2286,16 @@ impl ForeignBuf {
         })
     }
 
-    /// Whether the buffer's answer for `name` predates a change of its declarations and is not the frame's own
-    /// write. A pending creation holds nothing but the frame's writes.
-    fn outdated(&self, registry: &Registry, path: &str, name: &str) -> bool {
-        registry.declaration_changed(path, name, self.noted)
-            && !(self.pending_create || self.deleted || self.wrote.contains(name))
+    /// Whether the buffer's answer for `name` predates a change of a declaration it is judged by, through its rule
+    /// at `path` or through `by`, and is not the frame's own write. A pending creation holds nothing but the
+    /// frame's writes.
+    fn outdated(&self, registry: &Registry, path: &str, name: &str, by: Option<&PropertyRule>) -> bool {
+        if registry.declaration_mark() == self.noted || self.pending_create || self.deleted || self.wrote.contains(name)
+        {
+            return false;
+        }
+        let stale = |n: &str| !self.wrote.contains(n) && registry.declaration_changed(path, n, self.noted);
+        registry.any_read_name(path, name, self.noted, stale) || by.is_some_and(|r| r.read_prop_names().any(stale))
     }
 }
 
@@ -4223,7 +4228,7 @@ impl HostState {
         }
         let (found, seen) = self.copy_value(&name)?;
         // Judged first, then the marks: a copy older than a change answers only for what the call wrote.
-        if self.data.as_ref().is_some_and(|d| self.ctx.registry.declaration_changed(&d.object_path, &name, d.noted)) {
+        if self.data.as_ref().is_some_and(|d| self.ctx.registry.read_changed(&d.object_path, &name, d.noted)) {
             return self.get_redeclared(&name);
         }
         self.note_seen(&name, seen);
@@ -4264,7 +4269,7 @@ impl HostState {
                 }
                 self.copy_value(name)?
             };
-            turn.check(&path, [name]);
+            turn.check_read(&path, name);
             if !turn.changed() {
                 self.note_seen(name, seen);
             }
@@ -4585,13 +4590,13 @@ impl HostState {
         let found = match view {
             Some((attrs, pending)) => {
                 let found = self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note);
-                turn.check(path, [name]);
+                turn.check_read(path, name);
                 found
             }
             None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn),
         };
         // Judged first, then the marks: an outdated buffer's answer is dropped for the stored row's.
-        let (found, seen) = if buffer.is_some_and(|b| b.outdated(&self.ctx.registry, path, name)) {
+        let (found, seen) = if buffer.is_some_and(|b| b.outdated(&self.ctx.registry, path, name, None)) {
             let mut fresh = None;
             let mut note = |home: &str, v: Option<&serde_json::Value>| fresh = (home == own).then(|| v.cloned());
             let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn);

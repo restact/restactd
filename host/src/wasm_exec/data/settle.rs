@@ -33,6 +33,13 @@ impl<'r> Turn<'r> {
         }
     }
 
+    /// [`Self::check`] for a read of one name, judged by its rule here and the rule's `prop:` names.
+    pub(in crate::wasm_exec) fn check_read(&self, path: &str, name: &str) {
+        if self.registry.read_changed(path, name, self.noted) {
+            self.changed.set(true);
+        }
+    }
+
     pub(in crate::wasm_exec) fn changed(&self) -> bool {
         self.changed.get()
     }
@@ -55,7 +62,7 @@ pub(in crate::wasm_exec) fn settle_from<T>(first: Turn<'_>, mut read: impl FnMut
         drop(answer);
         if attempt < ATTEMPTS {
             // A record memoised before the next turn must not judge the row that turn loads.
-            ancestor_memo_clear();
+            ancestor_memo_drop_held();
             turn = Turn::new(registry);
         }
     }
@@ -68,4 +75,26 @@ pub(in crate::wasm_exec) fn settle_read<T>(
     read: impl FnMut(&Turn<'_>) -> std::result::Result<T, InvokeError>,
 ) -> std::result::Result<T, InvokeError> {
     settle(registry, read).unwrap_or_else(|| Err(redeclared()))
+}
+
+/// One row of a page, loaded since `loaded_at` was made: [`settle_from`] with only this row loaded `again`.
+/// `None`: the row is gone, or `judge` passes it over.
+pub(super) fn settle_row<T>(
+    loaded_at: &Turn<'_>,
+    row: crate::store::QueryRow,
+    mut again: impl FnMut() -> std::result::Result<Option<crate::store::QueryRow>, PageTokenError>,
+    mut judge: impl FnMut(crate::store::QueryRow, &Turn<'_>) -> std::result::Result<Option<T>, PageTokenError>,
+) -> std::result::Result<Option<T>, PageTokenError> {
+    let mut loaded = Some(row);
+    settle_from(loaded_at.again(), |turn| {
+        let row = match loaded.take() {
+            Some(row) => row,
+            None => match again()? {
+                Some(row) => row,
+                None => return Ok(None),
+            },
+        };
+        judge(row, turn)
+    })
+    .unwrap_or(Err(PageTokenError::Unready(REDECLARED_DETAIL)))
 }

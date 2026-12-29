@@ -209,6 +209,12 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed { file: "registry.rs", function: "rules_if_shared_at", calls: &["effective_properties"], why: RESOLVER },
     Reviewed {
+        file: "registry.rs",
+        function: "any_read_name",
+        calls: &["resolve_property"],
+        why: "picks the names to compare after a read; the read judges, and is checked or listed itself",
+    },
+    Reviewed {
         file: "wasm_exec/data.rs",
         function: "query_page",
         calls: &["declarations_named_under"],

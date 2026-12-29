@@ -16,8 +16,8 @@ use crate::policy::{allow_list_admits, Decision, Publishing, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
-use inherit_pass::{Ask, Keep, Pass, Projection};
-use settle::{settle, settle_from, settle_read, Turn};
+use inherit_pass::{Ask, Keep, Pass, PassError, Projection};
+use settle::{settle, settle_from, settle_read, settle_row, Turn};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
@@ -2317,7 +2317,7 @@ impl ExecCtx {
         let mut more = false;
         // Fixed text only, never a prefix: which bound ended the page.
         let mut reason = "scan";
-        loop {
+        'fetch: loop {
             wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
             let q = crate::store::Query {
                 prefix: prefix.to_string(),
@@ -2328,226 +2328,186 @@ impl ExecCtx {
                 cursor: cur.take(),
                 deadline,
             };
-            let (start, hook_end) = (out.len(), checks.as_ref().map(PageChecks::end));
-            // A batch judged by declarations that changed while it was read is read again, from its own cursor.
-            let (next, ended, seen) = settle(&self.registry, |turn| -> std::result::Result<_, PageTokenError> {
-                out.truncate(start);
-                if let Some((checks, end)) = checks.as_mut().zip(hook_end) {
-                    checks.rewind_end(end);
-                }
-                // The last key of this attempt to resume after, and whether the page ends here.
-                let (mut seen, mut ended): (Option<crate::store::PageKey>, bool) = (None, false);
-                let (keys, next) = self.listing_call(plane_label, deadline, || self.store.page_keys(&q))?;
-                let mut rest = keys.as_slice();
-                'batch: {
-                    while !rest.is_empty() {
-                        let (examined, after, rows, _held) = self.load_keys(
-                            plane_label,
-                            rest,
-                            &mut ask,
-                            most,
-                            want,
-                            checks.as_ref(),
-                            load_bytes,
-                            deadline,
-                        )?;
-                        rest = after;
-                        let mut rows = rows.into_iter().peekable();
-                        for key in examined {
-                            wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                            if batch > 0 && scanned > 0 && scanned.is_multiple_of(batch) {
-                                ancestor_memo_new_window();
+            let (keys, next) = self.listing_call(plane_label, deadline, || self.store.page_keys(&q))?;
+            let mut rest = keys.as_slice();
+            while !rest.is_empty() {
+                // Made before the load whose rows it judges.
+                let loaded_at = Turn::new(&self.registry);
+                let (examined, after, rows, _held) =
+                    self.load_keys(plane_label, rest, &mut ask, most, want, checks.as_ref(), load_bytes, deadline)?;
+                rest = after;
+                let mut rows = rows.into_iter().peekable();
+                for key in examined {
+                    wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                    if batch > 0 && scanned > 0 && scanned.is_multiple_of(batch) {
+                        ancestor_memo_new_window();
+                    }
+                    // restact#458: every key the store hands back spends the scan cap and
+                    // advances the resume point, addressable or not (a prefix scan over
+                    // host-reserved rows must not walk them for free).
+                    if scanned >= max_scan {
+                        capped = true;
+                        reason = "scan";
+                        break 'fetch;
+                    }
+                    if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
+                        capped = true;
+                        reason = "ancestor_reads";
+                        break 'fetch;
+                    }
+                    scanned += 1;
+                    let before = last_seen.replace(key.clone());
+                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    let route = checks.as_ref().map(|_| format!("{}:get", row.path));
+                    let judge = checks.as_ref().zip(route.as_deref()).and_then(|(c, route)| c.row(route));
+                    let again = || {
+                        scanned += 1;
+                        let (one, checks) = (std::slice::from_ref(key), checks.as_ref());
+                        let loaded =
+                            self.load_keys(plane_label, one, &mut 1, most, want, checks, load_bytes, deadline)?;
+                        Ok(loaded.2.into_iter().next())
+                    };
+                    let judged = settle_row(&loaded_at, row, again, |mut row, turn| {
+                        // The order value places the row, so a page cannot do without it.
+                        let has_col = match order_by {
+                            Some(col) => Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, want)
+                                .value(col)
+                                .map_err(|_| left_out_fault(plane_label))?
+                                .is_some(),
+                            None => false,
+                        };
+                        // A record that moved in the order since its key was read is a later page's, or none's.
+                        if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key {
+                            return Ok(None);
+                        }
+                        let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
+                        // A judged row is read whole, within the bound of a plain read. One past it is never shown.
+                        let whole = judge.as_ref().map(|_| {
+                            let stored = Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, crate::store::Want::All);
+                            let (keep, turn) = (Keep::Bounded, Some(turn));
+                            self.read_members(&row.path, stored, principal, keep, Projection::All, turn)
+                        });
+                        let oversized = matches!(whole, Some(Err(Unread::Failed(InvokeError::Refused { .. }))));
+                        let read = match whole {
+                            Some(read) if !oversized => read,
+                            _ => {
+                                let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, want);
+                                let (keep, turn) = (Keep::Unbounded, Some(turn));
+                                self.read_members(&row.path, stored, principal, keep, project, turn)
                             }
-                            // restact#458: every key the store hands back spends the scan cap and
-                            // advances the resume point, addressable or not (a prefix scan over
-                            // host-reserved rows must not walk them for free).
-                            // A batch read again has spent its caps, and a capped page needs a key to resume after.
-                            let resumable = scanned == 0 || seen.is_some() || last_seen.is_some();
-                            if scanned >= max_scan && resumable {
-                                capped = true;
-                                reason = "scan";
-                                ended = true;
-                                break 'batch;
-                            }
-                            if scanned > 0
-                                && resumable
-                                && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads
-                            {
-                                capped = true;
-                                reason = "ancestor_reads";
-                                ended = true;
-                                break 'batch;
-                            }
-                            scanned += 1;
-                            let before = seen.replace(key.clone());
-                            let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
-                            if !is_addressable_object_path(&row.path) {
-                                continue;
-                            }
-                            // The order value places the row, so a page cannot do without it.
-                            let has_col = match order_by {
-                                Some(col) => Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, want)
-                                    .value(col)
-                                    .map_err(|_| left_out_fault(plane_label))?
-                                    .is_some(),
-                                None => false,
-                            };
-                            // A record that moved in the order since its key was read is a later page's, or none's.
-                            if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key
-                            {
-                                continue;
-                            }
-                            let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                            let route = checks.as_ref().map(|_| format!("{}:get", row.path));
-                            let judge = checks.as_ref().zip(route.as_deref()).and_then(|(c, route)| c.row(route));
-                            // A judged row is read whole, within the bound of a plain read. One past it is never shown.
-                            let whole = judge.as_ref().map(|_| {
-                                let stored =
-                                    Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, crate::store::Want::All);
-                                let (keep, turn) = (Keep::Bounded, Some(turn));
-                                self.read_members(&row.path, stored, principal, keep, Projection::All, turn)
-                            });
-                            let oversized = matches!(whole, Some(Err(Unread::Failed(InvokeError::Refused { .. }))));
-                            let read = match whole {
-                                Some(read) if !oversized => read,
-                                _ => {
-                                    let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, want);
-                                    self.read_members(
-                                        &row.path,
-                                        stored,
-                                        principal,
-                                        Keep::Unbounded,
-                                        project,
-                                        Some(turn),
-                                    )
-                                }
-                            };
-                            // The batch is dropped before a filter or a check sees this row.
-                            if turn.changed() {
-                                break 'batch;
-                            }
-                            // A row whose walk faulted is omitted (the fault is logged); the page is a
-                            // best-effort listing, unlike a single-object read.
-                            let (mut readable, holders, members, listed) = match read {
-                                Ok(Members::Readable { attrs, holders, count, listed, .. }) => {
-                                    (attrs, holders, count, listed)
-                                }
-                                // Its path is all this caller is shown, and only by a listing: nothing it holds is
-                                // judged, so no filter matches it.
-                                Ok(Members::Denied { listed: true, .. })
-                                    if matches!(plane, TokenPlane::Listing) && pred.is_none() =>
-                                {
-                                    if limit > 0 && out.len() == limit {
-                                        more = true;
-                                        ended = true;
-                                        break 'batch;
-                                    }
-                                    let mut object = crate::store::QueryObject {
-                                        order_value: row.path.clone(),
-                                        path: row.path,
-                                        readable: crate::store::Attrs::new(),
-                                        order_rank: 1,
-                                    };
-                                    let weight = weigh_row(&mut object, order_by, project);
-                                    if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
-                                        more = true;
-                                        reason = "bytes";
-                                        ended = true;
-                                        break 'batch;
-                                    }
-                                    page_bytes.add(weight);
-                                    out.push(PageRow { object, members: None, weight });
-                                    continue;
-                                }
-                                Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
-                                _ => continue,
-                            };
-                            if !row_is_listed(listed, members, owner_is_caller) {
-                                continue;
-                            }
-                            // The page ends before a row it has no hook time for. Only a judged row starts that
-                            // time, so every page gets past one, and a row the caller may not read brings no token.
-                            if judge.is_some() && checks.as_ref().is_some_and(PageChecks::spent) {
-                                (capped, reason, scanned, seen) = (true, "hook_time", scanned - 1, before);
-                                ended = true;
-                                break 'batch;
-                            }
-                            if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
-                                continue;
-                            }
-                            if let Some((judge, checks)) = judge.as_ref().zip(checks.as_mut()) {
-                                // With a mask alone a full page needs no verdict. With a filter a refused row must
-                                // cause no token, so the one past the page is judged too.
-                                let full = limit > 0 && out.len() == limit;
-                                if full && pred.is_none() {
-                                    more = true;
-                                    ended = true;
-                                    break 'batch;
-                                }
-                                let shown = match checks.judge_row(judge, (!oversized).then_some(&readable), full) {
-                                    RowVerdict::Show => true,
-                                    RowVerdict::Withhold if pred.is_some() => continue,
-                                    RowVerdict::Withhold => false,
-                                    RowVerdict::EndPage => {
-                                        (capped, reason, scanned, seen) = (true, "hook_time", scanned - 1, before);
-                                        ended = true;
-                                        break 'batch;
-                                    }
-                                };
-                                readable.retain(|name, _| shown && project.lists(name));
-                            }
-                            // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
-                            // object this call actually read (covers the `verb-object-query`
-                            // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
-                            // which never runs inside a request context — see `observe_read`).
-                            observe_read(&row.path);
-                            // restact#449: an inherited value in the row depends on its holder.
-                            holders.iter().for_each(|h| observe_read(h));
-                            // Fail closed if a column the gate kept is hidden on this row (only a redeploy
-                            // racing the scan can do that): its raw value would rank and label the row.
-                            if has_col && !order_by.is_some_and(|col| readable.contains_key(col)) {
-                                return Err(PageTokenError::StoreUnavailable);
-                            }
+                        };
+                        Ok(Some((row.path, has_col, owner_is_caller, oversized, read)))
+                    })?;
+                    let Some((path, has_col, owner_is_caller, oversized, read)) = judged else { continue };
+                    // A row whose walk faulted is omitted (the fault is logged); the page is a
+                    // best-effort listing, unlike a single-object read.
+                    let (mut readable, holders, members, listed) = match read {
+                        Ok(Members::Readable { attrs, holders, count, listed, .. }) => (attrs, holders, count, listed),
+                        // Its path is all this caller is shown, and only by a listing: nothing it holds is judged,
+                        // so no filter matches it.
+                        Ok(Members::Denied { listed: true, .. })
+                            if matches!(plane, TokenPlane::Listing) && pred.is_none() =>
+                        {
                             if limit > 0 && out.len() == limit {
                                 more = true;
-                                ended = true;
-                                break 'batch;
+                                break 'fetch;
                             }
-                            // The STORED value, by design: the gate above has already dropped `order_by`
-                            // unless the caller may see that column on every row, and an inherited value
-                            // does not order.
-                            let (order_rank, order_value) = match order_by {
-                                Some(col) => crate::store::order_key(readable.get(col).filter(|_| has_col)),
-                                None => (1, row.path.clone()),
+                            let mut object = crate::store::QueryObject {
+                                order_value: path.clone(),
+                                path,
+                                readable: crate::store::Attrs::new(),
+                                order_rank: 1,
                             };
-                            // Under path order the cursor carries no order value, so the reported one is free to
-                            // be absent.
-                            let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) {
-                                String::new()
-                            } else {
-                                order_value
-                            };
-                            let mut object =
-                                crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
                             let weight = weigh_row(&mut object, order_by, project);
-                            // The first row always fits.
                             if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
                                 more = true;
                                 reason = "bytes";
-                                ended = true;
-                                break 'batch;
+                                break 'fetch;
                             }
                             page_bytes.add(weight);
-                            out.push(PageRow { object, members: Some(members), weight });
+                            out.push(PageRow { object, members: None, weight });
+                            continue;
                         }
+                        Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
+                        _ => continue,
+                    };
+                    if !row_is_listed(listed, members, owner_is_caller) {
+                        continue;
                     }
+                    // The page ends before a row it has no hook time for. Only a judged row starts that time, so
+                    // every page gets past one, and a row the caller may not read brings no token.
+                    if judge.is_some() && checks.as_ref().is_some_and(PageChecks::spent) {
+                        (capped, reason, scanned, last_seen) = (true, "hook_time", scanned - 1, before);
+                        break 'fetch;
+                    }
+                    if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                        continue;
+                    }
+                    if let Some((judge, checks)) = judge.as_ref().zip(checks.as_mut()) {
+                        // With a mask alone a full page needs no verdict. With a filter a refused row must
+                        // cause no token, so the one past the page is judged too.
+                        let full = limit > 0 && out.len() == limit;
+                        if full && pred.is_none() {
+                            more = true;
+                            break 'fetch;
+                        }
+                        let shown = match checks.judge_row(judge, (!oversized).then_some(&readable), full) {
+                            RowVerdict::Show => true,
+                            RowVerdict::Withhold if pred.is_some() => continue,
+                            RowVerdict::Withhold => false,
+                            RowVerdict::EndPage => {
+                                (capped, reason, scanned, last_seen) = (true, "hook_time", scanned - 1, before);
+                                break 'fetch;
+                            }
+                        };
+                        readable.retain(|name, _| shown && project.lists(name));
+                    }
+                    // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
+                    // object this call actually read (covers the `verb-object-query`
+                    // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
+                    // which never runs inside a request context — see `observe_read`).
+                    observe_read(&path);
+                    // restact#449: an inherited value in the row depends on its holder.
+                    holders.iter().for_each(|h| observe_read(h));
+                    // Fail closed if a column the gate kept is hidden on this row (only a redeploy
+                    // racing the scan can do that): its raw value would rank and label the row.
+                    if has_col && !order_by.is_some_and(|col| readable.contains_key(col)) {
+                        return Err(PageTokenError::StoreUnavailable);
+                    }
+                    if limit > 0 && out.len() == limit {
+                        more = true;
+                        break 'fetch;
+                    }
+                    // The STORED value, by design: the gate above has already dropped `order_by`
+                    // unless the caller may see that column on every row, and an inherited value
+                    // does not order.
+                    let (order_rank, order_value) = match order_by {
+                        Some(col) => crate::store::order_key(readable.get(col).filter(|_| has_col)),
+                        None => (1, path.clone()),
+                    };
+                    // Under path order the cursor carries no order value, so the reported one is free to be absent.
+                    let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) {
+                        String::new()
+                    } else {
+                        order_value
+                    };
+                    let mut object = crate::store::QueryObject { path, readable, order_value, order_rank };
+                    let weight = weigh_row(&mut object, order_by, project);
+                    // The first row always fits.
+                    if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
+                        more = true;
+                        reason = "bytes";
+                        break 'fetch;
+                    }
+                    page_bytes.add(weight);
+                    out.push(PageRow { object, members: Some(members), weight });
                 }
-                Ok((next, ended, seen))
-            })
-            .unwrap_or(Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
-            last_seen = seen.or(last_seen);
-            if ended || next.is_none() {
-                break;
+            }
+            if next.is_none() {
+                break 'fetch;
             }
             cur = next;
         }
@@ -2703,7 +2663,7 @@ impl ExecCtx {
         limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
-        reads_at_start: usize,
+        mut reads_at_start: usize,
         project: Projection<'_>,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
         let after: Option<RowPlace> = match token {
@@ -2730,8 +2690,6 @@ impl ExecCtx {
         let pred = identity.predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         // Kept sorted.
         let mut window: Vec<PageRow> = Vec::new();
-        // The rows of the load being judged.
-        let mut staged: Vec<PageRow> = Vec::new();
         let mut window_bytes = HeldBytes::default();
         // The first place dropped for want of room: a row at it or past it is not on this page.
         let mut dropped: Option<RowPlace> = None;
@@ -2756,42 +2714,43 @@ impl ExecCtx {
             let (keys, next) = self.listing_call("placed", deadline, || self.store.page_keys(&q))?;
             let mut rest = keys.as_slice();
             while !rest.is_empty() {
-                // A load judged by declarations that changed while it was read is made again, before any of its
-                // rows reaches the window.
-                let (later, _held) = settle(&self.registry, |turn| -> std::result::Result<_, PageTokenError> {
-                    staged.clear();
-                    let (examined, later, rows, held) = self.load_keys(
-                        "placed",
-                        rest,
-                        &mut ask,
-                        PLACED_BATCH,
-                        load,
-                        None,
-                        limits.path_batch,
-                        deadline,
-                    )?;
-                    let mut rows = rows.into_iter().peekable();
-                    for key in examined {
-                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                        if scanned > 0 && scanned.is_multiple_of(PLACED_BATCH) {
-                            ancestor_memo_new_window();
-                        }
-                        if scanned >= max_scan
-                            || (scanned > 0
-                                && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
-                        {
-                            tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                "{} scan_bound_hit plane={plane_label} scanned={scanned}",
-                                crate::telemetry::facade::LOG_QUERY,
-                            );
-                            return Err(PageTokenError::ScanBound);
-                        }
-                        scanned += 1;
-                        let Some(mut row) = rows.next_if(|r| r.path == key.path) else { continue };
-                        if !is_addressable_object_path(&row.path) {
-                            continue;
-                        }
+                // Made before the load whose rows it judges.
+                let loaded_at = Turn::new(&self.registry);
+                let (examined, later, rows, _held) =
+                    self.load_keys("placed", rest, &mut ask, PLACED_BATCH, load, None, limits.path_batch, deadline)?;
+                rest = later;
+                let mut rows = rows.into_iter().peekable();
+                for key in examined {
+                    wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                    if scanned > 0 && scanned.is_multiple_of(PLACED_BATCH) {
+                        ancestor_memo_new_window();
+                    }
+                    if scanned >= max_scan
+                        || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
+                    {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "{} scan_bound_hit plane={plane_label} scanned={scanned}",
+                            crate::telemetry::facade::LOG_QUERY,
+                        );
+                        return Err(PageTokenError::ScanBound);
+                    }
+                    scanned += 1;
+                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    // A row loaded again spends no scan, and no ancestor read is charged for it.
+                    let mut repeated_from = None;
+                    let again = || {
+                        repeated_from.get_or_insert_with(ancestor_memo_misses);
+                        let one = std::slice::from_ref(key);
+                        let bytes = limits.path_batch;
+                        let loaded =
+                            self.load_keys("placed", one, &mut 1, PLACED_BATCH, load, None, bytes, deadline)?;
+                        Ok(loaded.2.into_iter().next())
+                    };
+                    let judged = settle_row(&loaded_at, row, again, |mut row, turn| {
                         // The order value places the row, so a page cannot do without it.
                         let has_col = Stored::of(Cow::Borrowed(&*row.attrs), &row.left_out, load)
                             .value(col)
@@ -2799,45 +2758,36 @@ impl ExecCtx {
                             .is_some();
                         let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                         let stored = Stored::of(row.attrs.take_or_borrow(), &row.left_out, load);
-                        let read =
-                            self.read_members(&row.path, stored, principal, Keep::Unbounded, project, Some(turn));
-                        // The load is made again, so the rest of it is not judged.
-                        if turn.changed() {
-                            break;
-                        }
-                        let (readable, holders, count, listed) = match read {
-                            Ok(Members::Readable { attrs, holders, count, listed, .. }) => {
-                                (attrs, holders, count, listed)
-                            }
-                            Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
-                            _ => continue,
-                        };
-                        if !row_is_listed(listed, count, owner_is_caller) {
-                            continue;
-                        }
-                        if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
-                            continue;
-                        }
-                        observe_read(&row.path);
-                        holders.iter().for_each(|h| observe_read(h));
-                        // The stored value, not an inherited or shown one; a row whose column the caller may not
-                        // read is absent.
-                        let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
-                        let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
-                        let row = PageRow { object, members: Some(count), weight: 0 };
-                        let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
-                        if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater) {
-                            continue;
-                        }
-                        staged.push(row);
+                        let (keep, turn) = (Keep::Unbounded, Some(turn));
+                        let read = self.read_members(&row.path, stored, principal, keep, project, turn);
+                        Ok(Some((row.path, has_col, owner_is_caller, read)))
+                    })?;
+                    if let Some(from) = repeated_from {
+                        reads_at_start += ancestor_memo_misses() - from;
                     }
-                    Ok((later, held))
-                })
-                .unwrap_or(Err(PageTokenError::Unready(REDECLARED_DETAIL)))?;
-                rest = later;
-                for mut row in staged.drain(..) {
+                    let Some((path, has_col, owner_is_caller, read)) = judged else { continue };
+                    let (readable, holders, count, listed) = match read {
+                        Ok(Members::Readable { attrs, holders, count, listed, .. }) => (attrs, holders, count, listed),
+                        Err(Unread::LeftOut) => return Err(left_out_fault(plane_label)),
+                        _ => continue,
+                    };
+                    if !row_is_listed(listed, count, owner_is_caller) {
+                        continue;
+                    }
+                    if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                        continue;
+                    }
+                    observe_read(&path);
+                    holders.iter().for_each(|h| observe_read(h));
+                    // The stored value, not an inherited or shown one; a row whose column the caller may not
+                    // read is absent.
+                    let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
+                    let object = crate::store::QueryObject { path, readable, order_value, order_rank };
+                    let mut row = PageRow { object, members: Some(count), weight: 0 };
                     let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
-                    if dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less) {
+                    if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
+                        || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
+                    {
                         continue;
                     }
                     let at = window.partition_point(|kept| cmp(kept.place(), row.place()) == std::cmp::Ordering::Less);
@@ -3343,7 +3293,17 @@ impl ExecCtx {
             gate: Some(&gate),
             defaults: Some((&named, &acl_owner)),
         };
-        let (inherited, hidden, listed) = match self.inherit_pass(ask, &wanted)? {
+        let pass = self.inherit_pass(ask, &wanted);
+        drop(gate);
+        // Asked for a refusal as for an answer; a store fault is returned at once.
+        if let Some(turn) = turn.filter(|_| !matches!(pass, Err(PassError::Failed(_)))) {
+            // Every rule too, stored or not, and what its read lists take by `prop:`.
+            let held = stored.attrs.keys().chain(stored.left_out.0.keys()).map(String::as_str);
+            let held = held.filter(|name| !is_reserved_property(name));
+            let judged_by = rules.iter().map(PropertyRule::name).chain(asked.iter().copied());
+            turn.check(object_path, held.chain(judged_by));
+        }
+        let (inherited, hidden, listed) = match pass? {
             Pass::Denied { unresolvable, listed } => return Ok(Members::Denied { unresolvable, listed }),
             Pass::Admitted { members, hidden, listed } => (members, hidden, listed),
         };
@@ -3390,13 +3350,6 @@ impl ExecCtx {
         let admitted: Vec<bool> = stored.attrs.keys().map(|name| stored.want.builds(name) && admits(name)).collect();
         let count = admitted.iter().filter(|a| **a).count() + left_count + inherited.len();
         let mut admitted = admitted.into_iter();
-        drop(gate);
-        if let Some(turn) = turn {
-            // Every rule too, stored or not: a `prop:` list of a rule for an absent name reads this record.
-            let held = stored.attrs.keys().chain(stored.left_out.0.keys()).map(String::as_str);
-            let held = held.filter(|name| !is_reserved_property(name));
-            turn.check(object_path, held.chain(rules.iter().map(PropertyRule::name)));
-        }
         let attrs = stored.attrs;
         let mut readable: crate::store::Attrs = match attrs {
             Cow::Owned(mut own) => {
@@ -5035,7 +4988,7 @@ impl ExecCtx {
         // elsewhere (that branch now costs one extra attrs read).
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
         let found = self.object_get_at_in(path, name, principal, &attrs, false, held, note);
-        turn.check(path, [name]);
+        turn.check_read(path, name);
         found
     }
 
@@ -5184,14 +5137,12 @@ impl ExecCtx {
             settle_read(&self.registry, |turn| {
                 let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
                 let stored = stored_owner(&attrs);
-                if stored.as_deref() != Some(owner) || !self.object_read_allowed_checked(path, &attrs, caller)? {
-                    return Err(refused());
-                }
-                if !self.member_read_permitted(path, &attrs, owner, member, caller) {
-                    return Err(refused());
-                }
-                turn.check(path, [member]);
-                attrs.get(member).cloned().ok_or_else(refused)
+                let admitted = stored.as_deref() == Some(owner)
+                    && self.object_read_allowed_checked(path, &attrs, caller)?
+                    && self.member_read_permitted(path, &attrs, owner, member, caller);
+                // A refusal is judged as an answer is.
+                turn.check_read(path, member);
+                attrs.get(member).cloned().filter(|_| admitted).ok_or_else(refused)
             })
         })?
     }

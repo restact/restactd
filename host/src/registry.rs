@@ -990,6 +990,24 @@ impl Registry {
         self.marks.changed_since(object_path.split('/').find(|s| !s.is_empty()), name, noted)
     }
 
+    /// Whether `stale` holds for `name`, or for a name the read lists of its rule at `object_path` take by
+    /// `prop:`. Nothing is asked, and no rule resolved, while the mark stands at `noted`.
+    pub(crate) fn any_read_name(
+        &self,
+        object_path: &str,
+        name: &str,
+        noted: u64,
+        mut stale: impl FnMut(&str) -> bool,
+    ) -> bool {
+        self.declaration_mark() != noted
+            && (stale(name) || self.resolve_property(object_path, name).is_some_and(|r| r.read_prop_names().any(stale)))
+    }
+
+    /// [`Self::declaration_changed`] for all that judges a read of `name`.
+    pub(crate) fn read_changed(&self, object_path: &str, name: &str, noted: u64) -> bool {
+        self.any_read_name(object_path, name, noted, |n| self.declaration_changed(object_path, n, noted))
+    }
+
     /// Marks each name whose declarations differ between the definition a key held and the one it holds now,
     /// or all of both when the owner, which the rules name, differs.
     fn mark_changed(&self, path: &[Seg], old: Option<&DeployedVerb>, new: Option<&DeployedVerb>) {

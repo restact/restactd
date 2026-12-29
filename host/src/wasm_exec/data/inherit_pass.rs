@@ -595,7 +595,9 @@ impl ExecCtx {
                     };
                     // Judged first, then the marks: a buffer older than a change of this declaration answers only
                     // for what the frame wrote, and the stored record is judged in its place.
-                    if from_buffer && buffered.is_some_and(|b| b.outdated(&self.registry, &ancestor, rule.name())) {
+                    if from_buffer
+                        && buffered.is_some_and(|b| b.outdated(&self.registry, &ancestor, rule.name(), Some(rule)))
+                    {
                         from_buffer = false;
                         continue;
                     }
