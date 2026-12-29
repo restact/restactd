@@ -364,10 +364,11 @@ async fn n8_the_health_probes_skip_the_share_and_the_permit_but_look_alike_paths
     held.push(spawn(&app, get_req("/hold", Some(&token("alice")))));
     held.push(spawn(&app, get_req("/hold", Some(&token("alice")))));
     wait_reached(&gate, 4).await;
-    for probe in ["/healthz", "/readyz"] {
-        let r = answered(spawn(&app, get_req(probe, None)), probe).await;
-        assert_eq!(r.status, StatusCode::OK, "{probe}: {}", r.body);
-    }
+    let r = without_waiting(&app, get_req("/healthz", None), "/healthz");
+    assert_eq!(r.status, StatusCode::OK, "/healthz: {}", r.body);
+    // The readiness probe waits for its store ping, so only a held permit could keep it from an answer.
+    let r = answered(spawn(&app, get_req("/readyz", None)), "/readyz").await;
+    assert_eq!(r.status, StatusCode::OK, "/readyz: {}", r.body);
     for lookalike in ["/healthzx", "/act/healthz", "/healthz/"] {
         let r = without_waiting(&app, get_req(lookalike, None), lookalike);
         assert_slot_quota(&r, lookalike);
@@ -716,10 +717,12 @@ async fn n10_concurrent_readiness_probes_share_one_store_ping() {
         p.abort();
         let _ = p.await;
     }
-    wait_calls(&store, 3).await;
+    assert!(wait_until(|| store.max_active.load(Ordering::SeqCst) > 0).await, "the probe loop started no ping");
+    tokio::time::sleep(STILL_WAITING).await;
     assert_eq!(store.max_active.load(Ordering::SeqCst), 1, "a probe loop ran more than one ping at once");
     store.set_open(true);
-    assert!(wait_until(|| store.active.load(Ordering::SeqCst) == 0).await, "a released ping never returned");
+    let done = || st.ready_ping.lock().unwrap().as_ref().is_some_and(|p| p.done.load(Ordering::SeqCst));
+    assert!(wait_until(done).await, "a released ping never returned");
 
     // A probe after the ping returned runs a new one.
     let before = store.calls.load(Ordering::SeqCst);
@@ -759,7 +762,7 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     let app = app.layer(cors);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;
-    let r = answered(spawn(&app, preflight("/act/x:act")), "the preflight with the share full").await;
+    let r = without_waiting(&app, preflight("/act/x:act"), "the preflight with the share full");
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.headers.contains_key("access-control-allow-origin"), "the CORS layer answered it: {:?}", r.headers);
     let anon_get = without_waiting(&app, get_req("/act/x", None), "an anonymous GET with the share full");
