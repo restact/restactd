@@ -60,8 +60,6 @@ const FALLIBLE: [(&str, &str); 19] = [
 #[test]
 fn forwarded_host_compose_event_llm_and_identity_functions() {
     // host.log, compose.invoke, event.publish, llm.complete
-    // One test for each function of these interfaces: host 2, compose 1, event 1, llm 1, identity 9,
-    // object 21.
     same("log warn héllo wörld ✓", "host.log(", plain);
     same("log info ", "host.log(", plain);
     let r = same("api-root", "host.api-root(", plain);

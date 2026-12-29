@@ -24,8 +24,9 @@ impl Trace {
 }
 
 type ComposeFn = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send>;
-/// `fuel.compose`: the verb, its input and the fuel lent; the reply and the fuel handed back.
-type MeteredFn = Box<dyn FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send>;
+/// `fuel.compose` and `compose-limited`: the verb, its input, the limits of a limited call and the fuel
+/// lent; the reply and the fuel handed back.
+type MeteredFn = Box<dyn FnMut(&str, &[u8], Option<compose::CallLimits>, u64) -> (Result<Vec<u8>, Failure>, u64) + Send>;
 type SettleFn = Box<dyn FnMut(u64) + Send>;
 
 /// One object a `query` answers with: its path, its properties and its order value.
@@ -116,8 +117,11 @@ impl Doubles {
         self
     }
 
-    /// Answer every `fuel.compose` with `f`.
-    pub fn with_metered(mut self, f: impl FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static) -> Self {
+    /// Answer every `fuel.compose` and `compose-limited` with `f`.
+    pub fn with_metered(
+        mut self,
+        f: impl FnMut(&str, &[u8], Option<compose::CallLimits>, u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static,
+    ) -> Self {
         self.metered = Some(Box::new(f));
         self
     }
@@ -204,11 +208,11 @@ fn limited_line(verb: &str, input: &[u8], limits: &compose::CallLimits) -> Strin
 impl fuel::Host for Doubles {
     fn compose(&mut self, verb: String, input: Vec<u8>, lent: u64) -> fuel::Metered {
         self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
-        self.answer_metered(&verb, &input, lent)
+        self.answer_metered(&verb, &input, None, lent)
     }
     fn compose_limited(&mut self, verb: String, input: Vec<u8>, limits: compose::CallLimits, lent: u64) -> fuel::Metered {
         self.note(limited_line(&verb, &input, &limits));
-        self.answer_metered(&verb, &input, lent)
+        self.answer_metered(&verb, &input, Some(limits), lent)
     }
     fn settle(&mut self, left: u64) {
         if let Some(f) = self.settle.as_mut() {
@@ -218,9 +222,9 @@ impl fuel::Host for Doubles {
 }
 
 impl Doubles {
-    fn answer_metered(&mut self, verb: &str, input: &[u8], lent: u64) -> fuel::Metered {
+    fn answer_metered(&mut self, verb: &str, input: &[u8], limits: Option<compose::CallLimits>, lent: u64) -> fuel::Metered {
         let (reply, back) = match self.metered.as_mut() {
-            Some(f) => f(verb, input, lent),
+            Some(f) => f(verb, input, limits, lent),
             None => (self.denied().map_err(|e| (e.code, e.message)).and_then(|()| (self.compose)(verb, input)), lent),
         };
         fuel::Metered { reply: reply.map_err(err), back }

@@ -95,13 +95,14 @@ impl Guest for Probe {
             "compose" => return compose::invoke(a, bc.as_bytes()),
             // `compose-limited <verb> <fuel>,<wall-ms> [input]`
             "compose-limited" => return compose::invoke_limited(a, c.as_bytes(), limits(b)),
-            // `compose-limited-burn <verb> <fuel>,<wall-ms> <n>`: answers the call, then works for `n` turns.
+            // `compose-limited-burn <verb> <fuel>,<wall-ms> <n> [input]`: answers the call, then works for `n` turns.
             "compose-limited-burn" => {
-                let answer = match compose::invoke_limited(a, b"x", limits(b)) {
+                let (n, input) = c.split_once(' ').unwrap_or((c, "x"));
+                let answer = match compose::invoke_limited(a, input.as_bytes(), limits(b)) {
                     Ok(out) => format!("ok:{}", String::from_utf8_lossy(&out)),
                     Err(e) => format!("err:{}:{}", e.code, e.message),
                 };
-                for i in 0..c.parse().unwrap_or(0u64) {
+                for i in 0..n.parse().unwrap_or(0u64) {
                     core::hint::black_box(i);
                 }
                 format!("{answer}|done")
