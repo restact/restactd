@@ -1943,8 +1943,8 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   one text block holding the body exactly as received plus `structuredContent` (the parsed value): any value for a
   2026-07-28 client, an object only for an older one (D29). A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
-- Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
-  `structuredContent`.
+- Text (`text/*`, XML, YAML, TOML, SQL, GraphQL, newline-delimited JSON, JavaScript, form-urlencoded) that is
+  UTF-8: one text block, body unchanged, no `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
 - An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything

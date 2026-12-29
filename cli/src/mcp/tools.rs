@@ -1953,7 +1953,19 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
             || is_json
             || e == "application/xml"
             || e.ends_with("+xml")
-            || matches!(e, "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded")
+            || e.ends_with("+yaml")
+            || matches!(
+                e,
+                "application/javascript"
+                    | "application/ecmascript"
+                    | "application/x-www-form-urlencoded"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+                    | "application/sql"
+                    | "application/graphql"
+                    | "application/x-ndjson"
+            )
     });
     let mime = declared.filter(|_| essence.is_some());
     if textual {
@@ -4178,6 +4190,28 @@ mod tests {
             b"caf\xe9",
             "text/plain; charset=utf-8",
         );
+
+        // Every textual application type is text, never JSON; not UTF-8, or off the list, is a blob.
+        for ct in [
+            "application/xml",
+            "application/atom+xml",
+            "application/javascript",
+            "application/ecmascript",
+            "application/x-www-form-urlencoded",
+            "application/yaml",
+            "Application/X-YAML; charset=utf-8",
+            "application/openapi+yaml",
+            "application/toml",
+            "application/sql",
+            "application/graphql",
+            "application/x-ndjson",
+        ] {
+            let r = body_result(b"1", Some(ct), URI);
+            assert!(r.content[0].as_text().is_some(), "{ct}: {r:?}");
+            assert_eq!((only_text(&r), &r.structured_content), ("1", &None), "{ct}");
+            assert_blob(&body_result(b"\xff\xfe", Some(ct), URI), b"\xff\xfe", ct);
+        }
+        assert_blob(&body_result(b"1", Some("application/zip"), URI), b"1", "application/zip");
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
         for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {

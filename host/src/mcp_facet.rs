@@ -537,9 +537,18 @@ fn success_result(
                 || is_json
                 || e == "application/xml"
                 || e.ends_with("+xml")
+                || e.ends_with("+yaml")
                 || matches!(
                     e,
-                    "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded"
+                    "application/javascript"
+                        | "application/ecmascript"
+                        | "application/x-www-form-urlencoded"
+                        | "application/yaml"
+                        | "application/x-yaml"
+                        | "application/toml"
+                        | "application/sql"
+                        | "application/graphql"
+                        | "application/x-ndjson"
                 )
         }
     };
@@ -2142,6 +2151,13 @@ mod tests {
             Some("application/atom+xml"),
             Some("application/javascript"),
             Some("application/x-www-form-urlencoded"),
+            Some("application/yaml"),
+            Some("Application/X-YAML; charset=utf-8"),
+            Some("application/openapi+yaml"),
+            Some("application/toml"),
+            Some("application/sql"),
+            Some("application/graphql"),
+            Some("application/x-ndjson"),
             Some("text/plain"),
             None,
         ] {
@@ -2149,6 +2165,12 @@ mod tests {
             assert!(r.get("structuredContent").is_none(), "[{ct:?}] {r}");
             assert_eq!(r["content"].as_array().unwrap().len(), 1, "[{ct:?}] {r}");
             assert_eq!((r["content"][0]["type"].as_str(), r["content"][0]["text"].as_str()), (Some("text"), Some("1")));
+        }
+
+        // A textual type whose bytes are not UTF-8 is a blob, and a type off the list is one even as UTF-8.
+        for (ct, body) in [("application/yaml", bytes), ("application/x-ndjson", bytes), ("application/zip", b"1")] {
+            let r = convert(Some(ct), body, &v26).await;
+            assert_eq!(r["content"][0]["resource"]["mimeType"], ct, "{r}");
         }
 
         // JSON kinds ignore case/parameters; unparseable JSON falls back to text.
