@@ -11,8 +11,9 @@ The full ritual is `docs/project/releasing.md`. This is the order of operations.
    A release candidate leaves that heading in place: the `-rc.N` bump does not rename it, `scripts/release/notes.sh`
    reads it for the candidate's notes, and the final version's bump renames it. Never hand-write an `[X.Y.Z-rc.N]` heading.
 2. Bump, on a branch: `scripts/release/bump-version.sh X.Y.Z[-rc.N] [--sdk A.B.C] [--date YYYY-MM-DD]`.
-   It edits the root `Cargo.toml` (version and `=` requirements), the members' `Cargo.lock` lines and the
-   changelog heading; `--sdk` also edits `sdk/rust` and the `restact-sdk` entries of the SDK locks. A bad or
+   It edits the root `Cargo.toml` (version and `=` requirements), the members' `Cargo.lock` lines, the
+   version in `cli/README.md` and the changelog heading; `--sdk` also edits `sdk/rust` (its README and crate docs
+   included) and the `restact-sdk` entries of the SDK locks. A bad or
    non-increasing version fails with the tree untouched. It never commits, tags or pushes.
    Pass `--sdk` whenever `git diff --stat <last-tag> -- sdk/rust` shows a change, for a candidate too: nothing
    else catches a changed SDK under a released version.

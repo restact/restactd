@@ -159,7 +159,7 @@ fn a_function_behind_an_unadvertised_token_is_refused_by_name() {
             true,
         ),
         ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#), false),
-        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#), false),
+        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#), true),
     ];
     for (interface, function, signature, provided) in cases {
         let name = format!("rest-act:plugin/{interface}@0.1.0");

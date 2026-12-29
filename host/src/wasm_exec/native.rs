@@ -313,6 +313,19 @@ impl NativeCtx {
         r
     }
 
+    /// [`Self::compose`] within `limits` (`compose.invoke-limited`): `call-limit` when one of them ended the call.
+    pub fn compose_limited(
+        &mut self,
+        verb: &str,
+        input: Vec<u8>,
+        limits: CallLimits,
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.effects_open()?;
+        let r = self.inner.compose_within(verb.to_string(), input, Some(limits));
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        r
+    }
+
     // ---- event publish (ADR-0039) ----------------------------------------------
 
     /// Publish an event on a topic (`event.publish`); refused for a `function`.

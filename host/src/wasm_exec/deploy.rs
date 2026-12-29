@@ -396,9 +396,8 @@ pub(crate) fn take_validation_spend() -> Option<u64> {
 }
 
 /// Contract functions the linker provides for the script runners while their feature tokens are not advertised
-/// (`verb-object-query-select`, `composition-limits`). An uploaded component importing one is refused.
-const UNSUPPORTED_FUNCTIONS: &[(&str, &[&str])] =
-    &[("rest-act:plugin/object", &["query-select"]), ("rest-act:plugin/compose", &["invoke-limited"])];
+/// (`verb-object-query-select`). An uploaded component importing one is refused.
+const UNSUPPORTED_FUNCTIONS: &[(&str, &[&str])] = &[("rest-act:plugin/object", &["query-select"])];
 
 impl WasmtimeExecutor {
     /// The lock-free half of a replacement, for a caller that takes the object and verb locks
