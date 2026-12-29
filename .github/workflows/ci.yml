@@ -54,8 +54,8 @@
 #                              succeeded, or was skipped and classify said `heavy` is false. A failed part always fails it, a draft's gate
 #                              included, and so does a part skipped behind a red gate in a heavy run. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
-#   postgres-lib               nightly and manual runs only, needs gate: every library test of restactd with a PostgreSQL database, no filter. Not
-#                              a part of suites.
+#   postgres-lib               nightly and manual runs only, needs gate: every library test of restactd with a PostgreSQL database, dealt over
+#                              two jobs with a database each (scripts/ci/pg-lib-part.py). Not a part of suites.
 #   postgres-conformance       nightly and manual runs only, needs gate: the conformance suite against a host on PostgreSQL, on both executor
 #                              backends (scripts/conformance-test.sh, leg `postgres`). Not a part of suites.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
@@ -608,14 +608,19 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # The whole restactd library suite with a database. Without one, a test that loops over the stores leaves its PostgreSQL part out
-  # and still passes, so there is no filter here to forget a test in. It is slower than every other job, so it runs nightly and on a manual run, not on a
-  # pull request or a push, and is no part of `suites`: a red one makes the nightly run red.
+  # and still passes, so there is no filter here to forget a test in: each part takes its share of the test binary's own list. It is slow, so
+  # it runs nightly and on a manual run, not on a pull request or a push, and is no part of `suites`: a red part makes the nightly run red.
+  # Tests leave their verbs in the shared database and every boot loads them all, so a database per part also makes each boot cheaper.
   postgres-lib:
-    name: restactd library tests with PostgreSQL
+    name: restactd library tests with PostgreSQL (part ${{ matrix.part }})
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && github.event_name != 'pull_request' && github.event_name != 'push' }}
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
@@ -680,8 +685,11 @@ jobs:
       # REQUIRE_PG turns a missing URL into a failure; the others do the same for a missing guest.
       - name: restactd library tests (--features postgres, database required)
         # A test that hangs ends here, not at the job's limit.
-        timeout-minutes: 80
+        timeout-minutes: 50
         env:
+          # From the matrix, so a part added or taken away there needs no change here.
+          PART: ${{ strategy.job-index }}
+          PARTS: ${{ strategy.job-total }}
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
@@ -691,7 +699,7 @@ jobs:
           RESTACT_REQUIRE_SDK: "1"
           # As in host-tests.sh: a debug host needs longer to compile the Python runner on a loaded machine.
           RESTACT_COMPILE_CPU_SECONDS: "300"
-        run: cargo test -p restactd --features postgres --lib --no-fail-fast
+        run: python3 -I scripts/ci/pg-lib-part.py "$PART" "$PARTS"
       - name: cpu probe (end)
         if: always()
         continue-on-error: true
