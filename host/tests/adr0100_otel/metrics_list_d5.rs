@@ -12,7 +12,7 @@ const ADMITTED_NOT_SENT: (&str, &str) = ("restact.invoke.inflight", "restact.ver
 /// Recorded by the webhook verifier; D5 does not list them.
 const OUTSIDE_D5: [&str; 2] = ["restact.webhook.audit.dropped", "restact.webhook.deliveries"];
 
-fn keys<'a>(labels: &'a [Value], only_always: bool) -> BTreeSet<&'a str> {
+fn keys(labels: &[Value], only_always: bool) -> BTreeSet<&str> {
     labels
         .iter()
         .filter(|l| !only_always || l["always"].as_bool().expect("always is a bool"))
