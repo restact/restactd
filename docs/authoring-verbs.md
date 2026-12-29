@@ -333,10 +333,14 @@ same name for the same objects, the save can be refused ([Overlapping declaratio
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
-A declaration can change while a verb runs. If the running verb meets a property that has become `shared`, `get` answers
-the stored shared value from then on, not the object's own, and a `set` or `remove` follows the new declaration. A
-write that it made to the property before the change is refused when the call commits
-([Store failures at commit](http-api.md#store-failures-at-commit)). Under `RESTACT_ISOLATION=process` a call keeps the
+A declaration can change while a verb runs. From then on `get` reads the property from the store again and follows the
+new declaration, unless the call wrote it. If the property has become `shared`, `get` answers the stored shared value,
+not the object's own, and a `set` or `remove` follows the new declaration. A write that the call made to the property
+before it moved between `instance` and `shared`, or a value it writes after the declaration was removed and none applies
+any more, is refused with `unavailable`, at the latest when the call commits
+([Store failures at commit](http-api.md#store-failures-at-commit)). A removal of a property whose declaration is gone is
+not refused. A `set-at-if` or `update-at-if` that compares an inherited value whose declaration changes during the
+comparison returns `unavailable` to the verb, not `precondition-failed`, and stores nothing: call it again. Under `RESTACT_ISOLATION=process` a call keeps the
 declarations it started with until it ends, for its reads and for its commit.
 
 ### A refused write of a declared property ends the call

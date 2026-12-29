@@ -225,7 +225,8 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - A write that a declared property's `final` or `acl` refuses at commit answers `409`
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
-  the call: none of those writes commit, and the request can be sent again.
+  the call, or that its declaration was removed and none applies any more: none of those writes commit, and the request
+  can be sent again.
 - A held `update-at` whose object was deleted before the commit answers `409` `conflict`, and none of the call's
   held writes is stored.
 - A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the

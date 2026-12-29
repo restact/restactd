@@ -137,7 +137,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` / `effective_properties` return a `PropertyRule` (`registry/property_rule.rs`): every declaration at
   the nearest level that declares the name, combined (ADR-0220). Its lists are private, so a caller asks the rule
-  (`admits_read`, `admits_write`, `is_final`) and never one declaration; verb resolution does not use it.
+  (`admits_read`, `admits_write`, `is_final`) and never one declaration; verb resolution does not use it. Every change of a declaration passes `mark_changed`, which feeds `registry/change_marks.rs`
+  (over-reports; a reader notes `declaration_mark()` before it loads, judges, then asks) and `registry/removal_trail.rs` (exact, for writes under a removed declaration).
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.log` path index
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the

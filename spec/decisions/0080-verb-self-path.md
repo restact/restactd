@@ -222,7 +222,26 @@ deleted, the bound object with a held `delete()` included, and a `delete-at` for
 write does. An object created again at a path that `delete-at` removed counts as a holder. The `set-at-if` compare
 still reads committed state, so after a held `delete()` it compares a child against the deleted holder's value.
 
-- A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
-  read: one the running verb declares is loaded before it runs. This holds for a frame that runs as its caller,
-  up to the 32 MiB bound of ADR-0112.
+- A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or
+  first read, until a change named in the next section makes it read the property again: one the running verb
+  declares is loaded before it runs. This holds for a frame that runs as its caller, up to the 32 MiB bound of
+  ADR-0112.
   `get-at` sees the stored one.
+
+## A running call follows a change to who may read a property
+
+When a declaration that can apply to a property has changed since the call loaded the object, `get`, and
+`get-at` of an object the call holds writes to, read that property from the store again under the rule in force,
+unless the call wrote it.
+
+A write of a value to a property whose declaration was removed since the call loaded the object, and to which no
+declaration applies now, is refused `unavailable`, unless the caller's own checks refuse or drop it first, or
+the call is refused `conflict` because an object it updates is gone. A removal of the property is not refused.
+This holds for the object the verb is bound to, `set-at-if` on it included, and for objects whose writes the
+call holds until its end. A write of another object that is stored at once loads that object at that moment and
+follows the rules it finds. On a host with several nodes, a removal made on another node counts once this node
+has loaded it.
+
+Under `RESTACT_ISOLATION=process` a call follows the declarations its worker loaded at its start.
+Only the check that a `shared` value is still declared reads the declarations from the store, and only on
+PostgreSQL.

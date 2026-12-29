@@ -370,6 +370,9 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 - A verb reads a `shared` property that another verb of its pattern declares.
 - Without process isolation, a verb that is running when a property's declaration changes from `instance` to `shared` now reads the stored shared value. It got no value for the rest of the call.
+- Without process isolation, a running verb that reads a property after its declaration changed reads it from the store again and follows the new declaration, unless the call wrote it.
+- A read, a listing or a query of an object during which a property's declaration changes reads the object again under the new declaration. After three changes in a row it answers `503` `unavailable` with `Retry-After: 1`. Under process isolation this applies to requests for objects and listings, and a verb call keeps the declarations it started with.
+- A verb's write of a value to a property whose declaration was removed during the call, with none left that applies, is refused with `503` `unavailable`, and so is a `shared` value that no definition declares any more. Send the request again.
 - A read of an object with many declared properties goes through the deployed verbs once, not once or twice for each property, so it takes less time on a server with many verbs.
 - With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.
