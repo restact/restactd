@@ -180,6 +180,48 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
     format!("{}:{verb}", path.join("/"))
 }
 
+/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable,
+/// and its verb name is one a definition may have.
+fn is_callable_entry(e: &str) -> bool {
+    let e = canonical_call_entry(e);
+    let (path, verb) = crate::wasm_exec::split_route(&e);
+    (path.is_empty() || crate::wasm_exec::is_addressable_object_path(path)) && crate::wasm_exec::is_verb_name(verb)
+}
+
+/// The start of an entry, enough to find it in the request without repeating a long one.
+fn shown_entry(e: &str) -> String {
+    match e.char_indices().nth(64) {
+        Some((cut, _)) => format!("{}…", &e[..cut]),
+        None => e.to_string(),
+    }
+}
+
+/// The most placeholder entries one deploy's warnings name; the rest are counted.
+const MAX_NAMED_PLACEHOLDERS: usize = 8;
+
+/// One warning for each distinct entry with a `{…}` segment. It names the object called that, which is valid but
+/// rarely what the author of a `{id}` route meant.
+pub(crate) fn placeholder_call_warnings(entries: &[String]) -> Vec<String> {
+    let mut distinct: BTreeSet<String> = entries.iter().map(|e| canonical_call_entry(e)).collect();
+    distinct.retain(|e| !e.contains('*') && crate::registry::has_wild_segment(crate::wasm_exec::split_route(e).0));
+    let mut out: Vec<String> = distinct
+        .iter()
+        .take(MAX_NAMED_PLACEHOLDERS)
+        .map(|e| {
+            format!(
+                "calls entry '{}' names one object: a '{{...}}' segment here is matched as written, not as a pattern; list \
+                 the route of each object, or in an action that is not an HTTP verb declare '*:{}' to call any object's",
+                shown_entry(e),
+                shown_entry(crate::wasm_exec::split_route(e).1)
+            )
+        })
+        .collect();
+    if let Some(more @ 1..) = distinct.len().checked_sub(MAX_NAMED_PLACEHOLDERS) {
+        out.push(format!("{more} more calls entries with a '{{...}}' segment are matched as written too"));
+    }
+    out
+}
+
 /// Whether `s` begins with a URI scheme and `://` (RFC 3986 scheme grammar, any letter case).
 fn has_uri_scheme(s: &str) -> bool {
     let Some((scheme, _)) = s.split_once("://") else { return false };
@@ -584,10 +626,11 @@ impl WriteRules {
     }
 
     /// The declared `calls`: no URI scheme (the grammar reserves that form for calls to other servers, so a scheme
-    /// entry names no verb here), each entry within the route bound, and at most 256 of them.
+    /// entry names no verb here), each entry within the route bound, at most 256 of them, and none that no call can
+    /// match. An entry with a `*` is a pattern, which the call-graph check judges.
     pub(crate) fn check_calls(&self, entries: &[String], verb: &str) -> Result<(), Refusal> {
         if let Some(e) = entries.iter().find(|e| has_uri_scheme(e)) {
-            let shown: String = e.chars().take(64).collect();
+            let shown = shown_entry(e);
             return Err(Refusal::invalid(
                 format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
                 verb,
@@ -605,6 +648,15 @@ impl WriteRules {
         }
         if count > MAX_DECLARED_CALLS {
             let detail = format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})");
+            return Err(Refusal::invalid(detail, verb).about("calls"));
+        }
+        if let Some(e) = entries.iter().find(|e| !e.contains('*') && !is_callable_entry(e)) {
+            let detail = format!(
+                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a \
+                 '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*)",
+                shown_entry(e),
+                crate::wasm_exec::MAX_OBJECT_PATH_BYTES
+            );
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         Ok(())
