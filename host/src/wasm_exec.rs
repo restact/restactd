@@ -108,6 +108,7 @@ pub use types::*;
 // so it needs this precondition type; `data` is otherwise a private submodule.
 #[cfg(test)]
 pub(crate) use data::inherit_test_hooks;
+use data::settle::{settle_read, Turn};
 use data::store_fault;
 pub(crate) use data::store_fault_answer;
 pub(crate) use data::store_fault_def_key;
@@ -4230,11 +4231,11 @@ impl HostState {
     }
 
     /// `get` of a name whose declaration changed since the frame loaded its copy: what the call wrote, and what an
-    /// object nobody has stored yet shows, from the copy; anything else from the store. An answer counts only if no
-    /// declaration changed while it was made, so each further turn takes another change.
+    /// object nobody has stored yet shows, from the copy; anything else from the store. Refused `unavailable` where
+    /// a declaration changed during each of the reads.
     fn get_redeclared(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        loop {
-            let noted = self.ctx.registry.declaration_mark();
+        let registry = self.ctx.registry.clone();
+        settle_read(&registry, |turn| {
             let shared = self.is_shared_now(name);
             let Some(d) = self.data.as_ref() else { return Ok(None) };
             let path = d.object_path.clone();
@@ -4253,7 +4254,7 @@ impl HostState {
                 && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
             let (found, seen) = if !wrote && (shared || !creating) {
                 let as_held = creating || d.deleted;
-                self.get_at_seen(&path, name, as_held)?
+                self.get_at_seen(&path, name, as_held, turn)?
             } else {
                 // What shows in place of a value the call removed, or never had, is resolved again.
                 if !shared && !d.instance_attrs.contains_key(name) {
@@ -4263,11 +4264,12 @@ impl HostState {
                 }
                 self.copy_value(name)?
             };
-            if !self.ctx.registry.declaration_changed(&path, name, noted) {
+            turn.check(&path, [name]);
+            if !turn.changed() {
                 self.note_seen(name, seen);
-                return Ok(found);
             }
-        }
+            Ok(found)
+        })
     }
 
     /// Whether the rule in force keeps the bound object's `name` in shared state.
@@ -4553,13 +4555,21 @@ impl HostState {
         name: &str,
         as_held: bool,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let (found, seen) = self.get_at_seen(path, name, as_held)?;
+        let registry = self.ctx.registry.clone();
+        let (found, seen) = settle_read(&registry, |turn| self.get_at_seen(path, name, as_held, turn))?;
         self.note_seen(name, seen);
         Ok(found)
     }
 
-    /// [`get_at_noted`](Self::get_at_noted) that hands the shared value to the caller, to keep if it gives the answer.
-    fn get_at_seen(&self, path: &str, name: &str, as_held: bool) -> std::result::Result<Copied, InvokeError> {
+    /// [`get_at_noted`](Self::get_at_noted) as one attempt under the caller's `turn`. It hands the shared value to
+    /// the caller, to keep if it gives the answer.
+    fn get_at_seen(
+        &self,
+        path: &str,
+        name: &str,
+        as_held: bool,
+        turn: &Turn<'_>,
+    ) -> std::result::Result<Copied, InvokeError> {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view, as does an ancestor of the path.
@@ -4574,15 +4584,17 @@ impl HostState {
         };
         let found = match view {
             Some((attrs, pending)) => {
-                self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note)
+                let found = self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note);
+                turn.check(path, [name]);
+                found
             }
-            None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note),
+            None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn),
         };
         // Judged first, then the marks: an outdated buffer's answer is dropped for the stored row's.
         let (found, seen) = if buffer.is_some_and(|b| b.outdated(&self.ctx.registry, path, name)) {
             let mut fresh = None;
             let mut note = |home: &str, v: Option<&serde_json::Value>| fresh = (home == own).then(|| v.cloned());
-            let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note);
+            let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn);
             (found, fresh)
         } else {
             (found, seen)

@@ -462,6 +462,15 @@ impl<'a> PageChecks<'a> {
         Self { registry, caller, request, end: None }
     }
 
+    /// When the hooks' time ends, kept to be put back where the rows that started it are dropped.
+    pub(crate) fn end(&self) -> Option<Instant> {
+        self.end
+    }
+
+    pub(crate) fn rewind_end(&mut self, end: Option<Instant>) {
+        self.end = end;
+    }
+
     /// Whether the page's hook time is spent.
     pub(crate) fn spent(&self) -> bool {
         self.end.is_some_and(|end| Instant::now() >= end)
