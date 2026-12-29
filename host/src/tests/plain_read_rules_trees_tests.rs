@@ -58,6 +58,8 @@ fn page(fx: &Fx, (plane, ordered): (Plane, bool)) -> impl FnOnce() -> Option<Vec
             }
         };
         found.map(|mut rows| {
+            // The store holds the fixture's root as well.
+            rows.retain(|r| NAMES.contains(&r.name.as_str()));
             rows.sort_by(|a, b| a.name.cmp(&b.name));
             rows
         })

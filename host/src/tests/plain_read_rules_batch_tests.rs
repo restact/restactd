@@ -59,7 +59,7 @@ pub(super) fn page_reader(fx: &Fx, plane: Plane, ask: Ask<'_>) -> Box<dyn FnOnce
         let filter = filter.as_deref().map(|v| (MEMBER, v));
         let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
         let mut page = Page { rows: vec![], bare: vec![], ordered_on_value: vec![], next: None, refused: false };
-        let limit = 2;
+        let limit = if order { 3 } else { 2 };
         match plane {
             Plane::Listing => match ctx.list_page(&prefix, filter, &mask, limit, token.as_deref(), &bob, None) {
                 Ok((rows, next)) => {

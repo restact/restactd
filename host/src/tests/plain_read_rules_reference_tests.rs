@@ -141,7 +141,7 @@ fn cfg(read: Read) -> Cfg {
 
 /// The holder loses the reference, then its declaration opens or goes.
 async fn apply(s: &Set, change: Change) {
-    s.fx.put(&s.ws, json!({ "x": "1", MEMBER: VALUE })).await;
+    s.fx.put(&s.ws, json!({ "x": "1", REFERENCE: null, MEMBER: VALUE })).await;
     match change {
         Change::Opened => set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", PUBLIC, OWNER)]),
         Change::Removed => {
