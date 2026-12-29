@@ -892,14 +892,14 @@ fn captured<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
     (out, seen)
 }
 
-/// Two names that look alike differ in the log.
+/// Two callers whose names look alike differ in the log. A secret's own name is printable ASCII.
 #[test]
-fn a_name_with_an_unseen_character_is_escaped_in_the_audit_line() {
+fn a_caller_with_an_unseen_character_is_escaped_in_the_audit_line() {
     let r = rig();
-    for (sent, shown) in [("ws/a%E3%85%A4b", r"ws/a\u{3164}b"), ("ws/a%E2%80%8Bb", r"ws/a\u{200b}b")] {
-        let (res, events) = captured(send(&r, get(sent)));
-        let line = events.iter().find(|e| e.contains("secrets-audit:")).expect("an audit line").replace("\\\\", "\\");
-        assert!(line.contains(&format!("path={shown} ")), "{}: {line}", res.status);
+    for (sub, shown) in [("ali\u{3164}ce", r"ali\u{3164}ce"), ("ali\u{200b}ce", r"ali\u{200b}ce")] {
+        let (res, events) = captured(send(&r, get(NAME).by(sub)));
+        let line = events.iter().find(|e| e.contains("secrets-audit:")).expect("an audit line").replace(r"\\", r"\");
+        assert!(line.contains(&format!("principal={shown} ")), "{}: {line}", res.status);
     }
 }
 

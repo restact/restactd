@@ -772,7 +772,7 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
             &[],
         )
         .await;
-        assert!(d.status.is_success(), "[{be:?}] setup: {} {}", d.status, d.text);
+        assert!(d.status.is_success(), "[{be:?}] setup: {}", d.status);
         answers.push(("reference deleted", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
 
         // A key shorter than 16 bytes.

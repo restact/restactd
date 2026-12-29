@@ -299,7 +299,7 @@ for ISO in "" "process"; do
   has "$LABEL: control: the same broader policy on an object is ordinary" "$(put ws/1/plain/bp-open "$ALICE" "$BRD")" "HTTP:201"
 
   # ---- the fixture: a governed connector + a bound secret ------------------
-  has "$LABEL: the fixture secret is stored" "$(secret ws/1/key "$ALICE" "{\"value\":\"$MARKER\",\"connectors\":[\"ws/1/connectors/api\"]}")" "HTTP:201"
+  has "$LABEL: the fixture secret is stored" "$(secret ws/1/key "$ALICE" "{\"value\":\"$MARKER\",\"connectors\":[\"ws/1/connectors/api\"]}" | tail -c 8)" "HTTP:201"
   conn=$(cat <<JSON
 {"\$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
  "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}",
@@ -526,7 +526,7 @@ JSON
     code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/12/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
       -d '{"dataProperties":[{"name":"connectors","inherit":true,"default":"[\"ws/12/connectors/api\"]","acl":{"read":["public"],"write":["owner"]}}]}')
     chk "$LABEL: a verb declares a default connectors list" "$code" "204"
-    has "$LABEL: a secret with no list is stored" "$(secret ws/12/key "$ALICE" "{\"value\":\"$MARKER\"}")" "HTTP:201"
+    has "$LABEL: a secret with no list is stored" "$(secret ws/12/key "$ALICE" "{\"value\":\"$MARKER\"}" | tail -c 8)" "HTTP:201"
     has "$LABEL: its connector is created" "$(put ws/12/connectors/api "$ALICE" "${conn//ws\/1\//ws/12/}")" "HTTP:201"
     keyed() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F12%2Fconnectors%2Fapi&target=%2Fv1%2Fthings" -H "Authorization: Bearer $ALICE"; }
     for from in default ancestor; do

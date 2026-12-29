@@ -786,7 +786,7 @@ fn site(dir: &Path, case: &str, isolated: bool, runner: &str, extra: &[(&str, &s
 fn webhook_verb(port: u16, route: &str, name: &str, source: &str) {
     let secret = json!({"value": WEBHOOK_KEY, "verifiers": [{"route": route, "owner": "alice"}]}).to_string();
     let r = as_user(port, "alice", "PUT", &format!("/secrets/ws/1/secrets/{name}"), &[], &secret);
-    assert_eq!(r.status, 201, "the webhook key: {}", r.body_text());
+    assert_eq!(r.status, 201, "the webhook key");
     let query =
         format!("kind=action&http=true&request_headers=x-github-event&verify=github&verify_secret=ws/1/secrets/{name}");
     deploy(port, route, &query, source);

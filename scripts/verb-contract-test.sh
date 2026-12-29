@@ -1371,9 +1371,10 @@ PY
 secret_put() {
   local ah="$1" name="$2" input="$3"; shift 3
   req -H "$ah" "$@" -X PUT -H "$JA" -d "$input" "$B/secrets/$name"
-  # Failure messages print the body, so an answer that holds a value is not kept.
-  case "$BODY" in *sk-test-canary*) BODY="(not shown)"; bad "the answer to a PUT of $name holds the value" ;; esac
+  no_value
 }
+# Failure messages print the body, so an answer that holds a value is not kept.
+no_value() { case "$BODY" in *sk-test-canary*) BODY="(not shown)"; bad "the answer holds the value" ;; esac; }
 version_of() { printf '%s' "$BODY" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
 etag_of() { tr -d '\r' <"$HDR" | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p'; }
 want_412() {
@@ -1402,12 +1403,12 @@ secret_cells() { # <label> [KEY=VAL...]
   before="$(cat "$sec")"
   i="{\"value\":\"$k-6\"}"
   secret_put "$AH" "$name" "$i" -H "$FIELD: none"; want_400 "[$p] a PUT with $FIELD"
-  req -H "$AH" -X PUT -H "$JA" -d "$i" "$B/secrets/$name?version=$v3"; want_400 "[$p] a PUT with a query parameter"
+  req -H "$AH" -X PUT -H "$JA" -d "$i" "$B/secrets/$name?version=$v3"; no_value; want_400 "[$p] a PUT with a query parameter"
   secret_put "$AH" "$name" "{\"value\":\"$k-6\",\"ifVersion\":\"$v3\"}"; want_400 "[$p] an unknown member"
   secret_put "$AH" "$name" '{"value":null}'; want_400 "[$p] a null value"
   secret_put "$AH" "$name:seal" "$i"; want_400 "[$p] a verb name after a secret"
-  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-6" "$B/secrets/$name"; want_status "[$p] a PUT of bytes" 415
-  req -H "$AH" -X POST -H "$JA" -d "$i" "$B/secrets/$name"; want_status "[$p] a POST" 405
+  req -H "$AH" -X PUT -H 'Content-Type: application/octet-stream' -d "$k-6" "$B/secrets/$name"; no_value; want_status "[$p] a PUT of bytes" 415
+  req -H "$AH" -X POST -H "$JA" -d "$i" "$B/secrets/$name"; no_value; want_status "[$p] a POST" 405
   [ "$(cat "$sec")" = "$before" ] && ok "[$p] no refused request reached the backend" || bad "[$p] a refused request changed the backend"
   secret_put "$AH" "$name" '{"connectors":["sm/1/connectors/c"]}'; want_status "[$p] control: a PUT of a list" 200
   [ "$(version_of)" = "$v3" ] && ok "[$p] refused requests and a PUT of a list leave the version" || bad "[$p] the version was $v3, now $BODY"
