@@ -188,6 +188,8 @@ The error code tells you what ended the call:
 - `cpu-budget` or `timeout`: the callee met a limit of its own, or the whole tree ran out.
 - `invalid-input`: you gave no limit, or a limit of zero. The callee did not run.
 
+What the called verb had already committed stays, as after any failed call.
+
 A limit never gives a call more than it would have without one. The callee's own limits and what is left of the tree's budget
 and deadline still apply. The time counts from the moment the callee starts to run.
 
