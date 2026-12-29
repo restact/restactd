@@ -618,7 +618,7 @@ async fn a_held_write_by_a_grantee_a_reader_or_off_the_mount_is_stored() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A grantee may tell that `once` is set. A non-reader's bound `remove` still answers as at an absent object.
+/// A grantee may tell that `once` is set, whether or not it may read the slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_write_of_a_set_final_member_tells_a_grantee_it_is_final() {
     let mut bad = Vec::new();
@@ -629,17 +629,12 @@ async fn a_held_write_of_a_set_final_member_tells_a_grantee_it_is_final() {
         mark_anchor(&r, &tag).await;
         let slot = granted_slot(&r, &tag).await;
         set_once(&r, &slot);
-        for (who_, reads) in GRANTEES {
+        for (who_, _) in GRANTEES {
             for (on, script) in held_calls(&tag, &slot, "once") {
                 let before = state_of(&r, &slot);
                 let got = poke(&r, &on, who_, &script).await;
-                let code = if script.starts_with("remove") && !reads { "not-found" } else { "property-final" };
-                // `final` ends the invocation; the masked `not-found` is the verb's to catch.
-                let told = if code == "property-final" {
-                    got.0 == StatusCode::CONFLICT && got.1.contains(r#""restact_code":"property-final""#)
-                } else {
-                    got.0 == StatusCode::OK && got.1.starts_with(&format!("ERR:{code}:"))
-                };
+                // `final` ends the invocation.
+                let told = got.0 == StatusCode::CONFLICT && got.1.contains(r#""restact_code":"property-final""#);
                 check(
                     &mut bad,
                     told && state_of(&r, &slot) == before,
