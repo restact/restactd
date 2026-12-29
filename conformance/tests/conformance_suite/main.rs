@@ -18,4 +18,5 @@ mod rule_gap_checks;
 mod runner_contract;
 mod setup_fixtures;
 mod src_layout;
+mod success_statuses;
 mod wscope_fixtures;

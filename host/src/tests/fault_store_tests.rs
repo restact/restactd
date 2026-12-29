@@ -976,7 +976,7 @@ impl Store for FaultStore {
         }
         // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
         crate::store::load_by_path(paths, max_bytes, deadline, |p| {
-            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()))
+            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()).map(Into::into))
         })
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {

@@ -233,10 +233,9 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
 /// Replace a root `$ref` with the members of the definition it leads to. The bridge adds its own
 /// arguments (`__path`, `__query`) at the root, and a definition with `additionalProperties: false`
 /// behind a reference would forbid them. The reference stays where a copy would change the meaning:
-/// a constraint beside it, or an identifier in the definition, which a copy could declare twice or lose.
-/// `$schema` is never copied: the root keeps the dialect that MCP assumes.
-///
-/// Call it only on a schema that `resolved_schema_is_object` accepted: that check rules out a cycle.
+/// a constraint beside it, an identifier in the definition, which a copy could declare twice or lose, a
+/// definition that admits no object, a cycle, or a `$ref` to the root, which would take the bridge's
+/// arguments below the root too. `$schema` is never copied: the root keeps the dialect that MCP assumes.
 fn definition_at_root(resolved: Value) -> Value {
     // `type` constrains, but the definition is an object and so is every tool input.
     const ALLOWED_BESIDE: [&str; 14] = [
@@ -257,22 +256,27 @@ fn definition_at_root(resolved: Value) -> Value {
     ];
     let mut root = Map::new();
     let mut components = Vec::new();
+    let mut followed = HashSet::new();
     let mut target = &resolved;
+    if refers_to_root(&resolved) {
+        return resolved;
+    }
     while let Some(reference) = target.get("$ref").and_then(Value::as_str) {
-        let (Some(members), Some(pointer)) = (target.as_object(), reference.strip_prefix('#')) else { return resolved };
-        let Some(definition) = resolved.pointer(pointer) else { return resolved };
-        let Some(component) = pointer.strip_prefix("/$defs/").and_then(|rest| rest.split('/').next()) else {
+        let (Some(members), Some((pointer, component))) = (target.as_object(), definition_named_by(reference)) else {
             return resolved;
         };
-        if members.keys().any(|key| !ALLOWED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
-            || resolved.get("$defs").and_then(|defs| defs.get(component)).is_some_and(holds_identifier)
+        let Some(definition) = resolved.pointer(&pointer) else { return resolved };
+        if !followed.insert(reference)
+            || !admits_object(definition)
+            || members.keys().any(|key| !ALLOWED_BESIDE.contains(&key.as_str()) && !key.starts_with("x-"))
+            || resolved.get("$defs").and_then(|defs| defs.get(&component)).is_some_and(holds_identifier)
         {
             return resolved;
         }
         for (key, value) in members.iter().filter(|(key, _)| !matches!(key.as_str(), "$ref" | "$defs" | "$schema")) {
             root.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        components.push(component.to_string());
+        components.push(component);
         target = definition;
     }
     if components.is_empty() {
@@ -296,6 +300,42 @@ fn definition_at_root(resolved: Value) -> Value {
     Value::Object(root)
 }
 
+/// A verb's declared schema with the definition behind its root `$ref` at the root, or `None` when
+/// `definition_at_root` leaves the reference in place.
+pub(super) fn declared_definition_at_root(declared: &JsonObject) -> Option<JsonObject> {
+    match definition_at_root(Value::Object(declared.clone())) {
+        Value::Object(root) if !root.contains_key("$ref") => Some(root),
+        _ => None,
+    }
+}
+
+/// Whether `schema` is an object schema whose `type`, if it has one, allows an object.
+fn admits_object(schema: &Value) -> bool {
+    schema.as_object().is_some_and(|members| match members.get("type") {
+        None => true,
+        Some(Value::Array(types)) => types.iter().any(|t| t == "object"),
+        Some(t) => t == "object",
+    })
+}
+
+/// The JSON Pointer of a `$ref` into `$defs`, and the name of the member it points at or into. The
+/// fragment is percent-decoded once, for both: read raw, `a%20b` could find another definition than the host does.
+fn definition_named_by(reference: &str) -> Option<(String, String)> {
+    let pointer = restact::cmdargs::percent_decode(reference.strip_prefix('#')?)?;
+    let token = pointer.strip_prefix("/$defs/")?.split('/').next()?;
+    let name = token.replace("~1", "/").replace("~0", "~");
+    Some((pointer, name))
+}
+
+/// Whether a `$ref` anywhere in `node` points at the root itself.
+fn refers_to_root(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => map.get("$ref").is_some_and(|r| r == "#") || map.values().any(refers_to_root),
+        Value::Array(items) => items.iter().any(refers_to_root),
+        _ => false,
+    }
+}
+
 /// Whether `node` names itself, or refers by such a name, at any depth. The value has to be a string, so
 /// a property called `$id` does not count.
 fn holds_identifier(node: &Value) -> bool {
@@ -315,8 +355,10 @@ fn holds_identifier(node: &Value) -> bool {
 fn refers_to(node: &Value, component: &str) -> bool {
     match node {
         Value::Object(map) => {
-            let here = map.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"));
-            here.is_some_and(|name| name.split('/').next() == Some(component))
+            map.get("$ref")
+                .and_then(Value::as_str)
+                .and_then(definition_named_by)
+                .is_some_and(|(_, name)| name == component)
                 || map.values().any(|value| refers_to(value, component))
         }
         Value::Array(items) => items.iter().any(|item| refers_to(item, component)),
