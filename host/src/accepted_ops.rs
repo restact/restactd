@@ -185,22 +185,21 @@ mod tests {
         let ops = AcceptedOps::new();
         let (running, waiting) = (ops.accept().unwrap(), ops.accept().unwrap());
         assert!(running.start());
+        let (tell, told) = tokio::sync::oneshot::channel();
         let drain = tokio::spawn({
             let ops = ops.clone();
-            async move {
-                let told = tokio::sync::oneshot::channel();
-                ops.drain(soon(), pending(), pending(), |n| told.0.send(n).unwrap()).await;
-                told.1.await.unwrap()
-            }
+            async move { ops.drain(soon(), pending(), pending(), |n| tell.send(n).unwrap()).await }
         });
         waiting.closed().await;
         assert!(!waiting.start(), "a run that reaches its check after the closing does not begin");
         assert!(ops.accept().is_none());
+        let n = tokio::time::timeout(Duration::from_secs(5), told).await.expect("told while one is still running");
+        assert_eq!(n.unwrap(), 1, "only the one that did not start is counted");
         drop(waiting);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!drain.is_finished(), "the running operation completes first");
         drop(running);
-        assert_eq!(drain.await.unwrap(), 1, "only the one that did not start is counted");
+        drain.await.unwrap();
     }
 
     #[tokio::test]

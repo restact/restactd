@@ -1248,6 +1248,7 @@ async fn an_operation_closed_out_during_its_starts_commit_still_frees_the_key() 
     wait_for("the commit to reach the gate", || fx.rec.entered() >= 1).await;
     let stopping = stop(&fx.st, Duration::ZERO);
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.rec.timed_out(), "the machine stalled: the gate opened by itself");
     assert!(!fx.rec.has("idem_forget"), "the key was given back before its start committed it");
     assert!(!stopping.is_finished(), "the stop ended before the operation was settled");
     fx.rec.release();
@@ -1282,6 +1283,7 @@ fn an_operation_that_gets_its_thread_after_the_door_closed_does_not_run() {
         wait_for("the operation to take the permit", || fx.st.wasm_limiter.available_permits() == 0).await;
         let stopping = stop(&fx.st, Duration::ZERO);
         wait_for("the door to close", || fx.st.accepted_ops.accept().is_none()).await;
+        assert!(!fx.rec.timed_out(), "the machine stalled: the gate opened by itself");
         fx.rec.release();
         let (s, _, b) = start.await.unwrap();
         assert_eq!(s, StatusCode::ACCEPTED, "{b}");

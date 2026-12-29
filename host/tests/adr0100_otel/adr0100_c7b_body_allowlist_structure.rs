@@ -29,9 +29,10 @@
 //!   — a compile-time literal, no interpolation. DEBUG: silent at the
 //!   default `restact.=info`, so its body is exported only under an explicit
 //!   `RESTACT_LOG` that enables it.
-//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): TWO sites, both in
-//!   `host/src/server/serve.rs`, one per shutdown signal, each a
-//!   compile-time literal with no interpolation.
+//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): THREE sites, all in
+//!   `host/src/server/serve.rs`: one per shutdown signal, each a
+//!   compile-time literal with no interpolation, and one that counts the
+//!   accepted operations a stop did not start (a literal plus that number).
 //!
 //! - **Pin 5 hardening (review C.7b m-3, widened by Round 2 R2-2).** Every
 //!   `const`/`static` item in `facade.rs`, of type `&str` or `&'static str`,
@@ -92,6 +93,14 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
                 file: "src/server/serve.rs",
                 fragment: "second shutdown signal received; closing the connections still open",
                 level: "info",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            // `unstarted` is a count the host keeps; the line names no operation, route or key.
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key",
+                level: "warn",
                 target: "TARGET_LIFECYCLE",
                 args: "",
             },

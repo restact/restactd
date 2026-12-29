@@ -919,7 +919,7 @@ boot_d() {
     fi
   fi
   # K, L: one permit and two accepted operations, so the second has not started at the signal.
-  if start_host RESTACT_MAX_WASM_INFLIGHT=1 "$@" && deploy_probe && deploy_burn; then
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
     cell K "$PORT" "$HOST"
     drained_exit K
     [ "$(unstarted_lines)" = 0 ] && ok "K no log line counts an operation that did not run" || bad "K a log line counts an operation that did not run"
@@ -928,7 +928,7 @@ boot_d() {
       holds "[$label] K the waiting operation ran before the exit" /act/drainfx/4 '"done"'
     fi
   fi
-  if start_host RESTACT_MAX_WASM_INFLIGHT=1 "$@" && deploy_probe && deploy_burn; then
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
     cell L "$PORT" "$HOST"
     drained_exit L
     [ "$(unstarted_lines)" = 1 ] && grep -qE '(^|[^0-9])1 accepted asynchronous operation\(s\) had not started' "$LOG" \
@@ -939,7 +939,7 @@ boot_d() {
     fi
   fi
   # M: the verb wall-clock ceiling is the whole drain deadline (65 s), so nothing starts after the first signal.
-  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_WALL_MS=65000 "$@" && deploy_probe && deploy_burn; then
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 RESTACT_MAX_VERB_WALL_MS=65000 "$@" && deploy_probe && deploy_burn; then
     cell M "$PORT" "$HOST"
     drained_exit M
     [ "$(unstarted_lines)" = 1 ] && ok "M one log line for the operation that did not run" || bad "M wanted one line, found $(unstarted_lines)"

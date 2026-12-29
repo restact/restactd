@@ -1687,11 +1687,12 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
-/// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal and one for the second
-/// (`shutdown_signals`). Fully static text; never guest- or caller-authored.
+/// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal, one for the second
+/// (`shutdown_signals`), and a warning that counts the accepted operations a stop did not start. Never guest- or
+/// caller-authored.
 ///
-/// **body exported: path-free** (ADR-0100 D6; TWO production sites in `host/src/server/serve.rs`, each an INFO
-/// string literal with no interpolation). Listed in [`EXPORT_BODY_TARGETS`] below.
+/// **body exported: path-free** (ADR-0100 D6; THREE production sites in `host/src/server/serve.rs`: two INFO string
+/// literals with no interpolation and one WARN literal whose only interpolation is that count). Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// `server/listen.rs`'s connection events: the throttled warnings (connection cap reached, per-source
 /// share reached, send buffer not set), the warning that counts what a bounded stop closed, and the debug line
