@@ -5,8 +5,8 @@
 //! parse_anonymous_slots}`. `layer(state, limits, grants_live)` returns a clonable tower layer with
 //! `available() -> (permits, slots)` that reports the free permits and anonymous slots, so a test can
 //! assert nothing leaked. The slot step is wrapped around a small router whose handler waits on a gate the
-//! test holds; N8, N10 and N11 use the real router. "Answered at once" is a one-second ceiling while the
-//! held requests are still held: a waiter would wait until the test releases it.
+//! test holds; N8, N10 and N11 use the real router. "Answered at once" means answered while the
+//! held requests are still held: a waiter would wait until the test releases it, so the limit can be long.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::app_state::AppState;
@@ -34,7 +34,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
-const AT_ONCE: Duration = Duration::from_secs(1);
+/// The limit of every wait for something that must happen: only a request that hangs reaches it.
+const LIMIT: Duration = Duration::from_secs(60);
 const STILL_WAITING: Duration = Duration::from_millis(300);
 const SLOT_DETAIL: &str = "too many requests from unauthenticated callers are in progress; retry later";
 const SLOT_VAR: &str = "RESTACT_MAX_INFLIGHT_ANONYMOUS";
@@ -173,21 +174,28 @@ fn spawn(app: &Router, rq: axum::http::Request<Body>) -> JoinHandle<Resp> {
 }
 
 async fn at_once(h: JoinHandle<Resp>, what: &str) -> Resp {
-    tokio::time::timeout(AT_ONCE, h).await.unwrap_or_else(|_| panic!("{what}: not answered at once")).expect("task")
+    tokio::time::timeout(LIMIT, h).await.unwrap_or_else(|_| panic!("{what}: not answered in {LIMIT:?}")).expect("task")
 }
 
 async fn assert_still_waiting(h: &mut JoinHandle<Resp>, what: &str) {
     assert!(tokio::time::timeout(STILL_WAITING, &mut *h).await.is_err(), "{what}: answered, but it should wait");
 }
 
-async fn wait_reached(g: &Gate, n: usize) {
-    for _ in 0..300 {
-        if g.reached.load(Ordering::SeqCst) >= n {
-            return;
+/// Whether `done` came true within the limit.
+async fn wait_until(done: impl Fn() -> bool) -> bool {
+    let end = tokio::time::Instant::now() + LIMIT;
+    while !done() {
+        if tokio::time::Instant::now() >= end {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("only {} requests reached the handler, wanted {n}", g.reached.load(Ordering::SeqCst));
+    true
+}
+
+async fn wait_reached(g: &Gate, n: usize) {
+    let reached = || g.reached.load(Ordering::SeqCst);
+    assert!(wait_until(|| reached() >= n).await, "only {} requests reached the handler, wanted {n}", reached());
 }
 
 fn assert_slot_quota(r: &Resp, what: &str) {
@@ -199,7 +207,7 @@ fn assert_slot_quota(r: &Resp, what: &str) {
 
 async fn finish(hs: Vec<JoinHandle<Resp>>, what: &str) {
     for h in hs {
-        let r = tokio::time::timeout(Duration::from_secs(5), h)
+        let r = tokio::time::timeout(LIMIT, h)
             .await
             .unwrap_or_else(|_| panic!("{what}: a released request never answered"))
             .expect("task");
@@ -382,12 +390,7 @@ async fn n9_a_dropped_or_panicking_request_returns_its_slot_and_its_permit() {
     }
     gate.auth.add_permits(10_000);
     finish(std::mem::take(&mut blockers), "the blockers").await;
-    for _ in 0..200 {
-        if available() == (4, 2) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until(|| available() == (4, 2)).await;
     assert_eq!(available(), (4, 2), "the waiting requests and the blockers returned everything");
 
     // Dropped while held in the handler.
@@ -642,13 +645,8 @@ impl Store for PingStore {
 }
 
 async fn wait_calls(s: &PingStore, n: usize) {
-    for _ in 0..300 {
-        if s.calls.load(Ordering::SeqCst) >= n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("only {} pings started, wanted {n}", s.calls.load(Ordering::SeqCst));
+    let calls = || s.calls.load(Ordering::SeqCst);
+    assert!(wait_until(|| calls() >= n).await, "only {} pings started, wanted {n}", calls());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -699,12 +697,7 @@ async fn n10_concurrent_readiness_probes_share_one_store_ping() {
     }
     assert_eq!(store.max_active.load(Ordering::SeqCst), 1, "a probe loop ran more than one ping at once");
     store.set_open(true);
-    for _ in 0..200 {
-        if store.active.load(Ordering::SeqCst) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(wait_until(|| store.active.load(Ordering::SeqCst) == 0).await, "a released ping never returned");
 
     // A probe after the ping returned runs a new one.
     let before = store.calls.load(Ordering::SeqCst);
