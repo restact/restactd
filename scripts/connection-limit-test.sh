@@ -684,17 +684,52 @@ def cell_G(port, pid, pause, path):
 
 def cell_J(port, pid):
     """A respond-async action that is still running at the signal: the host exits once it ends."""
-    # More than a second of work on a fast machine, and well under the verb's 8 s on a slow one.
-    body = b"multi\ncall drainburn:run burn 4000000000\nset async done"
-    st, hd, _ = request(port, "POST", "/act/drainfx/2:probe", body, "Prefer: respond-async\r\n")
-    # The id is case-sensitive, so it is read from the head as sent.
-    loc = [l.split(":", 1)[1].strip() for l in response.raw_head.split("\r\n") if l.lower().startswith("location:")]
-    if not (st.startswith("http/1.1 202") and loc): bad(f"J the asynchronous start failed: {st}"); return
-    st, _, op = request(port, "GET", loc[0])
-    if b'"done":false' not in op: bad(f"J the operation was not running at the signal ({st}), so the cell proves nothing"); return
-    print(f"OPERATION {loc[0]}", flush=True)
+    # More than a second of work on a fast machine, and well under the verb's 30 s on a slow one.
+    loc = start_op(port, "J", "2", b"multi\ncall drainburn:run burn 4000000000\nset async done")
+    if not (loc and op_pending(port, "J", loc)): return
+    print(f"OPERATION {loc}", flush=True)
     t0 = sigterm(pid)
     exits("J with an operation running", pid, t0, 60)
+
+def start_op(port, label, obj, body):
+    """The Location of a respond-async start on drainfx/OBJ, or None (reported)."""
+    st, _, _ = request(port, "POST", f"/act/drainfx/{obj}:probe", body, "Prefer: respond-async\r\n")
+    # The id is case-sensitive, so it is read from the head as sent.
+    loc = [l.split(":", 1)[1].strip() for l in response.raw_head.split("\r\n") if l.lower().startswith("location:")]
+    if st.startswith("http/1.1 202") and loc: return loc[0]
+    bad(f"{label} the asynchronous start on drainfx/{obj} failed: {st}")
+
+def op_pending(port, label, loc):
+    st, _, op = request(port, "GET", loc)
+    if b'"done":false' in op: return True
+    bad(f"{label} an operation had ended before the signal ({st}, {op[:120]!r}), so the cell proves nothing")
+
+def two_ops(port, label):
+    """RESTACT_MAX_WASM_INFLIGHT=1: the first operation runs with the only permit, the second has not started."""
+    first = start_op(port, label, "3", b"multi\ncall drainburn:run burn 12000000000\nset first done")
+    time.sleep(0.5)
+    second = first and start_op(port, label, "4", b"set second done")
+    return bool(second) and op_pending(port, label, first) and op_pending(port, label, second)
+
+def cell_K(port, pid):
+    """An operation that was accepted and waits for a permit at the signal still runs."""
+    if not two_ops(port, "K"): return
+    t0 = sigterm(pid)
+    exits("K with an accepted operation waiting", pid, t0, 60)
+
+def cell_M(port, pid):
+    """No start fits the wall-clock ceiling before the deadline: one signal closes out the waiting operation."""
+    if not two_ops(port, "M"): return
+    t0 = sigterm(pid)
+    exits("M with no time left to start", pid, t0, 60)
+
+def cell_L(port, pid):
+    """A second signal: the waiting operation is not run, the running one completes."""
+    if not two_ops(port, "L"): return
+    sigterm(pid); time.sleep(0.2)
+    if not alive(pid): bad("L the host exited on the first signal with an operation running"); return
+    t0 = sigterm(pid)
+    exits("L after a second signal", pid, t0, 60)
 
 cmd, args = sys.argv[1], sys.argv[2:]
 fn = globals()["cell_" + cmd]
@@ -819,11 +854,18 @@ deploy() {  # deploy FILE QUERY: an action on the running host
   [ "$c" = 201 ] || { bad "deploy $2 answered $c"; return 1; }
 }
 BIG_BUDGET='fuel=100000000000000'
-deploy_probe() { deploy "$OBJ_PROBE" "verb=drainfx/%7Bid%7D:probe&object=allow&calls=drainburn:run&$BIG_BUDGET&wall_ms=8000"; }
+deploy_probe() { deploy "$OBJ_PROBE" "verb=drainfx/%7Bid%7D:probe&object=allow&calls=drainburn:run&$BIG_BUDGET&wall_ms=30000"; }
 
 holds() {  # holds LABEL PATH WANT: the object's GET body contains WANT
-  curl -gs "http://$B$2" | grep -qF -- "$3" && ok "$1" || bad "$1"
+  local got; got="$(curl -gs -w ' [status %{http_code}]' "http://$B$2")"
+  grep -qF -- "$3" <<<"$got" && ok "$1" || bad "$1: GET $2 answered ${got:0:300}"
 }
+absent() {  # absent LABEL PATH: no object is stored there
+  local got; got="$(curl -gs -w ' [status %{http_code}]' "http://$B$2")"
+  [[ "$got" == *' [status 404]' ]] && ok "$1" || bad "$1: GET $2 answered ${got:0:300}"
+}
+deploy_burn() { deploy "$DEMO" "verb=drainburn:run&$BIG_BUDGET&wall_ms=30000"; }
+unstarted_lines() { grep -c 'accepted asynchronous operation(s) had not started' "$LOG"; }
 
 boot_d() {
   local label="$1"; shift
@@ -864,16 +906,49 @@ boot_d() {
     fi
   fi
   # J: what a running respond-async operation leaves behind. Operations are in memory on this store.
-  if start_host "$@" && deploy_probe && deploy "$DEMO" "verb=drainburn:run&$BIG_BUDGET&wall_ms=8000"; then
+  if start_host "$@" && deploy_probe && deploy_burn; then
     : >"$HOLDOUT"
     python3 "$CELLS" J "$PORT" "$HOST" >"$HOLDOUT" 2>&1 || bad "cell J exited non-zero"
     local op; op="$(awk '/^OPERATION / {print $2}' "$HOLDOUT")"
     grep -v '^OPERATION ' "$HOLDOUT" | relay
     drained_exit J
+    grep -q 'waiting to start at the stop' "$LOG" && bad "J the signal warns about a waiting operation although none waits" || ok "J no warning at the signal when no operation waits"
     if [ -n "$op" ] && run_host "$@"; then
       holds "[$label] J the verb's write is there after the restart" /act/drainfx/2 '"done"'
       local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "http://$B/${op#/}")"
       [ "$code" = 404 ] && ok "[$label] J the operation is gone after the restart" || bad "[$label] J the operation answered $code after the restart"
+    fi
+  fi
+  # K, L: one permit and two accepted operations, so the second has not started at the signal.
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
+    cell K "$PORT" "$HOST"
+    drained_exit K
+    [ "$(grep -cE '(^|[^0-9])1 accepted asynchronous operation\(s\) waiting to start at the stop; the host can need 65 s or more' "$LOG")" = 1 ] \
+      && ok "K one warning at the signal counts the waiting operation and names the wait" || bad "K no single warning at the signal counts the waiting operation"
+    [ "$(unstarted_lines)" = 0 ] && ok "K no log line counts an operation that did not run" || bad "K a log line counts an operation that did not run"
+    if run_host "$@"; then
+      holds "[$label] K the running operation's write is there" /act/drainfx/3 '"done"'
+      holds "[$label] K the waiting operation ran before the exit" /act/drainfx/4 '"done"'
+    fi
+  fi
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
+    cell L "$PORT" "$HOST"
+    drained_exit L
+    [ "$(unstarted_lines)" = 1 ] && grep -qE '(^|[^0-9])1 accepted asynchronous operation\(s\) had not started' "$LOG" \
+      && ok "L one log line counts the operation that did not run" || bad "L wanted one line counting 1 operation, found $(unstarted_lines)"
+    if run_host "$@"; then
+      holds "[$label] L the running operation completed" /act/drainfx/3 '"done"'
+      absent "[$label] L the waiting operation did not run" /act/drainfx/4
+    fi
+  fi
+  # M: the verb wall-clock ceiling is the whole drain deadline (65 s), so nothing starts after the first signal.
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 RESTACT_MAX_VERB_WALL_MS=65000 "$@" && deploy_probe && deploy_burn; then
+    cell M "$PORT" "$HOST"
+    drained_exit M
+    [ "$(unstarted_lines)" = 1 ] && ok "M one log line for the operation that did not run" || bad "M wanted one line, found $(unstarted_lines)"
+    if run_host "$@"; then
+      holds "[$label] M the running operation completed" /act/drainfx/3 '"done"'
+      absent "[$label] M the waiting operation did not run" /act/drainfx/4
     fi
   fi
   # G: a reset or checkpoint cut off by a second signal still runs to its end.

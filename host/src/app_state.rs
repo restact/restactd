@@ -300,6 +300,8 @@ pub(crate) struct AppState {
     /// ADR-0183: the bound on the blocking hops that claim, release and settle idempotency keys and webhook
     /// replay identities, with each principal's share of it.
     pub(crate) claim_limiter: std::sync::Arc<crate::claim_limiter::ClaimLimiter>,
+    /// The asynchronous operations answered `202` and not finished, which a stop waits for (ADR-0166).
+    pub(crate) accepted_ops: std::sync::Arc<crate::accepted_ops::AcceptedOps>,
     /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
     /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
     pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,

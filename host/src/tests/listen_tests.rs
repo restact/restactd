@@ -1492,6 +1492,10 @@ fn p9_the_drain_deadline_is_the_request_timeout_and_five_seconds() {
     assert_eq!(drain_deadline(60_000), Duration::from_secs(65));
     assert_eq!(drain_deadline(1_000), Duration::from_secs(6));
     assert_eq!(drain_deadline(0), Duration::from_secs(65), "with the timeout off its default stands in");
+    // Accepted operations start until the verb wall-clock ceiling before it.
+    use crate::server::serve::start_window;
+    assert_eq!(start_window(60_000, 30_000), Duration::from_secs(35));
+    assert_eq!(start_window(1_000, 30_000), Duration::ZERO);
 }
 
 #[test]
