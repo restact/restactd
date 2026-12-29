@@ -348,6 +348,13 @@ pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
+// A running verb answers a read by the declaration in force.
+#[cfg(test)]
+mod running_read_rules_case_tests;
+#[cfg(test)]
+mod running_read_rules_change_tests;
+#[cfg(test)]
+mod running_read_rules_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
