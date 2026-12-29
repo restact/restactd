@@ -116,7 +116,7 @@ impl Registration {
         let scope = if self.scope.subtree { "under" } else { "route" };
         let at = crate::failure::log_safe(&self.scope.at);
         // The refusal of an invisible character has to show which one it is and where.
-        let shown = |c: char| if is_invisible(c) { c.escape_unicode().to_string() } else { c.to_string() };
+        let shown = |c: char| if is_invisible(c) { format!("\\u{{{:04x}}}", c as u32) } else { c.to_string() };
         (hook, format!("{scope} \"{}\"", at.chars().map(shown).collect::<String>()))
     }
 }
