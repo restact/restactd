@@ -1091,6 +1091,56 @@ async fn a_record_is_no_object() {
     assert!(!record(&r, NAME).is_empty(), "and the DELETEs removed nothing");
 }
 
+/// Every listing passes over a record: by path or by a property, up and down, filtered or not, and a row at a time, so
+/// that a page also ends next to one. The filter's value is the record's own, and its owner asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_listing_or_shape_names_a_record() {
+    let alice = who("alice");
+    for b in backends_own_db().await {
+        let r = rig_with(Opts { store: Some(b.store.clone()), ..Opts::default() }, |_| {});
+        stored(&r, NAME, CANARY).await;
+        let held = version(&r, NAME);
+        // One object sorts before `@` and one after it.
+        for path in ["0/a", "zz/a"] {
+            let object = Attrs::from([("$owner".into(), json!("alice")), ("version".into(), json!(held))]);
+            r.store.put_attrs(path, &object).unwrap();
+        }
+        for order_by in [None, Some("version"), Some("connectors")] {
+            for descending in [false, true] {
+                for predicate in [None, Some(("version", held.as_str()))] {
+                    let what = format!("{}: {order_by:?} {descending} {}", b.name, predicate.is_some());
+                    let (mut paths, mut token) = (Vec::new(), None);
+                    for _ in 0..10 {
+                        let (rows, next) = r
+                            .exec
+                            .query_objects("", order_by, descending, predicate, 1, token.as_deref(), &alice)
+                            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        paths.extend(rows.into_iter().map(|row| row.path));
+                        token = next;
+                        if token.is_none() {
+                            break;
+                        }
+                    }
+                    paths.sort();
+                    assert_eq!((paths, token), (vec!["0/a".to_string(), "zz/a".to_string()], None), "{what}");
+                }
+            }
+        }
+        for prefix in ["@", "@secrets/", "@secrets/ws/"] {
+            let rows = r.exec.query_objects(prefix, None, false, None, 10, None, &alice).map(|(rows, _)| rows.len());
+            assert!(matches!(rows, Ok(0) | Err(_)), "{}: {prefix}: {rows:?}", b.name);
+        }
+        for path in ["", "@secrets", "@secrets/ws"] {
+            let shape = r.exec.ctx().object_shape(path, &alice);
+            assert!(
+                !shape.children.iter().any(|c| c.contains("secrets") || c.contains("stripe")),
+                "{}: {path}",
+                b.name
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_host_without_a_backend_has_no_secrets() {
     let r = rig_with(Opts { no_secrets: true, ..Opts::default() }, |_| {});
