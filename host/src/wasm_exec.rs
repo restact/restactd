@@ -4249,12 +4249,12 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        self.write_bound(name, value, check_only, false)
+        self.write_bound(name, value, PropWrite::set(check_only))
     }
 
     /// `remove` and `update-at` of the bound object need one stored in the invocation's view, which a `shared`
-    /// name of this verb's own state does not. `true`: it is stored and the caller may not read it, so every
-    /// refusal is `not-found`.
+    /// name of this verb's own state does not. `true`: it is stored and the caller may not read it, so a
+    /// refusal of authority is `not-found`.
     fn bound_stored_target(&self, name: &str) -> std::result::Result<bool, InvocationError> {
         let d = match self.data.as_ref() {
             Some(d) => d,
@@ -4279,15 +4279,14 @@ impl HostState {
             && !self.ctx.write_policy(&d.object_path, &d.stored_instance, &self.principal).allows_read(&self.principal))
     }
 
-    /// `set` of the bound object. With `update` it is `update-at` (ADR-0230): a stored object only, and the
-    /// held write is remembered for the commit.
+    /// `set` or `update-at` of the bound object; a held update is remembered for the commit.
     fn write_bound(
         &mut self,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let (check_only, update) = (mode == PropWrite::CheckOnly, mode == PropWrite::Update);
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
@@ -4527,18 +4526,18 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        self.write_at(path, name, value, check_only, false)
+        self.write_at(path, name, value, PropWrite::set(check_only))
     }
 
-    /// `set-at`, or with `update` `update-at` (ADR-0230).
+    /// `set-at` or `update-at`.
     fn write_at(
         &mut self,
         path: String,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let update = mode == PropWrite::Update;
         // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
@@ -4550,7 +4549,7 @@ impl HostState {
         // FOREIGN object commit synchronously (ADR-0033).
         let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
         if is_bound {
-            return self.write_bound(name, value, check_only, update);
+            return self.write_bound(name, value, mode);
         }
         self.scope_refusal(&path)?;
         if self.path_closed(&path) {
@@ -4562,7 +4561,7 @@ impl HostState {
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            self.buffer_foreign_set(path, name, value, check_only, update)?;
+            self.buffer_foreign_set(path, name, value, mode)?;
             self.forget_inherited();
             return Ok(());
         }
@@ -4579,7 +4578,7 @@ impl HostState {
         let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
         let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
         self.ctx
-            .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
+            .object_set_at_mode(&path, &name, value, &self.principal, pending, mode == PropWrite::CheckOnly)
             .map_err(|e| self.write_error(e))?;
         self.forget_inherited();
         Ok(())
@@ -4936,9 +4935,9 @@ impl HostState {
         path: String,
         name: String,
         value: serde_json::Value,
-        check_only: bool,
-        update: bool,
+        mode: PropWrite,
     ) -> std::result::Result<(), InvocationError> {
+        let (check_only, update) = (mode == PropWrite::CheckOnly, mode == PropWrite::Update);
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
             return Err(ie("forbidden", "object path is empty or uses the reserved '@' namespace".into()));
@@ -5229,6 +5228,26 @@ impl HostState {
 /// so it stays readable and writable after the delete.
 fn write_after_delete_refusal() -> InvocationError {
     ie("conflict", "the object was deleted earlier in this invocation".into())
+}
+
+/// What a property write through `write_bound` or `write_at` does.
+#[derive(Clone, Copy, PartialEq)]
+enum PropWrite {
+    Set,
+    /// `set` with every check made and nothing stored: the caller has no subject to write.
+    CheckOnly,
+    /// `update-at` (ADR-0230): a stored object only.
+    Update,
+}
+
+impl PropWrite {
+    fn set(check_only: bool) -> Self {
+        if check_only {
+            Self::CheckOnly
+        } else {
+            Self::Set
+        }
+    }
 }
 
 /// Which compare-and-swap a verb called.
@@ -5707,7 +5726,7 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         let _probe = write_probe_scope(self.wall.deadline);
         let r = match value_in(value) {
-            Ok(value) => self.write_at(path, name, value, false, true),
+            Ok(value) => self.write_at(path, name, value, PropWrite::Update),
             Err(e) => Err(invoke_error_to_ie(e)),
         };
         trap_on_probe_timeout(r)
