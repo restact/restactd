@@ -36,8 +36,8 @@ fn body(row: &crate::store::QueryRow) -> *const Value {
 #[test]
 fn two_loads_and_a_query_hand_out_the_same_record() {
     let (store, paths) = filled(3);
-    let first = store.load_rows(&paths, usize::MAX, None).expect("load").0;
-    let second = store.load_rows(&paths, usize::MAX, None).expect("load").0;
+    let first = store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load").0;
+    let second = store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load").0;
     let queried = store.query(&Query { prefix: "p/".into(), ..Query::default() }).expect("query").0;
     assert_eq!(first.len(), 3);
     for ((a, b), c) in first.iter().zip(&second).zip(&queried) {
@@ -57,7 +57,7 @@ fn no_scan_copies_a_record() {
             store.query(&q).expect("query");
         }
     }
-    store.load_rows(&paths, usize::MAX, None).expect("load");
+    store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load");
     store.probe_foreign_descendant("p", Some("alice"), 100).expect("probe");
     assert_eq!(store.records_copied() - before, 0, "a scan copied a whole record");
     store.get_attrs(&paths[0]).expect("get");
@@ -68,26 +68,30 @@ fn no_scan_copies_a_record() {
 fn a_record_is_measured_once_until_it_is_written() {
     let (store, paths) = filled(4);
     let start = row_parsed_walks();
-    store.load_rows(&paths, usize::MAX, None).expect("load");
-    store.load_rows(&paths, usize::MAX, None).expect("load");
+    store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load");
+    store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load");
     assert_eq!(row_parsed_walks() - start, 4, "a record nobody wrote was measured again");
     // A longer value moves the estimate, so a stale one would let this load go on.
     let long = Attrs::from([("body".to_string(), json!("x".repeat(100_000)))]);
     store.put_attrs(&paths[0], &long).expect("put");
-    assert_eq!(store.load_rows(&paths, 50_000, None).expect("load").1, 1, "the old size bounds the new record");
+    assert_eq!(
+        store.load_rows(&paths, crate::store::Want::All, 50_000, None).expect("load").1,
+        1,
+        "the old size bounds the new record"
+    );
 }
 
 #[test]
 fn a_loaded_record_is_the_one_that_was_read() {
     let (store, paths) = filled(3);
-    let held = store.load_rows(&paths, usize::MAX, None).expect("load").0;
+    let held = store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load").0;
     store.put_attrs(&paths[0], &record(90)).expect("put");
     store.put_attrs_batch(&[(paths[1].clone(), record(91))]).expect("batch");
     store.delete_attrs(&paths[2]).expect("delete");
     for (i, row) in held.iter().enumerate() {
         assert_eq!(row.attrs.get("title"), Some(&json!(format!("t{i}"))), "a write changed a record in use");
     }
-    let now = store.load_rows(&paths, usize::MAX, None).expect("load").0;
+    let now = store.load_rows(&paths, crate::store::Want::All, usize::MAX, None).expect("load").0;
     let titles: Vec<_> = now.iter().map(|r| r.attrs.get("title").cloned()).collect();
     assert_eq!(titles, [Some(json!("t90")), Some(json!("t91"))]);
 }

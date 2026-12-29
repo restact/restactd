@@ -10,14 +10,15 @@
 //! `injected()` counts the errors actually returned, so a test asserts the fault
 //! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::store::{Attrs, LeftOut};
 use crate::store::{
     Cursor, DeploymentRecord, GrantPatch, GrantRecord, PageKey, Query, QueryRow, RegistrationRecord, SecretRotation,
-    Store,
+    Store, Want,
 };
 
 /// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
@@ -51,8 +52,50 @@ type AfterGet = Box<dyn FnOnce() + Send>;
 /// A write that has not landed yet: the row, and the row it may replace where it names one.
 type LateWrite = (crate::store::Attrs, Option<crate::store::Attrs>);
 
+/// One `load_rows` as the store underneath answered it.
+pub(crate) struct Loaded {
+    /// The names asked for; `None` is every member.
+    pub names: Option<BTreeSet<String>>,
+    pub subject: Option<String>,
+    /// Each row's path and the names it holds a value for, beside the `$` members.
+    pub built: Vec<(String, Vec<String>)>,
+}
+
+/// Which members a load that names them moves into `left_out`, as a store is free to.
+#[derive(Default)]
+struct Leaving {
+    unasked: bool,
+    asked: Option<String>,
+    moved: usize,
+}
+
+impl Leaving {
+    fn apply(&mut self, rows: &mut [QueryRow], names: &BTreeSet<String>, subject: Option<&str>) {
+        let named = subject.filter(|s| *s != "anonymous");
+        let who = crate::auth::Principal { subject: named.map(str::to_string), ..Default::default() };
+        for row in rows {
+            let mut kept = Attrs::clone(&row.attrs);
+            let mut left = row.left_out.0.clone();
+            kept.retain(|name, value| {
+                let asked = names.contains(name) || name.starts_with('$');
+                let take = (self.unasked && !asked) || (asked && self.asked.as_ref() == Some(name));
+                if take {
+                    let names_them = !crate::policy::naming(&who, std::iter::once((name, &*value))).is_empty();
+                    left.insert(name.clone(), names_them);
+                    self.moved += 1;
+                }
+                !take
+            });
+            row.attrs = kept.into();
+            row.left_out = LeftOut(left);
+        }
+    }
+}
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
+    leaving: Mutex<Leaving>,
+    loads: Mutex<Vec<Loaded>>,
     park: Mutex<Option<Arc<Park>>>,
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     park_put_attrs: Mutex<Option<(String, Arc<Park>)>>,
@@ -146,6 +189,8 @@ impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            leaving: Mutex::new(Leaving::default()),
+            loads: Mutex::new(Vec::new()),
             park: Mutex::new(None),
             park_get: Mutex::new(None),
             park_put_attrs: Mutex::new(None),
@@ -323,6 +368,22 @@ impl FaultStore {
     /// Run `f` once, as `before_query_after` does, on a later `load_rows`.
     pub(crate) fn before_load(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_load.lock().unwrap() = Some((skip, f));
+    }
+    /// Leave out every member a load did not ask for.
+    pub(crate) fn leave_out_unasked(&self) {
+        self.leaving.lock().unwrap().unasked = true;
+    }
+    /// Leave out `name` even from a load that asked for it.
+    pub(crate) fn leave_out_asked(&self, name: &str) {
+        self.leaving.lock().unwrap().asked = Some(name.to_string());
+    }
+    /// How many values have been left out on purpose.
+    pub(crate) fn left_out_count(&self) -> usize {
+        self.leaving.lock().unwrap().moved
+    }
+    /// What each `load_rows` since the last call asked for and built.
+    pub(crate) fn take_loads(&self) -> Vec<Loaded> {
+        std::mem::take(&mut *self.loads.lock().unwrap())
     }
     /// How many paths each `load_rows` was asked for, in call order.
     pub(crate) fn load_log(&self) -> Vec<usize> {
@@ -1007,6 +1068,7 @@ impl Store for FaultStore {
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
@@ -1035,9 +1097,27 @@ impl Store for FaultStore {
             return Err(io::Error::other("injected load_rows failure"));
         }
         // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
-        crate::store::load_by_path(paths, max_bytes, deadline, |p| {
-            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()).map(Into::into))
-        })
+        let through_get = |p: &str| Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()).map(Into::into));
+        let (mut rows, covered) = match want {
+            Want::All => crate::store::load_by_path(paths, max_bytes, deadline, through_get)?,
+            // The inner store says what `want` builds and how far that reaches.
+            Want::Only { .. } => {
+                // Walked as a whole load is, so faults, holds and the deadline act between the same rows.
+                let (_, readable) = crate::store::load_by_path(paths, usize::MAX, deadline, through_get)?;
+                self.inner.load_rows(&paths[..readable], want, max_bytes, deadline)?
+            }
+        };
+        let (names, subject) = match want {
+            Want::All => (None, None),
+            Want::Only { names, subject } => (Some(names.clone()), subject.map(str::to_string)),
+        };
+        let built = |r: &QueryRow| (r.path.clone(), r.attrs.keys().filter(|k| !k.starts_with('$')).cloned().collect());
+        let loaded = Loaded { names: names.clone(), subject: subject.clone(), built: rows.iter().map(built).collect() };
+        self.loads.lock().unwrap().push(loaded);
+        if let Some(names) = &names {
+            self.leaving.lock().unwrap().apply(&mut rows, names, subject.as_deref());
+        }
+        Ok((rows, covered))
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
         self.inner.put_registration(r)

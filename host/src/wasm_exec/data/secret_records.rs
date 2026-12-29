@@ -9,7 +9,7 @@ use super::*;
 use crate::executors::{ObjectAccess, PolicyReadback};
 use crate::page_token::{QueryIdentity, TokenPlane};
 use crate::secrets::{birth_policy_json, SecretsBackend};
-use crate::store::Attrs;
+use crate::store::{Attrs, Want};
 use serde_json::Value;
 
 type Outcome<T> = std::result::Result<T, InvokeError>;
@@ -524,8 +524,9 @@ impl ExecCtx {
             let (keys, next) = self.listing_call(PLANE, deadline, || self.store.page_keys(&query))?;
             let mut rest = keys.as_slice();
             while !rest.is_empty() {
+                // Whole records: a member that a load left out would be shown as an empty list.
                 let (examined, after, rows, _held) =
-                    self.load_keys(PLANE, rest, &mut ask, batch, limits.path_batch, deadline)?;
+                    self.load_keys(PLANE, rest, &mut ask, batch, Want::All, None, limits.path_batch, deadline)?;
                 rest = after;
                 let mut rows = rows.into_iter().peekable();
                 for key in examined {

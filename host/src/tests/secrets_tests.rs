@@ -1152,6 +1152,28 @@ async fn no_listing_or_shape_names_a_record() {
     }
 }
 
+/// A listing shows what is stored, on a store that leaves out every member a load does not name: a record that is loaded
+/// in part would show its lists as empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_of_secrets_loads_whole_records() {
+    for b in backends_own_db().await {
+        let store = FaultStore::new(b.store.clone());
+        store.leave_out_unasked();
+        let r = rig_with(Opts { store: Some(store.clone()), ..Opts::default() }, |_| {});
+        let lists = json!({"value": CANARY, "connectors": ["ws/connectors/pay"], "verifiers": ["hooks/pay:recv"]});
+        let res = send(&r, secret_req(NAME, lists)).await;
+        assert!(res.status.is_success(), "{}: {} {}", b.name, res.status, res.text);
+        store.take_loads();
+        let listed = send(&r, Req::new("GET", "/secrets").by("alice")).await;
+        let want = json!([{
+            "name": NAME, "version": version(&r, NAME), "connectors": ["ws/connectors/pay"], "verifiers": ["hooks/pay:recv"],
+        }]);
+        assert_eq!(listed.json["secrets"], want, "{}: {}", b.name, listed.text);
+        let loads = store.take_loads();
+        assert!(!loads.is_empty() && loads.iter().all(|l| l.names.is_none()), "{}: a load named its members", b.name);
+    }
+}
+
 #[tokio::test]
 async fn a_host_without_a_backend_has_no_secrets() {
     let r = rig_with(Opts { no_secrets: true, ..Opts::default() }, |_| {});
