@@ -1075,9 +1075,9 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
     }
 }
 
-/// A bound removal by a non-reader never reveals that the object exists: every refusal at an
+/// A non-reader refused a bound removal is not told that the object exists: the refusal of authority at an
 /// existing hidden object is the free path's `not-found`, whatever the declared write ACL says.
-async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal() {
+async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_authority_refusal() {
     for atomic in [false, true] {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
@@ -1118,7 +1118,7 @@ fn vr_bound_remove_names_reader_removal_cases() {
         vr_bound_remove_of_a_shared_name_clears_the_shared_state,
         vr_shared_names_follow_set,
         vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
-        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal,
+        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_authority_refusal,
     );
 }
 

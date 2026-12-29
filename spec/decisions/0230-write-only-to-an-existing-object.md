@@ -27,7 +27,7 @@ has the test, `If-Match: *` (ADR-0061).
   without the token refuses the import at upload (`403` `disallowed-import`). The reference host has no switch for
   it. The bound object is reached by its own path.
 - **D2. Order of checks.** That of `remove-at` (ADR-0127): grant, verb kind, name and path, existence, authority,
-  `final`, size. A caller whose write is refused and who may not read the object gets `not-found`.
+  `final`, size. A caller who may neither write nor read the object gets `not-found`.
 - **D3. Existence** is a stored row with at least one member, in the invocation's own view for `update-at` and in
   committed state for `update-at-if`. An object the invocation created exists for `update-at`. One it deleted does
   not, for either.

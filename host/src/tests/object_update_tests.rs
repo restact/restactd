@@ -66,6 +66,9 @@ fn props(child: bool) -> Vec<PropertyDef> {
         p.acl.read = vec![Subject::Sub("alice".into())];
         v.push(p);
     }
+    let mut shut = pdef("shut", PropScope::Instance, true, false, None, Subject::Sub("nobody".into()));
+    shut.acl.read = vec![Subject::Sub("alice".into())];
+    v.push(shut);
     v
 }
 
@@ -517,6 +520,65 @@ async fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
     }
 }
 
+/// The property's ACL is part of the authority: a set `final` property it closes is not named to a non-reader.
+async fn a_property_acl_refuses_before_final_for_a_caller_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (own, other) = (fx.p("ac-own"), fx.p("ac-other"));
+            fx.seed_raw_policy(&own, json!({"shut":"v"}), DROP_BOX);
+            fx.seed_raw_policy(&other, json!({"shut":"v"}), DROP_BOX);
+            for op in ["upd {p} shut w", "rmat {p} shut"] {
+                for p in [&own, &other] {
+                    let out = fx.run("bob", "run", &own, &op.replace("{p}", p));
+                    assert_eq!(codes(&out), ["not-found"], "[{n}] {op} on {p}: {out:?}");
+                }
+            }
+            let out = fx.run("bob", "run", &own, "rm shut");
+            assert_eq!(codes(&out), ["not-found"], "[{n}] rm: {out:?}");
+            for p in [&own, &other] {
+                assert_eq!(fx.members(p).await, json!({"shut":"v"}), "[{n}] {p}: nothing written");
+            }
+        }
+    }
+}
+
+/// A `final` property somebody else set while the write was held is named at the commit to a writer who may
+/// not read.
+async fn a_final_property_set_before_the_commit_is_named_to_a_writer_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for (atomic, own) in HELD {
+        for b in backends() {
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (bound, far) = (fx.p("lf-bound"), fx.p("lf-far"));
+            let target = if own { &bound } else { &far };
+            let ops = if own {
+                ["upd {p} once w", "set once w", "rm once"].as_slice()
+            } else {
+                ["upd {p} once w", "setat {p} once w", "rmat {p} once"].as_slice()
+            };
+            for (i, op) in ops.iter().enumerate() {
+                let n = format!("{} atomic={atomic} own={own} {op}", b.name);
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                    fx.seed_with_policy(p, json!({"a":"1"}), DROP_BOX).await;
+                }
+                let res = parked(&fx, &bound, &op.replace("{p}", target), || {
+                    fx.must_put(&fx.alice, target, r#"{"once":"x"}"#)
+                })
+                .await;
+                let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] case {i} must fail")));
+                assert_eq!(e.code, "property-final", "[{n}] {}", e.message);
+                assert_eq!(fx.members(target).await, json!({"a":"1","once":"x"}), "[{n}] nothing written");
+            }
+        }
+    }
+}
+
 /// The withheld comparison comes between authority and `final`: unreadable, the compared property is never
 /// compared; readable, a set `final` property is named although the written one may not be read.
 async fn update_at_if_withholds_the_comparison_before_final() {
@@ -566,6 +628,7 @@ fn set_at_refusal_cases() {
         runs_as_owner_writes_with_the_owners_authority,
         a_set_final_property_is_named_to_a_writer_who_may_not_read,
         update_at_if_withholds_the_comparison_before_final,
+        a_property_acl_refuses_before_final_for_a_caller_who_may_not_read,
     );
 }
 
@@ -743,7 +806,7 @@ async fn a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_
         let res = parked(&fx, &o, &ops, || delete(&fx, &o)).await;
         let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] the call must fail")));
         assert_eq!(e.code, "conflict", "[{n}] {}", e.message);
-        assert_no_object(&fx, &o, &n).await;
+        assert_no_object(&fx, &o, n).await;
     }
 }
 
@@ -935,6 +998,7 @@ fn gone_before_the_commit_cases() {
         a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_is_gone,
         a_held_update_then_the_frames_own_removal_still_conflicts_when_the_object_is_gone,
         a_gone_object_answers_409_over_http,
+        a_final_property_set_before_the_commit_is_named_to_a_writer_who_may_not_read,
         an_object_deleted_and_created_again_takes_the_held_write,
         the_conflict_after_the_read_right_was_taken_away_names_nothing,
         a_racing_delete_never_leaves_an_object_made_by_the_update,

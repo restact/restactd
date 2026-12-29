@@ -5167,8 +5167,8 @@ impl HostState {
         if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
             return Err(ie("not-found", "object not found".into()));
         }
-        // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
-        // a free path, which for a removal is `not-found`.
+        // D1 step 5: the authority a `set-at` of the name needs. A non-reader refused it is answered
+        // as at a free path, which for a removal is `not-found`.
         {
             let effective = ctx.write_policy(&path, &buf.stored, &self.principal);
             // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
