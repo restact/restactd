@@ -974,15 +974,20 @@ fn a_required_tier_without_a_runner_file_refuses_the_boot_in_both_layouts() {
     );
 }
 
-fn a_required_tier_that_is_turned_off_refuses_the_boot() {
+fn a_required_tier_that_is_turned_off_refuses_the_boot_on_both_backends() {
     let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
-    for (tier, var) in [("js", "RESTACT_JS_RUNNER_WASM"), ("python", "RESTACT_PY_RUNNER_WASM")] {
-        assert_eq!(
-            refused(&prefix.exe(), cwd.path(), &[("RESTACT_REQUIRE_SCRIPT_TIERS", tier), (var, " Off ")]),
-            format!(
-                "RESTACT_REQUIRE_SCRIPT_TIERS requires {tier}, but {var}=off turns that tier off; refusing to start"
-            )
-        );
+    let data = private_tempdir::private_tempdir();
+    let isolated = [("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
+    for backend in [&[][..], &isolated[..]] {
+        for (tier, var) in [("js", "RESTACT_JS_RUNNER_WASM"), ("python", "RESTACT_PY_RUNNER_WASM")] {
+            let env = [backend, &[("RESTACT_REQUIRE_SCRIPT_TIERS", tier), (var, " Off ")]].concat();
+            assert_eq!(
+                refused(&prefix.exe(), cwd.path(), &env),
+                format!(
+                    "RESTACT_REQUIRE_SCRIPT_TIERS requires {tier}, but {var}=off turns that tier off; refusing to start"
+                )
+            );
+        }
     }
 }
 
@@ -1086,11 +1091,24 @@ fn a_stored_runner_does_not_satisfy_a_required_tier() {
 
 fn a_required_tier_that_a_reset_cannot_register_leaves_the_host_serving() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
-    let (prefix, cwd) = (Prefix::new(true, Some(&js), None), new_cwd());
-    let env = [("RESTACT_REQUIRE_SCRIPT_TIERS", "js"), ("RESTACT_ADMIN_RESET", "public")];
+    let (prefix, cwd) = (Prefix::new(true, None, None), new_cwd());
+    let named = cwd.path().join("named.wasm");
+    std::fs::copy(&js, &named).unwrap();
+    let env = [
+        ("RESTACT_REQUIRE_SCRIPT_TIERS", "js"),
+        ("RESTACT_JS_RUNNER_WASM", named.to_str().unwrap()),
+        ("RESTACT_ADMIN_RESET", "public"),
+    ];
     let host = Host::start(&prefix.exe(), cwd.path(), &env);
-    std::fs::remove_file(prefix.share().join("runners/js_runner.wasm")).unwrap();
+    assert!(host.languages().iter().any(|l| l == JS), "precondition: the tier is on");
+    std::fs::remove_file(&named).unwrap();
     assert_eq!(host.post("/admin/reset", "").0, 200, "stderr:\n{}", host.stderr_text());
+    assert!(!host.languages().iter().any(|l| l == JS), "the tier is gone: {:?}", host.languages());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !host.stderr_text().contains("named by RESTACT_JS_RUNNER_WASM cannot be read") {
+        assert!(Instant::now() < deadline, "the reset warns; stderr:\n{}", host.stderr_text());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(host.get("/healthz").0, 200);
     assert_eq!(host.get("/readyz").0, 200);
 }
@@ -1099,7 +1117,7 @@ fn a_required_tier_that_a_reset_cannot_register_leaves_the_host_serving() {
 fn install_layout_boot_batch_07() {
     batch!(
         a_required_tier_without_a_runner_file_refuses_the_boot_in_both_layouts,
-        a_required_tier_that_is_turned_off_refuses_the_boot,
+        a_required_tier_that_is_turned_off_refuses_the_boot_on_both_backends,
         a_required_tier_whose_named_file_cannot_register_refuses_the_boot_with_the_reason,
         a_malformed_tier_list_refuses_the_boot,
         an_empty_tier_list_requires_nothing,

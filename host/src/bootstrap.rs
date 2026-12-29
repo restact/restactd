@@ -322,7 +322,7 @@ pub(crate) fn bootstrap_all(state: &AppState, required: &RequiredTiers) -> Resul
     apply_seeds(state, plan).map_err(|e| e.to_string())
 }
 
-/// [`bootstrap_all`] with the plan already made. The runners always register first, so a seed entry that fails leaves
+/// The reset's bootstrap, on a plan already made and without the check on required tiers. The runners always register first, so a seed entry that fails leaves
 /// the host with its tiers, as a restart that refused boot would not have but a reset must.
 pub(crate) fn bootstrap_with(
     state: &AppState,
@@ -332,7 +332,7 @@ pub(crate) fn bootstrap_with(
     // A reseed compiles under the lease the reset already holds, at the parallel thread count, and every
     // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
     let _reseed = match turn {
-        CompileTurn::Boot => None,
+        CompileTurn::Unqueued => None,
         CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
     };
     start_runners(state);
@@ -359,9 +359,9 @@ fn apply_seeds(state: &AppState, plan: Option<crate::seed::SeedPlan>) -> Result<
 }
 
 /// Whose turn the bootstrap's compiles take. A reseed holds the reset's lease for its whole length; without a
-/// scheduler there is no lease, and they run unqueued as at boot.
+/// scheduler there is no lease, and they run unqueued, as a boot's always do.
 pub(crate) enum CompileTurn {
-    Boot,
+    Unqueued,
     Reseed(crate::compile_cache::sched::Lease),
 }
 

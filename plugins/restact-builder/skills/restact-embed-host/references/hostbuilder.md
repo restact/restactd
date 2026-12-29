@@ -24,7 +24,7 @@ the `Result` from `main`, which prints a second `Error:` line.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
-`VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
+`ScriptTier`, `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
 `RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)

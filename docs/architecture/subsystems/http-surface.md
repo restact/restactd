@@ -38,7 +38,8 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` exposes the library entry points `run` and `run_default`. An embedder
-configures a `HostBuilder` with native verbs, custom routes and site checks, then calls `run`.
+configures a `HostBuilder` with native verbs, custom routes, site checks and the script tiers it
+requires, then calls `run`.
 For site checks, `handle_act` marks responses from covered verbs and objects
 `Cache-Control: private`, and `data_plane.rs` judges covered reads from storage (ADR-0221).
 Both entry points return `Result<(), BootError>` (`host/src/boot_error.rs`). The library logs
