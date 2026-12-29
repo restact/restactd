@@ -3364,12 +3364,10 @@ impl ExecCtx {
             {
                 if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), &incoming) {
                     return Err(match precondition {
-                        Some(WritePrecondition::Cas { name, .. })
-                            if !self.may_read_property(object_path, name, principal, &fresh)? =>
+                        Some(WritePrecondition::Cas { compare, called, .. })
+                            if !self.may_read_property(object_path, compare, principal, &fresh)? =>
                         {
-                            InvokeError::PreconditionFailed(format!(
-                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                            ))
+                            cas_unmet(called, compare, object_path)
                         }
                         _ => e,
                     });
@@ -3377,14 +3375,12 @@ impl ExecCtx {
             }
             judged.or_else(|e| {
                 Err(match (e, precondition) {
-                    // A set-at-if on a final property would tell a non-reader the member is already set.
-                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) => {
-                        if self.may_read_property(object_path, name, principal, &fresh)? {
+                    // A compare-and-swap on a final property would tell a non-reader the member is already set.
+                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { compare, called, .. })) => {
+                        if self.may_read_property(object_path, compare, principal, &fresh)? {
                             hide(InvokeError::PropertyFinal(m))
                         } else {
-                            InvokeError::PreconditionFailed(format!(
-                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                            ))
+                            cas_unmet(called, compare, object_path)
                         }
                     }
                     (e, _) => hide(e),
@@ -5523,18 +5519,48 @@ impl ExecCtx {
         expected: Option<serde_json::Value>,
         principal: &Principal,
         pending: u64,
-    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
-        refuse_over_cap(path)?;
-        if !is_addressable_object_path(path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+        let pre = WritePrecondition::Cas { compare: name.to_string(), expected, called: "set-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, pending, false)
+    }
+
+    /// `object.update-at-if` (ADR-0230): write `name` on a stored object only, while its property
+    /// `compare` (default `name`) equals `expected`. `not-found` where nothing is stored, before any
+    /// comparison. Commits at the call, as [`Self::object_set_at_if`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn object_update_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+        compare: Option<&str>,
+        principal: &Principal,
+    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+        let compare = compare.unwrap_or(name);
+        if compare != name {
+            // Refused as `name` is; the write core judges `name` itself.
+            self.refuse_foreign_name(path, compare)?;
+            if self.registry.resolve_property(path, compare).is_some_and(|r| r.is_shared()) {
+                return Err(InvokeError::Forbidden(format!("property '{compare}' is shared-scoped")));
+            }
         }
-        if is_reserved_property(name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is in a reserved namespace")));
-        }
-        // ADR-0087 R1 — see `object_set_at`'s identical check for the rationale.
-        if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is reserved on the secrets mount at '{path}'")));
-        }
+        let pre = WritePrecondition::Cas { compare: compare.to_string(), expected, called: "update-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, 0, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn object_cas_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        pre: WritePrecondition,
+        principal: &Principal,
+        pending: u64,
+        never_creates: bool,
+    ) -> std::result::Result<Option<Attrs>, InvokeError> {
+        self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         self.write_object_props_row(
@@ -5542,8 +5568,8 @@ impl ExecCtx {
             principal,
             incoming,
             &BTreeSet::new(),
-            false,
-            Some(WritePrecondition::Cas { name: name.to_string(), expected }),
+            never_creates,
+            Some(pre),
             CreateOrigin::VerbFrame,
             pending,
             false,
@@ -5579,24 +5605,27 @@ impl ExecCtx {
                 }
                 Ok(())
             }
-            WritePrecondition::Cas { name, expected } => {
+            WritePrecondition::Cas { compare, expected, called } => {
                 // Compare against precisely what a `get-at` would return for this
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
                 // A principal who may not read the property is told only that the swap did not
                 // apply, whatever `expected` is: a comparison would otherwise leak the value.
-                if !current.is_empty() && !self.may_read_property(object_path, name, principal, current)? {
-                    return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                    )));
+                if !current.is_empty() && !self.may_read_property(object_path, compare, principal, current)? {
+                    return Err(cas_unmet(called, compare, object_path));
                 }
-                let observed =
-                    self.object_get_at_in(object_path, name, principal, current, false, Held::NOTHING, &mut |_, _| ())?;
+                let observed = self.object_get_at_in(
+                    object_path,
+                    compare,
+                    principal,
+                    current,
+                    false,
+                    Held::NOTHING,
+                    &mut |_, _| (),
+                )?;
                 if &observed != expected {
-                    return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                    )));
+                    return Err(cas_unmet(called, compare, object_path));
                 }
                 Ok(())
             }
@@ -6970,10 +6999,17 @@ pub(crate) enum WritePrecondition {
     /// nothing included.
     /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
-    /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
-    /// value (as `get-at` returns) must equal `expected` (`None` = the property is
-    /// currently absent).
-    Cas { name: String, expected: Option<serde_json::Value> },
+    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`): property `compare`'s current
+    /// committed value (as `get-at` returns) must equal `expected` (`None` = the property is
+    /// currently absent). It need not be the property written; `called` names the function.
+    Cas { compare: String, expected: Option<serde_json::Value>, called: &'static str },
+}
+
+/// The refusal of an unmet compare-and-swap.
+fn cas_unmet(called: &str, compare: &str, object_path: &str) -> InvokeError {
+    InvokeError::PreconditionFailed(format!(
+        "{called}: property '{compare}' of /act/{object_path} did not match the expected value"
+    ))
 }
 
 /// The source of an object's effective policy (ADR-0062), reported through
