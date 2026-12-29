@@ -273,7 +273,7 @@ impl crate::secrets::SecretsBackend for CountingSecrets {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
-    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, _key: &str, _version: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
     fn ping(&self) -> std::io::Result<()> {

@@ -126,6 +126,7 @@ impl Runner {
             "OPT/OBJBIND",
             "OPT/DELETE-REFUSE",
             "AUTHZ/FRESHKEY",
+            "AUTHZ/REDEPLOY-NONREADER",
             "AUTHZ/WRITE-AUTHORITY",
             "AUTHZ/CASCADE",
             "AUTHZ/ANCESTOR-CLAIM",
@@ -7583,6 +7584,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/OWNER-FIXED-VERB",
                 "AUTHZ/OWNER-CLIENT-SUBJECT",
                 "AUTHZ/REDEPLOY-NONGRANTEE-403",
+                "AUTHZ/REDEPLOY-NONREADER-409",
                 "AUTHZ/REDEPLOY-GRANTEE",
                 "OPT/VERB-OWNED-04",
                 "AUTHZ/REDEPLOY-MANAGE-403",
@@ -11794,6 +11796,62 @@ fn rollback_restored(c: &Client, ah: &str, route: &str, target: &serde_json::Val
     Ok(())
 }
 
+/// Under strict binding a caller who may not read an object, and may not change its verb, gets the answer of a path that
+/// holds no object: for a deployment over the verb and, where the server has it, for a rollback.
+fn nonreader_redeploy(c: &Client, ah: &str, bh: &str, history: bool) -> Result<Option<String>, String> {
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let bw = [("authorization", bh), ("content-type", "application/wasm")];
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let uid = run_uid();
+    let (hidden, open) = (format!("confnr-{uid}"), format!("confnrpub-{uid}"));
+    for (o, read) in [(&hidden, "owner"), (&open, "public")] {
+        let body = format!(r#"{{"k":"v","$policy":{{"read":["{read}"],"write":["owner"],"delete":["owner"]}}}}"#);
+        stored(&c.send("PUT", &format!("/act/{o}"), &aj, Some(body.as_bytes()))?)?;
+        deploy_replaced(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &aw, Some(&demo))?)?;
+    }
+    status(&c.send("GET", &format!("/act/{hidden}"), &[("authorization", bh)], None)?, 404)?;
+    let same = |what: &str, hidden_answer: &Resp, free_answer: &Resp, free: &str| {
+        let norm = |r: &Resp, o: &str| {
+            let doc = json_of(r);
+            (r.status, problem_code(r), doc["detail"].as_str().unwrap_or("").replace(o, "<O>"))
+        };
+        if free_answer.status != 409 || problem_code(free_answer) != "object-binding" {
+            return Err(format!(
+                "{what} on a path with no object: wanted 409 object-binding, got {} {}",
+                free_answer.status,
+                truncate(&free_answer.body)
+            ));
+        }
+        if norm(hidden_answer, &hidden) != norm(free_answer, free) {
+            return Err(format!(
+                "{what}: an object the caller may not read and a path with no object answer differently: {} {} / {} {}",
+                hidden_answer.status,
+                truncate(&hidden_answer.body),
+                free_answer.status,
+                truncate(&free_answer.body)
+            ));
+        }
+        Ok(())
+    };
+    let deploy = |o: &str| c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &bw, Some(&demo));
+    let free = format!("confnrfree-{uid}");
+    same("a deployment over the verb", &deploy(&hidden)?, &deploy(&free)?, &free)?;
+    let no_rollback = rollback_missing(c, &[("authorization", ah)], &format!("{hidden}:v"), history)?;
+    if no_rollback.is_none() {
+        // The verb of `open` is inherited below it, so this path has a verb and no object.
+        let free = format!("{open}/none");
+        let target = format!(r#"{{"sha256":"{}"}}"#, "0".repeat(64));
+        let roll = |o: &str| c.send("POST", &format!("/act/{o}:v/rollback"), &bj, Some(target.as_bytes()));
+        same("a rollback", &roll(&hidden)?, &roll(&free)?, &free)?;
+    }
+    // Nothing was replaced: alice still runs her verb.
+    let run = c.send("POST", &format!("/act/{hidden}:v"), &[("authorization", ah)], Some(b"echo mine"))?;
+    status(&run, 200).and_then(|_| contains(&run.body, "mine"))?;
+    Ok(no_rollback)
+}
+
 fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
     let (route, target) = strict_rollback_verb(c, ah, "confrd2s")?;
     let policy = format!("/act/{route}/policy");
@@ -11918,15 +11976,24 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // without changing the owner or the policy, and neither `policy` nor deleting the verb is
     // reachable through `write` (both are `manage`). Under a coupled binding mode the object's own
     // ownership gates a non-owner's redeployment first, so there the grantee cases use a rollback instead.
-    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", Must, |c| {
+    // Bob may read the object where the server has a `$policy` to say so. Under strict binding a server without one
+    // cannot show him the object, and a caller who may not read it is not told that the verb is there.
+    let object_policy = r.features.contains("object-policy");
+    let readable = if client::coupled() && !object_policy { Level::Optional("object-policy") } else { Must };
+    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", readable, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let body: &[u8] = if object_policy {
+            br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        } else {
+            br#"{"k":"v"}"#
+        };
         stored(&c.send(
             "PUT",
             "/act/confrd1",
             &[("authorization", ah.as_str()), ("content-type", "application/json")],
-            Some(br#"{"k":"v"}"#),
+            Some(body),
         )?)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?)?;
         status(&c.send("POST", "/act/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
@@ -11934,6 +12001,15 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let run = c.send("POST", "/act/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
         status(&run, 200).and_then(|_| contains(&run.body, "mine"))
     });
+    if gate(r, "AUTHZ/REDEPLOY-NONREADER-409", "object-binding")
+        && gate(r, "AUTHZ/REDEPLOY-NONREADER-409", "object-policy")
+    {
+        let history = r.features.contains("verb-history");
+        r.run("AUTHZ/REDEPLOY-NONREADER-409", Level::Optional("object-binding"), |c| {
+            let no_rollback = nonreader_redeploy(c, &ah, &bh, history)?;
+            Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
+        });
+    }
     if r.features.contains("code-management") {
         let strict = client::coupled();
         let history = r.features.contains("verb-history");
@@ -19161,6 +19237,7 @@ mod tests {
             "OPT/OBJBIND-STRICT",
             "OPT/DELETE-REFUSE-CASCADE",
             "AUTHZ/FRESHKEY-01",
+            "AUTHZ/REDEPLOY-NONREADER-409",
             "AUTHZ/CASCADE-FAILCLOSED",
             "AUTHZ/CASCADE-PARITY",
             "AUTHZ/CASCADE-REFUSE-PARITY",

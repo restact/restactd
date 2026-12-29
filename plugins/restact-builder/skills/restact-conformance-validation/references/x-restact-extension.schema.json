@@ -639,20 +639,13 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "$comment": "A server MUST NOT advertise webhook-verification without verb-http-handler and secrets-management.",
+          "$comment": "A server MUST NOT advertise webhook-verification without verb-http-handler.",
           "if": {
             "required": ["features"],
             "properties": { "features": { "contains": { "const": "webhook-verification" } } }
           },
           "then": {
-            "properties": {
-              "features": {
-                "allOf": [
-                  { "contains": { "const": "verb-http-handler" } },
-                  { "contains": { "const": "secrets-management" } }
-                ]
-              }
-            }
+            "properties": { "features": { "contains": { "const": "verb-http-handler" } } }
           }
         },
         {

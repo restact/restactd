@@ -519,6 +519,28 @@ pub(crate) enum GateDecision {
     Hidden { status: StatusCode, code: &'static str, detail: String },
 }
 
+impl GateDecision {
+    /// Whether this refusal is given before what the verb's own rules say: always, but for the `403`. The gate gives that
+    /// only to the object's owner and to a caller who may read it, and the verb's refusal would tell anyone else that the
+    /// object is there.
+    fn precedes_verb_rules(&self) -> bool {
+        match self {
+            GateDecision::Proceed => false,
+            GateDecision::Hidden { .. } => true,
+            GateDecision::Reject { status, .. } => *status != StatusCode::FORBIDDEN,
+        }
+    }
+
+    fn refusal(self) -> Option<(StatusCode, &'static str, String)> {
+        match self {
+            GateDecision::Proceed => None,
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
+                Some((status, code, detail))
+            }
+        }
+    }
+}
+
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
 /// service root, or a leading-wildcard route such as `{id}:get`) is operator-only;
 /// the reserved names below are the sharpest case. A reserved representation
@@ -841,14 +863,23 @@ fn gate_refusal(
     route: &str,
     enforce_ancestor_ownership: bool,
 ) -> Option<Response> {
-    let gate =
-        object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership);
-    match gate {
-        GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-            Some(refusal(status, code, detail, route))
-        }
-        GateDecision::Proceed => None,
+    object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership)
+        .refusal()
+        .map(|(status, code, detail)| refusal(status, code, detail, route))
+}
+
+/// `refused`, the verb's own refusal of a rollback, or the gate's where the object is absent, the caller may not read
+/// it, or that could not be decided: a rollback's gate asks for no ownership (ADR-0089 D4), so it has not asked who may
+/// read. A `503` stays, since it decided nothing.
+fn rollback_refusal(state: &AppState, principal: &Principal, route: &str, refused: Response) -> Response {
+    if !matches!(refused.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return refused;
     }
+    let gate = object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, true);
+    if !gate.precedes_verb_rules() {
+        return refused;
+    }
+    gate.refusal().map_or(refused, |(status, code, detail)| refusal(status, code, detail, route))
 }
 
 /// On an auth-on host the operator may remove ANY verb at root scope (a planted accessor, hook or other): removal
@@ -1660,8 +1691,7 @@ async fn upload_module_inner(
         return r.into_upload_response();
     }
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = rules.secrets_mount.clone();
-    let secrets_backend = state.secrets_backend.clone();
+    let secrets = state.secret_parts();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
@@ -1850,6 +1880,8 @@ async fn upload_module_inner(
                 Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
+        // As slow as the service an embedder asks, so it too runs before any lock.
+        let asked = if skip { None } else { ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets) };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -1862,6 +1894,14 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
+        // The gate is asked once, before the stored verb's rules. Only its 403 waits for them, so a caller who may read
+        // the object keeps their answer and any other learns nothing from it.
+        let gate = object_binding_gate(binding, exec.as_ref(), &who, &verb, true);
+        let gate_first = gate.precedes_verb_rules();
+        let gate_refusal = match gate.refusal() {
+            Some((status, code, detail)) if gate_first => return Err(GateOrDeploy::Gate { status, code, detail }),
+            other => other,
+        };
         // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
         // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
@@ -1978,12 +2018,8 @@ async fn upload_module_inner(
                 }
             }
         }
-        match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
-            // A hidden object answers as an absent one: the refusal the same request gets for it.
-            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-                return Err(GateOrDeploy::Gate { status, code, detail })
-            }
-            GateDecision::Proceed => {}
+        if let Some((status, code, detail)) = gate_refusal {
+            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -2015,8 +2051,8 @@ async fn upload_module_inner(
             prior.as_ref(),
             &verify_param,
             runs_as_stated,
-            secrets_mount.as_deref(),
-            secrets_backend.as_ref(),
+            &secrets,
+            asked,
         )?;
         let effective_http = opts.http.clone();
         // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
@@ -2275,6 +2311,36 @@ fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Opti
     prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
 }
 
+/// Ask an embedder's lookup about the `verify` this deployment is expected to leave, judged without a lock:
+/// [`resolve_verify`] decides under it and uses the answer only for the same question. `None` where there is nothing to
+/// ask, or where the deployer is not the owner and is refused there.
+fn ask_embedder(
+    exec: &dyn crate::executors::Executor,
+    who: &Principal,
+    verb: &str,
+    opts: &DeployOptions,
+    param: &crate::http_verb::VerifyParam,
+    secrets: &crate::secret_lookup::SecretParts,
+) -> Option<crate::http_verb::verify_deploy::Asked> {
+    use crate::http_verb::{VerifyDecl, VerifyParam};
+    secrets.embedder.as_ref()?;
+    let prior = exec.verb_registration_at(verb);
+    let owner = prior.as_ref().map_or(&opts.policy.owner, |r| &r.policy.owner);
+    if !Subject::Owner.matches(who, owner) {
+        return None;
+    }
+    let verify = match param {
+        VerifyParam::Set { scheme, secret } if opts.http.is_some() => {
+            VerifyDecl { scheme: scheme.clone(), secret: secret.clone(), accepted_by: who.label().to_string() }
+        }
+        VerifyParam::Absent => prior.as_ref()?.http.as_ref()?.verify.clone()?,
+        _ => return None,
+    };
+    let (route, owner) = (crate::registry::canonical_route(verb), owner.clone());
+    let read = |_: &str, _: &Principal| Ok(None);
+    Some(crate::http_verb::verify_deploy::Asked::ask(&secrets.source(&read), verify, route, owner, who))
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2287,11 +2353,10 @@ fn resolve_verify(
     prior: Option<&crate::executors::ExactRegistration>,
     param: &crate::http_verb::VerifyParam,
     runs_as_stated: bool,
-    mount: Option<&str>,
-    backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+    secrets: &crate::secret_lookup::SecretParts,
+    asked: Option<crate::http_verb::verify_deploy::Asked>,
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
-    let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
     let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
@@ -2349,32 +2414,17 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
-        let mut fault = None;
-        let checked = crate::http_verb::verify_deploy::check_secret(
-            mount,
-            v,
-            &route,
-            &opts.policy.owner,
-            |r| {
-                let read = exec.object_get_for_use(r, who).unwrap_or_else(|e| {
-                    fault = Some(e);
-                    None
-                });
-                read.map(|(record, _)| record)
-            },
-            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        );
-        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
-        if let Some(e) = fault {
-            return Err(match e {
-                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
-                e => GateOrDeploy::Invoke(e),
-            });
-        }
-        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
-            status: StatusCode::FORBIDDEN,
-            code: r.code,
-            refusal: InputRefusal::new(r.cause, r.detail),
+        let read = |path: &str, princ: &Principal| Ok(exec.object_get_for_use(path, princ)?.map(|(record, _)| record));
+        let owner = &opts.policy.owner;
+        let checked = if secrets.embedder.is_some() {
+            crate::http_verb::verify_deploy::Asked::answer(asked, v, &route, owner)
+        } else {
+            crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, owner, who)
+        };
+        warnings.extend(checked.map_err(|r| match r.status {
+            // No parameter is at fault, and a gate's `503` invites the retry.
+            StatusCode::SERVICE_UNAVAILABLE => GateOrDeploy::Gate { status: r.status, code: r.code, detail: r.detail },
+            status => GateOrDeploy::Param { status, code: r.code, refusal: InputRefusal::new(r.cause, r.detail) },
         })?);
     }
     Ok(warnings)
@@ -3621,7 +3671,7 @@ fn property_op_locked(
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
             if let Some(r) = code_write_refusal(state, &policy, principal, route, "roll back its code") {
-                return r;
+                return rollback_refusal(state, principal, route, r);
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.

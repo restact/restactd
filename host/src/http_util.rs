@@ -616,6 +616,18 @@ pub(crate) fn body_budget_full_problem() -> Response {
     resp
 }
 
+/// The host is shutting down: 503 `unavailable` + `Retry-After`, the request was not started (ADR-0166).
+pub(crate) fn draining_problem() -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server is shutting down and did not start this request; retry".to_string(),
+        "",
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// The per-node response budget is full: 503 `unavailable` + `Retry-After`, nothing was changed.
 pub(crate) fn response_budget_full_problem() -> Response {
     let mut resp = problem(

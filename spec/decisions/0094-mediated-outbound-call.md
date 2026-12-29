@@ -303,6 +303,10 @@ Splicing is governed by six rules, each refusing with its name:
    already-encoded form as the secret. The host never parses the surrounding value.
 6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
+Rules 1 (its second half), 2 and 3 are the server's own form of the lookup. Where an embedder supplied one, its answer replaces them:
+`secret-denied`, `secret-not-bound`, or `secret-unresolvable` when it has no value or failed. The first half of rule 1 and the
+others hold for both forms.
+
 A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
 key derived from the reference's concrete path ([ADR-0087] R7) into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
@@ -356,6 +360,13 @@ there is **never** a partial send with an empty credential.
   `RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES`; over either → `egress-bounds-exceeded`, before a
   socket exists), no `Transfer-Encoding`/`Connection`/`Host`/`Content-Length` from the caller
   (host-set).
+- **Identity headers**: a call that carries one of the four headers the host reads an unsigned
+  identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its roles, scopes and groups forms) is
+  refused `invalid-input`, and a connector whose `splice.headers` names one is
+  `egress-connector-invalid`, whatever the destination and the letter case. A destination that is
+  this host itself, reached from an address it trusts, would take the header at its word. The names
+  come from the resolved authentication configuration. An `llm` connector ([ADR-0095]) names no
+  header, so the rule has nothing to refuse there.
 - **Response**: body read up to `maxResponseBytes` (clamped to `RESTACT_EGRESS_MAX_RESPONSE_BYTES`)
   and then **cut, with `truncated: true`** — never silently complete. Headers returned are a
   fixed five-name allowlist (A4): `content-type`, `content-length`, `retry-after`, `x-request-id`
@@ -437,7 +448,7 @@ The feature is **opt-in and absent by default**, and the interlock is deliberate
   with the [ADR-0087] mount in service and no allowlist boots **exactly as without this ADR** —
   no warning, no token, `RouteContext::mediated_call` returns `None` (an embedder's route answers
   `404 not-found`), no quota dimension registered, byte-identical.
-- `RESTACT_EGRESS_ALLOW` set **without** the mount in service, **or without
+- `RESTACT_EGRESS_ALLOW` set **without** a source of secrets (the mount, or an embedder's lookup, [ADR-0087](0087-secrets-backend-and-mediated-mount.md#a-lookup-an-embedder-supplies-restactd2776)), **or without
   `RESTACT_EGRESS_CONNECTOR_PREFIX`** → a **fatal boot error** (an `error:` line naming the
   missing variable): an allowlist with nothing to splice, or with no declared place for connectors
   to be born governed, is a misconfiguration.
@@ -461,11 +472,11 @@ distinct caller fallback:
 | `restact_code` | HTTP class | Meaning |
 |---|---|---|
 | `egress-denied` | 403 | the principal lacks `read` in the connector's own policy (or is anonymous / a sub-token); rule named |
-| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector |
+| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector, `splice.headers` naming a header the host reads an identity from |
 | `connector-kind-mismatch` | 422 | a typed connector reached this untyped surface (any non-`http` kind is refused first, before `splice` validation) |
 | `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own, or its policy is not D1 rule 3's literal owner-only |
 | `connector-birth-ungoverned` | 422 | OQ5's creating-write rule: the SHAPE of a write is refused (a separate code from the 403 above, which refuses a CALL through a stored connector) |
-| `invalid-input` | 422 | method outside D2's six |
+| `invalid-input` | 422 | method outside D2's six, or a header the host reads an identity from |
 | `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
@@ -532,9 +543,9 @@ value stays unusable until its owner rewrites it.
 
 - A new `host/src/egress.rs` holds the surface; the registry row, the `featureToken` enum entry
   in `openapi/x-restact-extension.schema.json` and its vendored `plugins/` copies, and the
-  discovery push accompany it. `SecretsBackend::resolve()` has three callers: this
-  call, the webhook key cache and the deploy-time check of a `verify` declaration
-  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value.
+  discovery push accompany it. `SecretsBackend::resolve()` has two callers: the secret lookup
+  (`host/src/secret_lookup.rs`), which this call and the deploy-time check of a `verify` declaration ask, and the webhook key cache
+  ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)). None returns a value to a caller.
 - The D7 adversarial fixture is the acceptance gate; the D5 matrix (each blocked range, a
   partly-private name, a rebinding name, `3xx` refusal, hostname mismatch), the D4 six-rule
   matrix (both halves of the two-sided binding), the D1/D3 governance matrix (including an

@@ -38,14 +38,24 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::now_unix;
 
-/// One resolved secret value, alive only while a request is being built.
+/// One secret value, alive only while it is used. An embedder's [`crate::SecretLookup`] makes one from the
+/// bytes or the string it holds, with `into()`; the buffer is taken over, not copied.
 ///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor: the
-/// accessors are crate-private and borrow, so a value is never copied out.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+/// It is wiped when dropped, and its `Debug` prints a fixed marker, so a `{:?}` on anything that holds one cannot
+/// leak it. There is no `Display`, no `Serialize` and no public way to read it back.
+pub struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+
+impl From<Vec<u8>> for SecretValue {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(text: String) -> Self {
+        text.into_bytes().into()
+    }
+}
 
 impl SecretValue {
     pub(crate) fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
@@ -96,8 +106,8 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094), the
-/// deploy-time check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17) call it.
+/// response — `resolve()` is host-internal only: the secret lookup (`secret_lookup.rs`) and the webhook key
+/// cache (ADR-0161 D17) call it.
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -107,10 +117,12 @@ pub trait SecretsBackend: Send + Sync {
     /// Purge `key`. Idempotent: deleting an absent key is not an error (a crashed
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
-    /// Resolve `key`'s current value. **Host-internal only** — its callers are
-    /// the mediated-egress splice (ADR-0094), the deploy-time check of a
-    /// verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17). The returned buffer zeroizes on drop.
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
+    /// The value `put` stored at `key` as `version`, the text a record keeps as its `version`. `None` when the
+    /// backend holds no value of that version, a newer or an older one included, so a value left behind by a reset or
+    /// a failed write serves no record that names another version. **Host-internal only**: the callers are the built-in
+    /// form of the secret lookup (`secret_lookup.rs`) and the webhook key cache (ADR-0161 D17). The returned buffer
+    /// zeroizes on drop.
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
     /// backend) or an authenticated round-trip (OpenBao, tranche b).
     fn ping(&self) -> io::Result<()>;
@@ -147,8 +159,8 @@ impl SecretsBackend for InvalidatingBackend {
         self.cache.invalidate(key);
         r
     }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.inner.resolve(key)
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.resolve(key, version)
     }
     fn ping(&self) -> io::Result<()> {
         self.inner.ping()
@@ -297,10 +309,10 @@ impl SecretsBackend for FileSecretsBackend {
         Ok(())
     }
 
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
-        let out = match map.get(key) {
+        let out = match map.get(key).filter(|s| s.version.to_string() == version) {
             Some(s) => Some(Zeroizing::new(base64_decode(&s.value_b64).map_err(io::Error::other)?)),
             None => None,
         };
@@ -496,6 +508,11 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
         }
         _ => Selection::FatalPartialConfig,
     }
+}
+
+/// Is any of the server's own secrets configuration set, complete or not?
+pub(crate) fn built_in_configured() -> bool {
+    env_opt("RESTACT_SECRETS_URL").is_some() || env_opt("RESTACT_SECRETS_MOUNT").is_some()
 }
 
 /// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` /
@@ -1021,15 +1038,20 @@ pub(crate) mod conformance {
 
     fn resolve_returns_last_put_bytes(backend: &dyn SecretsBackend) {
         let key = "conformance/resolve";
-        assert!(backend.resolve(key).unwrap().is_none(), "resolve of an unwritten key");
-        backend.put(key, b"alpha").unwrap();
-        let resolved = backend.resolve(key).unwrap().expect("resolve after put");
+        assert!(backend.resolve(key, "1").unwrap().is_none(), "resolve of an unwritten key");
+        let first = backend.put(key, b"alpha").unwrap().version.to_string();
+        let resolved = backend.resolve(key, &first).unwrap().expect("resolve after put");
         assert_eq!(&resolved[..], b"alpha");
-        backend.put(key, b"beta").unwrap();
-        let resolved = backend.resolve(key).unwrap().expect("resolve after rotate");
+        let second = backend.put(key, b"beta").unwrap().version.to_string();
+        let resolved = backend.resolve(key, &second).unwrap().expect("resolve after rotate");
         assert_eq!(&resolved[..], b"beta", "resolve must return the LAST put's bytes");
+        // Never the current value under a version it does not have.
+        for other in ["", "0", "3", "02", "+2", " 2", "latest"] {
+            assert!(backend.resolve(key, other).unwrap().is_none(), "no value has version {other:?}");
+        }
+        assert_ne!(backend.resolve(key, &first).unwrap().as_deref().map(Vec::as_slice), Some(&b"beta"[..]));
         backend.delete(key).unwrap();
-        assert!(backend.resolve(key).unwrap().is_none(), "resolve after delete");
+        assert!(backend.resolve(key, &second).unwrap().is_none(), "resolve after delete");
     }
 
     fn delete_of_absent_key_is_idempotent(backend: &dyn SecretsBackend) {
@@ -1127,7 +1149,7 @@ mod tests {
             backend.put("k", b"v1").unwrap();
         }
         let backend2 = FileSecretsBackend::open(&path).unwrap();
-        let resolved = backend2.resolve("k").unwrap().unwrap();
+        let resolved = backend2.resolve("k", "1").unwrap().unwrap();
         assert_eq!(&resolved[..], b"v1");
     }
 

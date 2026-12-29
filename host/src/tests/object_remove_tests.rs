@@ -1111,6 +1111,42 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_au
     }
 }
 
+/// An object stored without an owner is hidden like an owned one: a non-reader's bound removal and bound
+/// write get the answer they get where nothing is stored, or `not-found` where that write would succeed.
+async fn vr_a_bound_write_by_a_non_reader_is_the_free_path_answer_without_an_owner() {
+    const ALICE_ONLY: &str = r#"{"read":["sub:alice"],"write":["sub:alice"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (hidden, free) = (fx.p("bno-hidden"), fx.p("bno-free"));
+            let row = crate::store::Attrs::from([
+                ("locked".to_string(), "x".into()),
+                ("a".to_string(), "1".into()),
+                ("$policy".to_string(), ALICE_ONLY.into()),
+            ]);
+            fx.st.store.put_attrs(&hidden, &row).expect("ownerless seed");
+            let answer = |p: &str, op: &str| format!("{:?}", fx.try_run("bob", "run", p, op)).replace(p, "<P>");
+            for op in ["rm locked", "rm a", "set locked z"] {
+                let at_free = answer(&free, op);
+                assert!(
+                    at_free.contains(if op == "set locked z" { "Forbidden" } else { "not-found" }),
+                    "[{n}] {op}: {at_free}"
+                );
+                assert_eq!(answer(&hidden, op), at_free, "[{n}] {op}: the answer of a free path");
+            }
+            // A free path admits this write, so a hidden object answers `not-found`.
+            assert_eq!(fx.run("bob", "run", &free, "set a 9"), ["ok"], "[{n}] an undeclared name at a free path");
+            let refused = fx.run("bob", "run", &hidden, "set a 9");
+            assert_eq!(code(&refused[0]), "not-found", "[{n}] an undeclared name: {refused:?}");
+            assert_eq!(fx.st.store.get_attrs(&hidden).expect("attrs"), row, "[{n}] nothing changed");
+            // Control: the caller the policy names is not refused.
+            let alice = fx.run("alice", "run", &hidden, "set a 9\nrm a");
+            assert_eq!(alice, ["ok", "ok"], "[{n}] a permitted caller");
+        }
+    }
+}
+
 #[test]
 fn vr_bound_remove_names_reader_removal_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1119,6 +1155,7 @@ fn vr_bound_remove_names_reader_removal_cases() {
         vr_shared_names_follow_set,
         vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
         vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_authority_refusal,
+        vr_a_bound_write_by_a_non_reader_is_the_free_path_answer_without_an_owner,
     );
 }
 

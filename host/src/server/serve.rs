@@ -150,7 +150,17 @@ pub(crate) async fn serve(
     // discarded, unlike tranche (a)): wired into `wexec` below via
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
+    // An embedder's own lookup replaces it, so the two together are refused before the backend is opened.
+    let secret_lookup = match builder.checked_secret_lookup(crate::secrets::built_in_configured()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
+    // What webhooks and connectors need: a value can be looked up, wherever it is kept.
+    let secrets_in_service = secrets_backend.is_some() || secret_lookup.is_some();
     // One wrapped backend for the mount's writers and every reader, so a write on this node drops
     // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
     let (secrets_backend, webhook_keys) = match secrets_backend {
@@ -408,23 +418,24 @@ pub(crate) async fn serve(
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);
     }
+    if let Some(lookup) = secret_lookup.clone() {
+        wexec.set_secret_lookup(lookup);
+    }
     // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
     // from its original later position so the boot-verified config can
     // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
     // just above) BEFORE the executor is moved into the `Executor` arc below —
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
     // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
-    // host is byte-identical to one built before the ADR; set WITHOUT the
-    // ADR-0087 secrets mount in service (or without a declared connector
-    // prefix) → refuses to start; set with both → the surface exists and
-    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
-    // the SAME boot-verified source discovery's `secrets-management` token
-    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // host is byte-identical to one built before the ADR; set WITHOUT
+    // secrets in service, the ADR-0087 mount or an embedder's lookup (or without a
+    // declared connector prefix) → refuses to start; set with both → the surface
+    // exists and discovery advertises `mediated-egress`. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
-    let egress = crate::egress::egress_from_env(secrets_backend.is_some())?;
+    let egress = crate::egress::egress_from_env(secrets_in_service)?;
     // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
     let http_verbs = match crate::http_verb::config_from_env(
-        secrets_backend.is_some(),
+        secrets_in_service,
         crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref()),
     ) {
         Ok(c) => c,
@@ -884,7 +895,10 @@ pub(crate) async fn serve(
         .map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
     let claim_capacity = shared.claim_capacity();
+    // One watch stops both accept loops, ends the event streams and refuses requests that have not started.
+    let (stop_tx, draining) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
+        draining: draining.clone(),
         max_route_bytes,
         public_origin,
         host_allowlist,
@@ -963,6 +977,7 @@ pub(crate) async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        secret_lookup,
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
@@ -1175,7 +1190,7 @@ pub(crate) async fn serve(
             grants_live,
         ))
     } else {
-        app
+        app.layer(axum::middleware::from_fn_with_state(draining, server::inflight::refuse_while_draining))
     };
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
@@ -1282,13 +1297,14 @@ pub(crate) async fn serve(
     let stopping_lock = data_dir_lock.clone();
     // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
     // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let (first_signal, second_signal) = shutdown_signals();
     let main_loop = listen::serve_with_limits(
         listener,
         app,
-        conn_limits,
+        listen::ConnLimits { drain: Some(drain_deadline(request_timeout_ms)), ..conn_limits },
         Arc::new(listen::ConnStats::default()),
         listen::when_stopped(stop_tx.subscribe()),
+        listen::when_set(second_signal.clone()),
     );
     let probe_loop = match (probe_listener, probe_app) {
         (Some(l), Some(app)) => Some(listen::serve_with_limits(
@@ -1297,10 +1313,11 @@ pub(crate) async fn serve(
             listen::probe_limits(probe_send_buffer),
             Arc::new(listen::ConnStats::default()),
             listen::when_stopped(stop_tx.subscribe()),
+            listen::when_set(second_signal),
         )),
         _ => None,
     };
-    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
@@ -1435,31 +1452,72 @@ fn install_compile_ceiling(
     Ok(parallel)
 }
 
-/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
-/// k8s rollout), so in-flight requests drain instead of being killed mid-flight.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = term => {}
+/// How long a stopping host waits for its connections, from the signal: the longest a request may run, and 5 s for its
+/// answer to go out. With the request timeout off its default stands in (ADR-0166).
+pub(crate) fn drain_deadline(request_timeout_ms: u64) -> std::time::Duration {
+    let ms = if request_timeout_ms == 0 { wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
+    std::time::Duration::from_millis(ms).saturating_add(std::time::Duration::from_secs(5))
+}
+
+/// Two watches, set on the first and on the second SIGINT (Ctrl-C) or SIGTERM (container stop, k8s rollout): the first
+/// starts the drain, the second ends it. The handlers are in place on return and live in one task, so a signal between the
+/// two is not lost.
+fn shutdown_signals() -> (tokio::sync::watch::Receiver<bool>, tokio::sync::watch::Receiver<bool>) {
+    let (first_tx, first) = tokio::sync::watch::channel(false);
+    let (second_tx, second) = tokio::sync::watch::channel(false);
+    let mut signals = StopSignals::install();
+    tokio::spawn(async move {
+        signals.next().await;
+        tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "shutdown signal received; draining in-flight requests");
+        let _ = first_tx.send(true);
+        signals.next().await;
+        tracing::info!(target: telemetry::facade::TARGET_LIFECYCLE, "second shutdown signal received; closing the connections still open");
+        let _ = second_tx.send(true);
+    });
+    (first, second)
+}
+
+#[cfg(unix)]
+struct StopSignals {
+    term: Option<tokio::signal::unix::Signal>,
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self { term: signal(SignalKind::terminate()).ok(), int: signal(SignalKind::interrupt()).ok() }
     }
-    tracing::info!(
-        target: telemetry::facade::TARGET_LIFECYCLE,
-        "shutdown signal received; draining in-flight requests"
-    );
+
+    async fn next(&mut self) {
+        async fn one(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = one(&mut self.term) => {}
+            () = one(&mut self.int) => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn install() -> Self {
+        Self
+    }
+
+    async fn next(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
