@@ -111,6 +111,11 @@ pub(super) struct Fx {
 impl Fx {
     /// Alice owns everything; bob may read and write the objects but is not on the member's read list.
     pub(super) async fn new(store: Arc<dyn Store>, cfg: Cfg) -> Fx {
+        Fx::new_with(store, cfg, |_| {}).await
+    }
+
+    /// [`Fx::new`] with what `set` turns on in the executor.
+    pub(super) async fn new_with(store: Arc<dyn Store>, cfg: Cfg, set: impl FnOnce(&mut WasmtimeExecutor)) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
@@ -118,6 +123,7 @@ impl Fx {
         exec.set_atomic_invocation(cfg.atomic);
         exec.set_object_binding(binding);
         exec.set_policy_inheritance(cfg.folder_rules);
+        set(&mut exec);
         let tag: String = uniq("rr").chars().filter(char::is_ascii_alphanumeric).collect();
         let root = format!("rr{}", tag.to_lowercase());
         let spec = || {

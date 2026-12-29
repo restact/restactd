@@ -6,17 +6,24 @@
 //! not yet judged.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
+use crate::site_checks::registry::{Served, SiteRegistry};
+use crate::site_checks::{Hook, Scope, SiteResult};
+
 use crate::tests::grants_tests::backends;
+use crate::tests::plain_read_rules_tests::reads;
 use crate::tests::plain_read_rules_tests::{got, stop, Got, OWNER, PUBLIC};
 use crate::tests::plain_read_rules_turns_tests::{get, held};
 use crate::tests::running_read_rules_case_tests::{declare, deploy_declarer, set_props, OTHER};
 use crate::tests::running_read_rules_change_tests::prop;
 use crate::tests::running_read_rules_tests::{open_rules, principal, register_recording, Cfg, Fx, MEMBER, NONE, VALUE};
+use crate::tests::site_checks_support::{JUDGES_STORED, REV};
 use crate::wasm_exec::inherit_test_hooks::{self as hooks, Point};
 use crate::wasm_exec::VerbKind;
+use crate::HostBuilder;
 
 const REFERENCE: &str = "reader";
 
@@ -201,6 +208,62 @@ async fn a_copy_of_a_holder_older_than_a_change_to_its_reference_does_not_admit(
             let out = s.fx.held_at("bob", &route, &ops, || apply(&s, change)).await;
             if out.last().map(String::as_str) != Some(NONE) {
                 wrong.push(format!("[{}] {change:?}", b.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+type Armed = Arc<Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>>;
+
+/// A site check for listed rows that runs the armed hook once, when it is shown that row.
+fn row_check(armed: &Armed) -> Arc<SiteRegistry> {
+    let armed = armed.clone();
+    let hook = Hook::new(move |r: &SiteResult<'_>| {
+        let due = armed.lock().expect("armed").take_if(|(route, _)| route == r.route().trim_start_matches('/'));
+        if let Some((_, run)) = due {
+            run();
+        }
+        true
+    })
+    .skip(JUDGES_STORED);
+    let b = HostBuilder::new().site_check_time_ms(30_000).register_site_check(Scope::under("/"), REV, hook);
+    let served = Served { process_isolation: false };
+    let built = SiteRegistry::build_timed(&b.site_checks, served, b.site_check_time_ms).expect("a valid list");
+    built.expect("one registration")
+}
+
+/// The change comes after the first row is judged and before the second is, both loaded in one batch and the holder
+/// loaded for the first. Only a listing has a step between two rows; the second row's answer is the assertion.
+#[tokio::test]
+async fn a_change_between_two_listed_rows_does_not_admit_the_second() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for change in [Change::Removed, Change::Opened] {
+            let armed = Armed::default();
+            let checks = row_check(&armed);
+            let fx = Fx::new_with(b.store.clone(), Cfg::default(), |exec| exec.set_site_checks(Some(checks))).await;
+            let s = set_up(fx, Read::SecondRow(true), OWNER).await;
+            let (first, second) = (format!("{}/a", s.ws), format!("{}/b", s.ws));
+            // The first row takes the member from the holder too.
+            s.fx.put(&first, json!({ "x": "1" })).await;
+            let before = reads(&s.fx, &second);
+            let (reached, go, hook) = stop();
+            *armed.lock().expect("armed") = Some((format!("{first}:get"), hook));
+            let (exec, prefix, row) = (s.fx.exec.clone(), format!("{}/", s.ws), second.clone());
+            let thread = std::thread::spawn(move || {
+                let mask: BTreeSet<String> = [MEMBER.to_string()].into();
+                let page = exec.ctx().list_page(&prefix, None, &mask, 10, None, &principal("bob"), None);
+                page.ok().and_then(|(r, _)| r.iter().find(|r| r.path == row).map(|r| got(r.values.get(MEMBER))))
+            });
+            let at = format!("[{}] {change:?}", b.name);
+            assert!(held(&reached, &thread), "{at}: the hold did not fire");
+            assert!(reads(&s.fx, &second) - before == 1, "{at}: the second row was not loaded with the first");
+            apply(&s, change).await;
+            let _ = go.send(());
+            let out = thread.join().expect("reader thread");
+            if out != Some(Got::Nothing) {
+                wrong.push(format!("{at}: {out:?}"));
             }
         }
     }
