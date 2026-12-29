@@ -82,6 +82,8 @@ pub struct St {
     pub exchange_hook: Option<Box<dyn Fn() + Send>>,
     /// Runs when a revoke arrives, before it is answered.
     pub delete_hook: Option<Box<dyn Fn() + Send>>,
+    /// The label a grant change set, kept as the host keeps it.
+    pub set_label: Option<String>,
     /// Runs when a grant change arrives, before it is answered.
     pub patch_hook: Option<Box<dyn Fn() + Send>>,
     /// The id the host hands out, [`GRANT_ID`] to start with.
@@ -170,6 +172,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         create_omit: None,
         redeem_hook: None,
         delete_hook: None,
+        set_label: None,
         patch_hook: None,
         exchange_hook: None,
         grant_id: GRANT_ID.to_string(),
@@ -259,8 +262,11 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             if let Some(hook) = &s.patch_hook {
                 hook();
             }
-            let mut g = grant_json(&s.grant_id, ro, "x", now() + ttl);
             if let Some(l) = body["label"].as_str() {
+                s.set_label = Some(l.to_string());
+            }
+            let mut g = grant_json(&s.grant_id, ro, "x", now() + ttl);
+            if let Some(l) = &s.set_label {
                 g["label"] = json!(l);
             }
             json_reply(200, &g)
