@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::store::{MemStore, Store};
+use crate::store::MemStore;
 use crate::tests::plain_read_rules_places_tests::under;
 use crate::tests::plain_read_rules_tests::{OWNER, PUBLIC};
 use crate::tests::plain_read_rules_turns_tests::CAROL;
@@ -58,9 +58,12 @@ async fn ask(then: &[usize], changes: &[&[&str]]) -> (Result<usize, String>, usi
     )
 }
 
+/// A name, the rows whose loads are held, the read lists set there, and the rows of the page or its refusal.
+type Case<'a> = (&'a str, &'a [usize], &'a [&'a [&'a str]], Result<usize, String>);
+
 #[tokio::test]
 async fn a_query_at_the_scan_bound_answers_across_declaration_changes() {
-    let cases: [(&str, &[usize], &[&[&str]], Result<usize, String>); 4] = [
+    let cases: [Case; 4] = [
         ("control", &[], &[], Ok(2)),
         ("one change", &[], &[PUBLIC], Ok(2)),
         ("three changes, three rows", &[1, 2], &[CAROL, OWNER, PUBLIC], Ok(2)),
