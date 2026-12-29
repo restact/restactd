@@ -218,6 +218,23 @@ impl NativeCtx {
         self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, false))
     }
 
+    /// Write a string property only if an object is stored at `path` (`object.update-at`): never creates.
+    pub fn update_at(&mut self, _path: &str, _name: &str, _value: &str) -> Result<(), InvocationError> {
+        Err(ie("unsupported-feature", "update-at is not implemented".into()))
+    }
+    /// [`Self::update_at`], only if the property `compare` names (`name` with none) equals `expected`
+    /// (`object.update-at-if`).
+    pub fn update_at_if(
+        &mut self,
+        _path: &str,
+        _name: &str,
+        _value: &str,
+        _expected: Option<&str>,
+        _compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        Err(ie("unsupported-feature", "update-at-if is not implemented".into()))
+    }
+
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
