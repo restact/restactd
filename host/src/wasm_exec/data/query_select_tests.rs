@@ -459,11 +459,15 @@ fn a_predicate_on_an_unreadable_name_matches_no_row() {
         let exec = executor(b.store.clone());
         let r = root('p');
         declare(&exec, &r, "sec", Subject::Owner, false, None);
-        put(&exec, &format!("{r}/x"), "alice", &[("v", "1"), ("sec", "s3")]);
+        for name in ["x", "y"] {
+            put(&exec, &format!("{r}/{name}"), "alice", &[("v", "1"), ("sec", "s3")]);
+        }
         for names in [sel(&["sec", "v"]), sel(&["v"])] {
             let ask = Ask { predicate: Some(("sec", "s3")), limit: 1, ..ASK };
             let (rows, next) = page(&exec, &r, ask, Some(&names), None);
             assert_eq!((rows, next), (Vec::new(), None), "{} {names:?}", b.name);
+            let (rows, _) = page(&exec, &r, Ask { predicate: None, ..ask }, Some(&names), None);
+            assert_eq!(rows.len(), 1, "{} {names:?}: control: the rows are readable without it", b.name);
             let (rows, _) = page(&exec, &r, Ask { who: "alice", ..ask }, Some(&names), None);
             assert_eq!(rows.len(), 1, "{} {names:?}: control: the owner's predicate matches", b.name);
         }
