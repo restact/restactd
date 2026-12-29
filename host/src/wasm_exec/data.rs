@@ -1842,10 +1842,10 @@ impl ExecCtx {
             let (op, v) = split_route(route);
             let store_route = crate::registry::canonical_route(route);
             self.store.delete_deployment(&store_route).map_err(|e| {
-                // `route` is the DEPLOYER's own chosen route, quoted with `{route:?}` (Debug).
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "object-delete cascade: store refused to remove verb {route:?}: {e}"
+                    "object-delete cascade: store refused to remove verb '{}': {e}",
+                    crate::egress::escape_field(route)
                 );
                 InvokeError::Refused {
                     code: "unavailable".into(),
@@ -4233,7 +4233,8 @@ impl ExecCtx {
         if let Err(e) = self.store.release_blob_pins(&pin.scope, Some(&pin.tree)) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
-                "blob pin release failed for {path}: {e}"
+                "blob pin release failed for {}: {e}",
+                crate::egress::escape_field(path)
             );
         }
         written?;
@@ -8372,7 +8373,8 @@ fn blocked_cascade_refusal(
     };
     tracing::warn!(
         target: TARGET_MGMT,
-        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
+        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first '{}')",
+        crate::egress::escape_field(&first)
     );
     let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
     let outcome = if holds_object {

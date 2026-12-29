@@ -34,7 +34,7 @@ fn check_subject(sub: &str) -> Result<(), String> {
     if rules.classify(sub, "hs256", true).is_some() {
         return Err(format!("--sub {sub:?} is reserved: the host refuses a credential naming it"));
     }
-    if sub.chars().any(crate::auth::is_format_char) {
+    if sub.chars().any(crate::invisible::is_format_char) {
         return Err("--sub must not contain control or format characters".into());
     }
     Ok(())

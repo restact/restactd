@@ -26,6 +26,7 @@ mod connection_defaults_static;
 mod creation_rules_sites;
 mod doc_hidden_surface_845;
 mod engine_detail_names_no_principal;
+mod invisible_copy_688;
 mod no_process_exit_in_lib_844;
 mod pg_test_isolation_guards;
 mod principal_sites;
