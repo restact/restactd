@@ -3,6 +3,7 @@
 use crate::stub::{self, dummy_fixture, percent_decode, run_conformance, serve, Reply, Req};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 const FEATURES: &[&str] = &[
@@ -29,6 +30,7 @@ const FEATURES: &[&str] = &[
     "inherited-matcher",
     "object-remove",
     "object-delete",
+    "llm-connector",
 ];
 
 /// Every check but `OPT/SECRETS-ABSENT`, which runs only without the token.
@@ -59,6 +61,7 @@ const CHECKS: &[&str] = &[
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
     "OPT/SECRETS-BIND-WEBHOOK",
+    "OPT/SECRETS-BIND-CONNECTOR",
     "OPT/SECRETS-INHERITED-USE",
     "OPT/SECRETS-VALUE-HIDDEN",
     "AUTHZ/DELEG-SECRET-VALUE",
@@ -216,6 +219,16 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("BIND-WEBHOOK", "any-route", "name another route"),
     ("BIND-WEBHOOK", "any-owner", "with another owner"),
     ("BIND-WEBHOOK", "never-bound", "a key bound to the route"),
+    ("BIND-CONNECTOR", "any-connector", "name another connector"),
+    ("BIND-CONNECTOR", "empty-connectors-any", "connectors are empty"),
+    ("BIND-CONNECTOR", "connector-never-bound", "name the connector: no completion"),
+    ("BIND-CONNECTOR", "connector-kept-bound", "no longer name the connector"),
+    ("BIND-CONNECTOR", "connector-sends-first", "a request was sent"),
+    ("BIND-CONNECTOR", "connector-other-code", "wanted the refusal secret-not-bound"),
+    ("BIND-CONNECTOR", "connector-no-value", "without the secret's value"),
+    ("BIND-CONNECTOR", "connector-sends-twice", "sent 2 requests"),
+    ("BIND-CONNECTOR", "connector-shows-value", "holds the secret value"),
+    ("BIND-CONNECTOR", "ledger-shows-value", "holds the secret value"),
     ("INHERITED-USE", "inherited-uses", "through inherited alone"),
     ("INHERITED-USE", "inherited-nobody", "GET by a reader through inherited"),
     ("INHERITED-USE", "never-bound", "control: a use"),
@@ -539,6 +552,57 @@ impl World {
         }
         self.verbs.insert(route, Verb { owner: name, src: String::from_utf8_lossy(&req.body).into_owned() });
         Reply::json(201, json!({}))
+    }
+
+    /// The verb that asks for a completion, through the connector its input names.
+    fn complete(&mut self, input: &Value) -> Reply {
+        let refused = |code: &str| Reply::json(200, json!(format!("refused: {code}")));
+        if self.has("connector-isolated") {
+            return refused("typed-call-unavailable-under-isolation");
+        }
+        let path = input["connector"].as_str().unwrap().to_string();
+        let text = |o: &Object, member: &str| o.data[member].as_str().unwrap().to_string();
+        let parsed = |o: &Object, member: &str| serde_json::from_str::<Value>(&text(o, member)).unwrap();
+        let o = self.objects[&path].clone();
+        let key = parsed(&o, "secretRefs")[0].as_str().unwrap().to_string();
+        let port: u16 = parsed(&o, "destination")["port"].as_str().unwrap().parse().unwrap();
+        let secret = self.secrets[&key].clone();
+        let value = secret.value.unwrap();
+        let listed = secret.connectors.as_array().unwrap();
+        let bound = !self.has("connector-never-bound")
+            && (listed.contains(&json!(path))
+                || self.has("any-connector")
+                || (self.has("empty-connectors-any") && listed.is_empty())
+                || (self.has("connector-kept-bound") && self.replies.contains_key("bound")));
+        let send = || {
+            let credential = if self.has("connector-no-value") { "none" } else { value.as_str() };
+            let mut conn = std::net::TcpStream::connect(("localhost", port)).unwrap();
+            write!(conn, "POST /v1/messages HTTP/1.1\r\nX-Api-Key: {credential}\r\nContent-Length: 2\r\n\r\n{{}}")
+                .unwrap();
+            let mut answer = String::new();
+            conn.read_to_string(&mut answer).unwrap();
+            let body: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        if !bound {
+            if self.has("connector-sends-first") {
+                send();
+            }
+            return refused(if self.has("connector-other-code") { "secret-denied" } else { "secret-not-bound" });
+        }
+        let mut reply = send();
+        if self.has("connector-sends-twice") {
+            send();
+        }
+        if self.has("connector-shows-value") {
+            reply = format!("{reply} {value}");
+        }
+        self.replies.insert("bound".into(), String::new());
+        let row = format!("{}/ledger/1", text(&o, "budget"));
+        let note = if self.has("ledger-shows-value") { value } else { "verb-llm".into() };
+        let data = Map::from_iter([("kind".to_string(), json!(note))]);
+        self.objects.insert(row, Object { owner: o.owner, policy: Some(owner_only()), data, rev: 1 });
+        Reply::json(200, json!(format!("text: {reply}")))
     }
 
     /// The probe verb: one use of the object interface, as its owner.
@@ -1293,7 +1357,13 @@ impl World {
                 Reply::empty(204)
             }
             ("POST", _) => match self.verbs.get(&act).map(|v| v.owner.clone()) {
-                Some(owner) => self.reach(&serde_json::from_slice(&req.body).unwrap(), &owner),
+                Some(owner) => {
+                    let input: Value = serde_json::from_slice(&req.body).unwrap();
+                    if self.verbs[&act].src.contains("llm.complete") {
+                        return self.complete(&input);
+                    }
+                    self.reach(&input, &owner)
+                }
                 None => problem(GONE),
             },
             _ if act.contains(':') => problem(GONE),
@@ -1327,6 +1397,8 @@ fn run(srv: &stub::Stub, only: &str, tokens: bool) -> stub::Report {
         ("RESTACT_CONFORMANCE_NO_SETUP", "1"),
         ("RESTACT_CONFORMANCE_ONLY", only),
         ("RESTACT_FIX_WC", wc.as_str()),
+        // Any free port: the stub reaches every one.
+        ("RESTACT_CONFORMANCE_LLM_PORT", "0"),
     ];
     if tokens {
         env.extend([
@@ -1420,6 +1492,7 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("webhook-verification", &["BIND-WEBHOOK", "INHERITED-USE"]),
     ("verb-http-handler", &["BIND-WEBHOOK", "INHERITED-USE"]),
     ("delegated-tokens", &["DELEG-SECRET-VALUE"]),
+    ("llm-connector", &["BIND-CONNECTOR"]),
 ];
 
 #[test]
@@ -1444,6 +1517,27 @@ fn a_check_skips_only_for_what_it_needs() {
         assert_eq!(rep.tag(id), "SKIP", "{id} without tokens: {}", rep.dump());
         assert!(rep.detail(id).contains("RESTACT_TOKEN_ALICE"), "{id}: {}", rep.dump());
     }
+}
+
+/// A server may refuse every completion where verbs run apart from the server process, and a run may name no port.
+#[test]
+fn a_connector_is_not_judged_where_no_completion_can_be_sent() {
+    let id = "OPT/SECRETS-BIND-CONNECTOR";
+    let (srv, ..) = secrets_stub("connector-isolated", FEATURES.to_vec());
+    let rep = run(&srv, id, true);
+    assert_eq!(rep.tag(id), "SKIP", "{}", rep.dump());
+    assert!(rep.detail(id).contains("under-isolation"), "{}", rep.dump());
+    let (srv, ..) = secrets_stub("", FEATURES.to_vec());
+    let env = [
+        ("RESTACT_CONFORMANCE_NO_SETUP", "1"),
+        ("RESTACT_CONFORMANCE_ONLY", id),
+        ("RESTACT_CONFORMANCE_TOKEN", "alice-tok"),
+        ("RESTACT_TOKEN_ALICE", "alice-tok"),
+        ("RESTACT_TOKEN_BOB", "bob-tok"),
+    ];
+    let rep = run_conformance(&srv.base, &env);
+    assert_eq!(rep.tag(id), "SKIP", "{}", rep.dump());
+    assert!(rep.detail(id).contains("RESTACT_CONFORMANCE_LLM_PORT"), "{}", rep.dump());
 }
 
 // ---- a server without the token ----------------------------------------------------------------

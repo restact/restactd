@@ -252,7 +252,7 @@ id starts with one of the comma-separated prefixes (the coupled-binding legs of 
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `OPT/DELETE-REFUSE-CASCADE`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/CASCADE-REFUSE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. The secrets items are `OPT/SECRETS-*` and
-`AUTHZ/DELEG-SECRET-VALUE`, gated on `secrets-management`; `OPT/SECRETS-ABSENT` runs on a server without it.
+`AUTHZ/DELEG-SECRET-VALUE`, gated on `secrets-management`; `OPT/SECRETS-ABSENT` runs on a server without it. `OPT/SECRETS-BIND-CONNECTOR` also needs `llm-connector` and `RESTACT_CONFORMANCE_LLM_PORT`.
 
 ## Status
 
