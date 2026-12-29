@@ -8644,6 +8644,9 @@ mod page_end_tests;
 mod page_limit_tests;
 
 #[cfg(test)]
+mod query_select_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page_token::{QueryIdentity, TokenPlane};
