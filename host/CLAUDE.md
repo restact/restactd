@@ -143,7 +143,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; the log format and catch-up are **`object_log.rs`**, ADR-0218; every write catches up under the exclusive index lock, and only a server's store may fold, `FsStore::with_folding`; `@shared/<def-path>` keys hold `shared`-scoped properties). Listings
   and queries take sort keys first (`page_keys`; a `PageKey` holds a sort value's first 1,024 bytes and
-  its SHA-256) and records after (`load_rows`, bounded by bytes). `GET /act` (`list_page`), `query_objects`
+  its SHA-256) and records after (`load_rows`, bounded by bytes; a `Want::Only` load names the values it needs, and `QueryRow.left_out` holds every other stored name with whether its value names the subject, so a name missing from `attrs` is not proof that it is not stored). `GET /act` (`list_page`), `query_objects`
   (embedders and the native `query` capability) and the uploaded verb's `object.query`
   (`ExecCtx::verb_query`, page size clamped to `MAX_VERB_QUERY_LIMIT`, ADR-0071) share that page loop;
   the walk below a governing anchor loads the same way, and `query` returns whole rows for the replay floor's scan. Mem and Fs walk the path index, PostgreSQL uses
