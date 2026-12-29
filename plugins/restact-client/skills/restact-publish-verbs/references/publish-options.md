@@ -60,7 +60,7 @@ not accept deployment this way, and do not retry.
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object, or an owner the object's `$policy.write` leaves out (`strict`); or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
-| `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /act/<obj>` first |
+| `409` | object-binding `strict`: the target object doesn't exist, or it isn't yours and you may not read it (a redeploy or a rollback that the verb's rules refuse you gets this too) — `PUT /act/<obj>` first |
 | `413` | module/source over the size cap (`payload-too-large`) |
 | `415` | `unsupported-language` — no runner registered for the language in `lang` or the `Content-Type`, or the upload has neither |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
@@ -99,5 +99,6 @@ by this host and get the owner-only treatment below. `on`, `online` and `onboard
 
 Replacing the code of a lifecycle hook (`onCreate`, `onChange`, `onDelete`) is owner-only for every
 caller, whatever `$policy` grants: a non-owner's `POST /act/modules` redeploy, `PUT …:verb/code`
-or `POST …:verb/rollback` on a hook answers `403 forbidden`. A `write` grant in the hook verb's own
+or `POST …:verb/rollback` on a hook answers `403 forbidden` (under `strict` object binding `409`
+`object-binding` if they may not read the object). A `write` grant in the hook verb's own
 `policy` does not let the grantee change what the hook runs as the owner. No discovery token gates this.

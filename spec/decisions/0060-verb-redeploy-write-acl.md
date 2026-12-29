@@ -43,6 +43,9 @@ grant into ownership, policy control, or the owner's execution authority.
 `(object-path-pattern, verb)` key is a **replacement** and must satisfy that registration's
 `write` policy (`Policy::allows(Action::Write, caller)`), exactly as `PUT :verb/code` does. Denial
 is `401 unauthorized` for an anonymous caller and `403 forbidden` otherwise; no new `restact_code`.
+Under a coupled object-binding mode, a caller who may not read the object gets the answer for an
+absent object instead, `409` `object-binding` ([ADR-0030](0030-object-binding-modes.md)), for this
+refusal and for those of D2.
 
 - **Fresh routes are unchanged**: no registration at the exact key means the first deployer
   becomes owner. Authorization of a fresh key is the coupled object-binding gate (ADR-0030),
