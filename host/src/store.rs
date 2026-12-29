@@ -1115,11 +1115,30 @@ impl Record {
     }
 }
 
+/// What [`Store::load_rows`] is asked to build of each record.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum Want<'a> {
+    All,
+    /// Every `$` member and the members in `names`; of any other, whether its value names `subject`.
+    Only {
+        names: &'a BTreeSet<String>,
+        subject: Option<&'a str>,
+    },
+}
+
+/// The members a load left out, each with whether its value names the subject. Empty for a whole record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct LeftOut(pub(crate) BTreeMap<String, bool>);
+
 /// One row of a [`Query`] result: the object path and its record.
 #[derive(Clone, Debug)]
 pub struct QueryRow {
     pub path: String,
     pub attrs: Record,
+    #[allow(dead_code)]
+    pub left_out: LeftOut,
 }
 
 /// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
@@ -1413,7 +1432,7 @@ fn query_path_ordered_resume(
                     continue;
                 }
             }
-            rows.push(QueryRow { path: path.clone(), attrs });
+            rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
             if rows.len() >= want {
                 break;
             }
@@ -1435,7 +1454,7 @@ fn query_path_ordered_resume(
                     continue;
                 }
             }
-            rows.push(QueryRow { path: path.clone(), attrs });
+            rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
             if rows.len() >= want {
                 break;
             }
@@ -1488,7 +1507,7 @@ fn query_full_prefix_scan(
                 continue;
             }
         }
-        let row = QueryRow { path: path.clone(), attrs };
+        let row = QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() };
         match page.as_mut() {
             Some(sel) => sel.offer(row),
             None => rows.push(row),
@@ -1848,7 +1867,7 @@ pub(crate) fn load_by_path(
             Err(_) => return Ok((rows, at)),
         };
         held = held.saturating_add(attrs.parsed_size());
-        rows.push(QueryRow { path: path.clone(), attrs });
+        rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
         if held > max_bytes {
             return Ok((rows, at + 1));
         }
@@ -2851,7 +2870,7 @@ pub trait Store: Send + Sync {
                     continue;
                 }
             }
-            rows.push(QueryRow { path, attrs });
+            rows.push(QueryRow { path, attrs, left_out: LeftOut::default() });
         }
         Ok(finish_query(rows, q))
     }
@@ -2871,6 +2890,7 @@ pub trait Store: Send + Sync {
     fn load_rows(
         &self,
         paths: &[String],
+        _want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
@@ -4028,6 +4048,7 @@ impl Store for MemStore {
     fn load_rows(
         &self,
         paths: &[String],
+        _want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
@@ -6851,6 +6872,7 @@ impl Store for FsStore {
     fn load_rows(
         &self,
         paths: &[String],
+        _want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {

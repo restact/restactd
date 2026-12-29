@@ -66,6 +66,9 @@ pub(super) enum Projection<'a> {
     Only {
         returned: &'a std::collections::BTreeSet<String>,
         filter: Option<&'a str>,
+        /// The member the page is ordered by.
+        #[allow(dead_code)]
+        order: Option<&'a str>,
     },
 }
 
@@ -74,7 +77,7 @@ impl Projection<'_> {
     pub(super) fn lists(&self, name: &str) -> bool {
         match self {
             Self::All | Self::Names => true,
-            Self::Only { returned, filter } => returned.contains(name) || *filter == Some(name),
+            Self::Only { returned, filter, .. } => returned.contains(name) || *filter == Some(name),
         }
     }
 
@@ -89,7 +92,7 @@ impl Projection<'_> {
 
     /// Drops the member kept for the filter alone.
     pub(super) fn after_filter(&self, members: &mut crate::store::Attrs) {
-        if let Self::Only { returned, filter: Some(key) } = self {
+        if let Self::Only { returned, filter: Some(key), .. } = self {
             if !returned.contains(*key) {
                 members.remove(*key);
             }

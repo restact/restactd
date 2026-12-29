@@ -1947,6 +1947,7 @@ impl ExecCtx {
             &ReadLimits { page: page_bytes, window: page_bytes, ..ReadLimits::default() },
             MAX_QUERY_ANCESTOR_READS,
             deadline,
+            None,
         )
     }
 
@@ -1982,6 +1983,7 @@ impl ExecCtx {
             &ReadLimits::default(),
             MAX_QUERY_ANCESTOR_READS,
             None,
+            None,
         )
     }
 
@@ -2016,6 +2018,38 @@ impl ExecCtx {
             &ReadLimits::default(),
             max_ancestor_reads,
             deadline,
+            None,
+        )
+    }
+
+    /// A verb query of `select`'s members, with the other limits of [`query_objects`](Self::query_objects).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_selected(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        select: Option<&BTreeSet<String>>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            TokenPlane::Query,
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            limit,
+            token,
+            principal,
+            MAX_QUERY_SCAN,
+            &ReadLimits::default(),
+            MAX_QUERY_ANCESTOR_READS,
+            None,
+            select,
         )
     }
 
@@ -2043,7 +2077,9 @@ impl ExecCtx {
         limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
+        select: Option<&BTreeSet<String>>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let _ = select;
         let (rows, next) = self.registry.judged(|| {
             self.query_page(
                 plane,
@@ -2099,7 +2135,7 @@ impl ExecCtx {
                 &ReadLimits::default(),
                 MAX_QUERY_ANCESTOR_READS,
                 deadline,
-                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key) },
+                Projection::Only { returned: mask, filter: filter.map(|(key, _)| key), order: None },
                 checks,
             )
         })??;
@@ -2468,7 +2504,7 @@ impl ExecCtx {
         bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<(usize, Vec<crate::store::QueryRow>, HeldBytes)> {
-        let (rows, covered) = self.store.load_rows(paths, bytes, deadline)?;
+        let (rows, covered) = self.store.load_rows(paths, crate::store::Want::All, bytes, deadline)?;
         // A held record or note never judges a row loaded after it.
         ancestor_memo_drop_held();
         let loaded = HeldBytes::of(rows.iter().map(|r| r.attrs.parsed_size()).sum());
@@ -11430,6 +11466,7 @@ mod tests {
                         10_000,
                         &ReadLimits::default(),
                         50,
+                        None,
                         None,
                     )
                     .expect("page");
