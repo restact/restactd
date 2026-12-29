@@ -268,7 +268,8 @@ Call it with `curl localhost:8080/act/util:whoami`. Without authentication, ever
 `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`, along with the
 host’s identity mode in the kind field. The missing subject is
 `undefined`, so `JSON.stringify` leaves it out. On an authenticated host,
-try a bearer token for `alice` with `roles: ["editor"]`.
+use a bearer token for `alice` with `roles: ["editor"]`. Create the `util`
+object with a `PUT` and deploy the verb with that token first, then call it.
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
@@ -359,7 +360,9 @@ Save both functions as inc.js, deploy the action and call it three times.
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @inc.js \
-  'localhost:8080/act/modules?verb=counters/{id}:inc&kind=action&lang=text/javascript'
+  'localhost:8080/act/modules?verb=counters/%7Bid%7D:inc&kind=action&lang=text/javascript'
+curl -X POST localhost:8080/act/counters/home:inc
+curl -X POST localhost:8080/act/counters/home:inc
 curl -X POST localhost:8080/act/counters/home:inc
 ```
 
@@ -380,7 +383,7 @@ curl -X POST localhost:8080/act/counters/home:inc
 
 ### Web platform globals
 
-These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with, so a verb deployed before an upgrade sees the new names only after you deploy it again.
+These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: a missing name is a `ReferenceError`, answered `422` `script-error`. A verb keeps the runner it was deployed with, so deploy it again after a runner upgrade to get new names.
 
 | Global | What it does, and where it differs from a browser |
 |---|---|

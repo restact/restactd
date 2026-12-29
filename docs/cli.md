@@ -73,8 +73,8 @@ signs `restact` in as the grant’s client actor and saves a context named
 Use your own credential (a stored context token, `RESTACT_TOKEN` or
 `--token-stdin`). The server advertises
 `delegated-client-actors` when `RESTACT_JWT_SECRET` is set and
-`RESTACT_DELEGATION` isn’t `off`. Without it, the command exits 3 and creates
-no grant.
+`RESTACT_DELEGATION` isn’t `off`. If the server doesn’t advertise the
+feature, the command exits 3 and creates no grant.
 
 This example first lists verbs using the agent’s context. The last two
 commands grant write access for two hours and then revoke the grant.
