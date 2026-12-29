@@ -5,6 +5,7 @@
 
 use crate::drained;
 use crate::kill_on_drop::SpawnOwned;
+use crate::shared_compile_cache;
 use restactd::{HostBuilder, ScriptTier};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -48,6 +49,7 @@ fn boot(program: &str, variable: Option<&str>) -> Option<String> {
     if let Some(v) = variable {
         cmd.env("RESTACT_REQUIRE_SCRIPT_TIERS", v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn_owned().expect("spawn child host");
     let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -58,6 +60,7 @@ fn boot(program: &str, variable: Option<&str>) -> Option<String> {
             break false;
         }
         if text(&out).contains("REST:ACT host on http://") {
+            warm.warmed(&text(&out));
             break true;
         }
         assert!(Instant::now() < deadline, "neither booted nor refused; stderr:\n{}", text(&err));
