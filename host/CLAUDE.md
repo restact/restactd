@@ -61,6 +61,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
   **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
   What a failed verb's runtime said lives in **`failure.rs`** and reaches a response only through `management::may_replace_code`; never copy it into a `detail`, a record or a stored `error` (ADR-0214).
+  Which characters a log line or a terminal line must show escaped is **`invisible.rs`** (`with_unseen`); `cli/src/invisible.rs` is the same file, and a static guard compares them.
   RFC 9457 error mapping, the shared `404` for an unrouted path and the `/healthz` handler are in **`http_util.rs`** (the host serves no website, ADR-0194),
   and startup wiring (runner registration, then the `RESTACT_SEED_DIRS` apply) in **`bootstrap.rs`**; **`seed.rs`** plans and applies the seed manifests (ADR-0193).
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
