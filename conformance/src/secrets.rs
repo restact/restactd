@@ -1885,9 +1885,14 @@ fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
     let (conn, budget, key) = (v.name("conn/llm"), v.name("budget"), v.name("key"));
     let route = format!("{}:ask", v.name("probe"));
     let owned = json!({"read": ["owner"], "write": ["owner"], "delete": ["owner"]});
-    // The ledger row of the one call that is sent, which the server writes; it goes with the rest.
-    v.objects.borrow_mut().push((v.ah.to_string(), format!("{budget}/ledger/1")));
-    let state = json!({"$policy": owned, "totals": r#"{"periodStart":"0","nextLedgerSeq":"1"}"#});
+    // The server may write a ledger row for each of the four calls, a refused one included; the rows go with the rest.
+    let rows: Vec<String> = (1..=4).map(|n| format!("{budget}/ledger/{n}")).collect();
+    v.objects.borrow_mut().extend(rows.iter().map(|row| (v.ah.to_string(), row.clone())));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let state = json!({
+        "$policy": owned, "periodSeconds": "86400", "ceilingCalls": "10",
+        "totals": json!({"periodStart": now.to_string(), "nextLedgerSeq": "1"}).to_string(),
+    });
     v.put_object(v.ah, &format!("{budget}/state"), &state.to_string())?;
     let connector = json!({
         "$policy": owned, "kind": "llm", "provider": "anthropic-messages/v1", "budget": budget,
@@ -1905,15 +1910,9 @@ fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
         let input = json!({"connector": conn}).to_string();
         let r = v.send(Some(v.ah), "POST", &format!("/act/{route}"), &[], Some(&input))?;
         status(&r, 200).map_err(|e| format!("the verb that asks for a completion: {e}"))?;
-        if r.body.contains("typed-call-unavailable-under-isolation") {
-            return Err(format!(
-                "{UNAVAILABLE}the server refuses every completion (typed-call-unavailable-under-isolation)"
-            ));
-        }
         Ok(r.body)
     };
-    let refused = |what: &str, sent: usize| -> Result<(), String> {
-        let answer = ask()?;
+    let refused = |what: &str, answer: String, sent: usize| -> Result<(), String> {
         if !answer.contains("secret-not-bound") {
             return Err(format!("{what}: wanted the refusal secret-not-bound, the verb got {answer:?}"));
         }
@@ -1926,9 +1925,16 @@ fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
         status(&v.put(v.ah, &key, &json!({"connectors": connectors}))?, 200)
             .map_err(|e| format!("writing connectors: {e}"))
     };
-    refused("a secret whose connectors name another connector", 0)?;
+    let first = ask()?;
+    // A server that gives this refusal gives it to every completion, so only the first call may answer it.
+    if first.contains("typed-call-unavailable-under-isolation") {
+        return Err(format!(
+            "{UNAVAILABLE}the server refuses every completion (typed-call-unavailable-under-isolation)"
+        ));
+    }
+    refused("a secret whose connectors name another connector", first, 0)?;
     bind(json!([]))?;
-    refused("a secret whose connectors are empty", 0)?;
+    refused("a secret whose connectors are empty", ask()?, 0)?;
     bind(json!([conn]))?;
     let answer = ask()?;
     if !answer.contains(Provider::REPLY) {
@@ -1942,12 +1948,24 @@ fn bound_connector(v: &Vault, port: &str) -> Result<(), String> {
         return Err("the request reached the provider without the secret's value in x-api-key".into());
     }
     bind(json!([v.name("conn/other")]))?;
-    refused("a secret whose connectors no longer name the connector", 1)?;
-    // [`Vault::send`] judges what the call left behind.
-    for path in [conn.clone(), format!("{budget}/state"), format!("{budget}/ledger/1")] {
-        v.object(v.ah, "GET", &path, None)?;
+    refused("a secret whose connectors no longer name the connector", ask()?, 1)?;
+    // [`Vault::send`] judges what the calls left behind.
+    for path in [conn.clone(), format!("{budget}/state")] {
+        status(&v.object(v.ah, "GET", &path, None)?, 200)?;
     }
-    Ok(())
+    let mut counted = 0;
+    for row in &rows {
+        let r = v.object(v.ah, "GET", row, None)?;
+        let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+        counted += usize::from(r.status == 200 && body["calls"] == "1");
+    }
+    if counted == 0 {
+        return Err("no ledger row counts the call that was sent".into());
+    }
+    match provider.received().len() {
+        1 => Ok(()),
+        _ => Err("a request was sent to the provider after the last refusal".into()),
+    }
 }
 
 /// Sends values in requests that succeed and in requests that are refused, then reads everything a caller can.
