@@ -143,7 +143,7 @@ const ANTHROPIC_PATH: &str = "/v1/messages";
 /// `provider` value outside this list is UNREGISTERED (`egress-connector-
 /// invalid`); one inside it that this host has no adapter for is
 /// `llm-provider-unsupported`. Exactly one row today.
-const REGISTERED_PROVIDERS: &[&str] = &[ANTHROPIC_MESSAGES_V1];
+pub(crate) const REGISTERED_PROVIDERS: &[&str] = &[ANTHROPIC_MESSAGES_V1];
 
 /// One message turn (D3). `role` is `"user"` or `"assistant"`; the host refuses any other value
 /// as `invalid-input` before a request is built.
