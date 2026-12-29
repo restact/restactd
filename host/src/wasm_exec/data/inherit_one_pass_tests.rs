@@ -2045,6 +2045,7 @@ fn a_buffered_creation_supplies_its_creator_without_a_walk() {
         ancestry_checked: None,
         deleted: false,
         noted: u64::MAX,
+        trail: Default::default(),
     };
     let buffered = ForeignBufs::from([(holder, buf)]);
     let held = Held { foreign: &buffered, deleted_bound: None };
@@ -2106,6 +2107,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool, two
             ancestry_checked: None,
             deleted,
             noted: u64::MAX,
+            trail: Default::default(),
         };
         ForeignBufs::from([(buffer_at, buf)])
     } else {

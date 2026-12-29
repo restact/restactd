@@ -371,6 +371,7 @@ fn a_buffered_ancestor_is_judged_on_its_buffer(store: &dyn Fn() -> Arc<dyn Store
                     ancestry_checked: None,
                     deleted: false,
                     noted: u64::MAX,
+                    trail: Default::default(),
                 },
             )]);
             let before = r.fs.get_attrs_log().len();
@@ -423,6 +424,7 @@ fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn St
         ancestry_checked: None,
         deleted: true,
         noted: u64::MAX,
+        trail: Default::default(),
     };
     let buffered = ForeignBufs::from([(r.at(2), deleted_buffer)]);
     let bound = r.at(3);

@@ -2145,6 +2145,8 @@ struct ObjData {
     updated: std::collections::BTreeSet<String>,
     /// The registry's declaration mark from before the loaded rows were read.
     noted: u64,
+    /// The removal mark from then too. A later read does not renew it.
+    trail: crate::registry::TrailMark,
     /// Names of the bound object this frame stored by compare-and-swap: its own writes, outside `wrote_instance`.
     swapped: HashSet<String>,
 }
@@ -2264,12 +2266,15 @@ struct ForeignBuf {
     deleted: bool,
     /// The registry's declaration mark from before the row was read.
     noted: u64,
+    /// The removal mark from then too.
+    trail: crate::registry::TrailMark,
 }
 
 impl ForeignBuf {
     /// Loads the object under a brief lock. A load error fails the write: an empty view could erase keys.
     fn load(ctx: &ExecCtx, path: &str) -> std::result::Result<Self, InvocationError> {
         let noted = ctx.registry.declaration_mark();
+        let trail = ctx.registry.removal_mark();
         let attrs = {
             let lock = ctx.lock_for(path);
             let _held = lock.lock_safe();
@@ -2283,6 +2288,7 @@ impl ForeignBuf {
             attrs,
             wrote: HashSet::new(),
             noted,
+            trail,
         })
     }
 
@@ -2465,6 +2471,9 @@ fn persist_object_data_checked(
             .map(|n| (n, ctx.registry.resolve_property(&d.object_path, n)))
             .collect();
         let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
+        // A record the gates drop reports no gone declaration. ADR-0042: member lists are judged again on the
+        // fresh row, and drop a write as the object's `$policy` does.
+        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         // Every name of both records is decided before the first write.
         let mut moved = false;
         let row = (&fresh, &std::cell::OnceCell::new());
@@ -2480,12 +2489,15 @@ fn persist_object_data_checked(
             let (removal, named) = (!d.shared_attrs.contains_key(name), (name.as_str(), rule(name)));
             moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, row, &records)?;
         }
+        // After the caller's refusals: a value whose declaration was removed is not stored under what applies now.
+        if open.is_some() {
+            let values = d.wrote_instance.iter().filter(|n| d.instance_attrs.contains_key(*n));
+            moved |= gone_value(ctx, &d.object_path, values, &d.trail);
+        }
         if moved {
             return Err(redeclared());
         }
         d.refuse_changed_shared(records.get(own.row.as_str()))?;
-        // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write.
-        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
@@ -2590,6 +2602,26 @@ const SHARED_CHANGED_DETAIL: &str =
 /// A rule admits a buffered value but now keeps it in the other record: nothing is moved.
 fn redeclared() -> InvokeError {
     InvokeError::Busy { detail: REDECLARED_DETAIL.into(), retry_after_secs: 1 }
+}
+
+/// Whether the declaration of one of the values `names` on `path` has gone since `since`; the first such is
+/// logged. A removal needs no declaration, so it is not among them.
+fn gone_value<'a>(
+    ctx: &ExecCtx,
+    path: &str,
+    names: impl IntoIterator<Item = &'a String>,
+    since: &crate::registry::TrailMark,
+) -> bool {
+    let Some(name) = names.into_iter().find(|n| ctx.registry.declaration_gone(path, n, since)) else {
+        return false;
+    };
+    // ADR-0100 D10: both are chosen by a caller or a deployer.
+    let (name, path) = (crate::egress::escape_field(name), crate::egress::escape_field(path));
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "warning: object-data commit refused: the declaration of '{name}' on '{path}' was removed during the call"
+    );
+    true
 }
 
 /// One buffered set or removal of `name` on `path`, judged by `rule`, as read for it at this commit. `row`
@@ -3102,6 +3134,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         /// `None` for the component-private `@shared` state (checked at buffer
         /// time; the object gates don't apply).
         object_path: Option<&'a str>,
+        /// The removal mark of the copy the write was made on.
+        since: &'a crate::registry::TrailMark,
     }
     let own = SharedRecord::of(&d.def_path);
     let mut pending: Vec<Pending> = Vec::new();
@@ -3111,6 +3145,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             written: &d.wrote_instance,
             src: &d.instance_attrs,
             object_path: Some(&d.object_path),
+            since: &d.trail,
         });
     }
     if !d.wrote_shared.is_empty() {
@@ -3119,11 +3154,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             written: &d.wrote_shared,
             src: &d.shared_attrs,
             object_path: None,
+            since: &d.trail,
         });
     }
     for (path, buf) in &d.foreign {
         if !buf.wrote.is_empty() {
-            pending.push(Pending { key: path.clone(), written: &buf.wrote, src: &buf.attrs, object_path: Some(path) });
+            let (written, src, since) = (&buf.wrote, &buf.attrs, &buf.trail);
+            pending.push(Pending { key: path.clone(), written, src, object_path: Some(path), since });
         }
     }
     // The paths this frame deleted. One it was itself creating cancels with the create and has nothing to delete.
@@ -3434,6 +3471,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     dropped.get_or_insert(atomic_over_caps(&p.key, &e));
                     continue;
                 }
+                // After the record's gates: a value whose declaration was removed refuses the set.
+                let values = written.iter().copied().filter(|n| p.src.contains_key(*n));
+                moved |= gone_value(ctx, op, values, p.since);
                 // ADR-0158 D11: a changed `prop:` read property moves the replay floor, in the same batch.
                 if read_props.changed_in(&merged) {
                     ctx.stamp_prop_replay_floor(op, &mut merged)?;
@@ -3461,7 +3501,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
-        // A property refusal has returned by now; then the redeclaration, the changed shared value, the silent drop.
+        // A property refusal has returned by now; then a redeclaration or a removal, the changed shared value, the
+        // silent drop.
         if moved {
             return Err(redeclared());
         }
@@ -4500,6 +4541,10 @@ impl HostState {
                     ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
                 };
                 self.ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
+                // After the caller's own checks, as the commit answers it.
+                if self.ctx.registry.declaration_gone(&d.object_path, &name, &d.trail) {
+                    return Err(invoke_error_to_ie(redeclared()));
+                }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
                 if update && !d.stored_instance.is_empty() {
@@ -4797,14 +4842,18 @@ impl HostState {
                 Swap::Update { .. } => removal_after_delete_refusal(),
             });
         }
+        // The bound object's swap is judged by its load too; another object is loaded now.
+        let since = self.data.as_ref().filter(|d| d.object_path == path).map(|d| &d.trail);
         let swapped = match &swap {
             Swap::Set => {
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                self.ctx.object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
+                let ctx = &self.ctx;
+                ctx.object_set_at_if_since(&path, &name, value.clone(), expected, &self.principal, pending, since)
             }
             Swap::Update { compare } => {
-                self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare.as_deref(), &self.principal)
+                let compare = compare.as_deref();
+                self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare, &self.principal, since)
             }
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
@@ -5191,6 +5240,10 @@ impl HostState {
             });
         if let Err(e) = checked {
             return Err(self.write_error(e));
+        }
+        // After the caller's own checks, as the commit answers it.
+        if ctx.registry.declaration_gone(&path, &name, &buf.trail) {
+            return Err(invoke_error_to_ie(redeclared()));
         }
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
@@ -8719,6 +8772,7 @@ fn try_load_frame_snapshot(
 ) -> std::result::Result<ObjData, InvokeError> {
     // Noted before any row is read, so no copy is newer than its number.
     let noted = ctx.registry.declaration_mark();
+    let trail = ctx.registry.removal_mark();
     let instance_key = object_path.to_string();
     // The `@shared/<def>` key is read only when a rule in effect stores its value there: the buffered
     // `get`, `set` and `remove` route by the rule, not by what this verb declares (ADR-0220).
@@ -8801,6 +8855,7 @@ fn try_load_frame_snapshot(
         closed_paths: std::collections::BTreeSet::new(),
         updated: std::collections::BTreeSet::new(),
         noted,
+        trail,
         swapped: HashSet::new(),
     };
     for (name, found) in seeded.into_iter().flatten() {
@@ -11116,6 +11171,7 @@ mod script_blob_read_tests {
                 closed_paths: std::collections::BTreeSet::new(),
                 updated: std::collections::BTreeSet::new(),
                 noted: u64::MAX,
+                trail: Default::default(),
                 swapped: HashSet::new(),
             }),
             request: None,

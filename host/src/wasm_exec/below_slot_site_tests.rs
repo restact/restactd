@@ -80,6 +80,7 @@ fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: bool) -> ObjDa
         closed_paths: std::collections::BTreeSet::new(),
         updated: std::collections::BTreeSet::new(),
         noted: u64::MAX,
+        trail: Default::default(),
         swapped: HashSet::new(),
     }
 }

@@ -3446,6 +3446,7 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
         host_row: bool,
+        since: Option<&crate::registry::TrailMark>,
         hold: &mut GovernorHold<'_>,
         met: &MetHidden,
     ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
@@ -3720,6 +3721,10 @@ impl ExecCtx {
         if let Admitted::RunAgain = self.admit(ADMISSION, &mut write)? {
             return Ok((was_created, None));
         }
+        // After every check of the caller's: a value whose declaration was removed since its copy was loaded.
+        if since.is_some_and(|since| super::gone_value(self, object_path, incoming.keys(), since)) {
+            return Err(super::redeclared());
+        }
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -3775,6 +3780,7 @@ impl ExecCtx {
             0,
             false,
             true,
+            None,
         )
         .map(|(created, _)| created)
     }
@@ -3833,6 +3839,7 @@ impl ExecCtx {
             pending,
             check_only,
             false,
+            None,
         )
         .map(|(was_created, _)| was_created)
     }
@@ -3851,6 +3858,7 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
         host_row: bool,
+        since: Option<&crate::registry::TrailMark>,
     ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
@@ -3935,6 +3943,7 @@ impl ExecCtx {
                 pending,
                 check_only,
                 host_row,
+                since,
                 hold,
                 met,
             )?;
@@ -5774,13 +5783,30 @@ impl ExecCtx {
         principal: &Principal,
         pending: u64,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.object_set_at_if_since(path, name, value, expected, principal, pending, None)
+    }
+
+    /// [`object_set_at_if`](Self::object_set_at_if) for a frame's own object, whose copy was loaded at `since`: a
+    /// value whose declaration was removed since is not stored.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn object_set_at_if_since(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+        principal: &Principal,
+        pending: u64,
+        since: Option<&crate::registry::TrailMark>,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         let pre = WritePrecondition::Cas { compare: name.to_string(), expected, called: "set-at-if" };
-        self.object_cas_at(path, name, value, pre, principal, pending, false)
+        self.object_cas_at(path, name, value, pre, principal, pending, false, since)
     }
 
     /// `object.update-at-if` (ADR-0230): write `name` on a stored object only, while its property
     /// `compare` (default `name`) equals `expected`. `not-found` where nothing is stored, before any
-    /// comparison. Commits at the call, as [`Self::object_set_at_if`] does.
+    /// comparison. Commits at the call, as [`Self::object_set_at_if`] does; `since` as in
+    /// [`Self::object_set_at_if_since`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_update_at_if(
         &self,
@@ -5790,6 +5816,7 @@ impl ExecCtx {
         expected: Option<serde_json::Value>,
         compare: Option<&str>,
         principal: &Principal,
+        since: Option<&crate::registry::TrailMark>,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         let compare = compare.unwrap_or(name);
         if compare != name {
@@ -5800,7 +5827,7 @@ impl ExecCtx {
             }
         }
         let pre = WritePrecondition::Cas { compare: compare.to_string(), expected, called: "update-at-if" };
-        self.object_cas_at(path, name, value, pre, principal, 0, true)
+        self.object_cas_at(path, name, value, pre, principal, 0, true, since)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5813,6 +5840,7 @@ impl ExecCtx {
         principal: &Principal,
         pending: u64,
         never_creates: bool,
+        since: Option<&crate::registry::TrailMark>,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
@@ -5828,6 +5856,7 @@ impl ExecCtx {
             pending,
             false,
             false,
+            since,
         )
         .map(|(_, row)| row)
     }
@@ -11655,6 +11684,7 @@ mod tests {
                 ancestry_checked: None,
                 deleted: false,
                 noted: u64::MAX,
+                trail: Default::default(),
             };
             assert_eq!(get(&ForeignBufs::from([("ws/h".to_string(), buffer)])), None);
             assert_eq!(get(&none), Some(serde_json::json!("v")));
@@ -16632,6 +16662,7 @@ mod tests {
                 ancestry_checked: None,
                 deleted: false,
                 noted: u64::MAX,
+                trail: Default::default(),
             };
             let commit = |bound: &str, foreign_path: &str| {
                 exec.ctx.registry.insert(bound, "edit", mk());
@@ -17508,6 +17539,7 @@ mod tests {
                     ancestry_checked: None,
                     deleted: false,
                     noted: u64::MAX,
+                    trail: Default::default(),
                 },
             );
             let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
