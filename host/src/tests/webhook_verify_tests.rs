@@ -1945,10 +1945,10 @@ async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fi
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
     let limiter = crate::http_verb::webhook::verify::default_audit_limiter();
-    let record = crate::http_verb::webhook::verify::record;
-    record(&limiter, "a b\nc\\d", "github", "refused", "mismatch", None);
-    record(&limiter, "r", "github", "unknown", "none", None);
-    record(&limiter, "r", "github", "released", "none", None);
+    use crate::http_verb::webhook::verify::{record, AuditReason, DeliveryOutcome};
+    record(&limiter, "a b\nc\\d", "github", DeliveryOutcome::Refused, AuditReason::Mismatch, None);
+    record(&limiter, "r", "github", DeliveryOutcome::Unknown, AuditReason::NoReason, None);
+    record(&limiter, "r", "github", DeliveryOutcome::Released, AuditReason::NoReason, None);
     let lines: Vec<String> = layer
         .events()
         .iter()

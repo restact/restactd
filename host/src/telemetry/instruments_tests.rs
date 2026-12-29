@@ -6,8 +6,14 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::telemetry::facade;
+use crate::http_verb::webhook::keys::KeyRefusal;
+use crate::http_verb::webhook::schemes::Reason;
+use crate::http_verb::webhook::verify::{AuditReason, DeliveryOutcome, AUDIT_DROPPED_COUNTER, DELIVERIES_COUNTER};
+use crate::telemetry::facade::{
+    self, BlobReclaimPath, EventsTopicClass, InvokeOutcome, LifecycleOp, PolicyDenyReason, ScheduleOutcome, WorkerExit,
+};
 use crate::telemetry::instruments::{check, render_json, render_markdown_table, Instrument, Kind, Label, ALL};
+use crate::wasm_exec::VerbKind;
 
 const BEGIN: &str = "<!-- metrics-table:begin -->\n";
 const END: &str = "<!-- metrics-table:end -->";
@@ -167,6 +173,85 @@ fn closed_value_sets_are_the_codes_own() {
     assert_eq!(label(llm, concat!("restact", ".llm.provider")).values(), ["anthropic-messages/v1"]);
     let http = find("http.server.request.duration");
     assert!(label(http, "http.route").values().is_empty(), "route patterns are an open set");
+}
+
+/// Every variant of an enum, from a match with no wildcard arm: a new variant does not compile until it is listed
+/// here, and then the table must carry its string.
+macro_rules! variants {
+    ($t:ident: $($v:ident),+) => {{
+        let _every = |x: $t| match x {
+            $($t::$v => ()),+
+        };
+        [$($t::$v),+]
+    }};
+}
+
+fn values(name: &str, key: &str) -> BTreeSet<&'static str> {
+    label(find(name), key).values().iter().copied().collect()
+}
+
+fn strings<T, const N: usize>(all: [T; N], as_str: impl Fn(T) -> &'static str) -> BTreeSet<&'static str> {
+    all.into_iter().map(as_str).collect()
+}
+
+#[test]
+fn every_enum_backed_set_is_exactly_its_variants() {
+    let invoke = strings(
+        variants!(InvokeOutcome: Ok, VerbError, PolicyDenied, FuelExhausted, Timeout, Memory, WorkerFailed,
+            PreconditionFailed),
+        |v| v.as_str(),
+    );
+    assert_eq!(values(facade::M_INVOKE_DURATION, facade::INVOKE_OUTCOME), invoke);
+
+    let kinds = strings(variants!(VerbKind: Function, Action), |v| v.as_str());
+    for name in [facade::M_INVOKE_DURATION, facade::M_INVOKE_FUEL] {
+        assert_eq!(values(name, facade::VERB_KIND), kinds, "{name}");
+    }
+
+    let exits = strings(variants!(WorkerExit: Ok, Timeout, Killed, DecodeFailed, SpawnFailed), |v| v.as_str());
+    assert_eq!(values(facade::M_WORKER_SPAWN_DURATION, facade::WORKER_EXIT), exits);
+
+    let classes = strings(variants!(EventsTopicClass: Object, Anchor, Gap), |v| v.as_str());
+    let published = values(facade::M_EVENTS_PUBLISHED, facade::EVENTS_TOPIC_CLASS);
+    let dropped = values(facade::M_EVENTS_DROPPED, facade::EVENTS_TOPIC_CLASS);
+    assert_eq!(&published | &dropped, classes);
+
+    let firings = strings(variants!(ScheduleOutcome: Ok, VerbError, TaskFailed), |v| v.as_str());
+    assert_eq!(values(facade::M_SCHEDULE_FIRED, facade::SCHEDULE_OUTCOME), firings);
+
+    let ops = strings(variants!(LifecycleOp: Upload, Code, Policy, Props, Rollback, Delete), |v| v.as_str());
+    assert_eq!(values(facade::M_VERB_LIFECYCLE, facade::LIFECYCLE_OP), ops);
+
+    let denials = strings(variants!(PolicyDenyReason: ObjectBinding, Policy, SubTokenScope), |v| v.as_str());
+    assert_eq!(values(facade::M_POLICY_DECISIONS, facade::POLICY_REASON), denials);
+
+    let paths = strings(variants!(BlobReclaimPath: Overwrite, Release, Boot, Checkpoint, PinExpiry), |v| v.as_str());
+    for name in [facade::M_STORE_BLOB_RECLAIMED, facade::M_STORE_BLOB_RECLAIMED_BYTES] {
+        assert_eq!(values(name, facade::STORE_BLOB_PATH), paths, "{name}");
+    }
+}
+
+#[test]
+fn the_webhook_sets_are_exactly_what_the_producers_can_record() {
+    let outcomes = strings(variants!(DeliveryOutcome: Accepted, Refused, Released, Unknown), |v| v.as_str());
+    assert_eq!(values(DELIVERIES_COUNTER, "outcome"), outcomes);
+
+    let all = variants!(AuditReason: NoReason, TooLarge, WrongRoute, MissingHeader, MalformedHeader, StaleTimestamp,
+        FutureTimestamp, Mismatch, NotBound, SecretDenied, SecretUnavailable, KeyTooShort, OwnerChanged, Replay,
+        InFlight, GuardFull, Quota, RateLimited);
+    let reasons = strings(all, |v| v.as_str());
+    assert_eq!(values(DELIVERIES_COUNTER, "reason"), reasons);
+    let free = strings(all, |v| if v.is_free() { v.as_str() } else { "" });
+    assert_eq!(values(AUDIT_DROPPED_COUNTER, "reason"), &free - &BTreeSet::from([""]));
+
+    let scheme = variants!(Reason: MissingHeader, MalformedHeader, StaleTimestamp, FutureTimestamp, Mismatch,
+        KeyTooShort);
+    for r in scheme {
+        assert_eq!(AuditReason::from(r).as_str(), r.as_str());
+    }
+    for k in variants!(KeyRefusal: RateLimited, SecretUnavailable) {
+        assert!(reasons.contains(k.audit_reason().as_str()), "{k:?}");
+    }
 }
 
 #[test]

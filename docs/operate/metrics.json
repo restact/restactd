@@ -226,7 +226,7 @@
       "type": "histogram",
       "unit": "s",
       "feature": "otel",
-      "description": "Time of one worker run, the cost of process isolation.",
+      "description": "Time of one worker run, the verb's own work included. Process isolation only.",
       "labels": [
         {
           "key": "restact.worker.exit",
@@ -262,7 +262,7 @@
       "type": "histogram",
       "unit": "s",
       "feature": "otel",
-      "description": "Latency of store operations.",
+      "description": "Latency of object reads, writes, deletes and listings in the store. A verb's reads of one object are not timed.",
       "labels": [
         {
           "key": "restact.store.backend",
@@ -540,7 +540,7 @@
         },
         {
           "key": "restact.llm.provider",
-          "always": false,
+          "always": true,
           "values": [
             "anthropic-messages/v1"
           ]
@@ -679,7 +679,7 @@
       "type": "counter",
       "unit": null,
       "feature": "otel",
-      "description": "Webhook deliveries, except those the blocking-read limiter refused.",
+      "description": "Webhook deliveries, except those the blocking-read limiter or the verb's execute policy refused.",
       "labels": [
         {
           "key": "scheme",
@@ -730,7 +730,15 @@
       "labels": [
         {
           "key": "reason",
-          "always": true
+          "always": true,
+          "values": [
+            "too-large",
+            "wrong-route",
+            "missing-header",
+            "malformed-header",
+            "stale-timestamp",
+            "future-timestamp"
+          ]
         }
       ]
     }

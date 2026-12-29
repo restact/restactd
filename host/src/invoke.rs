@@ -17,6 +17,7 @@ use crate::http_util::{
     claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
 };
 use crate::http_verb::webhook::account::CostAccount;
+use crate::http_verb::webhook::verify::{AuditReason, DeliveryOutcome};
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::query_params::ParsedQuery;
 use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
@@ -1284,28 +1285,28 @@ async fn run_http_verb(
         if let Some(w) = webhook.as_mut() {
             // Accepted on a commit and on an outcome that may have committed; released on any refusal or error.
             let cfg = st.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
-            let record = |outcome: &str, reason: &str| {
+            let record = |outcome: DeliveryOutcome, reason: AuditReason| {
                 if let Some(cfg) = cfg {
                     crate::http_verb::webhook::verify::record(&cfg.audit, &route2, &w.scheme, outcome, reason, None);
                 }
             };
             match &res {
                 Ok(o) if o.status < 400 => {
-                    record("accepted", "none");
+                    record(DeliveryOutcome::Accepted, AuditReason::NoReason);
                     w.guard.accept();
                 }
                 Err(_) if reqctx2.unknown_outcome() => {
-                    record("unknown", "none");
+                    record(DeliveryOutcome::Unknown, AuditReason::NoReason);
                     w.guard.accept();
                 }
                 Err(InvokeError::Quota(_)) => {
-                    record("refused", "quota");
+                    record(DeliveryOutcome::Refused, AuditReason::Quota);
                     w.guard.release();
                 }
                 // The verb's own failure, a status of 400 or more, or a host refusal (the pin's `Superseded` 503, a `requires`
                 // refusal, `Unavailable`): no draft reason fits, so the outcome stands alone.
                 _ => {
-                    record("released", "none");
+                    record(DeliveryOutcome::Released, AuditReason::NoReason);
                     w.guard.release();
                 }
             }
@@ -1352,18 +1353,25 @@ async fn run_http_verb(
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let lost = lost.lock_safe().take();
-    let lost_record = |reason: &str| {
+    let lost_record = |reason: AuditReason| {
         if let Some(cfg) = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref()) {
-            crate::http_verb::webhook::verify::record(&cfg.audit, route, &scheme, "refused", reason, None);
+            crate::http_verb::webhook::verify::record(
+                &cfg.audit,
+                route,
+                &scheme,
+                DeliveryOutcome::Refused,
+                reason,
+                None,
+            );
         }
     };
     match lost {
         Some(crate::webhook_replay::WebhookStart::Accepted) => {
-            lost_record("replay");
+            lost_record(AuditReason::Replay);
             return Err(Box::new(accepted_replay_response()));
         }
         Some(crate::webhook_replay::WebhookStart::InFlight) => {
-            lost_record("in-flight");
+            lost_record(AuditReason::InFlight);
             return Err(Box::new(in_flight_response(route)));
         }
         Some(crate::webhook_replay::WebhookStart::Unavailable) => {
@@ -1624,9 +1632,9 @@ async fn webhook_pipeline(
     use crate::webhook_replay::WebhookClaim;
     let cfg = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
     // One place records every refusal: the counter, and the audit line unless the limiter withholds it.
-    let audit = |reason: &str, scope: Option<&str>| {
+    let audit = |reason: AuditReason, scope: Option<&str>| {
         if let Some(cfg) = cfg {
-            v::record(&cfg.audit, route, &decl.scheme, "refused", reason, scope);
+            v::record(&cfg.audit, route, &decl.scheme, DeliveryOutcome::Refused, reason, scope);
         }
     };
     let refuse = |r: v::Refused| {
@@ -1634,7 +1642,7 @@ async fn webhook_pipeline(
         Box::new(refusal_response(route, &r))
     };
     let (Some(cfg), Some(cache)) = (cfg, state.webhook_keys.as_ref()) else {
-        return Err(refuse(v::unavailable("secret-unavailable")));
+        return Err(refuse(v::unavailable(AuditReason::SecretUnavailable)));
     };
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
     let note = lookup_note(state);
@@ -1683,7 +1691,7 @@ async fn webhook_pipeline(
         return Err(Box::new(invoke_error_to_problem(route, e)));
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme)
-        .ok_or_else(|| refuse(v::unavailable("not-bound")))?;
+        .ok_or_else(|| refuse(v::unavailable(AuditReason::NotBound)))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
     // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
@@ -1697,7 +1705,7 @@ async fn webhook_pipeline(
         })
         .await
     };
-    reference.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
+    reference.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?;
     let tag = v::owner_tag(owner);
     let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
     let mac =
@@ -1713,13 +1721,13 @@ async fn webhook_pipeline(
                 .await;
         match refused {
             Ok(Some(e)) => {
-                audit("none", None);
+                audit(AuditReason::NoReason, None);
                 return Err(Box::new(invoke_error_to_problem(route, e)));
             }
             Ok(None) => {}
             Err(j) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "query check failed: {j}");
-                return Err(refuse(v::unavailable("secret-unavailable")));
+                return Err(refuse(v::unavailable(AuditReason::SecretUnavailable)));
             }
         }
     }
@@ -1731,7 +1739,7 @@ async fn webhook_pipeline(
     let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
     let ticket = state.claim_limiter.admit_account(&account).await.map_err(|r| {
         let share = r == crate::claim_limiter::Refusal::Share;
-        audit(if share { "quota" } else { "guard-full" }, None);
+        audit(if share { AuditReason::Quota } else { AuditReason::GuardFull }, None);
         Box::new(refusal_response(route, &v::claim_not_admitted(share)))
     })?;
     let claimed = {
@@ -1745,21 +1753,21 @@ async fn webhook_pipeline(
     let claimed = claimed.map_err(|join| {
         // A panic answers as a failed check, like the reference hop above, not as claim capacity.
         tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "webhook claim task failed: {join}");
-        refuse(v::unavailable("secret-unavailable"))
+        refuse(v::unavailable(AuditReason::SecretUnavailable))
     })?;
     let guard = match claimed {
         Ok(g) => g,
         Err(WebhookClaim::Accepted) => {
-            audit("replay", None);
+            audit(AuditReason::Replay, None);
             return Err(Box::new(accepted_replay_response()));
         }
         Err(WebhookClaim::InFlight) => {
-            audit("in-flight", None);
+            audit(AuditReason::InFlight, None);
             return Err(Box::new(in_flight_response(route)));
         }
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
         Err(WebhookClaim::Unavailable) => return Err(refuse(v::guard_unavailable())),
-        Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
+        Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable(AuditReason::SecretUnavailable))),
     };
     // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.
     let slot = match state.principal_inflight.try_slot_account(&account) {

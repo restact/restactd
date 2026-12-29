@@ -208,14 +208,14 @@ instruments! {
         "Calls holding one of the host's execution slots.";
     WORKER_SPAWN_DURATION: Histogram facade::M_WORKER_SPAWN_DURATION,
         [always(facade::WORKER_EXIT, WORKER_EXITS)],
-        "Time of one worker run, the cost of process isolation.";
+        "Time of one worker run, the verb's own work included. Process isolation only.";
     STORE_OP_DURATION: Histogram facade::M_STORE_OP_DURATION,
         [
             always(facade::STORE_BACKEND, STORE_BACKENDS),
             always(facade::STORE_OP, STORE_OPS),
             always(facade::STORE_OUTCOME, OK_ERROR)
         ],
-        "Latency of store operations.";
+        "Latency of object reads, writes, deletes and listings in the store. A verb's reads of one object are not timed.";
     EVENTS_SUBSCRIBERS: Gauge facade::M_EVENTS_SUBSCRIBERS,
         [],
         "Live event subscriptions.";
@@ -252,7 +252,7 @@ instruments! {
         [
             always(facade::LLM_OUTCOME, OPEN),
             always(facade::LLM_DIRECTION, IN_OUT),
-            sometimes(facade::LLM_PROVIDER, crate::llm::REGISTERED_PROVIDERS)
+            always(facade::LLM_PROVIDER, crate::llm::REGISTERED_PROVIDERS)
         ],
         "Tokens the model provider reported.";
     AUTH_DECISIONS: Counter facade::M_AUTH_DECISIONS,
@@ -272,9 +272,9 @@ instruments! {
         "Bytes of the binary values freed.";
     WEBHOOK_DELIVERIES: Counter verify::DELIVERIES_COUNTER,
         [always("scheme", OPEN), always("outcome", verify::OUTCOMES), always("reason", verify::REASONS)],
-        "Webhook deliveries, except those the blocking-read limiter refused.";
+        "Webhook deliveries, except those the blocking-read limiter or the verb's execute policy refused.";
     WEBHOOK_AUDIT_DROPPED: Counter verify::AUDIT_DROPPED_COUNTER,
-        [always("reason", OPEN)],
+        [always("reason", verify::FREE_REASONS)],
         "Audit lines of refused deliveries that the rate limit withheld.";
 }
 

@@ -511,7 +511,7 @@ Under `RESTACT_ISOLATION=process` the parent checks the worker's response again 
 
 ### Webhook deliveries fail
 
-A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`, except a refusal by the blocking-read limit (the last row), which shows only in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
+A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`. Two refusals write none, and show only in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing: the blocking-read limit (the last row), and the verb's `execute` policy, which answers `401` or `403` before the signature check. The line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
 
 | Reason | Status | Cause and fix |
 |---|---|---|
