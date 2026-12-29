@@ -349,3 +349,39 @@ fn keys_in_property_order_do_not_depend_on_the_other_members() {
         assert_eq!((got, next), (vec![("r1", "a"), ("r2", "b"), ("r0", "c")], None), "{}", b.name);
     }
 }
+
+#[test]
+fn keys_in_property_order_build_only_the_order_and_filter_members() {
+    let rows = 4;
+    let seed = |store: &dyn Store| {
+        for i in 0..rows {
+            let r = record(&[
+                ("$owner", json!("alice")),
+                ("k", json!(format!("{i}{}", "x".repeat(400)))),
+                ("kind", json!("row")),
+                ("body", json!([1, [2]])),
+                ("other", json!("o")),
+            ]);
+            store.put_attrs(&format!("e/r{i}"), &r).expect("seed");
+        }
+    };
+    let ordered = Query { prefix: "e/".into(), order_by: Some("k".into()), limit: rows - 1, ..Query::default() };
+    let filtered = Query { predicate: Some(("kind".into(), "row".into())), ..ordered.clone() };
+
+    let mem = MemStore::new();
+    seed(&mem);
+    let copied = mem.records_copied();
+    assert_eq!(mem.page_keys(&filtered).expect("keys").0.len(), rows - 1);
+    assert_eq!(mem.records_copied(), copied, "the memory store copied a record");
+
+    let dir = tempfile::tempdir().expect("dir");
+    let fs = FsStore::open(dir.path()).expect("open FsStore");
+    seed(&fs);
+    for (q, each) in [(ordered, 1), (filtered, 2)] {
+        let (reads, built) = (fs.read_calls(), fs.values_built());
+        assert_eq!(fs.page_keys(&q).expect("keys").0.len(), rows - 1);
+        let reads = fs.read_calls() - reads;
+        assert!(reads >= rows, "every record of the prefix is read");
+        assert_eq!(fs.values_built() - built, reads * each, "filter {:?}", q.predicate);
+    }
+}

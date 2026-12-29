@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1117,7 +1118,6 @@ impl Record {
 
 /// What [`Store::load_rows`] is asked to build of each record.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub enum Want<'a> {
     All,
     /// Every `$` member and the members in `names`; of any other, whether its value names `subject`.
@@ -1127,9 +1127,23 @@ pub enum Want<'a> {
     },
 }
 
+impl Want<'_> {
+    /// Whether the value of `name` is asked for.
+    pub(crate) fn builds(&self, name: &str) -> bool {
+        match self {
+            Want::All => true,
+            Want::Only { names, .. } => name.starts_with('$') || names.contains(name),
+        }
+    }
+}
+
+/// The subject a value can name: `anonymous` names nobody, and no stored text holds U+0000 (ADR-0140).
+pub(crate) fn nameable(subject: Option<&str>) -> Option<&str> {
+    subject.filter(|s| *s != "anonymous" && !s.contains('\0'))
+}
+
 /// The members a load left out, each with whether its value names the subject. Empty for a whole record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct LeftOut(pub(crate) BTreeMap<String, bool>);
 
 /// One row of a [`Query`] result: the object path and its record.
@@ -1137,7 +1151,6 @@ pub struct LeftOut(pub(crate) BTreeMap<String, bool>);
 pub struct QueryRow {
     pub path: String,
     pub attrs: Record,
-    #[allow(dead_code)]
     pub left_out: LeftOut,
 }
 
@@ -1849,25 +1862,154 @@ impl KeyList<'_> {
     }
 }
 
-/// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
+/// The error of a state file that does not parse. ADR-0100 D10: a `Category::Data` error quotes the stored
+/// value and reaches logs and responses, so only its position is kept; the other categories quote no input.
+fn state_error(e: serde_json::Error) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
+    } else {
+        io::Error::other(e)
+    }
+}
+
+/// A state file read without building every value: the members `keep` accepts, and for each other one whether
+/// its value names `subject`. It takes and refuses the same syntax as a whole parse, and the last of two equal
+/// names wins, as in the map.
+fn parse_members(
+    data: &[u8],
+    keep: impl Fn(&str) -> bool,
+    subject: Option<&str>,
+) -> serde_json::Result<(Attrs, LeftOut)> {
+    let mut de = serde_json::Deserializer::from_slice(data);
+    let row = serde::Deserializer::deserialize_map(&mut de, Members { keep, subject })?;
+    de.end()?;
+    Ok(row)
+}
+
+struct Members<'a, F> {
+    keep: F,
+    subject: Option<&'a str>,
+}
+
+impl<'de, F: Fn(&str) -> bool> Visitor<'de> for Members<'_, F> {
+    type Value = (Attrs, LeftOut);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut attrs, mut left_out) = (Attrs::new(), LeftOut::default());
+        while let Some(name) = map.next_key::<String>()? {
+            if (self.keep)(&name) {
+                attrs.insert(name, map.next_value()?);
+            } else {
+                let seed = NamesSubject { subject: self.subject, element: false };
+                left_out.0.insert(name, map.next_value_seed(seed)?);
+            }
+        }
+        Ok((attrs, left_out))
+    }
+}
+
+/// Whether a value names `subject` by the `prop:` rule of ADR-0042: a text equal to it, or a list with an own
+/// text element equal to it. Nothing is kept.
+#[derive(Clone, Copy)]
+struct NamesSubject<'a> {
+    subject: Option<&'a str>,
+    /// The value is an element of a list, where a further list names nobody.
+    element: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for NamesSubject<'_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NamesSubject<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        Ok(self.subject == Some(v))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        if self.element {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(false);
+        }
+        let mut named = false;
+        while let Some(found) = seq.next_element_seed(NamesSubject { element: true, ..self })? {
+            named |= found;
+        }
+        Ok(named)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+/// [`load_rows_by_path`] of whole records.
+#[cfg(test)]
 pub(crate) fn load_by_path(
     paths: &[String],
     max_bytes: usize,
     deadline: Option<std::time::Instant>,
     mut read: impl FnMut(&str) -> io::Result<Option<Record>>,
 ) -> io::Result<(Vec<QueryRow>, usize)> {
+    load_rows_by_path(paths, Want::All, max_bytes, deadline, |p| Ok(read(p)?.map(|a| (a, LeftOut::default()))))
+}
+
+/// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
+fn load_rows_by_path(
+    paths: &[String],
+    want: Want<'_>,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    mut read: impl FnMut(&str) -> io::Result<Option<(Record, LeftOut)>>,
+) -> io::Result<(Vec<QueryRow>, usize)> {
     let mut rows = Vec::new();
     let mut held = 0usize;
     for (at, path) in paths.iter().enumerate() {
         deadline_check(deadline)?;
-        let attrs = match read(path) {
-            Ok(Some(attrs)) => attrs,
+        let (attrs, left_out) = match read(path) {
+            Ok(Some(found)) => found,
             Ok(None) => continue,
             Err(e) if at == 0 => return Err(e),
             Err(_) => return Ok((rows, at)),
         };
-        held = held.saturating_add(attrs.parsed_size());
-        rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
+        let row = QueryRow { path: path.clone(), attrs, left_out };
+        held = held.saturating_add(loaded_row_size(want, &row));
+        rows.push(row);
         if held > max_bytes {
             return Ok((rows, at + 1));
         }
@@ -1888,9 +2030,27 @@ pub(crate) fn row_parsed_walks() -> usize {
 
 /// The estimate a load is bounded by: it reads lengths and counts only, so every store agrees on it.
 pub(crate) fn row_parsed_size(attrs: &Attrs) -> usize {
+    measured(attrs.iter().map(|(k, v)| (k.as_str(), v)))
+}
+
+fn measured<'a>(members: impl Iterator<Item = (&'a str, &'a serde_json::Value)>) -> usize {
     #[cfg(test)]
     ROW_PARSED_WALKS.with(|c| c.set(c.get() + 1));
-    crate::strict_json::parsed_map_size(attrs.iter().map(|(k, v)| (k.as_str(), v)))
+    crate::strict_json::parsed_map_size(members)
+}
+
+/// What a load counts for one row: the values asked for, and a null for each other name, so a store counts the
+/// same whatever it left out.
+pub(crate) fn loaded_row_size(want: Want<'_>, row: &QueryRow) -> usize {
+    static NULL: serde_json::Value = serde_json::Value::Null;
+    match want {
+        Want::All => row.attrs.parsed_size(),
+        Want::Only { .. } => {
+            let held = row.attrs.iter().map(|(k, v)| (k.as_str(), if want.builds(k) { v } else { &NULL }));
+            let names = row.left_out.0.keys().map(|k| (k.as_str(), &NULL));
+            measured(held.chain(names))
+        }
+    }
 }
 
 /// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
@@ -2877,25 +3037,32 @@ pub trait Store: Send + Sync {
 
     /// The first `q.limit` rows of `query` as keys, without their records, and the cursor after them when
     /// more remain. That cursor carries the whole sort value of the last key; an array or object has none. A
-    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record.
+    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
+    /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
         keys_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
     }
 
-    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one. A load
-    /// ends after the record that takes the estimated parsed sizes past `max_bytes`, and before a record it
-    /// cannot read; only the first path's read error is the answer. A covered path with no record is left out.
-    /// `TimedOut` once `deadline` has passed.
+    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one.
+    ///
+    /// `Want::All` gives whole records. `Want::Only` gives every `$` member and every named one. Each other stored
+    /// member is in the row's `left_out`, which says whether its value names the subject as `prop:` does; a
+    /// store with no reduced read may leave it in `attrs` instead, as this default does.
+    ///
+    /// A load ends after the record that takes the sizes ([`loaded_row_size`]) past `max_bytes`, and before a
+    /// record it cannot read; only the first path's read error is the answer. A covered path with no record is
+    /// left out. `TimedOut` once `deadline` has passed.
     fn load_rows(
         &self,
         paths: &[String],
-        _want: Want<'_>,
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| {
-            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()).map(Record::from))
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| {
+            let whole = Some(self.get_attrs(p)?).filter(|a| !a.is_empty());
+            Ok(whole.map(|a| (Record::from(a), LeftOut::default())))
         })
     }
 
@@ -4045,14 +4212,15 @@ impl Store for MemStore {
         let index = self.index_under(&q.prefix);
         keys_over_index(&index, q, |p| self.record_or_empty(p))
     }
+    /// The record is shared as it is, so nothing is left out.
     fn load_rows(
         &self,
         paths: &[String],
-        _want: Want<'_>,
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| Ok(self.record(p)))
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| Ok(self.record(p).map(|r| (r, LeftOut::default()))))
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true
@@ -4240,6 +4408,9 @@ pub struct FsStore {
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Member values built from state files (test-only).
+    #[cfg(test)]
+    values_built: std::sync::atomic::AtomicUsize,
     /// Reads served to a listing that went to disk, whole file or tail.
     #[cfg(test)]
     index_parses: std::sync::atomic::AtomicUsize,
@@ -4795,6 +4966,8 @@ impl FsStore {
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            values_built: Default::default(),
+            #[cfg(test)]
             index_parses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index_bytes: Default::default(),
@@ -5194,6 +5367,17 @@ impl FsStore {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many member values reads of state files have built.
+    #[cfg(test)]
+    pub(crate) fn values_built(&self) -> usize {
+        self.values_built.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_values_built(&self, _n: usize) {
+        #[cfg(test)]
+        self.values_built.fetch_add(_n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Reads served to a listing that went to disk (test-only, ADR-0077 item 2).
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
@@ -5388,36 +5572,33 @@ impl FsStore {
         Ok(())
     }
 
-    /// The record at `object_path`, or `None` when there is no state file.
+    /// The record at `object_path`, or `None` when there is no state file. A file that does not parse is an
+    /// error, never an empty map, which the next write would store over the object.
     fn read_state(&self, object_path: &str) -> io::Result<Option<Attrs>> {
+        let Some(data) = self.state_bytes(object_path)? else { return Ok(None) };
+        let attrs: Attrs = serde_json::from_slice(&data).map_err(state_error)?;
+        self.note_values_built(attrs.len());
+        Ok(Some(attrs))
+    }
+
+    /// [`Self::read_state`] building only the members `keep` accepts ([`parse_members`]).
+    fn read_members(
+        &self,
+        object_path: &str,
+        keep: impl Fn(&str) -> bool,
+        subject: Option<&str>,
+    ) -> io::Result<Option<(Attrs, LeftOut)>> {
+        let Some(data) = self.state_bytes(object_path)? else { return Ok(None) };
+        let row = parse_members(&data, keep, subject).map_err(state_error)?;
+        self.note_values_built(row.0.len());
+        Ok(Some(row))
+    }
+
+    fn state_bytes(&self, object_path: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(test)]
         self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match fs::read(self.state_path(object_path)) {
-            // Propagate a parse failure rather than defaulting to an empty map: a
-            // corrupt/truncated state file is an error, not "no data" — masking
-            // it lets the next write truncate the object (review H2).
-            //
-            // ADR-0100 D10: a `Category::Data`
-            // error (`invalid type`/`invalid value`/`missing field`) Displays the
-            // offending JSON content VERBATIM -- a hand-corrupted (or, on a
-            // rolling-upgrade schema drift, legitimately mismatched) state file
-            // would otherwise quote the STORED value's own bytes into this fn's
-            // `io::Error`, which reaches every caller: `data.rs`'s query/listing
-            // `store_error` line, `wasm_exec.rs`'s two `reload failed`/`DISCARDED`
-            // lines, and (via those) an HTTP response. Substitute a
-            // position-only message here, mirroring `secrets.rs`'s
-            // `FileSecretsBackend::read_map`; `Category::Syntax`/`Category::Eof`
-            // never quote input (`"EOF while parsing a value at line 1 column
-            // 0"`, `"expected value"`, ...), so those keep `serde_json`'s own
-            // `Display` unchanged -- every existing byte pin for an
-            // empty/malformed-syntax state file stays byte-identical.
-            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
-                if e.classify() == serde_json::error::Category::Data {
-                    io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
-                } else {
-                    io::Error::other(e)
-                }
-            }),
+            Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -6867,16 +7048,27 @@ impl Store for FsStore {
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index = self.index_for_read()?;
-        keys_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
+        let order = q.order_by.as_deref();
+        let filter = q.predicate.as_ref().map(|(k, _)| k.as_str());
+        keys_over_index(&index, q, |p| {
+            let row = self.read_members(p, |n| order == Some(n) || filter == Some(n), None)?;
+            Ok(Record::from(row.map(|(attrs, _)| attrs).unwrap_or_default()))
+        })
     }
     fn load_rows(
         &self,
         paths: &[String],
-        _want: Want<'_>,
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| Ok(self.read_state(p)?.map(Record::from)))
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| {
+            let row = match want {
+                Want::All => self.read_state(p)?.map(|a| (a, LeftOut::default())),
+                Want::Only { subject, .. } => self.read_members(p, |n| want.builds(n), nameable(subject))?,
+            };
+            Ok(row.map(|(attrs, left_out)| (Record::from(attrs), left_out)))
+        })
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true

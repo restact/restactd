@@ -473,7 +473,8 @@ fn a_row_that_a_site_check_judges_is_loaded_whole() {
         let page = site.exec.ctx().list_page(prefix, filter, &set(mask), 10, None, &who("bob"), None);
         (page.expect("a page").0, fault.take_loads())
     };
-    let judged: [(Option<(&str, &str)>, &[&str]); 2] = [(None, &["name"]), (Some(("name", "n")), &[])];
+    type Judged<'a> = (Option<(&'a str, &'a str)>, &'a [&'a str]);
+    let judged: [Judged; 2] = [(None, &["name"]), (Some(("name", "n")), &[])];
     for (filter, mask) in judged {
         let before = log.count();
         let (rows, loads) = listing("pets/", filter, mask);
