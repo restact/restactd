@@ -120,7 +120,7 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | Features | Capabilities the verb can reach |
 |---|---|
 | none | `log`, `api_root` |
-| `compose` | the above, plus `restact_sdk::compose` |
+| `compose` | the above, plus `restact_sdk::compose` and `compose_limited` |
 | `object` | `log`, `api_root`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
 | `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |

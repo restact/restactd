@@ -118,7 +118,7 @@ A component can reach only the capabilities its WIT world imports.
   as JavaScript globals. The runner is itself a component, so scripts follow the same execution
   path, capability checks and limits as WebAssembly verbs. Interpreting scripts avoids both
   per-upload compilation and exposure to a script compiler. A shared monty runner interprets
-  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `publish`, `obj`,
+  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`,
   `caller` and `llm` to their matching imports.
 
 ### Composition

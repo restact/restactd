@@ -98,7 +98,7 @@ features. See the Rust SDK README for those combinations.
 | features | world | reachable host capabilities |
 |---|---|---|
 | *(none)* | `plugin` | `host` (`log`, `api_root`) |
-| `compose` | `plugin-compose` | `host`, `compose` (`restact_sdk::compose`) |
+| `compose` | `plugin-compose` | `host`, `compose` (`restact_sdk::compose`, `compose_limited`) |
 | `object` | `plugin-object` | `host`, `object` (`restact_sdk::object`), `identity` (`restact_sdk::caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
 | `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`) |

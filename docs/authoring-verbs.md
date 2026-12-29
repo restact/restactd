@@ -793,16 +793,17 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
-The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
-before they call the host. A missing argument, a value that is not a string where one is
-required (`None` included), an extra positional argument or an unknown keyword raises
-`invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`,
-`verb`, `input`, `topic`, `data`; `req` for `llm.complete`). The last argument of `compose`
-(`input`) and of `publish` (`data`) may be left out, and then reads as empty. If it is given
-it must be a string, and `None` is not a string: unlike the optional arguments of `set_at_if`, `update_at_if`, `query`, `query_select` and `compose_limited`,
-where `None` reads as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
-object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
-also throws on a missing or non-string argument.
+The `obj` and `caller` methods, `compose`, `compose_limited`, `publish` and `llm.complete` check
+their arguments before they call the host. A missing argument, a value that is not a string where
+one is required (`None` included), an extra positional argument or an unknown keyword raises
+`invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`, `verb`,
+`input`, `topic`, `data`; `req` for `llm.complete`). The `input` of `compose` and `compose_limited`
+and the `data` of `publish` may be left out, and then read as empty. If one is given it must be a
+string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
+wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `query`
+and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. A
+limit must be an int; a bool or a float raises `invalid-input`. A method belongs to its own object,
+so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier also throws on a missing or non-string argument.
 
 Deploy the source the same way as a component. The `Content-Type` declares the
 language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:

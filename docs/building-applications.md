@@ -297,7 +297,7 @@ The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
 verb starts a call chain, its deadline also limits the verbs it calls.
 
 - After the deadline, `set_at`, `set_value_at`, `update_at`, `update_at_if` (and their `update_value_*` forms), `set_subject_at`, `remove_at`,
-  `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on` fail with
+  `delete_at`, `remove_bytes_at`, `publish`, `compose`, `compose_limited` and `block_on` fail with
   `timeout` and take no effect.
 - On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
   return `Ok`. The host discards those buffered writes.

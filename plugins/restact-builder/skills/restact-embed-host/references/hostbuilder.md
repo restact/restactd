@@ -97,7 +97,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, update_at/update_at_if and their update_value_* forms, remove_at, delete_at, remove_bytes_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, update_at/update_at_if and their update_value_* forms, remove_at, delete_at, remove_bytes_at, publish, compose, compose_limited and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
