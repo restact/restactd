@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -96,26 +96,41 @@ fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
 
 #[derive(Default)]
 pub(crate) struct Counting {
-    map: Mutex<HashMap<String, Vec<u8>>>,
+    map: Mutex<HashMap<String, (u64, Vec<u8>)>>,
+    /// Never handed out twice, a deleted secret's versions included.
+    last_version: AtomicU64,
     resolves: AtomicUsize,
+}
+
+fn meta_of(version: u64) -> SecretMeta {
+    SecretMeta { version, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }
+}
+
+impl Counting {
+    /// Another value under the version it has: what a delete and a re-create on another node leave where the backend
+    /// numbers each name from 1.
+    fn replant(&self, key: &str, value: &[u8]) {
+        self.map.lock().unwrap().get_mut(key).expect("stored").1 = value.to_vec();
+    }
 }
 
 impl SecretsBackend for Counting {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        self.map.lock().unwrap().insert(key.to_string(), value.to_vec());
-        Ok(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
+        let version = self.last_version.fetch_add(1, Ordering::SeqCst) + 1;
+        self.map.lock().unwrap().insert(key.to_string(), (version, value.to_vec()));
+        Ok(meta_of(version))
     }
     fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        let has = self.map.lock().unwrap().contains_key(key);
-        Ok(has.then_some(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }))
+        Ok(self.map.lock().unwrap().get(key).map(|(version, _)| meta_of(*version)))
     }
     fn delete(&self, key: &str) -> io::Result<()> {
         self.map.lock().unwrap().remove(key);
         Ok(())
     }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
-        Ok(self.map.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone())))
+        let map = self.map.lock().unwrap();
+        Ok(map.get(key).filter(|(v, _)| v.to_string() == version).map(|(_, value)| Zeroizing::new(value.clone())))
     }
     fn ping(&self) -> io::Result<()> {
         Ok(())
@@ -314,7 +329,7 @@ impl Rig {
         st.http_verbs = config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: true,
+            secrets_in_service: true,
             ..Default::default()
         })
         .expect("the switches parse");
@@ -852,6 +867,60 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
     }
 }
 
+/// Another node changes a secret, so nothing tells this node's key cache. The version in the record does.
+async fn a_kept_key_serves_only_the_version_the_record_names() {
+    const NEW: &str = "another-key-0123456789abcdef";
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let send = |n: u8, key: &'static str| {
+            let body = format!(r#"{{"d":{n}}}"#).into_bytes();
+            let (st, route) = (rig.st.clone(), g.route.clone());
+            async move { deliver(&st, &route, &body, &github(key, &body)).await }
+        };
+        let record = |version: Option<u64>| {
+            let mut attrs = rig.st.store.get_attrs(&g.reference).expect("read");
+            attrs.remove("version");
+            attrs.extend(version.map(|v| ("version".to_string(), v.to_string().into())));
+            rig.st.store.put_attrs(&g.reference, &attrs).expect("plant");
+        };
+        assert_eq!(send(1, KEY).await.status, StatusCode::OK, "[{be:?}] setup: the key is kept");
+
+        // Rotated: the new key counts at the next delivery, and the kept one no longer does.
+        let version = rig.backend.put(&g.reference, NEW.as_bytes()).expect("put").version;
+        record(Some(version));
+        assert_eq!(send(2, KEY).await.status, StatusCode::FORBIDDEN, "[{be:?}] the old key");
+        assert_eq!(send(3, NEW).await.status, StatusCode::OK, "[{be:?}] the new key");
+
+        // A record without a version, then one naming a version the backend lost: no key at all, kept or stored.
+        for (what, version) in [("no version", None), ("a version nothing has", Some(version + 100))] {
+            record(version);
+            for (n, key) in [(4, KEY), (5, NEW)] {
+                let r = send(n, key).await;
+                assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {what}: {}", r.text);
+            }
+        }
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 2, "[{be:?}] two deliveries ran");
+    }
+}
+
+/// A KNOWN GAP, pinned as it is: both real backends number a deleted and re-created name from 1 again, so a node that did not
+/// see the write accepts the deleted key until its kept copy expires. restactd#2777 makes versions that never repeat;
+/// there this cell turns round and expects `403`.
+async fn a_repeated_version_still_serves_the_deleted_key_from_another_nodes_cache() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let first = br#"{"d":1}"#;
+        let kept = deliver(&rig.st, &g.route, first, &github(KEY, first)).await;
+        assert_eq!(kept.status, StatusCode::OK, "[{be:?}] setup: the key is kept: {}", kept.text);
+        rig.backend.replant(&g.reference, b"another-key-0123456789abcdef");
+        let second = br#"{"d":2}"#;
+        let r = deliver(&rig.st, &g.route, second, &github(KEY, second)).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] the gap restactd#2777 closes: {}", r.text);
+    }
+}
+
 /// A delivery is refused, with no key lookup, once the reference stores no `verifiers`, whatever a declared
 /// default lists.
 async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
@@ -946,6 +1015,8 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         each_step_4_reason_is_a_403_and_never_reaches_the_backend,
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
+        a_kept_key_serves_only_the_version_the_record_names,
+        a_repeated_version_still_serves_the_deleted_key_from_another_nodes_cache,
         a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );

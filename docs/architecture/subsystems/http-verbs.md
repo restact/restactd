@@ -43,7 +43,8 @@ Both `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION` default to 
 They accept strict boolean values (see docs/configuration.md). At startup, the host reads
 these switches and the lists below into `EnvValues`. The pure function `config_from_values`
 returns `AppState.http_verbs`, which is `Some` exactly when the first switch is on.
-Its `webhooks` member is `Some` when both switches are on and the secrets mount is open.
+Its `webhooks` member is `Some` when both switches are on and there is a source of secrets: the secrets
+mount, or an embedder's lookup (`HostBuilder::secret_lookup`).
 This step does not inspect the store.
 
 For an in-memory store, `serve.rs` then clears `webhooks` and logs one `warning:` if the
@@ -385,6 +386,9 @@ carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends
 wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` with no
 secrets mount).
 
+- An embedder's lookup never goes through this cache: `secret_lookup.rs` asks it at each delivery.
+- An entry is kept by reference and by the `version` the reference names, so a rotated key counts at the next
+  delivery on every node.
 - A key serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
 - A signature mismatch on a key more than 5 seconds old may force one refresh. A refresh whose resolve fails
   answers a mismatch and spends the same 5-second window as a failed lookup (one memory covers both), so a down

@@ -18,6 +18,7 @@ This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries ma
 - **Anyone who writes secret values:** call `POST /act/<path>:seal` instead of sending `value` in a `PUT`.
 - **Servers with a secrets mount:** rename any deployed verb named `seal` first, because it stops running. Rename one in a seed manifest or in a program that embeds restactd too, or the server does not start.
 - **Operators with a secrets mount:** list the objects below your secrets (`GET /act?prefix=…`, as someone who may read them). If one holds a secret, delete it and rotate that secret.
+- **Operators who changed a secret directly in OpenBao:** before the upgrade, write its current value through the mount (`POST /act/<path>:seal`). Otherwise the earlier value, a leaked one included, comes back into use.
 - **Secret references that relied on a `connectors` or `verifiers` list shared from an ancestor or on a default:** store the list on each reference.
 - **MCP clients:** replace `invoke_verb` with `call_function` or `call_action`, pass `name` to the bridge's `get_operation` instead of `id`, and send only the arguments a tool's input schema lists. Leave `arguments` out or send `{}` when there are none, not `null`.
 - **Clients of `/mcp` with a credential:** send one the server can verify on every request, and handle a failure as an HTTP `401`, `503` or `500`, not as a tool error.
@@ -40,6 +41,10 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Changed
 
+- **Breaking:** a secret's value is the one the backend holds under the `version` that the secret's reference names, not the newest. A value changed directly in OpenBao, behind the mount, is no longer used: the earlier value, which OpenBao keeps, comes back into use for webhooks and connectors. Before the upgrade, write every value that was changed this way through the mount.
+- **Breaking:** a mediated call that carries a header the server reads its callers' identity from (`RESTACT_TRUSTED_IDENTITY_HEADER` and its `ROLES`, `SCOPES` and `GROUPS` forms) is refused `invalid-input`, and a connector whose `splice.headers` names one is `egress-connector-invalid`. Such a call could reach the server itself and arrive as somebody else. A route that passes its caller's headers on must leave these out.
+- A webhook key rotated through the mount counts at the next delivery on every node. Another node could accept the old key for up to 30 seconds.
+- The `x-restact` schema accepts `webhook-verification` without `secrets-management`: a server needs a source for the key, not a way to manage secrets over HTTP.
 - **Breaking:** an object without a `$policy` is read by its owner only; one that `anonymous` owns, or that has no recorded owner, stays readable by everyone. Before, everyone could read it.
 - **Breaking:** a `$policy.inherit` the server does not apply is `400` `invalid-input`, and nothing of the request is stored: `true` without `RESTACT_POLICY_INHERITANCE`, `["read"]` below a governing anchor, and any other value. A seed with such a policy refuses to start.
 - **Breaking:** a `DELETE` of an object with a `$policy` is refused `409` `governing-anchor`, removing nothing, while it would give an object stored below it new readers.
@@ -120,6 +125,7 @@ Other new limits and refusals are marked **Breaking** below. Two entries with th
 
 ### Added
 
+- A program that embeds restactd can supply its own source of secrets with `HostBuilder::secret_lookup`. Connectors and verified webhooks then ask its `SecretLookup` at every use, with the secret's name, the principal and the use, and its code decides who may use a secret and for what. The server keeps neither the value nor the answer and drops the text of its errors. Such a server offers `webhook-verification` and `mediated-egress` without `secrets-management`; one that also sets `RESTACT_SECRETS_URL` does not start.
 - The documentation has one page on [access control](docs/concepts/access-control.md): who can be named in a rule, which list decides, and recipes for sharing with one person, sharing with a group and blocking a sender.
 - A `$policy` with `"inherit": ["read"]` (feature `object-read-inheritance`) lets its readers read the objects below it that have no `$policy`, whoever owns them. `GET /act/<obj>?meta=policy` names that folder in `readFrom`.
 - An object's `$policy` accepts `list`, who finds the object in listings, apart from `read` (feature `object-list-policy`). `{"read":["owner"],"list":["public"]}` shows everyone that the object exists, `{"read":["public"],"list":["owner"]}` keeps it out of listings, and `"inherit":["list"]` on a folder shows the names of what is below. An entry of `GET /act` for an object the caller may only list has no `properties`.

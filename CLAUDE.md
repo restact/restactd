@@ -184,7 +184,7 @@ below are the ones a session can break by not knowing them:
 - **Identity key and mode boot refusals (ADR-0173).** A store that holds data but has no identity key refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; data written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for refuses until the setting matches or `restactd identity-key mode <pairwise|real>` runs; stored real subjects compared against `subject()` no longer match.
 - **The bridge scopes other principals' actions (ADR-0190).** With a bearer, `restact mcp`'s default `RESTACT_MCP_FOREIGN_ACTIONS=read-only` sends another principal's actions with `Restact-Write-Scope: none`, and refuses them on a host that lacks `invocation-write-scope` or the ownership marker. A fixture that tests the host's own answers through the bridge sets `allow`.
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets
-  mount, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
+  mount (or an embedder's `HostBuilder::secret_lookup`), or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
 - **External subjects are restricted.** A subject from OIDC or the trusted identity header is
   refused `401` when it starts with a `RESTACT_RESERVED_SUBJECT_PREFIXES` / `reserve_subject_prefix`
@@ -274,7 +274,7 @@ features and runs against any compliant server.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
   run `git config core.hooksPath .githooks`. `make secrets-scan` (in `make ci`, and CI's
-  `supply-chain` job) scans the whole history; the 7 reviewed test-fixture findings are
+  `supply-chain` job) scans the whole history; the reviewed test-fixture findings are
   fingerprinted in `.gitleaksignore` (restact#301). Never `--no-verify` past a finding: a real
   secret is unstaged and rotated; a false positive gets an inline `gitleaks:allow` or a
   `.gitleaksignore` fingerprint, with a maintainer's OK.
