@@ -274,7 +274,7 @@ fn delivery_request<'a>(
 }
 
 /// A refused lookup as its audit reason; the wire answer is the same for all of them.
-fn lookup_refused(r: secret_lookup::Refused) -> Refused {
+pub(crate) fn lookup_refused(r: secret_lookup::Refused) -> Refused {
     use secret_lookup::Refused as L;
     unavailable(match r {
         L::NotMount | L::NotBound(_) => AuditReason::NotBound,

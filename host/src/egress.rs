@@ -1719,7 +1719,7 @@ pub(crate) fn resolve_secret_refs<'a>(
 }
 
 /// A refused lookup in this surface's words. A detail names the reference and never the source's own error text.
-fn secret_refused(reference: &str, connector: &str, refused: Refused) -> EgressError {
+pub(crate) fn secret_refused(reference: &str, connector: &str, refused: Refused) -> EgressError {
     let (code, detail) = match refused {
         // D4.2: a splice must never become a second way to read an ordinary object's members.
         Refused::NotMount => (
