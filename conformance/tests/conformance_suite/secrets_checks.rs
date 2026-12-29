@@ -229,6 +229,9 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("BIND-CONNECTOR", "connector-sends-twice", "sent 2 requests"),
     ("BIND-CONNECTOR", "connector-shows-value", "holds the secret value"),
     ("BIND-CONNECTOR", "ledger-shows-value", "holds the secret value"),
+    ("BIND-CONNECTOR", "ledger-without-the-call", "no ledger row"),
+    ("BIND-CONNECTOR", "connector-isolated-later", "name the connector: no completion"),
+    ("BIND-CONNECTOR", "connector-sends-late", "a request was sent"),
     ("INHERITED-USE", "inherited-uses", "through inherited alone"),
     ("INHERITED-USE", "inherited-nobody", "GET by a reader through inherited"),
     ("INHERITED-USE", "never-bound", "control: a use"),
@@ -242,6 +245,16 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("DELEG-SECRET-VALUE", "delegate-by-state", "a value under a write grant"),
     ("DELEG-SECRET-VALUE", "read-only-writes", "read-only grant"),
 ];
+
+/// What a server sends to the provider on `port` for one completion, and the text it gets back.
+fn completion(port: u16, credential: &str) -> String {
+    let mut conn = std::net::TcpStream::connect(("localhost", port)).unwrap();
+    write!(conn, "POST /v1/messages HTTP/1.1\r\nX-Api-Key: {credential}\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+    let mut answer = String::new();
+    conn.read_to_string(&mut answer).unwrap();
+    let body: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    body["content"][0]["text"].as_str().unwrap().to_string()
+}
 
 fn full_id(check: &str) -> String {
     if check.starts_with("DELEG") {
@@ -574,21 +587,32 @@ impl World {
                 || self.has("any-connector")
                 || (self.has("empty-connectors-any") && listed.is_empty())
                 || (self.has("connector-kept-bound") && self.replies.contains_key("bound")));
-        let send = || {
-            let credential = if self.has("connector-no-value") { "none" } else { value.as_str() };
-            let mut conn = std::net::TcpStream::connect(("localhost", port)).unwrap();
-            write!(conn, "POST /v1/messages HTTP/1.1\r\nX-Api-Key: {credential}\r\nContent-Length: 2\r\n\r\n{{}}")
-                .unwrap();
-            let mut answer = String::new();
-            conn.read_to_string(&mut answer).unwrap();
-            let body: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
-            body["content"][0]["text"].as_str().unwrap().to_string()
-        };
+        let credential = if self.has("connector-no-value") { "none".into() } else { value.clone() };
+        let send = || completion(port, &credential);
+        // A server may take the row's number before it looks up the secret, so a refused call has a row too.
+        let budget = text(&o, "budget");
+        let row = (1..).map(|n| format!("{budget}/ledger/{n}")).find(|r| !self.objects.contains_key(r)).unwrap();
+        let counted = bound && !self.has("ledger-without-the-call");
+        if bound || !self.has("ledger-of-sent-calls") {
+            let note = if bound && self.has("ledger-shows-value") { value.clone() } else { "verb-llm".into() };
+            let calls = if counted { "1" } else { "0" };
+            let data = Map::from_iter([("kind".to_string(), json!(note)), ("calls".to_string(), json!(calls))]);
+            self.objects.insert(row, Object { owner: o.owner, policy: Some(owner_only()), data, rev: 1 });
+        }
         if !bound {
             if self.has("connector-sends-first") {
                 send();
             }
+            if self.has("connector-sends-late") && self.replies.contains_key("bound") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    completion(port, &value);
+                });
+            }
             return refused(if self.has("connector-other-code") { "secret-denied" } else { "secret-not-bound" });
+        }
+        if self.has("connector-isolated-later") {
+            return refused("typed-call-unavailable-under-isolation");
         }
         let mut reply = send();
         if self.has("connector-sends-twice") {
@@ -598,10 +622,6 @@ impl World {
             reply = format!("{reply} {value}");
         }
         self.replies.insert("bound".into(), String::new());
-        let row = format!("{}/ledger/1", text(&o, "budget"));
-        let note = if self.has("ledger-shows-value") { value } else { "verb-llm".into() };
-        let data = Map::from_iter([("kind".to_string(), json!(note))]);
-        self.objects.insert(row, Object { owner: o.owner, policy: Some(owner_only()), data, rev: 1 });
         Reply::json(200, json!(format!("text: {reply}")))
     }
 
@@ -1429,11 +1449,16 @@ fn every_check_passes_a_server_that_keeps_the_rules_and_leaves_nothing() {
     assert!(urls.iter().filter(|l| l.contains("sk-planted")).all(|l| l.contains('?')), "a value was sent in a path");
 }
 
-/// Answers that the drafts leave to the server: a verb's read of an `@` path refused, an id in the text of an error, and an
-/// unknown `pageToken` read as the start of the listing.
+/// Answers that the drafts leave to the server: a verb's read of an `@` path refused, an id in the text of an error, an
+/// unknown `pageToken` read as the start of the listing, and no ledger row for a call refused before it was counted.
 #[test]
 fn what_the_drafts_leave_open_passes_too() {
-    for (check, choice) in [("CODE", "reads-refused"), ("CODE", "ids-in-errors"), ("LIST", "token-garbage")] {
+    for (check, choice) in [
+        ("CODE", "reads-refused"),
+        ("CODE", "ids-in-errors"),
+        ("LIST", "token-garbage"),
+        ("BIND-CONNECTOR", "ledger-of-sent-calls"),
+    ] {
         let id = full_id(check);
         let (srv, ..) = secrets_stub(choice, FEATURES.to_vec());
         let rep = run(&srv, &id, true);
