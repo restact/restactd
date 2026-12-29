@@ -314,6 +314,8 @@ pub(crate) struct AppState {
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
     /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
     pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// Holds `true` from the shutdown signal on: event streams end and no further request starts (ADR-0166).
+    pub(crate) draining: tokio::sync::watch::Receiver<bool>,
     /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
     pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
 }
