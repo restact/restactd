@@ -215,11 +215,11 @@ const LOAD_SQL: &str = "SELECT k.object_path, o.attrs FROM unnest($1::text[]) WI
 /// [`LOAD_SQL`] for a load that names its members. Of each record: the `$` members and those in `$2` as one
 /// object, and each other name with whether its value is the subject `$3` or a list holding it. `@>` is asked of
 /// strings and lists only, and never `?`, which matches object keys too. A record that is no object comes back
-/// as it is, to fail its decode.
+/// as it is, to fail its decode. `#> '{}'` unpacks the stored record once; without it each use unpacks it again.
 const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
     (CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN r.kept ELSE o.attrs END)::text, r.left_out::text \
     FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
-    JOIN LATERAL (SELECT attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true \
+    JOIN LATERAL (SELECT attrs #> '{}' AS attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true \
     CROSS JOIN LATERAL (SELECT \
     COALESCE(jsonb_object_agg(m.key, m.value) FILTER (WHERE m.asked), '{}') AS kept, \
     COALESCE(jsonb_object_agg(m.key, COALESCE(jsonb_typeof(m.value) IN ('string', 'array') \
