@@ -673,6 +673,39 @@ fn a_later_row_is_not_judged_by_a_note_taken_for_an_earlier_row() {
     assert!(noted.is_none(), "ws/g/k/c was judged by the note of the anchor as it was before: {noted:?}");
 }
 
+/// A read made again under a memo that stays open is judged by its ancestors as they are now, not as the attempt
+/// before read them.
+#[test]
+fn a_read_made_again_is_not_judged_by_an_ancestor_of_the_attempt_before() {
+    const OPEN: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    let exec = executor(Arc::new(MemStore::new()));
+    declare(&exec, "ws", "decl-p", "p", Subject::Public, true);
+    put(&exec, "ws/g", "alice", &[("$policy", OPEN)]);
+    put(&exec, "ws/g/a", "alice", &[("note", "n")]);
+
+    let scope = AncestorMemoScope::open();
+    let mut attempts = 0;
+    let found = settle(&exec.ctx.registry, |turn| {
+        attempts += 1;
+        let attrs = exec.ctx.store.get_attrs("ws/g/a").expect("attrs");
+        let read = exec.ctx.read_object_from_attrs_held("ws/g/a", &attrs, &bob()).expect("no fault");
+        if attempts == 1 {
+            assert!(read.is_some(), "control: readable while the anchor is public");
+            put(&exec, "ws/g", "alice", &[("$policy", ANCHOR)]);
+            put(&exec, "ws/g/a", "alice", &[("note", "written after the change")]);
+            declare(&exec, "ws", "decl-p", "p", Subject::Owner, true);
+            turn.check("ws/g/a", ["p"]);
+            assert!(turn.changed(), "control: the declaration changed");
+        }
+        read
+    });
+    drop(scope);
+
+    assert_eq!(attempts, 2, "the read is made again once");
+    let found = found.expect("the second attempt saw no change");
+    assert!(found.is_none(), "the anchor of the first attempt judged the row of the second: {found:?}");
+}
+
 /// The walk of one row holds no more of its ancestors than the memo limit, or one record over it, whatever the
 /// depth of the stored chain above the row.
 #[test]

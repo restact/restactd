@@ -43,6 +43,11 @@ Add an OPTIONAL **Declared Data Properties** profile (feature token `data-proper
 An **undeclared** property keeps the default behavior exactly (instance, mutable, public read), so
 the feature is backward-compatible — opting into shared/global/restricted state is the act of
 declaring it.
+When a declaration that can apply to a property changes while a read, a listing or a query of the object runs,
+the host reads the object again and judges it by the rule then in force, so a value erased before its rule ended
+is not shown. A read that meets such a change three times in a row answers `503 unavailable` with `Retry-After:
+1`. A verb call under `RESTACT_ISOLATION=process` follows the declarations its worker loaded at its start
+([ADR-0080](0080-verb-self-path.md)).
 
 **Reference-host realization.** Declarations are submitted through a registered `props` verb
 property (`GET`/`PUT …:verb/props`, JSON), persisted on the verb's `DeploymentRecord`, and resolved

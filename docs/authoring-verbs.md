@@ -333,11 +333,29 @@ same name for the same objects, the save can be refused ([Overlapping declaratio
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
-A declaration can change while a verb runs. If the running verb meets a property that has become `shared`, `get` answers
-the stored shared value from then on, not the object's own, and a `set` or `remove` follows the new declaration. A
-write that it made to the property before the change is refused when the call commits
-([Store failures at commit](http-api.md#store-failures-at-commit)). Under `RESTACT_ISOLATION=process` a call keeps the
-declarations it started with until it ends, for its reads and for its commit.
+A declaration can change while a verb runs. From then on `get` reads the property from the store again and follows the
+new declaration, unless the call wrote it. If the property has become `shared`, `get` answers the stored shared value,
+not the object's own, and a `set` or `remove` follows the new declaration.
+
+Two kinds of write are then refused with `unavailable`, at the latest when the call commits
+([Store failures at commit](http-api.md#store-failures-at-commit)):
+
+- a write that the call made to the property before its value moved: between `instance` and `shared`, or from one
+  definition's shared value to another's;
+- a value that the call writes to the property, before or after the change, when its declaration was removed and none
+  applies any more. A removal of the property is not refused.
+
+This holds for the object the verb is bound to and for writes to other objects that the call holds until its end. A write
+to another object that is stored at once follows the declarations it finds.
+
+A `set-at-if` or `update-at-if` can compare a value that the object does not store itself, such as an inherited one. When
+that property's declaration changes during the comparison, the verb gets `unavailable`, not `precondition-failed`, and
+nothing is stored. Try it again a few times at most: once the declaration is removed, every try can fail until the call
+ends.
+
+Under `RESTACT_ISOLATION=process` a call keeps the declarations it started with until it ends, for its reads and for its
+commit. On PostgreSQL there is one exception: before a `shared` value is stored, the server reads from the database
+whether it is still declared.
 
 ### A refused write of a declared property ends the call
 
