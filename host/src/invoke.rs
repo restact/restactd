@@ -339,8 +339,8 @@ pub(crate) async fn invoke_op(
     deadline: Option<std::time::Instant>,
     // The request's decoded query: admitted against the verb after the execute, kind and quota checks.
     query: Arc<crate::query_params::ParsedQuery>,
-    // A `GET` of the bare object path, answered by this accessor.
-    bare_read: bool,
+    // What accessor dispatch says about the request; a verb route passes the default.
+    marks: crate::request::EdgeMarks,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -351,7 +351,8 @@ pub(crate) async fn invoke_op(
     // `Restact-Read-Set`(`-Coarse`) header once the verb has run.
     let method = if required == VerbKind::Function { "GET" } else { "POST" };
     let mut reqctx = crate::request::RequestContext::new(method, headers);
-    reqctx.bare_read = bare_read;
+    reqctx.bare_read = marks.bare_read;
+    reqctx.operator_unchosen = marks.operator_unchosen;
     let reqctx = std::sync::Arc::new(reqctx);
     let reqctx2 = reqctx.clone();
     let reqctx3 = reqctx.clone();
@@ -867,6 +868,7 @@ pub(crate) async fn invoke_action(
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
     query: Arc<ParsedQuery>,
+    marks: crate::request::EdgeMarks,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
@@ -885,7 +887,7 @@ pub(crate) async fn invoke_action(
             write_scope,
             deadline,
             query,
-            false,
+            marks,
         )
         .await;
     };
@@ -898,7 +900,9 @@ pub(crate) async fn invoke_action(
     };
     let input = body.to_vec();
     let route2 = route.to_string();
-    let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
+    let mut reqctx = crate::request::RequestContext::new("POST", headers);
+    reqctx.operator_unchosen = marks.operator_unchosen;
+    let reqctx = std::sync::Arc::new(reqctx);
     let reqctx2 = reqctx.clone();
     let requesting_principal = principal.clone();
     let stored_scope = write_scope.clone();

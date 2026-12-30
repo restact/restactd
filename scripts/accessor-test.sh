@@ -1007,7 +1007,7 @@ suite_operator() {
     if grep -F "$o" "$LOG" | grep -q skip-accessor; then ok "[$m] the operator log names $o and the choice"
     else bad "[$m] no operator log line naming $o and skip-accessor"; fi
   done
-  if grep -F opw/2 "$LOG" | grep -q run-accessor; then ok "[$m] the operator log names run-accessor"
+  if grep -F "operator accessor choice: run-accessor by " "$LOG" | grep -qF "on PUT 'opw/2'"; then ok "[$m] the operator log names run-accessor"
   else bad "[$m] no operator log line naming opw/2 and run-accessor"; fi
 
   local JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm

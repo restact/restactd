@@ -67,6 +67,9 @@ pub struct WireRequest {
     /// checks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare_read: bool,
+    /// An operator's own write with no choice made (ADR-0031): the worker's root frame asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_unchosen: bool,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1333,6 +1336,7 @@ impl ProcessExecutor {
             firing: crate::delegation::in_firing(),
             firing_target_owner: crate::delegation::firing_target_owner(),
             bare_read: self.inner.site_checks().is_some() && bare_read(http),
+            operator_unchosen: crate::request::current().is_some_and(|r| r.operator_unchosen),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -3053,6 +3057,7 @@ mod tests {
                 firing: false,
                 firing_target_owner: None,
                 bare_read: false,
+                operator_unchosen: false,
                 artifact_key_b64: None,
                 artifact_answer_cap: 0,
                 identity_key_b64: None,

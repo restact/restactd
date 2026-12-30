@@ -12,12 +12,13 @@ use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 
 use crate::app_state::AppState;
+use crate::http_verb::frame::HttpEntry;
 use crate::policy::ObjectBinding;
 use crate::store::{AttrsExt, Store};
 use crate::tests::anchored_definitions_tests::{enc, have_runner, raw_send, R};
 use crate::tests::grants_tests::{backends, mark_exchanged, rec, token, token_with, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
-use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::{InvokeError, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 const EXEMPT: &str = "x-restact-operator-exempt";
 const RUN: (&str, &str) = (EXEMPT, "run-accessor");
@@ -75,10 +76,12 @@ fn finish(
     st.coordinator = coord;
     st.policy_inheritance = true;
     st.accessor_dispatch = o.dispatch;
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
     st.ancestry_guard = crate::ancestry_guard::AncestryGuard::from_config(o.auth, o.binding.is_coupled()).is_on();
     let st = Arc::new(st);
     let st = if o.operator { with_reown_policy(st, &["sub:op"]) } else { st };
     crate::bootstrap::bootstrap_js_runner(&st, runner);
+    crate::discovery::refresh_advertised_features(&st);
     st
 }
 
@@ -599,6 +602,49 @@ async fn an_unlisted_authors_accessor_is_asked_about() {
     }
 }
 
+/// What an accessor may do does not excuse it: one with no grant at all, or one running as its owner, is asked about.
+#[tokio::test]
+async fn a_powerless_or_owner_running_accessor_is_asked_about_too() {
+    let Some(runner) = have_runner() else { return };
+    for backend in backends() {
+        let (n, store) = (backend.name, backend.store.clone());
+        let t = tag();
+        let st = host(&store, &runner, HOST);
+        for (name, extra) in [("powerless", "&object=deny&compose=deny"), ("asowner", "&runs_as=owner")] {
+            let o = format!("{t}/{name}");
+            object(&st, &o, "alice", WRITERS);
+            deploy(&st, Some(&token("alice")), &format!("{o}:update"), ANSWER, extra).await;
+            let trusting = host(&store, &runner, Opts { trusted: Some("sub:carol"), ..HOST });
+            for (list, on) in [("unset", &st), ("naming another", &trusting)] {
+                let ctx = format!("[{n}] {name}, the list {list}");
+                asked(&write(on, "PUT", &o, &token("op"), &[]).await, "update", &ctx);
+                // The control: the invocation itself admits the operator, so only the question stood in the way.
+                let r = write(on, "PUT", &o, &token("op"), &[RUN]).await;
+                assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ran"), "{ctx}");
+            }
+        }
+    }
+}
+
+// `skip-accessor` is refused whatever would have answered: with dispatch off too, and on an anonymous read.
+on_backends!(skip_accessor_is_refused_with_dispatch_off_and_on_an_anonymous_read, |st, store, runner, n| {
+    let o = format!("{}/o", tag());
+    with_accessor(&st, &o, "update", "alice").await;
+    let off = host(&store, &runner, Opts { dispatch: false, ..HOST });
+    for method in ["PUT", "PATCH", "POST", "DELETE", "GET"] {
+        let ctx = format!("[{n}] dispatch off, {method}");
+        let body = (!matches!(method, "DELETE" | "GET")).then_some(r#"{"k":"new"}"#);
+        let r = send(&off, method, &o, Some(&token("bob")), &[SKIP], body).await;
+        refused(&r, StatusCode::FORBIDDEN, "forbidden", &ctx);
+        untouched(&off, &o, &ctx);
+    }
+    let r = send(&st, "GET", &o, None, &[SKIP], None).await;
+    refused(&r, StatusCode::FORBIDDEN, "forbidden", &format!("[{n}] anonymous GET"));
+    let r = write(&off, "PATCH", &o, &token("op"), &[SKIP]).await;
+    refused(&r, StatusCode::BAD_REQUEST, "invalid-input", &format!("[{n}] dispatch off, the operator's PATCH"));
+    untouched(&off, &o, n);
+});
+
 #[tokio::test]
 async fn with_accessor_dispatch_off_nothing_is_asked() {
     let Some(runner) = have_runner() else { return };
@@ -678,6 +724,32 @@ async fn each_operator_choice_is_logged_once_and_no_one_elses() {
             write(&st, "PUT", &other, &rw, &[(EXEMPT, choice)]).await;
             write(&st, "PUT", &other, &op, &[]).await;
             assert_eq!(lines(&other, choice), Vec::<String>::new(), "[{n}] not an operator's choice");
+        }
+        // The line names the choice, on a path that holds neither word, and a refused choice is logged too.
+        let (one, two, three) = (format!("{t}/one"), format!("{t}/two"), format!("{t}/three"));
+        for o in [&one, &two, &three] {
+            with_accessor(&st, o, "update", "alice").await;
+        }
+        let r = write(&st, "PUT", &one, &op, &[RUN]).await;
+        assert!(r.status.is_success(), "[{n}] {}", r.text);
+        let r = write(&st, "PUT", &two, &op, &[RUN, SKIP]).await;
+        refused(&r, StatusCode::BAD_REQUEST, "invalid-input", &format!("[{n}] both"));
+        let r = write(&st, "PATCH", &three, &op, &[SKIP]).await;
+        refused(&r, StatusCode::BAD_REQUEST, "invalid-input", &format!("[{n}] skip on PATCH"));
+        // A check that comes before the choice refuses it, and the choice is on record all the same.
+        let early = format!("{t}/early");
+        with_accessor(&st, &early, "update", "alice").await;
+        let r = write(&st, "PUT", &early, &op, &[SKIP, ("restact-write-scope", "none")]).await;
+        assert!(r.status.is_client_error(), "[{n}] premise, the write scope refuses: {} {}", r.status, r.text);
+        untouched(&st, &early, n);
+        assert_eq!(lines(&early, "skip-accessor").len(), 1, "[{n}] {:?}", lines(&early, "skip-accessor"));
+        for (o, find, also) in [
+            (&one, "run-accessor", "run-accessor"),
+            (&two, "run-accessor", "skip-accessor"),
+            (&three, "skip-accessor", "skip-accessor"),
+        ] {
+            let found = lines(o, find);
+            assert!(found.len() == 1 && found[0].contains(also), "[{n}] one line naming {find} on {o}: {found:?}");
         }
     }
 }
@@ -787,12 +859,11 @@ async fn where_the_policy_alone_admits_the_operator_under_strict_binding() {
 
 // ---- process isolation -------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_choices_hold_under_process_isolation() {
-    let Some(runner) = have_runner() else { return };
+/// A host whose verbs run in worker processes. `None` where the server binary cannot be built.
+fn isolated_host(runner: &str) -> Option<(tempfile::TempDir, Arc<AppState>)> {
     let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
         assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "the restactd binary could not be built");
-        return;
+        return None;
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> =
@@ -806,7 +877,14 @@ async fn the_choices_hold_under_process_isolation() {
     let coord: Arc<dyn crate::coordinator::Coordinator> =
         Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let st = mk_state_bound(Arc::new(pe), Some(SECRET.to_vec()), Default::default(), ObjectBinding::Implicit);
-    let st = finish(st, &store, coord, &runner, HOST);
+    let st = finish(st, &store, coord, runner, HOST);
+    Some((dir, st))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_choices_hold_under_process_isolation() {
+    let Some(runner) = have_runner() else { return };
+    let Some((_dir, st)) = isolated_host(&runner) else { return };
     let t = tag();
     let (put, del) = (format!("{t}/put"), format!("{t}/del"));
     with_accessor(&st, &put, "update", "alice").await;
@@ -820,4 +898,192 @@ async fn the_choices_hold_under_process_isolation() {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "isolated skip: {}", r.text);
     let r = write(&st, "PUT", &put, &op, &[RUN]).await;
     accessor_ran(&r, &st, &put, "isolated run-accessor");
+}
+
+// ---- the frame asks too -------------------------------------------------------------
+
+// The edge judges a definition that may be replaced before it runs, so these hand the frame a request the edge let
+// through: the mark set, against a verb that does need a choice.
+
+/// The verb kinds accessor dispatch hands a write to: an action, and an HTTP verb.
+const KINDS: [(&str, bool, &str); 2] = [("action", false, ""), ("http", true, "&http=true")];
+
+fn marked_context(unchosen: bool) -> Arc<crate::request::RequestContext> {
+    let mut ctx = crate::request::RequestContext::new("PUT", Vec::new());
+    ctx.operator_unchosen = unchosen;
+    Arc::new(ctx)
+}
+
+fn operator() -> crate::auth::Principal {
+    crate::auth::Principal { subject: Some("op".into()), ..crate::auth::Principal::anonymous() }
+}
+
+/// The operator's call into the executor, as accessor dispatch makes it.
+async fn frame(st: &Arc<AppState>, route: &str, http: bool, unchosen: bool) -> Result<Vec<u8>, InvokeError> {
+    let (exec, route) = (st.exec.clone(), route.to_string());
+    tokio::task::spawn_blocking(move || {
+        crate::request::with_request(marked_context(unchosen), || {
+            let (op, body) = (operator(), br#"{"k":"new"}"#.to_vec());
+            if http {
+                let entry = HttpEntry::accessor("PUT");
+                exec.invoke_http(&route, Some(VerbKind::Action), &op, body, entry).map(|o| o.body)
+            } else {
+                exec.invoke(&route, Some(VerbKind::Action), &op, body)
+            }
+        })
+    })
+    .await
+    .expect("join")
+}
+
+/// Compared as the caller sees it: a worker's refusal reaches the parent as another variant.
+fn frame_asked(r: Result<Vec<u8>, InvokeError>, route: &str, ctx: &str) {
+    let want = (StatusCode::FORBIDDEN, "forbidden".to_string(), crate::policy::accessor_choice_detail(route));
+    assert_eq!(r.map_err(crate::http_util::invoke_error_parts), Err(want), "{ctx}: want the question");
+}
+
+fn frame_ran(r: Result<Vec<u8>, InvokeError>, st: &Arc<AppState>, path: &str, ctx: &str) {
+    assert!(r.is_ok(), "{ctx}: {r:?}");
+    assert!(ran(st, path), "{ctx}: the accessor ran");
+}
+
+/// Another's verb is refused with the mark and runs without it, the operator's own runs with it, and so does a
+/// verb of somebody else that the operator's own composes.
+async fn frame_cases(st: &Arc<AppState>, n: &str) {
+    let t = tag();
+    for (kind, http, extra) in KINDS {
+        let ctx = format!("[{n}] {kind}");
+        let (theirs, own) = (format!("{t}/{kind}/theirs"), format!("{t}/{kind}/own"));
+        for (o, author) in [(&theirs, "alice"), (&own, "op")] {
+            object(st, o, "alice", WRITERS);
+            deploy(st, Some(&token(author)), &format!("{o}:update"), MARK, extra).await;
+        }
+        let route = format!("{theirs}:update");
+        frame_asked(frame(st, &route, http, true).await, &route, &ctx);
+        untouched(st, &theirs, &ctx);
+        frame_ran(frame(st, &route, http, false).await, st, &theirs, &ctx);
+        frame_ran(frame(st, &format!("{own}:update"), http, true).await, st, &own, &ctx);
+    }
+
+    // An HTTP verb composes functions only, so the composing root is an action.
+    let (root, child) = (format!("{t}/root"), format!("{t}/child"));
+    object(st, &root, "alice", WRITERS);
+    object(st, &child, "alice", WRITERS);
+    deploy(st, Some(&token("alice")), &format!("{child}:act"), MARK, "").await;
+    let src = format!(r#"function invoke(i){{ return compose("{child}:act", "{{}}"); }}"#);
+    let calls = format!("&calls={}", enc(&format!("{child}:act")));
+    deploy(st, Some(&token("op")), &format!("{root}:update"), &src, &calls).await;
+    let r = frame(st, &format!("{root}:update"), false, true).await;
+    frame_ran(r, st, &child, &format!("[{n}] a composed child of another's"));
+
+    // The write inside the operator's own accessor fires another's hook, which is nobody's request.
+    let o = format!("{t}/hooked");
+    object(st, &o, "alice", WRITERS);
+    let hook = r#"function invoke(i){ obj.set("hooked","1"); return "ok"; }"#;
+    deploy(st, Some(&token("alice")), &format!("{o}:onChange"), hook, "").await;
+    deploy(st, Some(&token("op")), &format!("{o}:update"), MARK, "").await;
+    frame_ran(frame(st, &format!("{o}:update"), false, true).await, st, &o, &format!("[{n}] beside a hook"));
+    for _ in 0..100 {
+        if member(st, &o, "hooked").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(member(st, &o, "hooked").as_deref(), Some("1"), "[{n}] another's hook ran without a choice");
+}
+
+/// The claim a keyed call took before the frame refused it is released: the same key runs once a choice is made.
+/// Drives the handlers accessor dispatch hands a write to, past the edge check.
+async fn keyed_cases(st: &Arc<AppState>, n: &str) {
+    use crate::request::EdgeMarks;
+    let t = tag();
+    for (kind, http, extra) in KINDS {
+        let o = format!("{t}/{kind}");
+        object(st, &o, "alice", WRITERS);
+        deploy(st, Some(&token("alice")), &format!("{o}:update"), MARK, extra).await;
+        let route = format!("{o}:update");
+        for (unchosen, want) in [(true, StatusCode::FORBIDDEN), (false, StatusCode::OK)] {
+            let (key, body) = (Some(format!("key-{t}-{kind}")), r#"{"k":"new"}"#.into());
+            let resp = if http {
+                let entry = HttpEntry::accessor("PUT").with_operator_unchosen(unchosen);
+                crate::invoke::invoke_http_action(
+                    st,
+                    &route,
+                    entry,
+                    operator(),
+                    key,
+                    body,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                let marks = EdgeMarks { operator_unchosen: unchosen, ..Default::default() };
+                crate::invoke::invoke_action(
+                    st,
+                    &route,
+                    operator(),
+                    key,
+                    body,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    marks,
+                )
+                .await
+            };
+            assert_eq!(resp.status(), want, "[{n}] {kind}, unchosen {unchosen}");
+            assert_eq!(ran(st, &o), !unchosen, "[{n}] {kind}, unchosen {unchosen}");
+        }
+    }
+}
+
+on_backends!(the_root_frame_asks_on_the_definition_it_runs, |st, store, runner, n| {
+    frame_cases(&st, n).await;
+    keyed_cases(&st, n).await;
+
+    let o = format!("{}/listed", tag());
+    with_accessor(&st, &o, "update", "alice").await;
+    let trusting = host(&store, &runner, Opts { trusted: Some("sub:alice"), ..HOST });
+    let r = frame(&trusting, &format!("{o}:update"), false, true).await;
+    frame_ran(r, &trusting, &o, &format!("[{n}] a listed author's"));
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_root_frame_asks_under_process_isolation() {
+    let Some(runner) = have_runner() else { return };
+    let Some((_dir, st)) = isolated_host(&runner) else { return };
+    frame_cases(&st, "isolated").await;
+    keyed_cases(&st, "isolated").await;
+}
+
+/// Writing a verb's code does not make it the writer's own while somebody else owns it.
+#[tokio::test]
+async fn a_verb_another_owns_is_asked_about_after_the_operator_wrote_its_code() {
+    let Some(runner) = have_runner() else { return };
+    for backend in backends() {
+        let (n, store) = (backend.name, backend.store.clone());
+        let o = format!("{}/o", tag());
+        let st = host(&store, &runner, HOST);
+        with_accessor(&st, &o, "update", "alice").await;
+        let route = format!("{o}:update");
+        for (who, tail, kind, body, want) in [
+            ("alice", "policy", "application/json", r#"{"write":["owner","sub:op"]}"#, StatusCode::NO_CONTENT),
+            ("op", "code", "text/javascript", MARK, StatusCode::NO_CONTENT),
+        ] {
+            let b = Request::builder()
+                .method("PUT")
+                .uri(format!("/act/{}/{tail}", enc(&route)))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+                .header(header::CONTENT_TYPE, kind);
+            let r = raw_send(&st, b.body(Body::from(body)).expect("request")).await;
+            assert_eq!(r.status, want, "[{n}] setup PUT {tail}: {}", r.text);
+        }
+        asked(&write(&st, "PUT", &o, &token("op"), &[]).await, "update", n);
+        untouched(&st, &o, n);
+    }
 }

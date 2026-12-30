@@ -7519,6 +7519,15 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(UNTRUSTED_AUTHOR_DETAIL.to_string()));
     }
 
+    // An operator's own write (ADR-0031), asked again on the definition about to run: the edge's look-up may be old.
+    // Only the request's root carries the mark, and a hook's root is not it.
+    if !caller.hook_root
+        && request.as_ref().is_some_and(|r| r.operator_unchosen)
+        && crate::policy::operator_must_choose(ctx.trusted_authors.as_ref(), principal, &dv.author_facts())
+    {
+        return Err(InvokeError::Forbidden(crate::policy::accessor_choice_detail(route)));
+    }
+
     // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
     let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
 
@@ -9203,7 +9212,7 @@ impl WasmtimeExecutor {
         // The content-type channel is the request context; make one when the caller has none.
         let (ctx, own) = match crate::request::current() {
             Some(c) => (c, false),
-            None => (Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new())), true),
+            None => (Arc::new(entry.request_context(Vec::new())), true),
         };
         let run = || self.invoke_entered(route, required, principal, input, Some(&entry));
         let body = if own { crate::request::with_request(ctx.clone(), run) } else { run() }?;
@@ -9384,10 +9393,11 @@ impl WasmtimeExecutor {
         entry: &crate::http_verb::frame::HttpEntry,
         redirect_origins: Vec<String>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
-        let ctx = Arc::new(
-            crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins),
-        );
         let outer = crate::request::current();
+        let mut ctx =
+            crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins);
+        ctx.operator_unchosen = outer.as_ref().is_some_and(|o| o.operator_unchosen);
+        let ctx = Arc::new(ctx);
         let (result, fuel, produces) = crate::request::with_request(ctx.clone(), || {
             self.invoke_metered_entered(route, required, principal, input, Some(entry))
         });
