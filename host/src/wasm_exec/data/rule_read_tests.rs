@@ -208,7 +208,10 @@ fn postgres_reads_all_the_folders_above_in_one_request() {
                 object(&exec, &path);
                 for rule in rules() {
                     large_folder(&exec, &top, rule.as_ref());
-                    assert_eq!(trips(&path, &bob()), 2, "depth {depth}, inheritance {inheritance}, {rule:?}");
+                    // A rule that names a property is not read before the walk is there.
+                    let again = depth > 0 && rule.as_ref().is_some_and(|r| r.to_string().contains("prop:"));
+                    let asked = 2 + usize::from(again);
+                    assert_eq!(trips(&path, &bob()), asked, "depth {depth}, inheritance {inheritance}, {rule:?}");
                 }
             }
             if !inheritance {
@@ -220,6 +223,45 @@ fn postgres_reads_all_the_folders_above_in_one_request() {
                 put(&exec, &mine, &[("$owner", json!("bob")), ("title", json!("t"))]);
                 assert_eq!(trips(&mine, &bob()), 1, "its signed-in owner reads");
             }
+        }
+    }
+}
+
+/// A read takes no more whole records for their rules than one that asks for each record on its own.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_reads_no_folder_whole_before_the_walk_is_there() {
+    let whole = |exec: &WasmtimeExecutor, path: &str| {
+        let before = crate::pg::whole_rules();
+        assert!(exec.ctx.object_get_at(path, "title", &bob()).is_some(), "{path}");
+        crate::pg::whole_rules() - before
+    };
+    for b in backends().into_iter().filter(|b| b.name == "postgres") {
+        for inheritance in [false, true] {
+            let exec = executor(b.store.clone(), inheritance);
+            let near = uniq("rule");
+            object(&exec, &format!("{near}/a/o"));
+            large_folder(&exec, &near, Some(&json!({"read": ["prop:team"]})));
+            large_folder(&exec, &format!("{near}/a"), Some(&json!({"inherit": true, "read": ["public"]})));
+            // With inheritance off this rule hands nothing down, and the object is public.
+            assert_eq!(whole(&exec, &format!("{near}/a/o")), 0, "a nearer rule decides, inheritance {inheritance}");
+
+            let chain = uniq("rule");
+            object(&exec, &format!("{chain}/a/b/c/o"));
+            for folder in ["", "/a", "/a/b", "/a/b/c"] {
+                let rule = json!({"inherit": ["read"], "read": ["inherited", "prop:none"]});
+                large_folder(&exec, &format!("{chain}{folder}"), Some(&rule));
+            }
+            large_folder(&exec, &chain, Some(&json!({"inherit": ["read"], "read": ["prop:team"]})));
+            let path = format!("{chain}/a/b/c/o");
+            // This store has only the default `get_rules`, so each record above is one trip.
+            let single = executor(crate::tests::fault_store_tests::FaultStore::new(b.store.clone()), inheritance);
+            let before = crate::pg::read_trips();
+            assert!(single.ctx.object_get_at(&path, "title", &bob()).is_some());
+            let judged = crate::pg::read_trips() - before - 1;
+            assert_eq!(whole(&exec, &path), judged, "a chain, inheritance {inheritance}");
+            let _memo = AncestorMemoScope::open();
+            assert_eq!(whole(&exec, &path), 4, "a chain under a memo, inheritance {inheritance}");
         }
     }
 }
@@ -270,6 +312,35 @@ fn a_rule_narrowed_by_another_process_refuses_the_next_read() {
     }
     drop(asks);
     assert!(child.wait().expect("reap the reader").success());
+}
+
+/// On every store a folder whose record cannot be read refuses what is below it, unless a nearer rule decides.
+#[test]
+fn a_damaged_folder_refuses_unless_a_nearer_rule_decides() {
+    for inheritance in [false, true] {
+        let top = uniq("rule");
+        for b in crate::tests::page_store_tests::breakable(&top) {
+            let exec = executor(b.store.clone(), inheritance);
+            let (far, near) = (format!("{top}/f"), format!("{top}/f/n"));
+            object(&exec, &format!("{near}/o"));
+            large_folder(&exec, &far, None);
+            large_folder(&exec, &near, None);
+            let read = || exec.ctx.object_get_at_checked(&format!("{near}/o"), "title", &bob(), Held::NOTHING);
+            for damaged in [&near, &far] {
+                let what = format!("{} inheritance {inheritance} {damaged}", b.name);
+                assert!(read().expect("no fault").is_some(), "{what}");
+                let mend = b.spoil(damaged);
+                assert!(matches!(read(), Err(InvokeError::Unavailable(_))), "{what}");
+                mend();
+            }
+            large_folder(&exec, &near, Some(&json!({"inherit": true, "read": ["prop:team"]})));
+            let mend = b.spoil(&far);
+            let answer = read();
+            mend();
+            // With inheritance off this rule hands nothing down, and the object is its anonymous owner's.
+            assert!(answer.expect("no fault").is_some(), "{} a nearer rule decides, inheritance {inheritance}", b.name);
+        }
+    }
 }
 
 /// A folder whose record cannot be read refuses what is below it, whatever an earlier read found.

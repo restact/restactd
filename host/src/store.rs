@@ -2962,7 +2962,8 @@ pub trait Store: Send + Sync {
         self.get_attrs(object_path).map(|record| rule_of(&record))
     }
     /// What [`get_rule`](Self::get_rule) answers for each of `paths`, all as of one moment, where asking for them
-    /// together saves round trips. Empty where it does not, and `paths` is then not asked for.
+    /// together saves round trips. A later path is missing where its rule is long or takes the whole record: the caller asks
+    /// again when it gets there. Empty where nothing is saved, and `paths` is then not asked for.
     fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
         let _ = paths;
         Ok(BTreeMap::new())

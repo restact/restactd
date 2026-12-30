@@ -204,6 +204,13 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WHOLE_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The whole records read on this thread for their rules.
+#[cfg(test)]
+pub(crate) fn whole_rules() -> usize {
+    WHOLE_RULES.get()
 }
 
 /// The record and rule reads this thread has sent.
@@ -244,12 +251,32 @@ const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
     FROM jsonb_each(CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN o.attrs ELSE '{}' END) e) m) r \
     ORDER BY k.n";
 
-/// The `$policy` and the `$owner` of each record of `$1`. The whole record comes with them where that policy can hold a `prop:`
-/// matcher, whose property is then needed too, and where the record is no object, to fail its decode.
-const RULE_SQL: &str = "SELECT r.object_path, r.attrs->'$policy', r.attrs->'$owner', \
-    CASE WHEN jsonb_typeof(r.attrs) <> 'object' OR strpos(r.attrs->>'$policy', 'prop:') > 0 \
-    OR strpos(r.attrs->>'$policy', chr(92)) > 0 THEN r.attrs END \
-    FROM (SELECT object_path, attrs #> '{}' AS attrs FROM object_attrs WHERE object_path = ANY($1::text[]) OFFSET 0) r";
+/// The `$policy` and the `$owner` of each record of `$1`. The whole record comes in their place where that policy can hold a
+/// `prop:` matcher, whose property is then needed too, and where the record is no object, to fail its decode. That is for
+/// `$2` alone, which the walk judges next: another such record, or one with a rule over `$3` bytes, is only marked.
+const RULE_SQL: &str = "SELECT r.object_path, m.later, \
+    CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$policy' END, \
+    CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$owner' END, \
+    CASE WHEN NOT m.later AND w.whole THEN r.attrs END \
+    FROM (SELECT object_path, attrs #> '{}' AS attrs FROM object_attrs WHERE object_path = ANY($1::text[]) OFFSET 0) r \
+    CROSS JOIN LATERAL (SELECT COALESCE(jsonb_typeof(r.attrs) <> 'object' OR strpos(r.attrs->>'$policy', 'prop:') > 0 \
+    OR strpos(r.attrs->>'$policy', chr(92)) > 0, false) AS whole OFFSET 0) w \
+    CROSS JOIN LATERAL (SELECT r.object_path <> $2 AND (w.whole OR COALESCE(octet_length(r.attrs->>'$policy'), 0) \
+    + COALESCE(octet_length(r.attrs->>'$owner'), 0) > $3) AS later OFFSET 0) m";
+
+/// The longest rule that is read before the walk reaches its record.
+const MAX_AHEAD_BYTES: i32 = 16 * 1024;
+
+/// The rule of a row of [`RULE_SQL`] that came without its whole record.
+fn rule_row(row: &sqlx::postgres::PgRow) -> io::Result<Attrs> {
+    let mut rule = Attrs::new();
+    for (name, at) in [("$policy", 2), ("$owner", 3)] {
+        if let Some(value) = row.try_get(at).map_err(to_io)? {
+            rule.insert(name.to_string(), value);
+        }
+    }
+    Ok(rule)
+}
 
 /// One row of [`LOAD_ONLY_SQL`], its kept members decoded once.
 fn reduced_row(row: &sqlx::postgres::PgRow) -> io::Result<(Attrs, LeftOut)> {
@@ -1462,29 +1489,39 @@ impl Store for PgStore {
     fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
         self.get_rules(&mut std::iter::once(object_path.to_string()))?
             .remove(object_path)
-            .unwrap_or_else(|| Ok(Attrs::new()))
+            .unwrap_or_else(|| Err(io::Error::other("the store gave no answer for the rule asked for")))
     }
 
     fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
+        let mut paths = paths.peekable();
+        let Some(first) = paths.peek().cloned() else { return Ok(BTreeMap::new()) };
         let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
         let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
         if keys.is_empty() {
             return Ok(rules);
         }
+        let first = if has_nul(&first) { String::new() } else { first };
         #[cfg(test)]
         note_read_trip();
-        type Member = Option<serde_json::Value>;
         let pool = self.backend.pool();
-        let rows: Vec<(String, Member, Member, Member)> = self
-            .backend
-            .block(async move { sqlx::query_as(RULE_SQL).bind(&keys).fetch_all(&pool).await.map_err(to_io) })?;
-        for (path, policy, owner, whole) in rows {
-            let record = match whole {
-                Some(whole) => serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object")),
-                None => Ok([("$policy", policy), ("$owner", owner)]
-                    .into_iter()
-                    .filter_map(|(name, value)| value.map(|v| (name.to_string(), v)))
-                    .collect()),
+        let rows = self.backend.block(async move {
+            let asked = sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES);
+            asked.fetch_all(&pool).await.map_err(to_io)
+        })?;
+        for row in rows {
+            let path: String = row.try_get(0).map_err(to_io)?;
+            if row.try_get(1).map_err(to_io)? {
+                rules.remove(&path);
+                continue;
+            }
+            let record = match row.try_get::<Option<serde_json::Value>, _>(4).map_err(to_io) {
+                Err(e) => Err(e),
+                Ok(None) => rule_row(&row),
+                Ok(Some(whole)) => {
+                    #[cfg(test)]
+                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
+                    serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object"))
+                }
             };
             rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
         }
