@@ -1081,6 +1081,7 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let accepted_ops = state.accepted_ops.clone();
+    let regs = state.regs.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     // Both read before `state` moves: the slot step classifies under the router's own delegation
     // answer, and the shares take the budget the state holds.
@@ -1325,6 +1326,10 @@ pub(crate) async fn serve(
         if waiting > 0 {
             tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them");
         }
+        let queued = regs.firings_waiting();
+        if queued > 0 {
+            tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{queued} schedule or subscription firing(s) claimed and waiting for their turn at the stop; a stop does not wait for them, and one that has not started when the host exits is lost");
+        }
         let quiet = async {
             let _ = served.await;
         };
@@ -1347,6 +1352,11 @@ pub(crate) async fn serve(
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
+    // The loss is accepted (ADR-0045), but not in silence.
+    let lost = regs.close_firings();
+    if lost > 0 {
+        tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{lost} claimed schedule or subscription firing(s) had not started at the exit and will not run");
+    }
     println!("shutdown complete");
     match ended.faulted {
         Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),

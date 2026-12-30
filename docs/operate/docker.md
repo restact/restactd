@@ -34,8 +34,8 @@ A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours 
 Pin the image by digest so a change to a tag can’t change what you deploy.
 Set `VERSION` to the image tag from
 [GitHub Releases](https://github.com/restact/restactd/releases), omitting the
-leading `v`. For example, `VERSION=0.1.0-rc.3` selects the slim image of release
-`v0.1.0-rc.3`. Inspect your chosen tag.
+leading `v`. For example, `VERSION=0.1.0-rc.4` selects the slim image of release
+`v0.1.0-rc.4`. Inspect your chosen tag.
 
 ```sh
 docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
@@ -260,6 +260,8 @@ On the first `SIGTERM` or `SIGINT` the host accepts no new connection, ends ever
 Usually the host exits as soon as the running requests are answered. A slow client can hold it for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 seconds, 65 seconds by default. The host then closes the connections still open and logs how many. A second signal is the hard stop: it closes every connection at once, so a caller whose request is still running gets no answer and must check whether it took effect. A checkpoint or a reset that is running still completes before the exit, and so does a verb that is already executing.
 
 The host also waits, for the same 65 seconds at most, for the [asynchronous operations](../http-api.md#async-operations) it has answered with `202`. It goes on starting the waiting ones until `RESTACT_MAX_VERB_WALL_MS` before the end of that wait, 35 seconds after the signal by default, so that one started last can still finish in time. After that, or at a second signal, an operation that has not started is not run. It ends as failed with `unavailable`, which another node on the same PostgreSQL database shows to a poll, and its `Idempotency-Key` is released, so a retry with the same key runs the action. The host logs how many there were. When operations are waiting at the first signal it also logs a warning with their number and the length of that wait. If your supervisor kills the host before it starts or settles them, that warning is their only sign. It does not count operations already running or accepted after the signal. An operation that has started always runs to its end, and it can outlast the wait: the time to compile a verb and load its data does not count against the wall-clock limit, and a verb built into the host has no such limit.
+
+The host does not wait for [schedule and subscription firings](../guides/schedules.md) that are due but still waiting for their turn. They can start while the stop goes on, and one that has not started when the host exits is lost. If any wait at the first signal, a warning says how many, and if any are lost, a second one at the exit says how many. A host that is killed before it exits logs only the first.
 
 Set the grace period above that wait. Docker kills a container 10 seconds after `docker stop`, and Kubernetes a pod after 30 seconds, unless you say otherwise:
 

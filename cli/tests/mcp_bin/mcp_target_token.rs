@@ -7,8 +7,9 @@ use crate::ports::free_port;
 use restact::testing::{bounded, json_reply, mock_router, MockHost};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -111,8 +112,8 @@ async fn host() -> MockHost {
     .await
 }
 
-async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+async fn post(port: u16, body: &str, sid: Option<&str>) -> std::io::Result<(String, String)> {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
     let mut req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -122,8 +123,8 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
         req.push_str(&format!("mcp-session-id: {sid}\r\n"));
     }
     req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body.as_bytes()).await.unwrap();
+    s.write_all(req.as_bytes()).await?;
+    s.write_all(body.as_bytes()).await?;
     let mut buf = Vec::new();
     loop {
         let mut chunk = [0u8; 4096];
@@ -133,9 +134,36 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
         }
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
-    match text.split_once("\r\n\r\n") {
+    Ok(match text.split_once("\r\n\r\n") {
         Some((h, b)) => (h.into(), b.into()),
         None => (text, String::new()),
+    })
+}
+
+/// The session id `child`'s bridge answers `initialize` with, or how the child ended. An accepted connection
+/// alone does not show that the bridge is the one listening.
+async fn bridge_session(port: u16, child: &mut Child, stderr_of: &dyn Fn() -> String) -> Result<String, ExitStatus> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let answer = post(port, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#, None).await;
+        if let Some(status) = child.try_wait().unwrap() {
+            return Err(status);
+        }
+        if let Ok((head, body)) = &answer {
+            let sid = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()));
+            if let Some(sid) = sid {
+                return Ok(sid);
+            }
+            assert!(head.is_empty(), "initialize missing sid; head={head:?} body={body:?}; stderr: {}", stderr_of());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no session from the bridge; last answer: {answer:?}; stderr: {}",
+            stderr_of()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -148,7 +176,7 @@ async fn listen_run(
     let mut args = vec!["mcp"];
     args.extend_from_slice(extra_args);
     let mut attempts = 0;
-    let (mut child, port, sid) = loop {
+    let (mut child, port, sid, err_path) = loop {
         attempts += 1;
         let port = free_port();
         let err_path = work.0.join(format!("listen-{attempts}.stderr"));
@@ -164,37 +192,73 @@ async fn listen_run(
             .spawn_owned()
             .unwrap();
         let stderr_of = || std::fs::read_to_string(&err_path).unwrap_or_default();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut exited = None;
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "listener never came up; stderr: {}", stderr_of());
-            if let Some(status) = child.try_wait().unwrap() {
-                exited = Some(status);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if exited.is_none() {
-            let (head, body) = post(port, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#, None).await;
-            let sid = head
-                .lines()
-                .find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()));
-            exited = child.try_wait().unwrap();
-            match (sid, exited) {
-                (Some(sid), None) => break (child, port, sid),
-                (None, None) => panic!("initialize missing sid; head={head:?} body={body:?}"),
-                _ => {}
+        match bridge_session(port, &mut child, &stderr_of).await {
+            Ok(sid) => break (child, port, sid, err_path),
+            Err(status) => {
+                let stderr = stderr_of();
+                assert!(
+                    stderr.contains(BIND_ERR) && attempts < BIND_ATTEMPTS,
+                    "bridge exited ({status}); stderr: {stderr}"
+                );
             }
         }
-        let status = exited.expect("exited");
-        let stderr = stderr_of();
-        assert!(stderr.contains(BIND_ERR) && attempts < BIND_ATTEMPTS, "bridge exited ({status}); stderr: {stderr}");
     };
-    post(port, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, Some(&sid)).await;
-    post(port, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, Some(&sid)).await;
-    let _ = child.kill();
-    let _ = child.wait();
+    for body in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+    ] {
+        if let Err(e) = post(port, body, Some(&sid)).await {
+            let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+            panic!("{body}: {e}; the bridge's exit: {:?}; stderr: {stderr}", child.try_wait());
+        }
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    assert_eq!(status.signal(), Some(9), "the bridge ended by itself ({status}); stderr: {stderr}");
     host.requests()
+}
+
+#[tokio::test]
+async fn a_leftover_listener_is_not_taken_for_the_bridge() {
+    let port = free_port();
+    let leftover = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let mut bridge = Command::new("sleep").arg("30").spawn_owned().unwrap();
+    let served = std::thread::spawn(move || {
+        use std::io::Read;
+        drop(leftover.accept().unwrap());
+        drop(leftover);
+        std::thread::sleep(Duration::from_millis(300));
+        // A process another test is starting can still hold a copy of the leftover.
+        let listener = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let (mut s, _) = listener.accept().unwrap();
+        // The whole request is read first: closing with unread bytes resets the connection.
+        let mut request = Vec::new();
+        while !request.ends_with(b"}}}") {
+            let mut chunk = [0u8; 4096];
+            let n = s.read(&mut chunk).unwrap();
+            assert!(n > 0, "the request ended early");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nMcp-Session-Id: s1\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let session = bounded(bridge_session(port, &mut bridge, &String::new)).await;
+    assert_eq!(session.unwrap(), "s1");
+    served.join().unwrap();
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+}
+
+#[tokio::test]
+async fn a_bridge_that_ended_is_reported_with_its_exit() {
+    let mut bridge = Command::new("sh").args(["-c", "exit 3"]).spawn_owned().unwrap();
+    let ended = bounded(bridge_session(free_port(), &mut bridge, &String::new)).await;
+    assert_eq!(ended.unwrap_err().code(), Some(3));
 }
 
 fn answers_initialize(port: u16) -> bool {

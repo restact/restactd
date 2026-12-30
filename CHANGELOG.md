@@ -5,7 +5,7 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Third public release candidate of restactd, v0.1.0-rc.3: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
+Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
 ### Changed since v0.1.0-rc.3
 
@@ -25,9 +25,9 @@ These entries are newer than that candidate, and the sections after them describ
 
 ### Upgrading from an earlier release candidate
 
-This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking**, above and below, as well: some of them are new since then.
+This list covers the way from v0.1.0-rc.1. From v0.1.0-rc.2, read the entries marked **Breaking**, above and below, as well: some of them are new since then. From v0.1.0-rc.3, read "Changed since v0.1.0-rc.3" and the entry on servers with secrets below.
 
-- **Filesystem store, a Docker volume included:** coming from v0.1.0-rc.1, start v0.1.0-rc.3 on an empty data directory, because it refuses the old directory and its snapshots. Save what you need over HTTP with v0.1.0-rc.1 first. A v0.1.0-rc.2 directory has the format that v0.1.0-rc.3 reads; back it up first.
+- **Filesystem store, a Docker volume included:** coming from v0.1.0-rc.1, start v0.1.0-rc.4 on an empty data directory, because it refuses the old directory and its snapshots. Save what you need over HTTP with v0.1.0-rc.1 first. A v0.1.0-rc.2 or v0.1.0-rc.3 directory has the format that v0.1.0-rc.4 reads; back it up first.
 - **PostgreSQL:** back up the database first. A schema migration runs at boot and there is no downgrade.
 - **PostgreSQL, script verbs deployed without `produces`:** redeploy each one, so that its response type follows its code again.
 - **Compiled verbs that import `llm`:** rebuild them against this release's `wit/` or `sdk/rust`, and deploy them again.
@@ -327,6 +327,7 @@ Other new limits and refusals are marked **Breaking**, above and below. Two entr
 - A `:verb/policy` write whose check of the stored code fails answers as a deploy of that code does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
 - A host that is stopped goes on with the asynchronous operations it has answered `202`. One that was still waiting for its turn used to be lost without a trace. The host now starts waiting operations until `RESTACT_MAX_VERB_WALL_MS` before the end of the stop's wait. One that has not started by then, or at a second signal, ends as failed with `unavailable` and releases its `Idempotency-Key`, and the host logs how many there were. When operations are waiting at the first signal, a warning gives their number at once. See `docs/operate/docker.md`.
+- A host that is stopped says how many schedule and subscription firings it loses. A firing that is due but still waits for its turn when the host exits does not run, and nothing in the log said so. A warning at the first signal counts the waiting firings, and one at the exit counts those that were lost.
 - From the moment a reset (`POST /admin/reset`) clears the host until the store is wiped, a new request, and a listing, `?meta` read or event subscription still running, answers `503` `unavailable` with `Retry-After: 1`. The probes, discovery and `/openapi.json` still answer.
 - A request that finds no verb, or no accessor for an object, between a reset's clear and its return, or that is running when a host on PostgreSQL reloads its verbs and drops one, answers `503` `unavailable` with `Retry-After: 1`, not as if no verb were deployed.
 - With policy inheritance on, the host logs a warning for a seed manifest that lists an object before the container whose `$policy` covers it.
