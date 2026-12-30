@@ -1238,7 +1238,7 @@ fn deploy_verb_tool(
         ("mem_mb", "Memory limit for one run, in MiB."),
         ("wall_ms", "Wall-clock limit for one run, in milliseconds."),
     ] {
-        properties.insert(key.to_string(), serde_json::json!({"type": "integer", "minimum": 0, "description": what}));
+        properties.insert(key.to_string(), serde_json::json!({"type": "integer", "minimum": 1, "description": what}));
     }
     for (key, what) in [
         ("compose", "compose (calling other verbs)"),
@@ -3829,7 +3829,7 @@ mod tests {
         }
         for key in ["fuel", "mem_mb", "wall_ms"] {
             assert_eq!(props[key]["type"], "integer", "{key}");
-            assert!(props[key].get("minimum").is_some(), "{key}");
+            assert_eq!(props[key]["minimum"], 1, "{key}: the host refuses 0");
         }
         for key in ["compose", "object_data"] {
             assert_eq!(props[key]["enum"], json!(["deny"]), "{key}");
