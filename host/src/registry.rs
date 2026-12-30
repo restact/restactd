@@ -2278,6 +2278,18 @@ mod tests {
         }
     }
 
+    /// Only a `shared` declaration at exactly the asked definition counts as one.
+    #[test]
+    fn an_instance_declaration_does_not_declare_a_shared_name() {
+        let r = Registry::new();
+        let shared = |name: &str| PropertyDef { scope: PropScope::Shared, ..pdef(name) };
+        r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title"), shared("count")]));
+        r.insert("docs", "list", dv_with_props(VerbKind::Function, vec![shared("title")]));
+        let ask = |name| r.undeclared_shared(None, "docs/{id}", BTreeSet::from([name])).expect("no store is read");
+        assert_eq!(ask("count"), None, "control: declared shared here");
+        assert_eq!(ask("title"), Some("title"), "instance here, and shared only at the parent");
+    }
+
     /// Reads and discovery share the stored declarations instead of copying them, unused defaults included
     /// (restactd#2360).
     #[test]
