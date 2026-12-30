@@ -36,7 +36,7 @@ read-limit-test.sh 71 0
 refuse-subject-test.sh 356 2
 replay-floor-test.sh 367 6
 response-budget-test.sh 96 2
-schedule-test.sh 290 8
+schedule-test.sh 309 10
 sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
