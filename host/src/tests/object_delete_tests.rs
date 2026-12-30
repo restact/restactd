@@ -1710,7 +1710,12 @@ async fn od_shared_write_after_a_delete_in_one_frame_is_kept() {
                 assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
             }
         }
-        // The definition goes while the frame runs: the shared value has none left, so the call is refused whole.
+    }
+}
+
+/// The definition goes while the frame runs: its shared write has none left, so the call is refused whole.
+async fn od_shared_write_after_a_delete_is_refused_without_its_definition() {
+    for b in backends() {
         for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
             let n = format!("{} {level}", b.name);
             let fx = Fx::new(b.store.clone(), cfg.strict()).await;
@@ -1898,6 +1903,7 @@ fn od_strict_cases() {
         od_shared_state_follows_the_binding_mode,
         od_delete_keeps_the_shared_state_of_definitions_it_leaves,
         od_shared_write_after_a_delete_in_one_frame_is_kept,
+        od_shared_write_after_a_delete_is_refused_without_its_definition,
         od_verb_propagated_object_binding_keeps_code,
         od_forged_object_binding_is_invalid_input,
     );

@@ -228,7 +228,8 @@ async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
             let s = set_up(fx, Read::BufferedHolder, OWNER).await;
             set_props(&s.fx, &s.above, vec![prop(REFERENCE, "instance", OWNER, WRITERS)]);
             let ops = format!("setat {ws} {REFERENCE} bob\n{}\ngetat {ws}/o {MEMBER}", s.fx.hold(), ws = s.ws);
-            let route = format!("{}/h:run", s.fx.root);
+            let route = format!("{}/h:rec", s.fx.root);
+            let seen = register_recording(&s.fx.exec, &route);
             let out =
                 s.fx.held_result("bob", &route, &ops, || async {
                     let Some(change) = change else { return };
@@ -241,16 +242,14 @@ async fn a_reference_the_call_wrote_does_not_admit_from_an_older_copy() {
                     }
                 })
                 .await;
-            if matches!(change, Some(Change::Removed)) {
-                // The written reference has no declaration left, so the call is refused and shows nothing.
-                if !matches!(out, Err(InvokeError::Busy { .. })) {
-                    wrong.push(format!("[{}] {change:?}: not refused", b.name));
-                }
-                continue;
+            // The written reference has no declaration left, so the commit refuses the call.
+            let refused = matches!(out, Err(InvokeError::Busy { .. }));
+            if refused != matches!(change, Some(Change::Removed)) || (out.is_err() && !refused) {
+                wrong.push(format!("[{}] {change:?}: refused {refused}", b.name));
             }
-            let out = out.unwrap_or_else(|e| panic!("[{}] {change:?}: {e:?}", b.name));
-            assert_eq!(out.first().map(String::as_str), Some("ok"), "[{}] {change:?}: the write was refused", b.name);
-            if out.last().map(String::as_str) != Some(NONE) {
+            let seen = seen.lock().expect("answers");
+            assert_eq!(seen.first().map(String::as_str), Some("ok"), "[{}] {change:?}: the write was refused", b.name);
+            if seen.last().map(String::as_str) != Some(NONE) {
                 wrong.push(format!("[{}] {change:?}", b.name));
             }
         }

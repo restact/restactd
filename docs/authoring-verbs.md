@@ -340,7 +340,8 @@ not the object's own, and a `set` or `remove` follows the new declaration.
 Two kinds of write are then refused with `unavailable`, at the latest when the call commits
 ([Store failures at commit](http-api.md#store-failures-at-commit)):
 
-- a write that the call made to the property before it moved between `instance` and `shared`;
+- a write that the call made to the property before its value moved: between `instance` and `shared`, or from one
+  definition's shared value to another's;
 - a value that the call writes to the property, before or after the change, when its declaration was removed and none
   applies any more. A removal of the property is not refused.
 

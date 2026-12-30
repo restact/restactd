@@ -78,13 +78,19 @@ async fn a_refusal_judged_by_a_rule_that_changed_is_made_again() {
         let fx = Fx::new(b.store.clone(), Cfg::default()).await;
         let s = set_up(fx, Place::Ancestor, OWNER).await;
         s.fx.put(&s.row, serde_json::json!({ "x": "1", MEMBER: "v".repeat(8192) })).await;
+        let bounded = || {
+            let read = reader(&s);
+            std::thread::spawn(move || {
+                let _bound = LimitOverride::set(4096);
+                read()
+            })
+        };
+        declare(&s.fx, &s.keep, "instance", false, PUBLIC, OWNER);
+        assert_eq!(bounded().join().expect("reader thread"), Got::Other, "control: refused under the open rule");
+        declare(&s.fx, &s.keep, "instance", false, OWNER, OWNER);
         let (reached, go, hook) = stop();
         s.fx.fault.after_next_get_attrs(&s.row, hook);
-        let read = reader(&s);
-        let thread = std::thread::spawn(move || {
-            let _bound = LimitOverride::set(4096);
-            read()
-        });
+        let thread = bounded();
         assert!(held(&reached, &thread), "the hold did not fire");
         s.fx.put(&s.row, serde_json::json!({ "x": "1", MEMBER: OTHER })).await;
         declare(&s.fx, &s.keep, "instance", false, PUBLIC, OWNER);
