@@ -7,6 +7,7 @@ use crate::ports::free_port;
 use restact::testing::{bounded, json_reply, mock_router, MockHost};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -211,11 +212,10 @@ async fn listen_run(
             panic!("{body}: {e}; the bridge's exit: {:?}; stderr: {stderr}", child.try_wait());
         }
     }
-    if let Some(status) = child.try_wait().unwrap() {
-        panic!("bridge exited ({status}); stderr: {}", std::fs::read_to_string(&err_path).unwrap_or_default());
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    assert_eq!(status.signal(), Some(9), "the bridge ended by itself ({status}); stderr: {stderr}");
     host.requests()
 }
 

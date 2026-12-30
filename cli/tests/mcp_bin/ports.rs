@@ -1,6 +1,6 @@
 //! The ports the listening bridges of this test binary use.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use tokio::net::TcpSocket;
@@ -53,14 +53,13 @@ fn a_port_is_handed_out_once_and_never_by_a_port_0_bind() {
     assert!(TcpListener::bind(("127.0.0.1", slot())).is_err(), "another test process can take this slot");
 }
 
+// Linux only: elsewhere a bound socket can keep a bridge from its port.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_leftover_copy_of_the_port_check_takes_no_connection_and_blocks_no_bridge() {
     let port = free_port();
     let _leftover = claim(port).unwrap();
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port check accepts connections");
-    // Elsewhere a bridge can fail to bind beside the copy, which its tests retry.
-    #[cfg(not(target_os = "linux"))]
-    drop(_leftover);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the port check accepts connections");
     let _bridge = TcpListener::bind(("127.0.0.1", port)).expect("the port check blocks the bridge");
     assert!(claim(port).is_err(), "a port in use passes the check");
 }
