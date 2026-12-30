@@ -13,7 +13,7 @@ If you send a frame to the wrong component, it returns `internal` ("unsupported 
 
 The runtime implements `restactd:wasm-runner/runner`, defined in `wit-runner/fuel.wit`. It imports the
 standard `host`, `object`, `event`, `llm`, `identity`, `request` and `response` interfaces. In place of `compose`, the host
-must bind the private `fuel` interface (`compose` and `settle`) before it can instantiate the runtime.
+must bind the private `fuel` interface (`compose`, `compose-limited` and `settle`) before it can instantiate the runtime.
 This lets the host track one fuel budget across the entire call tree. See `harness/src/tree.rs` for a
 reference ledger and `harness/tests/tree_fuel.rs` for tests that run the component against it.
 

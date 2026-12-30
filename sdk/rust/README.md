@@ -59,7 +59,7 @@ the component's actual imports against its grants.
 | features | reachable host capabilities |
 |---|---|
 | none | `host`: `log`, and `api_root`, the path of the API root for the links a verb writes |
-| `compose` | `host`, `compose` (call other verbs under the shared budget) |
+| `compose` | `host`, `compose` (call other verbs under the shared budget, with limits for one call through `compose_limited`) |
 | `object` | `host`, `object` (the bound object's data), `identity` (the caller) |
 | `compose,object` | all of the above |
 | `event` (implies `object`) | `host`, `object`, `identity`, `event` (publish to a topic) |
@@ -69,12 +69,16 @@ the component's actual imports against its grants.
 With `http`, `restact_sdk::http` wraps `request::{method, header, query, query_all}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
-`set_at`, `set_at_if`, `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at` and the paginated `query`), and
+`set_at`, `set_at_if`, `update_at`, `update_at_if`, `remove`, `remove_at`, `delete`, `delete_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `remove_bytes`, `remove_bytes_at`, `set_subject`, `set_subject_at`, the paginated `query` and `query_select`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
 `groups`, `claim`, `subject_kind`). By default `subject` is an opaque pairwise identifier and `claim` returns none except operator-listed names ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)); `set_subject` stores the real subject. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.
 
-`get`, `set`, `get_at`, `set_at`, `set_at_if` and `query` rows carry an `object::PropertyValue` (`Text(String)` for a
+The server has to advertise `composition-limits` for `compose_limited`, `object-update` for
+`object::update_at` and `object::update_at_if`, and `verb-object-query-select` for `object::query_select`. A
+component imports these functions only if it calls them.
+
+`get`, `set`, `get_at`, `set_at`, `set_at_if`, `update_at`, `update_at_if`, `query` and `query_select` rows carry an `object::PropertyValue` (`Text(String)` for a
 JSON string, `Json(String)` for any other JSON value as text; ADR-0136). The optional `json` feature (adds `serde_json`) implements `TryFrom<serde_json::Value> for PropertyValue` (a string is `Text`,
 anything else `Json` in RFC 8785 canonical form, top-level null is `invalid-input`) and the reverse
 `TryFrom<PropertyValue> for serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload (range ±(2^53−1), depth 64, well-formedness); the host refuses a bad one with `invalid-input`.

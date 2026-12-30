@@ -217,6 +217,59 @@ impl NativeCtx {
         self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, false))
     }
 
+    /// Write a string property only if an object is stored at `path` (`object.update-at`): never creates.
+    pub fn update_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
+        self.update_value_at(path, name, &serde_json::Value::String(value.to_string()))
+    }
+    /// [`Self::update_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn update_value_at(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.probed(|s| {
+            s.write_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, super::PropWrite::Update)
+        })
+    }
+    /// [`Self::update_at`], only if the property `compare` names (`name` with none) equals `expected`, or only
+    /// if it is absent when `expected` is `None` (`object.update-at-if`). The swap commits at the call; refused
+    /// `unsupported-consistency` at the `atomic-invocation` level.
+    pub fn update_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &str,
+        expected: Option<&str>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        let text = |v: &str| serde_json::Value::String(v.to_string());
+        let expected = expected.map(text);
+        self.update_value_at_if(path, name, &text(value), expected.as_ref(), compare)
+    }
+    /// [`Self::update_at_if`] of any JSON value but `null`, compared with its JSON type; the number rule applies to
+    /// both values (`invalid-input`).
+    pub fn update_value_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &serde_json::Value,
+        expected: Option<&serde_json::Value>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let stored_form = |v: &serde_json::Value| {
+            crate::canonical_json::normalize_value(v.clone()).map_err(|e| ie("invalid-input", e.to_string()))
+        };
+        let v = stored_form(value)?;
+        let expected = expected.map(stored_form).transpose()?;
+        let swap = super::Swap::Update { compare: compare.map(str::to_string) };
+        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, expected, swap))
+    }
+
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
@@ -257,6 +310,19 @@ impl NativeCtx {
         self.effects_open()?;
         // The child runs its own probe scopes; only this frame's own refusal can leave the flag set.
         let r = self.inner.compose_invoke_inner(verb.to_string(), input);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        r
+    }
+
+    /// [`Self::compose`] within `limits` (`compose.invoke-limited`): `call-limit` when one of them ended the call.
+    pub fn compose_limited(
+        &mut self,
+        verb: &str,
+        input: Vec<u8>,
+        limits: CallLimits,
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.effects_open()?;
+        let r = self.inner.compose_within(verb.to_string(), input, Some(limits));
         PROBE_TIMED_OUT.with(|c| c.set(false));
         r
     }

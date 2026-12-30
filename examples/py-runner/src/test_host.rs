@@ -29,6 +29,7 @@ struct State {
     text: Option<String>,
     json: Option<String>,
     error: Option<(String, String)>,
+    row: Option<(String, String, String)>,
 }
 
 thread_local! {
@@ -49,6 +50,12 @@ pub fn set_text(v: Option<&str>) {
 /// (verbatim, so a test can hand the runner text it cannot parse). Takes precedence over `set_text`.
 pub fn set_json(v: Option<&str>) {
     STATE.with(|s| s.borrow_mut().json = v.map(str::to_string));
+}
+
+/// Make `object::query_select` return one row, `(path, property name, text value)`, and a cursor
+/// after it.
+pub fn set_row(path: &str, name: &str, value: &str) {
+    STATE.with(|s| s.borrow_mut().row = Some((path.to_string(), name.to_string(), value.to_string())));
 }
 
 fn pv_out() -> Option<crate::bindings::rest_act::plugin::object::PropertyValue> {
@@ -98,6 +105,19 @@ pub mod compose {
     use super::*;
     pub fn invoke(verb: &str, input: &[u8]) -> Result<Vec<u8>, InvocationError> {
         rec("compose::invoke", vec![verb.to_string(), String::from_utf8_lossy(input).into_owned()]);
+        failure().map_or_else(|| Ok(Vec::new()), Err)
+    }
+    pub use crate::bindings::rest_act::plugin::compose::CallLimits;
+    pub fn invoke_limited(verb: &str, input: &[u8], limits: CallLimits) -> Result<Vec<u8>, InvocationError> {
+        rec(
+            "compose::invoke_limited",
+            vec![
+                verb.to_string(),
+                String::from_utf8_lossy(input).into_owned(),
+                limits.fuel.map_or_else(|| "<none>".to_string(), |v| v.to_string()),
+                limits.wall_ms.map_or_else(|| "<none>".to_string(), |v| v.to_string()),
+            ],
+        );
         failure().map_or_else(|| Ok(Vec::new()), Err)
     }
 }
@@ -200,7 +220,9 @@ pub mod response {
 
 pub mod object {
     use super::*;
-    pub use crate::bindings::rest_act::plugin::object::{ObjectShape, PropertyValue, QueryCursor, QueryPage};
+    pub use crate::bindings::rest_act::plugin::object::{
+        ObjectShape, PropertyValue, QueryCursor, QueryObject, QueryPage,
+    };
 
     /// Recorded form: a `text` as itself, a `json` as `json:<text>`.
     fn pv(v: &PropertyValue) -> String {
@@ -277,6 +299,63 @@ pub mod object {
         );
         unit()
     }
+    pub fn update_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
+        rec("object::update_at", vec![path.to_string(), name.to_string(), pv(value)]);
+        unit()
+    }
+    pub fn update_at_if(
+        path: &str,
+        name: &str,
+        value: &PropertyValue,
+        expected: Option<&PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        rec(
+            "object::update_at_if",
+            vec![
+                path.to_string(),
+                name.to_string(),
+                pv(value),
+                expected.map_or_else(|| "<none>".to_string(), pv),
+                opt(compare),
+            ],
+        );
+        unit()
+    }
+    pub fn query_select(
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        cursor: Option<&QueryCursor>,
+        properties: &[String],
+    ) -> QueryPage {
+        rec(
+            "object::query_select",
+            vec![
+                prefix.to_string(),
+                opt(order_by),
+                descending.to_string(),
+                predicate.map_or_else(|| "<none>".to_string(), |(k, v)| format!("{k}={v}")),
+                limit.to_string(),
+                cursor.map_or_else(|| "<none>".to_string(), |c| format!("{}|{}", c.order_value, c.path)),
+                // Debug form, so an empty list differs from a list of one empty name.
+                format!("{properties:?}"),
+            ],
+        );
+        match STATE.with(|s| s.borrow().row.clone()) {
+            None => QueryPage { objects: Vec::new(), cursor: None },
+            Some((path, name, value)) => QueryPage {
+                objects: vec![QueryObject {
+                    path: path.clone(),
+                    properties: vec![(name, PropertyValue::Text(value))],
+                    order_value: PropertyValue::Text(path.clone()),
+                }],
+                cursor: Some(QueryCursor { order_value: path.clone(), path }),
+            },
+        }
+    }
     pub fn shape() -> ObjectShape {
         rec("object::shape", vec![]);
         shape_value()
@@ -334,6 +413,7 @@ mod pins {
     pin!(fn(real::host::LogLevel, &str); real::host::log, dbl::host::log);
     pin!(fn() -> String; real::host::api_root, dbl::host::api_root);
     pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
+    pin!(fn(&str, &[u8], real::compose::CallLimits) -> Result<Vec<u8>, E>; real::compose::invoke_limited, dbl::compose::invoke_limited);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
     pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
     pin!(fn() -> Option<String>; real::identity::subject, dbl::identity::subject);
@@ -366,6 +446,15 @@ mod pins {
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
+    pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::update_at, dbl::object::update_at);
+    pin!(
+        fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>, Option<&str>) -> Result<(), E>;
+        real::object::update_at_if, dbl::object::update_at_if
+    );
+    pin!(
+        fn(&str, Option<&str>, bool, Option<(&str, &str)>, u32, Option<&real::object::QueryCursor>, &[String]) -> real::object::QueryPage;
+        real::object::query_select, dbl::object::query_select
+    );
     pin!(fn() -> real::object::ObjectShape; real::object::shape, dbl::object::shape);
     pin!(fn(&str) -> real::object::ObjectShape; real::object::shape_at, dbl::object::shape_at);
     pin!(fn() -> Option<(String, Vec<u8>)>; real::object::get_bytes, dbl::object::get_bytes);

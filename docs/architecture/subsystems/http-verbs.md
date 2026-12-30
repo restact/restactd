@@ -257,7 +257,7 @@ capturing bus (an isolation worker) takes no marks and publishes as is, since th
 run.
 
 An HTTP frame composes functions only. At run time a compose to an action, or one admitted only by
-a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if` in an HTTP frame
+a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if` or `update-at-if` in an HTTP frame
 is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
 `object-cas` stays advertised. From a function beneath the frame it is refused as a function's
 write.

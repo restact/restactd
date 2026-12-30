@@ -158,6 +158,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/BADTOKEN-401" Core "Authentication";
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
+    "AUTHZ/UPDATE-NONREADER" Objects "Object Data Access";
+    "AUTHZ/UPDATE-COMPARE-ACL" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
@@ -287,6 +289,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
     "CORE/LIM-05" Core "Resource Limits";
+    "CORE/COMPLIMIT-TOKEN" Core "Composition";
     "CORE/META-ENTRY" Core "Verb properties (the program itself)";
     "CORE/METH-01" Core "HTTP Method Semantics";
     "CORE/METH-02" Core "HTTP Method Semantics";
@@ -378,6 +381,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COMP-04" Core "Composition";
     "OPT/COMP-05" Core "Composition";
     "OPT/COMP-06" Core "Composition";
+    "OPT/COMPLIMIT-FITS" Core "Composition";
+    "OPT/COMPLIMIT-FUEL" Core "Composition";
+    "OPT/COMPLIMIT-INVALID" Core "Composition";
+    "OPT/COMPLIMIT-LAST" Core "Composition";
+    "OPT/COMPLIMIT-OWN" Core "Composition";
+    "OPT/COMPLIMIT-PASSED-ON" Core "Composition";
+    "OPT/COMPLIMIT-TIME" Core "Composition";
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
@@ -498,6 +508,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-SET" Core "Invocation write scope";
     "OPT/WSCOPE-SETAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETATIF" Core "Invocation write scope";
+    "OPT/WSCOPE-UPDATEAT" Core "Invocation write scope";
+    "OPT/WSCOPE-UPDATEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVE" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVEAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTES" Core "Invocation write scope";
@@ -659,9 +671,11 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-02" Objects "Object Data Access";
+    "OPT/OBJQUERY-SELECT-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";
+    "OPT/OBJUPDATE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";
