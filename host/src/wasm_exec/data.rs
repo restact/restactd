@@ -2575,6 +2575,19 @@ impl ExecCtx {
     /// what `need` asks for, else a fresh store read (see [`AncestorMemo`]). A plain read with no
     /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call.
     fn ancestor(&self, path: &str, floor: &mut Floor, need: Need<'_>) -> std::io::Result<Ancestor> {
+        self.ancestor_of(path, floor, need, &mut Ahead::default(), &Vec::new)
+    }
+
+    /// [`ancestor`](Self::ancestor) in a walk: `rest` is what the walk may ask next, and `ahead` what the store has
+    /// answered of it already.
+    fn ancestor_of(
+        &self,
+        path: &str,
+        floor: &mut Floor,
+        need: Need<'_>,
+        ahead: &mut Ahead,
+        rest: &dyn Fn() -> Vec<String>,
+    ) -> std::io::Result<Ancestor> {
         let hit = ANCESTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let m = m.as_mut()?;
@@ -2586,10 +2599,22 @@ impl ExecCtx {
         if let Some(found) = hit {
             return Ok(found);
         }
-        let record = std::rc::Rc::new(self.store.get_attrs(path)?);
+        let whole = need.of_whole() || ANCESTOR_MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.held_whole(path)));
+        let record = if whole {
+            // A walk may not judge a record read before the one below it.
+            ahead.clear();
+            self.store.get_attrs(path)?
+        } else {
+            if !ahead.contains_key(path) {
+                let asked = std::iter::once_with(|| path.to_string());
+                *ahead = self.store.get_rules(&mut asked.chain(std::iter::once_with(rest).flatten()))?;
+            }
+            ahead.remove(path).unwrap_or_else(|| self.store.get_rule(path))?
+        };
+        let record = std::rc::Rc::new(record);
         let (governance, parsed) = Governance::of(&record, self.policy_inheritance);
         let (inherit, policy) = parsed.map_or((None, None), |(inherit, policy)| (Some(inherit), Some(policy)));
-        let found = Ancestor { governance, record: Some(record), policy, inherit, bytes: 0 };
+        let found = Ancestor { governance, record: Some(record), whole, policy, inherit, bytes: 0 };
         with_memo(|m| {
             m.count(path, floor, need, &found.governance);
             floor.held = m.keep(path, found.clone());
@@ -5563,10 +5588,10 @@ impl ExecCtx {
         let mut floor = ancestor_memo_floor(object_path);
         let holder = seek != Seek::Anchor;
         let mut nearest = None;
-        for anc in ancestor_paths(object_path) {
-            if skip.is_some_and(|s| s.contains(&anc)) {
-                continue;
-            }
+        let mut ahead = Ahead::default();
+        let path = plain_path(object_path);
+        let left = |anc: &&str| !skip.is_some_and(|s| s.contains(*anc));
+        for anc in ancestors(&path).filter(left) {
             let need = if visit.is_some() {
                 Need::Record
             } else if holder && nearest.is_none() {
@@ -5574,22 +5599,26 @@ impl ExecCtx {
             } else {
                 Need::Governance
             };
-            let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            let found = self
+                .ancestor_of(anc, &mut floor, need, &mut ahead, &|| {
+                    ancestors(anc).filter(left).map(String::from).collect()
+                })
+                .map_err(|e| AnchorWalkError::Store(e.to_string()))?;
             if let Some(visit) = visit.as_mut() {
                 // Skipping a record would leave the replay floor too low.
                 let Some(record) = &found.record else {
                     return Err(AnchorWalkError::Store("an ancestor record is missing from the walk".to_string()));
                 };
-                visit(&anc, record);
+                visit(anc, record);
             }
             match &found.governance {
                 // An unmarked ancestor policy governs only itself; keep walking.
                 Governance::GovernsNothing => {}
-                Governance::Anchor(record) => return Ok(Climbed::Anchor((anc, record.clone()))),
+                Governance::Anchor(record) => return Ok(Climbed::Anchor((anc.to_string(), record.clone()))),
                 Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
             if holder && nearest.is_none() && found.record.as_deref().is_some_and(|r| r.contains_key("$policy")) {
-                nearest = Some((anc, found));
+                nearest = Some((anc.to_string(), found));
                 if !self.policy_inheritance || seek == Seek::NearestHolder {
                     break;
                 }
@@ -7410,6 +7439,8 @@ struct Ancestor {
     governance: Governance,
     /// `None` only in a memo entry of a governance-only scope.
     record: Option<std::rc::Rc<crate::store::Attrs>>,
+    /// `record` is all that is stored, not only [`crate::store::rule_of`] it.
+    whole: bool,
     /// The record's `$policy` as the read parsed it; a memo entry keeps none.
     policy: Option<std::rc::Rc<ParsedRule>>,
     /// The `inherit` of that `$policy`, where the read parsed it.
@@ -7427,6 +7458,20 @@ enum Need<'a> {
     Record,
 }
 
+impl Need<'_> {
+    /// Whether it asks for more than [`crate::store::rule_of`] the record.
+    fn of_whole(self) -> bool {
+        match self {
+            Need::Governance => false,
+            Need::Holder(names) => names.iter().any(|name| *name != "$policy"),
+            Need::Record => true,
+        }
+    }
+}
+
+/// Rules read in one store request with that of a record farther down, for the walk that asked.
+type Ahead = BTreeMap<String, std::io::Result<crate::store::Attrs>>;
+
 /// The stamps of the record a walk has judged so far: of its real read, and of the read the ancestor-read bound
 /// counts.
 #[derive(Clone, Copy, Default)]
@@ -7441,6 +7486,8 @@ struct Note {
     stamp: u64,
     governance: Governance,
     names: std::collections::BTreeSet<String>,
+    /// `names` is every name stored, as [`Ancestor::whole`].
+    whole: bool,
 }
 
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
@@ -7494,18 +7541,27 @@ impl AncestorMemo {
 
     fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
         if let Some((stamp, entry)) = self.entries.get(path) {
-            let answers = entry.record.is_some() || matches!(need, Need::Governance);
+            let answers =
+                (entry.record.is_some() && (entry.whole || !need.of_whole())) || matches!(need, Need::Governance);
             return (*stamp > floor && answers).then(|| (*stamp, entry.clone()));
         }
         let note = self.notes.get(path)?;
         let answers = match need {
             Need::Governance => true,
-            Need::Holder(names) => names.iter().all(|name| !note.names.contains(*name)),
+            Need::Holder(names) => {
+                (note.whole || !need.of_whole()) && names.iter().all(|name| !note.names.contains(*name))
+            }
             Need::Record => false,
         };
-        let found =
-            Ancestor { governance: note.governance.clone(), record: None, policy: None, inherit: None, bytes: 0 };
+        let governance = note.governance.clone();
+        let found = Ancestor { governance, record: None, whole: note.whole, policy: None, inherit: None, bytes: 0 };
         (note.stamp > floor && answers).then_some((note.stamp, found))
+    }
+
+    /// Whether the last read of `path` was of the whole record: the next one is then too, so that readers which ask
+    /// by turns for a rule and for a value do not each read it anew.
+    fn held_whole(&self, path: &str) -> bool {
+        self.entries.get(path).map(|(_, e)| e.whole).or_else(|| self.notes.get(path).map(|n| n.whole)) == Some(true)
     }
 
     /// Counts one lookup, unless a memo that had dropped nothing would have answered it.
@@ -7560,10 +7616,10 @@ impl AncestorMemo {
         for (path, (stamp, entry)) in self.entries.drain() {
             let Some(record) = entry.record else { continue };
             let governance = match entry.governance {
-                Governance::Anchor(anchor) => Governance::Anchor(std::rc::Rc::new(cut_to_verdict(&anchor))),
+                Governance::Anchor(anchor) => Governance::Anchor(std::rc::Rc::new(crate::store::rule_of(&anchor))),
                 other => other,
             };
-            let note = Note { stamp, governance, names: record.keys().cloned().collect() };
+            let note = Note { stamp, governance, names: record.keys().cloned().collect(), whole: entry.whole };
             self.note_bytes.add(note_size(&note));
             if let Some(old) = self.notes.insert(path, note) {
                 self.note_bytes.give_back(note_size(&old));
@@ -7620,22 +7676,6 @@ fn memoised_naming(
     p: &Principal,
 ) -> Option<std::rc::Rc<crate::store::Attrs>> {
     ANCESTOR_MEMO.with(|m| m.borrow_mut().as_mut().map(|memo| memo.naming(record, p)))
-}
-
-/// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
-fn cut_to_verdict(anchor: &crate::store::Attrs) -> crate::store::Attrs {
-    let stored = anchor.str_of("$policy").and_then(crate::store::parse_object_policy).unwrap_or_default();
-    let (policy, list) = (stored.to_policy(), stored.list_subjects().unwrap_or_default());
-    let lists = [&policy.read, &policy.write, &policy.delete, &list];
-    let named = lists.into_iter().flatten().filter_map(|s| match s {
-        crate::policy::Subject::Prop(name) => Some(name.as_str()),
-        _ => None,
-    });
-    ["$policy", "$owner"]
-        .into_iter()
-        .chain(named)
-        .filter_map(|name| anchor.get_key_value(name).map(|(k, v)| (k.clone(), v.clone())))
-        .collect()
 }
 
 thread_local! {
@@ -8473,14 +8513,23 @@ pub(crate) fn check_object_size_stamped(
 /// `a/b/c` → `["a/b", "a"]`; a single-segment path → `[]`. Backs value inheritance
 /// (ADR-0031), which reads the nearest ancestor that holds the property.
 pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
-    let mut segs: Vec<&str> = object_path.split('/').filter(|s| !s.is_empty()).collect();
-    segs.pop(); // drop the object itself
-    let mut out = Vec::new();
-    while !segs.is_empty() {
-        out.push(segs.join("/"));
-        segs.pop();
+    ancestors(&plain_path(object_path)).map(String::from).collect()
+}
+
+/// `path` with its empty segments left out.
+fn plain_path(path: &str) -> Cow<'_, str> {
+    if path.split('/').all(|s| !s.is_empty()) {
+        return Cow::Borrowed(path);
     }
-    out
+    Cow::Owned(path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"))
+}
+
+/// [`ancestor_paths`] of a [`plain_path`], as parts of it.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    fn parent(path: &str) -> Option<&str> {
+        path.rfind('/').map(|end| &path[..end])
+    }
+    std::iter::successors(parent(path), |above| parent(above))
 }
 
 #[cfg(test)]
@@ -8503,6 +8552,9 @@ mod page_end_tests;
 
 #[cfg(test)]
 mod page_limit_tests;
+
+#[cfg(test)]
+mod rule_read_tests;
 
 #[cfg(test)]
 mod query_select_tests;
@@ -8576,6 +8628,7 @@ mod tests {
             assert!(ancestor_paths("").is_empty());
             // Leading/trailing/internal empty segments are ignored.
             assert_eq!(ancestor_paths("/x/y/"), vec!["x".to_string()]);
+            assert_eq!(ancestor_paths("a//b/c"), vec!["a/b".to_string(), "a".to_string()]);
         }
         /// Regression (ADR-0031 existence semantics): a never-created path under a
         /// prototype that declares an `inherit` default must be ABSENT (`read_object`
@@ -10874,7 +10927,7 @@ mod tests {
                 let record = std::rc::Rc::new(listing_bob(true, Some(anchor.clone())));
                 let (governance, parsed) = Governance::of(&record, true);
                 let (inherit, policy) = parsed.unzip();
-                Ancestor { governance, record: Some(record), policy, inherit, bytes: 0 }
+                Ancestor { governance, record: Some(record), whole: true, policy, inherit, bytes: 0 }
             };
             let mut memo = AncestorMemo { bound: Some(1 << 20), ..Default::default() };
             memo.keep("ws/h", read());
