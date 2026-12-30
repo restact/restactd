@@ -26,6 +26,7 @@ use crate::tests::compile_iso_tests::exit_of;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const LEVELS: [&str; 3] = ["eventual", "conditional", "atomic-invocation"];
 const ALL_IMPORTS: [&str; 5] = [
@@ -116,6 +117,7 @@ pub(crate) struct Tune {
     pub(crate) quotas: Option<Arc<crate::quota::Quotas>>,
     pub(crate) storage_cap: Option<u64>,
     pub(crate) fault: bool,
+    pub(crate) checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
 }
 
 #[allow(dead_code)]
@@ -193,6 +195,7 @@ impl Rig {
         if let Some(q) = &tune.quotas {
             inner.ctx.quotas = q.clone();
         }
+        inner.set_site_checks(tune.checks.clone());
         let bus = inner.event_bus();
         let quotas = inner.ctx.quotas.clone();
         let hold = hold.then(|| Hold::new(dir.path()));
@@ -613,6 +616,199 @@ fn remove_and_remove_at_are_buffered_under_isolation() {
                 );
             }
         }
+    }
+}
+
+/// Kills: an `update-at` that commits from a discarded frame or creates an object in the worker, and a
+/// compare-and-swap from an HTTP frame.
+#[test]
+fn update_at_is_held_and_never_creates_under_isolation() {
+    for be in backends() {
+        for level in LEVELS {
+            for (code, value) in [(409u16, "v0"), (201, "u1")] {
+                let r = Rig::new(be, level);
+                let w = world(&r, Some(decl()), &[]);
+                let free = format!("{}-free", w.foreign);
+                let ops = [
+                    json!({"op": "update-at", "value": "u1"}),
+                    json!({"op": "update-at", "path": w.foreign, "value": "u1"}),
+                    json!({"op": "update-at", "path": free, "value": "u1"}),
+                    json!({"op": "update-at-if", "path": w.foreign, "value": "u2", "expected": "v0"}),
+                    status(code),
+                ];
+                let o = r.http(&w.route, &ops, "POST").expect("runs");
+                let t = text(&o);
+                assert!(t.starts_with("ERR:not-found:"), "[{be:?}/{level}] the free path: {t}");
+                assert!(t.contains(";ERR:unsupported-consistency:"), "[{be:?}/{level}] update-at-if: {t}");
+                assert_eq!(
+                    (r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()),
+                    (Some(value), Some(value)),
+                    "[{be:?}/{level}] {code}"
+                );
+                assert!(r.store.get_attrs(&free).unwrap_or_default().is_empty(), "[{be:?}/{level}] nothing made");
+            }
+        }
+    }
+}
+
+/// An object deleted after the parent resolved the call and before the worker ran it is not made again.
+#[test]
+fn an_object_deleted_before_the_worker_starts_is_not_found_to_update_at() {
+    for level in LEVELS {
+        let r = Rig::held(Be::Proc, level);
+        let w = world(&r, Some(decl()), &[]);
+        let hold = r.hold.clone().expect("held");
+        let (exec, route) = (r.exec.clone(), w.route.clone());
+        let ops = [json!({"op": "update-at", "path": w.foreign, "value": "u1"})];
+        let h = std::thread::spawn(move || {
+            exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST"))
+        });
+        hold.wait_started();
+        r.exec.object_delete(&w.foreign, &who("alice"), false, None).expect("delete");
+        hold.release();
+        let o = h.join().unwrap().expect("runs");
+        assert!(text(&o).starts_with("ERR:not-found:"), "[{level}] {}", text(&o));
+        assert!(r.store.get_attrs(&w.foreign).unwrap_or_default().is_empty(), "[{level}] nothing made");
+    }
+}
+
+/// `update-at` and `update-at-if` from a function the HTTP verb composes are a function's write, matching value or
+/// not. Kills: a worker that compares or writes beneath an HTTP frame.
+#[test]
+fn an_update_from_a_function_an_http_verb_composes_writes_nothing_under_isolation() {
+    for be in backends() {
+        for level in LEVELS {
+            let r = Rig::new(be, level);
+            r.put("cm/fun:peek", "function", None, &[]);
+            r.seed("cm/fun", None);
+            let w = world(&r, Some(decl()), &["cm/fun:peek"]);
+            let ops = [
+                json!({"op": "update-at", "path": w.foreign, "value": "u1"}),
+                body("|"),
+                json!({"op": "update-at-if", "path": w.foreign, "value": "u2", "expected": "v0"}),
+            ];
+            let child = serde_json::to_string(&ops).unwrap();
+            let t = text(&r.http(&w.route, &[compose("cm/fun:peek", &child)], "POST").expect("runs"));
+            let parts: Vec<&str> = t.split('|').collect();
+            assert!(
+                parts.len() == 2 && parts.iter().all(|p| p.starts_with("ERR:forbidden-side-effect:")),
+                "[{be:?}/{level}] {t}"
+            );
+            assert_eq!(r.value(&w.foreign).as_deref(), Some("v0"), "[{be:?}/{level}] nothing written");
+        }
+    }
+}
+
+// ---- an object deleted between the verb's update and its commit ----------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Meanwhile {
+    Nothing,
+    Deleted,
+    Recreated,
+}
+
+/// One isolated action call that holds an update of the bound or the foreign object beside a `set` of the bound one,
+/// on a host whose site check does `meanwhile` to the updated object when it is asked. A check on an action's answer runs in the parent after the
+/// verb returned and before the worker commits.
+fn update_then_commit(level: &str, target_bound: bool, meanwhile: Meanwhile) {
+    use crate::site_checks::registry::{Served, SiteRegistry};
+    use crate::site_checks::{Hook, Scope, SiteKind, SiteResult, Skip};
+    use crate::HostBuilder;
+
+    let at = format!("[{level} bound={target_bound} {meanwhile:?}]");
+    type Target = (std::sync::Weak<dyn Executor>, Arc<dyn Store>, String, String);
+    let target: Arc<std::sync::OnceLock<Target>> = Arc::default();
+    // What each run of the check on the root answer saw, then the target's events when it was done.
+    type Asked = Arc<Mutex<Vec<(bool, Vec<String>)>>>;
+    let asked: Asked = Arc::default();
+    let bus: Arc<std::sync::OnceLock<Arc<crate::events::EventBus>>> = Arc::default();
+    let (t, a, b) = (target.clone(), asked.clone(), bus.clone());
+    let hook = Hook::new(move |res: &SiteResult<'_>| {
+        let Some((exec, store, route, path)) = t.get() else { return true };
+        if res.kind() != SiteKind::Action || res.route() != route {
+            return true;
+        }
+        let there = !store.get_attrs(path).unwrap_or_default().is_empty();
+        if meanwhile != Meanwhile::Nothing {
+            let exec = exec.upgrade().expect("the executor");
+            exec.object_delete(path, &who("alice"), false, None).expect("delete");
+            if meanwhile == Meanwhile::Recreated {
+                let again = Attrs::from([("value".to_string(), json!("new"))]);
+                exec.object_put(path, &who("alice"), again, None).expect("create again");
+            }
+        }
+        a.lock().unwrap().push((there, announced(b.get().expect("bus"), path)));
+        true
+    })
+    .skip([Skip::Objects, Skip::Listings, Skip::Events]);
+    let list = HostBuilder::new().register_site_check(Scope::under("/"), "v1", hook).site_checks;
+    let checks = SiteRegistry::build(&list, Served { process_isolation: true }).expect("a valid list");
+    let r = Rig::tuned(Be::Proc, level, &Tune { checks, ..Tune::default() });
+    let w = world(&r, None, &[]);
+    let updated = if target_bound { &w.bound } else { &w.foreign };
+    for (obj, marker) in [(&w.bound, &w.mark_bound), (&w.foreign, &w.mark_foreign)] {
+        let guest = crate::wasm_exec::http_commit_tests::hook_guest(&format!("{marker}b"));
+        let sha = crate::store::sha256_hex(&guest);
+        r.store.put_blob(&sha, &guest).expect("hook blob");
+        let imports = ["rest-act:plugin/object@0.1.0"];
+        r.put_record(&format!("{obj}:onCreate"), "action", &sha, &imports, None, &[], json!({}));
+    }
+    bus.set(r.bus.clone()).ok().expect("set once");
+    target.set((Arc::downgrade(&r.exec), r.store.clone(), w.route.clone(), updated.clone())).ok().expect("set once");
+
+    let held = if target_bound {
+        [set("o1"), json!({"op": "update-at", "value": "u1"})]
+    } else {
+        [json!({"op": "update-at", "path": updated, "value": "u1"}), set("o1")]
+    };
+    let ops = serde_json::to_vec(&held).unwrap();
+    let out = r.exec.invoke(&w.route, Some(VerbKind::Action), &who("alice"), ops);
+
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{at} the check ran once on the call's answer: {out:?}");
+    assert!(asked[0].0, "{at} the object was there when the check ran");
+    let mine = if target_bound { &w.mark_bound } else { &w.mark_foreign };
+    if meanwhile == Meanwhile::Deleted {
+        let (status, code, _, _) = served(out.expect_err(&format!("{at} the call must fail")));
+        assert_eq!((status, code.as_str()), (409, "conflict"), "{at}");
+        assert!(r.store.get_attrs(updated).unwrap_or_default().is_empty(), "{at} no object was made");
+        if !target_bound {
+            assert_eq!(r.value(&w.bound).as_deref(), Some("v0"), "{at} the other held write");
+            assert!(!r.fired(&w.mark_bound), "{at} a hook of the other held write fired");
+        }
+        assert_eq!(announced(&r.bus, updated), asked[0].1, "{at} no onChange or onCreate");
+        assert!(!r.fired(mine) && !r.fired(&format!("{mine}b")), "{at} a hook fired on the deleted object");
+    } else {
+        out.unwrap_or_else(|e| panic!("{at} {e:?}"));
+        assert_eq!(r.value(updated).as_deref(), Some("u1"), "{at} the update");
+        if !target_bound {
+            assert_eq!(r.value(&w.bound).as_deref(), Some("o1"), "{at} the other write");
+        }
+        // The hook and the event the deleted leg denies do happen here. A topic deleted during the run keeps none
+        // of the worker's events, even when the object was created again (ADR-0156 D8).
+        assert!(r.fired(mine), "{at} the onChange hook ran");
+        if meanwhile == Meanwhile::Nothing {
+            assert!(announced(&r.bus, updated).len() > asked[0].1.len(), "{at} an event for the update");
+        }
+    }
+}
+
+/// The lifecycle events published on `path`.
+fn announced(bus: &crate::events::EventBus, path: &str) -> Vec<String> {
+    let all = bus.subscribe(path, 0).0.into_iter().map(|e| e.name);
+    all.filter(|n| n == "onChange" || n == "onCreate").collect()
+}
+
+/// What the black-box suite cannot show: the event and the hooks, a re-creation, and another object held at
+/// atomic-invocation.
+/// Kills: a commit after a worker's call that creates the deleted object, stores the frame's other held writes,
+/// or loses the refusal on the way back to the parent.
+#[test]
+fn an_object_deleted_between_a_calls_update_and_its_commit_is_a_conflict_under_isolation() {
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::Deleted, Meanwhile::Recreated] {
+        update_then_commit("conditional", true, meanwhile);
+        update_then_commit("atomic-invocation", false, meanwhile);
     }
 }
 

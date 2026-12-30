@@ -43,6 +43,19 @@ macro_rules! trap_interfaces {
             ) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
+            fn update_at(&mut self, _: String, _: String, _: object::PropertyValue) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn update_at_if(
+                &mut self,
+                _: String,
+                _: String,
+                _: object::PropertyValue,
+                _: Option<object::PropertyValue>,
+                _: Option<String>,
+            ) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
             fn remove(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
@@ -93,6 +106,18 @@ macro_rules! trap_interfaces {
                 _: Option<(String, String)>,
                 _: u32,
                 _: Option<object::QueryCursor>,
+            ) -> wasmtime::Result<object::QueryPage> {
+                $crate::stub_host::never()
+            }
+            fn query_select(
+                &mut self,
+                _: String,
+                _: Option<String>,
+                _: bool,
+                _: Option<(String, String)>,
+                _: u32,
+                _: Option<object::QueryCursor>,
+                _: Vec<String>,
             ) -> wasmtime::Result<object::QueryPage> {
                 $crate::stub_host::never()
             }
@@ -157,6 +182,9 @@ impl host::Host for StubHost {
 
 impl compose::Host for StubHost {
     fn invoke(&mut self, _: String, _: Vec<u8>) -> wasmtime::Result<Result<Vec<u8>, types::InvocationError>> {
+        never()
+    }
+    fn invoke_limited(&mut self, _: String, _: Vec<u8>, _: compose::CallLimits) -> wasmtime::Result<Result<Vec<u8>, types::InvocationError>> {
         never()
     }
 }

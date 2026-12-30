@@ -17,11 +17,13 @@
 //!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
 //!
 //! The ops below need a token beyond `verb-http-handler` (events, `object-cas`, `object-remove`,
-//! `object-delete`, `object-binary-write`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
+//! `object-delete`, `object-binary-write`, `object-update`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
 //! `http-probe`'s component never imports `event` or those `object` functions.
 //!
 //!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
 //!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
+//!   {"op":"update-at","path":..,"value":<json>}        -> object.update-at(path, "value", ..)
+//!   {"op":"update-at-if","path":..,"value":<json>,"expected":<json, optional>,"compare":<string, optional>} -> object.update-at-if(path, "value", ..)
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
 //!   {"op":"delete"}                                    -> object.delete
@@ -29,8 +31,8 @@
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
 //!   {"op":"set-subject-at","path":..,"name":..}        -> object.set-subject-at(path, name)
 //!
-//! Also gated, for the read-your-writes cells: `set`, `set-at` and `set-at-if` take an optional `name` (default
-//! "value"), `set-at-if` and `get-at` use `object.path()` when `path` is absent, and:
+//! Also gated, for the read-your-writes cells: `set`, `set-at`, `set-at-if`, `update-at` and `update-at-if` take an
+//! optional `name` (default "value"), `set-at-if`, `update-at`, `update-at-if` and `get-at` use `object.path()` when `path` is absent, and:
 //!
 //!   {"op":"get","name":..}                             -> append get=<value|<none>>;
 //!   {"op":"get-at","path":..,"name":..}                -> append at=<value|<none>>;
@@ -162,6 +164,22 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
                 let expected = op.get("expected").map(property);
                 let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
                 if let Err(e) = object::set_at_if(&target(op)?, member(op), &v, expected.as_ref()) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "update-at" => {
+                let v = property(op.get("value").ok_or_else(|| err("invalid-input", "update-at needs a `value`"))?);
+                if let Err(e) = object::update_at(&target(op)?, member(op), &v) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "update-at-if" => {
+                let expected = op.get("expected").map(property);
+                let compare = op.get("compare").map(|_| text(op, "compare")).transpose()?;
+                let v = property(op.get("value").ok_or_else(|| err("invalid-input", "update-at-if needs a `value`"))?);
+                if let Err(e) = object::update_at_if(&target(op)?, member(op), &v, expected.as_ref(), compare) {
                     note(&mut out, &e.code, &e.message);
                 }
             }

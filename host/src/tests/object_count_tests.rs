@@ -1746,6 +1746,52 @@ async fn h5e_a_binary_writes_hook_counts_the_pending_creations() {
     }
 }
 
+/// The same, fired by an update at the call; only a component reaches `update-at-if` and `update-at` here.
+async fn h5e_an_updates_hook_counts_the_pending_creations() {
+    let Some(runner) = have_runner() else { return };
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+    let Ok(wasm) = std::fs::read(probe) else {
+        crate::tests::require_artifact::missing(
+            crate::tests::require_artifact::Artifact::Demo,
+            "obj_remove_probe.wasm",
+        );
+        return;
+    };
+    for (what, op) in [("an update-at hook", "updat $t/h/1 j w"), ("an update-at-if hook", "updatif $t/h/1 j w v")] {
+        let case = HookCase {
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", serde_json::json!(["quota"]))],
+            ..HookCase::new(what, 2, Value::Null, Value::Null)
+        };
+        for b in backends(Some(case.cap)) {
+            let n = format!("{}: {}", b.name, case.what);
+            let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+            let t = tag();
+            let alice = who(&t, "alice");
+            seed_for_hook(&st, &t, "h/1", "alice");
+            seed_mark(&st, &t, "mark");
+            let deploy = Request::builder()
+                .method("POST")
+                .uri(format!("/act/modules?verb={t}/{{id}}:upd&kind=action&exec=public&object=allow&wall_ms=30000"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token(&alice)))
+                .header(header::CONTENT_TYPE, "application/wasm")
+                .body(Body::from(wasm.clone()))
+                .expect("request");
+            let r = respond(&st, deploy).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy obj-remove-probe: {}", r.text);
+            deploy_hook(&st, &t, &n, &on("onChange", serde_json::json!([["at", "$t/x"]]), "mark")).await;
+            let ops = format!("set k v\n{}", op.replace("$t", &t));
+            let r = req(&st, "POST", &format!("/act/{t}/a:upd"), Some(&alice), Some("text/plain"), &ops).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+            assert_eq!(r.text, "ok\nok", "[{n}] what each call saw");
+            assert_left(&st, &t, &case, &n);
+            let attrs = st.store.get_attrs(&format!("{t}/h/1")).expect("get_attrs");
+            assert_eq!(attrs.str_of("j"), Some("w"), "[{n}] the update is stored");
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Skip {
     HooksOff,
@@ -2413,6 +2459,7 @@ async fn h5e_object_count_across_a_lifecycle_hook_cases() {
     crate::tests::test_support::run_async_cases!(
         h5e_a_hooks_creation_counts_the_pending_creations_of_the_invocation_that_fired_it,
         h5e_a_binary_writes_hook_counts_the_pending_creations,
+        h5e_an_updates_hook_counts_the_pending_creations,
         h5e_a_skipped_hook_leaves_the_call_as_it_was,
         h5e_hooks_at_the_depth_limit_leave_the_call_as_it_was,
         h5e_a_cap_adds_no_row_read_for_a_composed_write,

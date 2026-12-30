@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wasm_runner_harness::fixtures::{self, FUEL};
 use wasm_runner_harness::frame;
 use wasm_runner_harness::tree::{DirectTree, Event, Ledger, Mode, Restactd, Tree};
-use wasm_runner_harness::Pair;
+use wasm_runner_harness::bindings::rest_act::plugin::compose::CallLimits;
+use wasm_runner_harness::doubles::Failure;
+use wasm_runner_harness::{Doubles, Pair, Reply};
 
 const N: u64 = 1_000_000;
 const FUEL_IMPORT: &str = "restactd:wasm-runner/fuel@0.1.0";
@@ -57,10 +59,15 @@ fn assert_settled_once(events: &[Event], what: &str) {
 fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     let imports = Pair::get().runner_imports();
     assert!(imports.iter().any(|i| i == FUEL_IMPORT), "{imports:?}");
-    assert!(!imports.iter().any(|i| i.starts_with("rest-act:plugin/compose")), "{imports:?}");
-    // The verb-facing world minus compose, plus `fuel` and the WASI interfaces the runtime build's own
-    // code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
+    // `fuel` takes `call-limits` from `compose`, so that instance is named for the type alone: the runner
+    // must still import none of its functions.
+    for name in imports.iter().filter(|i| i.starts_with("rest-act:plugin/compose")) {
+        assert_eq!(Pair::get().runner_imported_functions(name), Vec::<String>::new(), "{name}");
+    }
+    // The verb-facing world, with `compose` for its type alone, plus `fuel` and the WASI interfaces the
+    // runtime build's own code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
+        "rest-act:plugin/compose@0.1.0",
         "rest-act:plugin/event@0.1.0",
         "rest-act:plugin/host@0.1.0",
         "rest-act:plugin/identity@0.1.0",
@@ -195,6 +202,225 @@ fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
     assert_eq!(back, 400);
     let l = tree.ledger();
     assert_eq!((l.pool(), l.held(frame)), (1000 - grant, 400));
+}
+
+/// Run the probe through the runtime build under `fuel`, with `metered` answering its limited compose.
+/// The answer, and each loan the runner made.
+fn limited(
+    fuel: u64,
+    input: &str,
+    metered: impl Fn(u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static,
+) -> (Reply, Vec<u64>) {
+    let env = fixtures::compiled(&fixtures::probe());
+    let loans = Arc::new(Mutex::new(Vec::new()));
+    let seen = loans.clone();
+    let doubles = Doubles::default().with_metered(move |_, _, _, lent| {
+        seen.lock().expect("loans").push(lent);
+        metered(lent)
+    });
+    let reply = Pair::get().run_envelope(&env, fuel, fixtures::MEMORY, input.as_bytes(), doubles);
+    assert_eq!(reply.trace.of("compose.invoke-limited(").len(), 1, "{input}: {:?}", reply.trace);
+    let loans = loans.lock().expect("loans").clone();
+    (reply, loans)
+}
+
+#[test]
+fn limited_compose_lends_the_whole_store_and_takes_back_at_most_the_loan() {
+    const F: u64 = 20_000_000;
+    // More work than F pays for, and far less than F.
+    let (big, small) = (100_000_000u64, 1_000u64);
+    let ok = |back: fn(u64) -> u64| move |lent: u64| (Ok(b"child".to_vec()), back(lent));
+    let burn = |limits: &str, n: u64| format!("compose-limited-burn v {limits} {n}");
+
+    let (r, loans) = limited(F, &burn("5,-", small), ok(|lent| lent));
+    assert_eq!(r.ok(), b"ok:child|done");
+    assert!(loans[0] > F / 2 && loans[0] < F, "the whole of the frame's remaining fuel is lent: {loans:?}");
+
+    // A limit, however small, tightens the child only: it is not what the frame lends.
+    let (_, one) = limited(F, &burn("0000000001,-", small), ok(|lent| lent));
+    let (_, many) = limited(F, &burn("9999999999,-", small), ok(|lent| lent));
+    assert_eq!(one, many);
+    assert!(one[0] > F / 2, "{one:?}");
+
+    // A host that hands back more than was lent mints no fuel.
+    let (r, _) = limited(F, &burn("5,-", big), ok(|_| u64::MAX));
+    assert_eq!(r.err().code, "cpu-budget");
+    // Nothing handed back leaves nothing to run on.
+    let (r, _) = limited(F, &burn("5,-", small), ok(|_| 0));
+    assert_eq!(r.err().code, "cpu-budget");
+
+    // A passed call limit is the verb's to handle: it goes on with what was handed back.
+    let (r, loans) = limited(F, &burn("5,-", 100_000), |lent| {
+        (Err(("call-limit".into(), "the call passed its fuel limit".into())), lent)
+    });
+    assert_eq!(r.ok(), b"err:call-limit:the call passed its fuel limit|done");
+    assert_eq!(loans.len(), 1);
+}
+
+/// The probe as `probe:a` and `probe:b`, the demo as `burn:b` under `FUEL` and as `burn:c` under half of `burn N`.
+fn limited_tree() -> Tree {
+    let (probe, demo) = (fixtures::probe(), fixtures::demo());
+    Tree::new(FUEL, Mode::Tree)
+        .route("probe:a", &probe, FUEL)
+        .route("probe:b", &probe, FUEL)
+        .route("burn:b", &demo, FUEL)
+        .route("burn:c", &demo, k() / 2)
+}
+
+/// `probe:a` makes one limited call, is answered, and then works on. What it answered, and the tree's events.
+fn call_under(limits: &str, verb: &str, input: &str) -> (String, wasm_runner_harness::tree::Outcome) {
+    let tree = limited_tree();
+    let out = tree.run("probe:a", &format!("compose-limited-burn {verb} {limits} 1000 {input}"));
+    conserved(&tree.ledger());
+    assert_settled_once(&out.events, input);
+    (String::from_utf8_lossy(out.ok()).into_owned(), out)
+}
+
+#[test]
+fn a_call_inside_its_fuel_limit_is_charged_what_it_used() {
+    let (answer, out) = call_under(&format!("{},7", 3 * k()), "burn:b", &format!("burn {N}"));
+    assert_eq!(answer, format!("ok:burned {N}|done"));
+    assert_eq!(out.grants()[1].2, 3 * k(), "the child's pool is the limit: {:?}", out.events);
+    let spent = out.lends()[0].1 - out.backs()[0].1;
+    assert!((k()..=k() + slack()).contains(&spent), "spent {spent}, K {}", k());
+}
+
+#[test]
+fn a_call_over_its_fuel_limit_is_call_limit_and_the_caller_goes_on() {
+    let limit = k() / 2;
+    let (answer, out) = call_under(&format!("{limit},-"), "burn:b", &format!("burn {N}"));
+    assert_eq!(answer, "err:call-limit:the call used up its fuel limit|done", "{:?}", out.events);
+    assert_eq!(out.grants()[1].2, limit, "{:?}", out.events);
+    assert_eq!(out.backs()[0].1, out.lends()[0].1 - limit, "the caller loses the limit and no more: {:?}", out.events);
+    assert!((limit..limit + k() / 4).contains(&out.consumed), "consumed {}", out.consumed);
+}
+
+#[test]
+fn a_child_out_of_its_own_verbs_fuel_inside_the_limit_stays_cpu_budget() {
+    let (answer, out) = call_under(&format!("{},-", 9 * k()), "burn:c", &format!("burn {N}"));
+    assert!(answer.starts_with("err:cpu-budget:"), "{answer}: {:?}", out.events);
+}
+
+#[test]
+fn a_limit_covers_the_calls_below_and_a_wider_one_inside_it_does_not_widen_it() {
+    let limit = k() / 2;
+    let below = format!("compose-limited burn:b {},- burn {N}", 9 * k());
+    let (answer, out) = call_under(&format!("{limit},-"), "probe:b", &below);
+    assert_eq!(answer, "err:call-limit:the call used up its fuel limit|done", "{:?}", out.events);
+    let grants = out.grants();
+    assert_eq!(grants.len(), 3, "{:?}", out.events);
+    assert!(grants[2].2 < limit, "the grandchild draws on the outer call's pool: {:?}", out.events);
+}
+
+#[test]
+fn a_child_holding_the_whole_call_pool_can_fund_a_grandchild() {
+    let (answer, out) = call_under(&format!("{},-", 3 * k()), "probe:b", &format!("compose burn:b burn {N}"));
+    assert_eq!(answer, format!("ok:burned {N}|done"), "{:?}", out.events);
+    let grants = out.grants();
+    assert_eq!(grants.len(), 3, "{:?}", out.events);
+    assert!(grants[2].2 > k() && grants[2].2 < 3 * k(), "the grandchild draws on the call's pool: {:?}", out.events);
+}
+
+#[test]
+fn an_inner_limit_applies_inside_an_outer_one() {
+    let inner = format!("compose-limited-burn burn:b {},- 10 burn {N}", k() / 2);
+    let (answer, out) = call_under(&format!("{},-", 3 * k()), "probe:b", &inner);
+    assert_eq!(answer, "ok:err:call-limit:the call used up its fuel limit|done|done", "{:?}", out.events);
+    assert_eq!(out.grants()[2].2, k() / 2, "{:?}", out.events);
+    // The inner call spent its own limit; the two probes add little to it.
+    assert!((k() / 2..k()).contains(&out.consumed), "consumed {}", out.consumed);
+}
+
+#[test]
+fn a_nested_limited_call_takes_from_the_call_around_it_and_returns_the_rest_there() {
+    let mut l = Ledger::new(1000, Mode::Tree);
+    let (root, g) = l.start("a", 1000).unwrap();
+    let loan = l.lend(root, g);
+    assert!(l.open_call(600));
+    let (mid, mg) = l.start("b", 1000).unwrap();
+    assert_eq!(mg, 600);
+    let inner = l.lend(mid, 500); // b burned 100
+    assert!(l.open_call(200));
+    let (leaf, lg) = l.start("c", 1000).unwrap();
+    assert_eq!(lg, 200);
+    l.settle(leaf, 150); // c burned 50
+    assert!(!l.close_call());
+    assert_eq!(l.reclaim(mid, inner), 450, "the rest went back to the call around it");
+    l.settle(mid, 450);
+    assert!(!l.close_call());
+    assert_eq!(l.reclaim(root, loan), 850);
+    l.settle(root, 850);
+    assert_eq!((l.pool(), l.consumed()), (850, 150));
+}
+
+#[test]
+fn a_child_that_never_settles_inside_a_limited_call_stays_charged() {
+    let mut l = Ledger::new(1000, Mode::Tree);
+    let (root, g) = l.start("a", 1000).unwrap();
+    let loan = l.lend(root, g);
+    assert!(l.open_call(300));
+    assert_eq!(l.start("b", 1000).unwrap().1, 300);
+    assert!(l.close_call(), "the child holds all of the call's fuel");
+    assert_eq!(l.reclaim(root, loan), 700);
+    l.settle(root, 700);
+    assert_eq!(l.consumed(), 300);
+    conserved(&l);
+}
+
+#[test]
+fn a_call_limit_the_host_never_answered_is_refused() {
+    let forged = frame::forged_sentence("call-limit", "m");
+    let (answer, _) = call_under(&format!("{},-", 3 * k()), "probe:b", "forge call-limit m");
+    assert_eq!(answer, format!("err:invalid-input:{forged}|done"));
+    for input in ["forge call-limit m", "compose probe:b forge call-limit m"] {
+        let out = limited_tree().run("probe:a", input);
+        assert_eq!((out.err().code.as_str(), out.err().message.as_str()), ("invalid-input", forged.as_str()), "{input}");
+    }
+}
+
+#[test]
+fn bad_limits_are_answered_before_the_verb_is_looked_up() {
+    let (answer, out) = call_under("0,-", "probe:none", "x");
+    assert!(answer.starts_with("err:invalid-input:"), "{answer}");
+    assert_eq!(out.grants().len(), 1, "{:?}", out.events);
+    assert_eq!(out.backs()[0].1, out.lends()[0].1, "{:?}", out.events);
+}
+
+#[test]
+fn a_verb_that_returns_the_call_limit_it_was_answered_fails_its_caller_with_cpu_budget() {
+    let inner = format!("compose-limited burn:b {},- burn {N}", k() / 2);
+    let (answer, out) = call_under("-,60000", "probe:b", &inner);
+    assert_eq!(answer, "err:cpu-budget:a call of this verb used up its fuel limit|done", "{:?}", out.events);
+}
+
+#[test]
+fn a_call_that_got_less_than_its_limit_ends_in_cpu_budget() {
+    let tree = Tree::new(2 * k(), Mode::Tree).route("burn:b", &fixtures::demo(), FUEL);
+    let (caller, grant) = tree.ledger().start("probe:a", FUEL).expect("a grant");
+    let limits = CallLimits { fuel: Some(9 * k()), wall_ms: None };
+    let (reply, back) = tree.fuel_compose_limited(caller, "burn:b", format!("burn {}", 5 * N).as_bytes(), limits, grant);
+    assert_eq!(reply.expect_err("the tree's budget ran out").0, "cpu-budget");
+    assert_eq!(back, 0);
+    conserved(&tree.ledger());
+}
+
+#[test]
+fn a_refused_compose_is_answered_before_the_limits_are_read() {
+    let tree = Tree::new(1000, Mode::Tree).withholding_compose();
+    let (caller, _) = tree.ledger().start("probe:a", 600).expect("a grant");
+    let limits = CallLimits { fuel: Some(0), wall_ms: None };
+    let (reply, back) = tree.fuel_compose_limited(caller, "burn:b", b"echo x", limits, 400);
+    assert_eq!((reply.expect_err("refused").0.as_str(), back), ("forbidden", 400));
+}
+
+#[test]
+fn a_limit_without_a_member_or_with_a_zero_is_invalid_input_and_runs_nothing() {
+    for limits in ["-,-", "0,-", "-,0", "0,7", "5,0"] {
+        let (answer, out) = call_under(limits, "burn:b", "echo ran");
+        assert!(answer.starts_with("err:invalid-input:"), "{limits}: {answer}");
+        assert_eq!(out.grants().len(), 1, "{limits}: {:?}", out.events);
+        assert_eq!(out.backs()[0].1, out.lends()[0].1, "{limits}: {:?}", out.events);
+    }
 }
 
 #[test]

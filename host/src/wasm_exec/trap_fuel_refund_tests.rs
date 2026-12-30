@@ -46,7 +46,7 @@ const WALL_MS: u64 = 10_000;
 fn burn() -> String {
     burn_n(LOOP_ITERATIONS)
 }
-fn burn_n(n: u64) -> String {
+pub(super) fn burn_n(n: u64) -> String {
     format!("(local.set 0 (i32.const {n})) (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))")
 }
 /// A load past the end of memory, from an address the loop's result decides.
@@ -54,31 +54,31 @@ const OUT_OF_BOUNDS: &str = "(drop (i32.load (i32.add (local.get 0) (i32.const -
 /// An integer divide by a zero the loop's result decides.
 const DIVIDE_BY_ZERO: &str = "(drop (i32.div_u (i32.const 1) (local.get 0)))";
 /// Returns `Err{code: "plain", message: "plain"}` through the return area at 32, clear of the output at 64.
-const ERR: &str = "(i32.store8 (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.const 176)) (i32.store (i32.const 40) (i32.const 5)) (i32.store (i32.const 44) (i32.const 176)) (i32.store (i32.const 48) (i32.const 5)) (return (i32.const 32))";
+pub(super) const ERR: &str = "(i32.store8 (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.const 176)) (i32.store (i32.const 40) (i32.const 5)) (i32.store (i32.const 44) (i32.const 176)) (i32.store (i32.const 48) (i32.const 5)) (return (i32.const 32))";
 /// Grows memory past the 32 MiB default: the limiter refuses, and the host flags the frame as out of memory.
 const GROW_PAST_LIMIT: &str = "(drop (memory.grow (i32.const 1000)))";
 
-fn who(s: &str) -> Principal {
+pub(super) fn who(s: &str) -> Principal {
     Principal { subject: Some(s.into()), ..Default::default() }
 }
 
 /// A fuel cap no cell reaches: it turns the ledger on, so the tally is kept.
-fn quotas() -> Quotas {
+pub(super) fn quotas() -> Quotas {
     Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_FUEL", "1000000000000000")]))
 }
 
-fn route(object: &str) -> String {
+pub(super) fn route(object: &str) -> String {
     format!("tf{}/{object}:run", NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
 /// The default limits with a wall no cell reaches.
-fn limits() -> Limits {
+pub(super) fn limits() -> Limits {
     Limits { wall_clock_ms: WALL_MS, ..Limits::default() }
 }
 
 /// Deploy `bytes` as the action `route` under `limits`; `compose_to` declares one callee and grants `compose`,
 /// and `data` grants `object` (a fixture that imports it needs the grant to link).
-fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compose_to: Option<&str>, data: bool) {
+pub(super) fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compose_to: Option<&str>, data: bool) {
     let mut o = opts(VerbKind::Action, compose_to.is_some(), data);
     o.limits = limits;
     if let Some(callee) = compose_to {
@@ -89,17 +89,17 @@ fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compose_to: Opti
 
 /// One call of `route` as erin, and the fuel her ledger was charged for it. Every cell builds a fresh rig, so
 /// the tally holds this call alone.
-fn run(rig: &Rig, route: &str) -> (Result<Vec<u8>, InvokeError>, u64) {
+pub(super) fn run(rig: &Rig, route: &str) -> (Result<Vec<u8>, InvokeError>, u64) {
     let r = rig.exec.invoke(route, None, &who("erin"), Vec::new());
     (r, rig.quotas.account_usage(&CostAccount::principal("erin")).0)
 }
 
-fn rig(be: Be, stored: Stored) -> Rig {
+pub(super) fn rig(be: Be, stored: Stored) -> Rig {
     Rig::new(be, stored, quotas())
 }
 
 /// A folder at `root` that hands public read down, so a hook runs for objects its registrant did not write.
-fn open_folder(rig: &Rig, root: &str) {
+pub(super) fn open_folder(rig: &Rig, root: &str) {
     let policy = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":["read"]}"#;
     let attrs = crate::store::Attrs::from([("$policy".to_string(), serde_json::json!(policy))]);
     rig.exec.object_put(root, &who("folder"), attrs, None).expect("plant the folder");

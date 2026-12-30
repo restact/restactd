@@ -4,12 +4,16 @@
 //! own algorithm ([`Restactd`]). It does not run the pair: comparing the pair with a native run is
 //! a test's job.
 //!
+//! A limited call draws on a pool of its own (docs/reference/wasm-runner.md, "Sharing fuel across a
+//! composition tree"). The ledger has no clock: a host also applies `wall-ms`.
+//!
 //! What the ledger saw, in order, is [`Event`].
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use wasmtime::StoreContextMut;
 
+use crate::bindings::rest_act::plugin::compose::CallLimits;
 use crate::bindings::rest_act::plugin::types::InvocationError;
 use crate::doubles::{Doubles, Failure};
 use crate::direct::Direct;
@@ -46,15 +50,19 @@ pub enum Event {
 pub struct Ledger {
     mode: Mode,
     budget: u64,
-    pool: u64,
+    /// The tree's pool, then one for each limited call that is running, innermost last. Every step
+    /// draws on and returns to the last.
+    pools: Vec<u64>,
     held: Vec<u64>,
+    /// The frames that were answered `call-limit`.
+    limited: Vec<FrameId>,
     events: Vec<Event>,
 }
 
 impl Ledger {
     /// `budget` is the root verb's fuel B: the pool every frame of the tree draws from.
     pub fn new(budget: u64, mode: Mode) -> Self {
-        Self { mode, budget, pool: budget, held: Vec::new(), events: Vec::new() }
+        Self { mode, budget, pools: vec![budget], held: Vec::new(), limited: Vec::new(), events: Vec::new() }
     }
 
     /// H18 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
@@ -62,12 +70,12 @@ impl Ledger {
         if self.mode == Mode::PerFrame {
             return self.start_fresh(verb, verb_fuel);
         }
-        let grant = self.pool.min(verb_fuel);
+        let grant = (*self.current()).min(verb_fuel);
         if grant == 0 {
             self.events.push(Event::Refused { verb: verb.into() });
             return None;
         }
-        self.pool -= grant;
+        *self.current() -= grant;
         Some(self.grant(verb, grant))
     }
 
@@ -92,7 +100,7 @@ impl Ledger {
         let taken = match self.mode {
             Mode::Tree => {
                 let l = lent.min(self.held[frame]);
-                self.pool += l;
+                *self.current() += l;
                 self.held[frame] = 0;
                 l
             }
@@ -106,8 +114,8 @@ impl Ledger {
     pub fn reclaim(&mut self, frame: FrameId, loan: u64) -> u64 {
         let back = match self.mode {
             Mode::Tree => {
-                let b = self.pool.min(loan);
-                self.pool -= b;
+                let b = (*self.current()).min(loan);
+                *self.current() -= b;
                 self.held[frame] = b;
                 b
             }
@@ -122,7 +130,7 @@ impl Ledger {
         let credited = match self.mode {
             Mode::Tree => {
                 let c = left.min(self.held[frame]);
-                self.pool += c;
+                *self.current() += c;
                 self.held[frame] = 0;
                 c
             }
@@ -131,8 +139,42 @@ impl Ledger {
         self.events.push(Event::Settle { frame, left, credited });
     }
 
+    fn current(&mut self) -> &mut u64 {
+        self.pools.last_mut().expect("the tree's pool")
+    }
+
+    /// Start a limited call: move at most `fuel` into a pool of its own. Whether it got all of `fuel`.
+    pub fn open_call(&mut self, fuel: u64) -> bool {
+        assert_eq!(self.mode, Mode::Tree, "limited calls are modelled for the shared ledger only");
+        let got = (*self.current()).min(fuel);
+        *self.current() -= got;
+        self.pools.push(got);
+        got == fuel
+    }
+
+    /// End the innermost limited call: what is left goes back to the pool it came from. Whether the
+    /// call had used it all.
+    pub fn close_call(&mut self) -> bool {
+        assert!(self.pools.len() > 1, "no limited call is running");
+        let left = self.pools.pop().expect("the call's pool");
+        *self.current() += left;
+        left == 0
+    }
+
+    /// `frame` was answered `call-limit`.
+    pub fn answer_call_limit(&mut self, frame: FrameId) {
+        self.limited.push(frame);
+    }
+
+    /// Whether the host answered `frame` a `call-limit`. A verb that returns that code then fails with
+    /// `cpu-budget`, so no verb passes it to its own caller.
+    pub fn answered_call_limit(&self, frame: FrameId) -> bool {
+        self.limited.contains(&frame)
+    }
+
+    /// What no frame holds: the tree's pool and the running calls'.
     pub fn pool(&self) -> u64 {
-        self.pool
+        self.pools.iter().sum()
     }
     pub fn held(&self, frame: FrameId) -> u64 {
         self.held[frame]
@@ -145,7 +187,7 @@ impl Ledger {
     }
     /// H18 step 6. Whatever a frame held and never settled counts as spent.
     pub fn consumed(&self) -> u64 {
-        self.budget - self.pool
+        self.budget - self.pool()
     }
     pub fn events(&self) -> &[Event] {
         &self.events
@@ -281,31 +323,80 @@ impl Tree {
             sha[0] ^= 0x01;
         }
         let header = RunHeader { expected_sha256: sha, ..RunHeader::new(&route.envelope.artifact, grant, route.memory) };
-        Pair::get().run(&header, &route.envelope.artifact, input, self.doubles(frame))
+        let mut reply = Pair::get().run(&header, &route.envelope.artifact, input, self.doubles(frame));
+        if let Err(e) = &mut reply.result {
+            // The runner does not mint `call-limit`, so the host refuses one the verb made up (H7).
+            if e.code == "call-limit" {
+                if self.ledger().answered_call_limit(frame) {
+                    e.code = "cpu-budget".into();
+                    e.message = "a call of this verb used up its fuel limit".into();
+                } else {
+                    e.message = crate::frame::forged_sentence("call-limit", &e.message);
+                    e.code = "invalid-input".into();
+                }
+            }
+        }
+        reply
     }
 
     fn doubles(&self, frame: FrameId) -> Doubles {
         let (a, b) = (self.clone(), self.clone());
         Doubles::default()
-            .with_metered(move |verb, input, lent| a.fuel_compose(frame, verb, input, lent))
+            .with_metered(move |verb, input, limits, lent| match limits {
+                Some(limits) => a.fuel_compose_limited(frame, verb, input, limits, lent),
+                None => a.fuel_compose(frame, verb, input, lent),
+            })
             .with_settle(move |left| b.ledger().settle(frame, left))
     }
 
-    fn checked(&self, verb: &str) -> Result<Route, Failure> {
+    fn granted(&self) -> Result<(), Failure> {
         if self.withheld {
-            return Err(forbidden());
+            Err(forbidden())
+        } else {
+            Ok(())
         }
-        self.routes.0.get(verb).cloned().ok_or_else(|| ("not-found".to_string(), format!("no route {verb}")))
     }
 
     fn answer(reply: crate::engine::Reply) -> Result<Vec<u8>, Failure> {
         reply.result.map_err(|e| (e.code, e.message))
     }
 
+    /// `fuel.compose-limited` from `caller`: the checks of compose, then the limits, then the child and all
+    /// below it in a pool of at most `limits.fuel`. A host without the ledger (`PerFrame`) is not modelled.
+    pub fn fuel_compose_limited(
+        &self,
+        caller: FrameId,
+        verb: &str,
+        input: &[u8],
+        limits: CallLimits,
+        lent: u64,
+    ) -> (Result<Vec<u8>, Failure>, u64) {
+        let loan = self.ledger().lend(caller, lent);
+        let reply = self.granted().and_then(|()| {
+            if (limits.fuel, limits.wall_ms) == (None, None) || limits.fuel == Some(0) || limits.wall_ms == Some(0) {
+                return Err(("invalid-input".into(), "a limited call needs a fuel or a time limit, each above zero".into()));
+            }
+            let whole = limits.fuel.map(|fuel| self.ledger().open_call(fuel));
+            let reply = self.run_frame(verb, input).and_then(Self::answer);
+            let used_up = whole.map(|whole| self.ledger().close_call() && whole);
+            match reply {
+                Err((code, _)) if code == "cpu-budget" && used_up == Some(true) => {
+                    Err(("call-limit".into(), "the call used up its fuel limit".into()))
+                }
+                reply => reply,
+            }
+        });
+        if reply.as_ref().is_err_and(|(code, _)| code == "call-limit") {
+            self.ledger().answer_call_limit(caller);
+        }
+        let back = self.ledger().reclaim(caller, loan);
+        (reply, back)
+    }
+
     /// `fuel.compose` from `caller`, which has `lent` to spend on the child: H18 step 3.
     pub fn fuel_compose(&self, caller: FrameId, verb: &str, input: &[u8], lent: u64) -> (Result<Vec<u8>, Failure>, u64) {
         let loan = self.ledger().lend(caller, lent);
-        let reply = self.checked(verb).and_then(|_| self.run_frame(verb, input).and_then(Self::answer));
+        let reply = self.granted().and_then(|()| self.run_frame(verb, input).and_then(Self::answer));
         let back = self.ledger().reclaim(caller, loan);
         (reply, back)
     }

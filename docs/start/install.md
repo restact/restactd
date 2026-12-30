@@ -42,7 +42,7 @@ Choose `restactd-full` if you need PostgreSQL, OpenBao for secrets or OpenTeleme
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
 | `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
-| `PRODUCT-vVERSION.cdx.json` | The CycloneDX SBOM of one archive product (all its targets) or of one runner component. v0.1.0-rc.1 has none. |
+| `PRODUCT-vVERSION.cdx.json` | The CycloneDX SBOM of one archive product (all its targets) or of one runner component. |
 | `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
