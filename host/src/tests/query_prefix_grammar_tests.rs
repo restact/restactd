@@ -73,6 +73,7 @@ fn slash_but_unaddressable(root: &str) -> Vec<(&'static str, String)> {
         ("dot segment", format!("{root}/./")),
         ("dot-dot segment", format!("{root}/../")),
         ("reserved @ segment", format!("{root}/@x/")),
+        ("the records of /secrets", "@secrets/".to_string()),
         ("U+0000", format!("{root}\0/")),
     ]
 }
@@ -113,6 +114,13 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
                     "[{}] {what} (limit {limit}): the refusal is the listing's rule text",
                     b.name
                 );
+                let select = std::collections::BTreeSet::from(["v".to_string()]);
+                let err = exec
+                    .ctx()
+                    .verb_query_select(&prefix, None, false, None, limit, None, &alice(), None, 64 << 20, &select)
+                    .err()
+                    .unwrap_or_else(|| panic!("[{}] {what} (limit {limit}): refused with a select too", b.name));
+                assert_eq!(err.to_string(), rule_text(&prefix), "[{}] {what} (limit {limit}): select", b.name);
             }
         }
         // The listing refuses the same set with the same text.

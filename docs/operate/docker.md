@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
   "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
-`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. Add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
 
@@ -94,24 +94,29 @@ docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev checkpoint
 ```
 
 To restore, set `SNAPSHOT` to the full path printed by the checkpoint
 command, for example `SNAPSHOT=/data/snapshots/checkpoint-1792512000-0`.
-Confirm it’s the backup you want before running the restore.
+Confirm it’s the backup you want before running the restore. The last line
+starts the server again; run it after a checkpoint too.
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev restore \
   --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
+docker start restactd
 ```
 
-If the volume contains data from before pairwise caller identity, create its key once before starting this version or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
+If the volume holds data that has never had an identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. If the key is missing, for example after a restore onto a new volume, put your backup of `identity.key` in the volume's root instead, owned by uid 65532 with mode `0600`. Otherwise the host refuses to start.
 
-Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
+Run the key creation command in a one-off container or a Kubernetes Job, while the server's container is stopped. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev identity-key create
+docker start restactd
 ```
 
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_PROBE_BIND` when it names one, else on `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
@@ -123,11 +128,12 @@ The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds.
 
 The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a web page in your browser reaches the host under a name it controls.
 
-The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
+The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use. The first line stops and removes the container from [Run it](#run-it), which holds the port and the volume. The data stays in the volume, and everyone can read the objects written without authentication.
 
 ```sh
+docker stop -t 75 restactd && docker rm restactd
 SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
-docker run -d -p 8080:8080 -v restact-data:/data \
+docker run -d --name restactd -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
   restactd:dev
@@ -150,7 +156,7 @@ docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd t
 docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd healthcheck --ready
 ```
 
-`token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
+`token mint` reads `RESTACT_JWT_SECRET` from the container's environment, so it needs a container started with that variable, as in [Allowed host names](#allowed-host-names).
 
 To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
 

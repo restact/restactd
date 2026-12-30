@@ -140,7 +140,7 @@ Both formats use the same exit codes and stderr. Only the table supports
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
-  wall-clock limit, wildcard targets, runs-as-owner); capability
+  wall-clock limit, limited calls (`OPT/COMPLIMIT-*`), wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async

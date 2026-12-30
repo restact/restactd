@@ -110,6 +110,7 @@ Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` patter
 - A `prop:`-gated property's *ACL input* (`for`) is itself an ordinary property: whoever its own
   write ACL admits (and the object grant allows, ADR-0112) decides whom it names, one person or a list. Declarations
   should make the naming property `final` or owner-writable when re-addressing matters.
-- Evaluation stays linear in the matcher list and the member lists it names: the attrs map is already loaded at every site; no extra I/O —
+- Evaluation stays linear in the matcher list and the member lists it names: every site has the record, or in a
+  listing the store's answer about it (ADR-0071 B7); no extra I/O —
   except the one `get-at` shared-branch read noted above.
 - Coverage: `policy.rs` unit tests, the capability-path and HTTP end-to-end tests, conformance `ACL/PROP-MATCHER` gated on `prop-matchers`.

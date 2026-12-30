@@ -8,7 +8,7 @@ on an object and try calling one verb from another.
 ## Prerequisites
 
 - A [restactd checkout](https://github.com/restact/restactd). The examples use its `sdk/rust` directory as a local Cargo dependency. Replace `/path/to/restactd` with your checkout’s path.
-- Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
+- Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. Run it outside the checkout, where your own crate will live: inside, rustup adds the target to the checkout's pinned toolchain only. The repository's [Install](../start/install.md) page covers the pinned toolchain.
 - A running restactd (`localhost:8080` below) and curl. The examples assume a
   local server without authentication.
 
@@ -120,7 +120,7 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | Features | Capabilities the verb can reach |
 |---|---|
 | none | `log`, `api_root` |
-| `compose` | the above, plus `restact_sdk::compose` |
+| `compose` | the above, plus `restact_sdk::compose` and `compose_limited` |
 | `object` | `log`, `api_root`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
 | `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
@@ -191,15 +191,18 @@ To store the caller’s real subject, use `object::set_subject(name)` or
 `object::set_subject_at(path, name)`. Anonymous callers can’t do this. On a
 pairwise host, a caller outside the verb owner’s chain needs the
 `identity:disclose` scope. Both methods require `object-set-subject`, and
-`caller::subject_kind` requires `identity-subject-kind`. Upgrade older SDKs
-to use these methods.
+`caller::subject_kind` requires `identity-subject-kind`.
 
 The `object` module also supports these operations.
 
 - Read and update other objects with `get_at`, `set_at` and `set_at_if`.
+- Write only to an object that exists with `update_at` and `update_at_if`
+  (host feature `object-update`).
 - Remove properties with `remove` or `remove_at`, or delete objects with
   `delete` or `delete_at` (host feature `object-delete`).
-- Inspect objects with `shape`, `shape_at`, `query` and `path`.
+- Inspect objects with `shape`, `shape_at`, `query` and `path`. `query_select`
+  is `query` with a `&[&str]` of the property names each row carries (host
+  feature `verb-object-query-select`).
 - Read binary data with `get_bytes`. Write it with `set_bytes` or
   `set_bytes_at`, and remove it with `remove_bytes` or `remove_bytes_at`.
   Binary writes and removals require `object-binary-write`.
@@ -211,7 +214,9 @@ with `forbidden` if the caller can’t write the property.
 ## Compose another verb
 
 With the `compose` feature, `restact_sdk::compose(route, input)` runs another
-verb. The repository includes `examples/word-count-sdk` (a function) and
+verb, and `compose_limited` runs it
+[within a limit you set for that call](composition.md#limit-one-call). The
+repository includes `examples/word-count-sdk` (a function) and
 `examples/summarize-sdk` (the action below, which calls it). Run the shell
 commands from the root of the restactd checkout.
 

@@ -8607,6 +8607,7 @@ async fn js_runner_verb_globals_cases() {
             "btoa",
             "caller",
             "compose",
+            "composeLimited",
             "console",
             "crypto",
             "DataView",

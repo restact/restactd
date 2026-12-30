@@ -64,6 +64,21 @@ fn cursor_in(c: oobj::QueryCursor) -> object::QueryCursor {
     object::QueryCursor { order_value: c.order_value, path: c.path }
 }
 
+fn page_in(page: oobj::QueryPage) -> object::QueryPage {
+    object::QueryPage {
+        objects: page
+            .objects
+            .into_iter()
+            .map(|o| object::QueryObject {
+                path: o.path,
+                properties: o.properties.into_iter().map(|(k, v)| (k, value_in(v))).collect(),
+                order_value: value_in(o.order_value),
+            })
+            .collect(),
+        cursor: page.cursor.map(cursor_in),
+    }
+}
+
 impl types::Host for ForwardHost {}
 
 impl host::Host for ForwardHost {
@@ -95,6 +110,13 @@ impl object::Host for ForwardHost {
     fn set_at_if(&mut self, path: String, name: String, value: object::PropertyValue, expected: Option<object::PropertyValue>) -> Reply<()> {
         let expected = expected.map(value_out);
         self.reply(o_object::set_at_if(&path, &name, &value_out(value), expected.as_ref()))
+    }
+    fn update_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Reply<()> {
+        self.reply(o_object::update_at(&path, &name, &value_out(value)))
+    }
+    fn update_at_if(&mut self, path: String, name: String, value: object::PropertyValue, expected: Option<object::PropertyValue>, compare: Option<String>) -> Reply<()> {
+        let expected = expected.map(value_out);
+        self.reply(o_object::update_at_if(&path, &name, &value_out(value), expected.as_ref(), compare.as_deref()))
     }
     fn remove(&mut self, name: String) -> Reply<()> {
         self.reply(o_object::remove(&name))
@@ -149,18 +171,21 @@ impl object::Host for ForwardHost {
     ) -> wasmtime::Result<object::QueryPage> {
         let cursor = cursor.map(cursor_out);
         let page = o_object::query(&prefix, order_by.as_deref(), descending, predicate.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), limit, cursor.as_ref());
-        Ok(object::QueryPage {
-            objects: page
-                .objects
-                .into_iter()
-                .map(|o| object::QueryObject {
-                    path: o.path,
-                    properties: o.properties.into_iter().map(|(k, v)| (k, value_in(v))).collect(),
-                    order_value: value_in(o.order_value),
-                })
-                .collect(),
-            cursor: page.cursor.map(cursor_in),
-        })
+        Ok(page_in(page))
+    }
+    fn query_select(
+        &mut self,
+        prefix: String,
+        order_by: Option<String>,
+        descending: bool,
+        predicate: Option<(String, String)>,
+        limit: u32,
+        cursor: Option<object::QueryCursor>,
+        properties: Vec<String>,
+    ) -> wasmtime::Result<object::QueryPage> {
+        let cursor = cursor.map(cursor_out);
+        let predicate = predicate.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+        Ok(page_in(o_object::query_select(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref(), &properties)))
     }
 }
 

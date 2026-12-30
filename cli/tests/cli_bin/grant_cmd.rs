@@ -727,6 +727,17 @@ async fn grant_rm_set_ls_and_damaged_record() {
         assert_eq!(body["read_only"], true, "set by id read_only");
     }
 
+    // A renewal without --label keeps the client's label in the local record.
+    {
+        let h = grant_host(900).await;
+        let d = Dir::new("setkeep");
+        both(&d, &h);
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "set", "agent", "--ttl", "2h"]);
+        assert_eq!(o.code, 0, "setkeep: {}", o.all());
+        let text = std::fs::read_to_string(d.grant_file("agent")).unwrap();
+        assert!(text.contains("label = \"x\""), "the client's label is kept: {text}");
+    }
+
     // 5. grant set refuses --read-only with --write.
     {
         let h = grant_host(900).await;
@@ -749,6 +760,9 @@ async fn grant_rm_set_ls_and_damaged_record() {
         for want in [id.as_str(), "listed-label", "agent"] {
             assert!(o.out.contains(want), "ls lacks {want}: {}", o.out);
         }
+        let o = restact(&d, &[], None, &["--json", "--context", "main", "grant", "ls"]);
+        assert_eq!(o.code, 0, "ls --json: {}", o.all());
+        assert!(o.out.contains("listed-label"), "ls --json lacks the label: {}", o.out);
         assert_eq!(
             h.to("GET", "/act/tokens/grants")[0].header("authorization"),
             Some(format!("Bearer {USER_TOKEN}").as_str()),

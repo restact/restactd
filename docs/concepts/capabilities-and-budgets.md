@@ -12,7 +12,7 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 |---|---|---|
 | `host` (`log`, `api-root`) | ambient | Write a structured log record, rate limited per tenant. Read the path of the API root, to build links. |
 | `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor` and `subject-kind`; `subject` is pairwise by default and `claim` is none unless the operator lists the name. `invoker` is also in the interface but is not ambient: it needs `?invoker=1` at deploy, and ends a verb that may not ask with `403`. It grants no authority the verb does not already have. |
-| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values (and write them, from a compiled verb), run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
+| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values (and write them, from a compiled verb), run a paged `query` (or `query-select` for named properties only), use `set-at-if` for compare-and-swap writes, and `update-at` or `update-at-if` for writes that never create an object. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |
 | `llm` | gated | Request one bounded text completion through a connector object, a stored record that names the endpoint and a secret. The model credential never reaches the verb. |
@@ -71,7 +71,7 @@ Beyond the per-invocation limits, operators can set per-tenant quotas on cumulat
 
 A verb in a composing world can call other verbs with `compose.invoke`. Each call must be listed in the calling verb's declared call graph (`?calls=a,b` at deploy), and the host refuses an undeclared edge before anything runs. An action may also declare a pattern like `*:audit`, which names a verb of that name on any object. A function that declares a pattern is rejected at deploy with `400 invalid-call-graph`.
 
-The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. A frame that traps is the one exception: its tenant quota is also charged for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
+The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. A frame that traps is the one exception: its tenant quota is also charged for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions. A verb can also [limit one call](../guides/composition.md#limit-one-call), so that a callee that loops or waits does not use up the whole tree's budget or time.
 
 ## What a caller sees
 
@@ -99,4 +99,4 @@ Budget failures are ordinary HTTP errors with an RFC 9457 problem body.
 }
 ```
 
-The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` commits at the call, except in an HTTP verb, which holds it until it returns. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.
+The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` or `update-at` commits at the call, except in an HTTP verb, which holds it until it returns. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.

@@ -80,15 +80,23 @@ A root request or lifecycle hook enters `run_tree` with a definition it has alre
 and checked. `run_tree` passes that definition directly to `invoke_core_resolved`. Only
 composed calls resolve through `invoke_core`.
 
-**Fuel and deadlines.** `build_linker` wraps `compose.invoke` by hand, outside bindgen, so the host
+**Fuel and deadlines.** `build_linker` wraps `compose.invoke` and `compose.invoke-limited` by hand, outside bindgen, so the host
 can read the calling frame's live fuel and debit the shared pool at each call boundary (C3, ADR-0022).
 It also overrides both `monotonic-clock` subscribe functions to stop a WASI clock wait at
 the frame's deadline. Sleeping and waiting count toward the wall-clock limit.
 
-The whole tree shares one deadline. `run_tree` sets it from the root verb's limit when the
+The tree has one deadline. `run_tree` sets it from the root verb's limit when the
 root frame is armed. A tree started inside another, such as a lifecycle hook fired by a write,
 also inherits the outer deadline as a cap. `DeadlineScope` makes the deadline current on the
 thread, just as `TreeScope` does for the error record.
+
+A limited call (`compose.invoke-limited`, `NativeCtx::compose_limited`) runs under a budget of its own inside the tree's.
+`compose_within` is the single entry for every composed call. For a compute limit, `CallBudget` carves a pool of at most
+that size out of the pool the calling frame draws on, the callee and everything below it draw on that pool, and dropping the `CallBudget` returns what is left.
+For a time limit it sets an earlier `TreeDeadline`, never later than the one around it, which `DeadlineScope` makes current for
+the call. When the callee fails, `CallBudget::met` decides whether a limit of the call ended it, and only then is the answer
+`call-limit`. The calling frame records which limit it was in `ChildFailures`. If that frame returns `call-limit` itself,
+`frame_outcome` answers `cpu-budget` or `timeout` in its place, so the code never travels further than the verb that set the limit.
 
 Compilation and snapshot loading for a Wasm root happen before the deadline starts. Under
 process isolation, the root frame is armed inside the worker, so worker startup is excluded
@@ -103,8 +111,8 @@ A trap or limit keeps its own code, including a script runner's trap or limit.
 
 Native frames use the same deadline helper (`frame_deadline_ticks`). The return check in
 `invoke_native` also runs before commit. A call to the store, bus, another verb or outside work
-(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`,
-`block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
+(`set_at`/`set_value_at`/`set_subject_at`, `update_at`/`update_value_at`/`update_at_if`/`update_value_at_if`, `remove_at`, `remove_bytes`, `remove_bytes_at`, `delete`, `delete_at`,
+`publish`, `compose`, `compose_limited`, `block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
 Any return past the deadline or after a refusal becomes a timeout, even if the handler
 returned an error. The host cannot stop native code, so the reply waits for the handler
 to return.
