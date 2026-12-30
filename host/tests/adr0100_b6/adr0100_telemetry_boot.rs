@@ -529,6 +529,7 @@ fn adr0100_t2_worker_child_prints_no_telemetry_line_under_process_isolation() {
          worker; got {}. full stderr:\n{stderr}",
         telemetry_lines.len()
     );
+    assert_eq!(lines_starting_with(&stderr, "build: ").len(), 1, "the build line too; full stderr:\n{stderr}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════

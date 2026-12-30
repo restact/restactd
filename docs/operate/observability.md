@@ -4,7 +4,7 @@ restactd writes logs, serves two health endpoints and can export traces, metrics
 
 ## Logs
 
-Collect both output streams. Log events go to stderr, one event per line. Most of the startup summary, including the `store:` and `auth:` lines, goes to stdout as plain text. Lines starting with `telemetry:`, `quota:`, `compile cache:` or `warning:` go to stderr.
+Collect both output streams. Log events go to stderr, one event per line. Most of the startup summary, including the `store:` and `auth:` lines, goes to stdout as plain text. Lines starting with `telemetry:`, `build:`, `quota:`, `compile cache:` or `warning:` go to stderr.
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -15,7 +15,7 @@ auth: HS256 bearer tokens
 REST:ACT host on http://127.0.0.1:8080
 ```
 
-The first stdout line is the build: version, the commit it was built from (`unknown` when the build could not tell), target, profile and compiled features. `restactd --version` prints the same line and exits without starting anything, so quote it in bug reports.
+The first stdout line is the build: version, the commit it was built from (`unknown` when the build could not tell), target, profile and compiled features. `restactd --version` prints the same line and exits without starting anything, so quote it in bug reports. The same information is one `info` event on the `restact.boot` target, the stderr line that starts with `build:`. With `RESTACT_LOG_FORMAT=json` its parts are the fields `version`, `commit`, `triple` (the target), `profile` and `features`, and on a release build `js_runner` and `py_runner`, the hashes of the script runners it trusts.
 
 Read the boot summary after every deployment: it states the store, the authentication mode, the quotas (`quota: fuel=off calls=3 storage_bytes=off objects=off window=lifetime`) and which optional surfaces are on. A `warning:` line there means the host started with a feature disabled, such as a missing runner component.
 
@@ -74,7 +74,7 @@ telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 endus
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL of an OTLP collector that accepts `http/json`. The host appends `/v1/traces`, `/v1/metrics` and `/v1/logs`. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `…_METRICS_ENDPOINT`, `…_LOGS_ENDPOINT` | A full URL for one signal, used as given. |
 | `OTEL_SDK_DISABLED=true` | Build no exporter, whatever else is set. |
-| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | The exported resource. |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | The exported resource. The host sets `service.version` to the version in its build line (`dev` for a build from a git checkout); a `service.version` in `OTEL_RESOURCE_ATTRIBUTES` replaces it. |
 | `OTEL_TRACES_SAMPLER` | `always_on` (default), `always_off` or `traceidratio`. Any other value is a fatal startup error when an exporter would be built. |
 | `OTEL_TRACES_SAMPLER_ARG` | The ratio for `traceidratio`, a number from 0 to 1. |
 

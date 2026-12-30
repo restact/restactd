@@ -21,6 +21,33 @@ mod token;
 #[doc(hidden)]
 pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"));
 
+const BUILD_INFO: &str = env!("RESTACTD_BUILD_INFO");
+
+/// The version alone: the release version, or `dev`.
+pub(crate) fn version() -> &'static str {
+    BUILD_INFO.split(' ').next().unwrap_or_default()
+}
+
+fn build_part(prefix: &str) -> Option<&'static str> {
+    BUILD_INFO.split(' ').find_map(|t| t.strip_prefix(prefix))
+}
+
+/// The build information as one boot event (ADR-0124 D2). The `target=` part is the field `triple`,
+/// because `target` names an event's log target. An unstamped build has no runner hashes, so no fields for them.
+pub(crate) fn log_build_info() {
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        version = version(),
+        commit = build_part("commit="),
+        triple = build_part("target="),
+        profile = build_part("profile="),
+        features = build_part("features="),
+        js_runner = build_part("js-runner="),
+        py_runner = build_part("py-runner="),
+        "build: {BUILD_INFO}"
+    );
+}
+
 /// restactd serves the REST:ACT API.
 #[derive(Parser)]
 #[command(

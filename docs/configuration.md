@@ -416,7 +416,7 @@ endpoint on a build without `otel`, the host never exports. Its first startup li
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset — export off)* | Base URL of an OTLP collector speaking `http/json`. The host appends the signal path itself, as a path segment, to EVERY signal it enables: `http://collector:4318` exports traces to `http://collector:4318/v1/traces`, metrics to `…/v1/metrics`, and logs to `…/v1/logs`; a trailing `/` is trimmed first (no `//v1/traces`) and a base path is kept (`http://collector:4318/base` → `…/base/v1/traces`). |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | *(unset)* | A per-signal endpoint, used **verbatim** — no path is appended. Wins over the base URL for that signal; `…_LOGS_ENDPOINT` configures the log signal (below), same as the other two. |
 | `OTEL_SDK_DISABLED` | *(unset)* | `true` builds no exporter, whatever else is set. |
-| `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | *(SDK defaults)* | The exported resource. |
+| `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | *(SDK defaults; `service.version` is the version in the build line)* | The exported resource. A `service.version` in `OTEL_RESOURCE_ATTRIBUTES` replaces the host's. |
 
 **Three boot refusals**, each checked before any exporter is built, each exiting non-zero with a
 `fatal:` line that names the variable and never prints its value, and each applying only when an
