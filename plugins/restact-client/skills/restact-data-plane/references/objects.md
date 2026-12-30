@@ -86,9 +86,7 @@ who may not read an existing object is answered as if it were absent: `GET` and 
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
 `413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, `409` `ancestor-claim`, else `404` with nothing written). A `PUT` to a path with nothing stored creates
-the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
-reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
-reference exists; `If-Match` is `400`).
+the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`.
 
 Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
 `PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)
@@ -164,9 +162,27 @@ Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) nee
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /act/feed` may run `feed:get`.
-On a secrets-mount path no method dispatches to an accessor. Nothing can be written below a slot (`invalid-input`: `400` from the data plane, `422` from a verb that does not handle it): what is there can be read and deleted, and a slot's own other members are written with `PUT`. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: with the mount set, `seal` at any other path is `404` `not-found`, but on a host without `secrets-management` it is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (`read` must be named; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only. A `write` grant in a reference's own `$policy` lets the grantee seal it and set its members without `read`, even under a policy anchor that does not admit them (the grant reaches past the anchor, and tells the grantee the reference exists); under an anchor only its owner creates a reference or sets `$policy`.
 
 An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /act` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).
+
+## Secrets (feature `secrets-management`)
+
+A credential for an outbound call or a webhook is not an object. It lives at `/secrets/<name>`, beside `/act`, and its value is never readable. Without the feature `/secrets` is `404`; never store a credential in an object instead.
+
+```sh
+# the value comes from a file on stdin: never an argument, never through a model
+jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/pay"]}' < secret.txt |
+  curl -gsS -X PUT "$BASE/secrets/ws/1/key" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @-
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/secrets/ws/1/key"            # version, connectors, verifiers; no value
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/secrets?prefix=ws/1/"        # {"secrets":[…],"nextPageToken":…}
+```
+
+- `PUT` merges: `value` (a string of at most 32,768 bytes, else `413`), `connectors` (array of paths), `verifiers` (array of `{route, owner}`), `$policy`. Any other member, `null` and a list sent as a string are `400`. `201` when it creates, else `200`.
+- A new secret is its creator's alone; a creating `$policy` broader than owner-only is `400`. Share it with a later `PUT`. `read` lets a principal see it **and use it** where it is bound. Only its own owner may change its `$policy`, which takes `read`, `write`, `delete` and `"inherit": false`.
+- Every new value gets a new random `version`. Compare it for equality only.
+- `If-Match` and `If-None-Match` work on `PUT` and `DELETE` as on an object. Any query parameter on them is `400`, and so is `Restact-Write-Scope`.
+- After a `503` to a `PUT` with a `value`, send it again: reading the `version` shows only that moment. After a `503` to a `DELETE`, repeat the `DELETE`.
+- A sub-token is `403` everywhere here, and a delegated token may not send a `value` (`403` `delegation-bound`). No verb, hook, event, `/mcp` tool or `restact mcp` tool reaches a secret.

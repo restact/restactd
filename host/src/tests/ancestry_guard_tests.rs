@@ -27,10 +27,11 @@ use crate::store::Store;
 use crate::tests::anchored_definitions_tests::{have_runner, raw, raw_send, R};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
-use crate::tests::test_support::seal_request;
+use crate::tests::secrets_rig::Vault;
+use crate::tests::test_support::put_secret_request;
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::WasmtimeExecutor;
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const OPEN_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":false}"#;
 
 /// The signal a direct operator request carries to be exempt.
@@ -62,28 +63,6 @@ impl Cfg {
 /// Implicit binding and folder rules on or off both guard; so does strict binding.
 const ON: [Cfg; 2] = [Cfg::INHERIT, Cfg::STRICT];
 
-struct Sink;
-impl crate::secrets::SecretsBackend for Sink {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        Ok(crate::secrets::SecretMeta { version: 2, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_100 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "mock (ancestry_guard_tests)"
-    }
-}
-
 /// Arm the executor's copy of the switch, as `serve()` does.
 fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {
     exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
@@ -103,9 +82,9 @@ fn stored_code(store: &dyn Store) -> String {
 }
 
 /// An auth-on (unless `cfg.auth` is false) host over `store` whose executor and state share ONE
-/// coordinator, with the JS tier, a secrets mount, and `RESTACT_ADMIN_REOWN=sub:op`.
+/// coordinator, with the JS tier, secrets, and `RESTACT_ADMIN_REOWN=sub:op`.
 pub(crate) fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
-    state_with_backend(store, cfg, runner, Arc::new(Sink))
+    state_with_backend(store, cfg, runner, Arc::new(Vault::default()))
 }
 
 pub(crate) fn state_with_backend(
@@ -125,8 +104,7 @@ pub(crate) fn state_with_backend(
     .expect("executor");
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-    exec.set_secrets_backend(backend);
+    exec.set_secrets_backend(backend.clone());
     arm_exec(&mut exec, &cfg);
     let jwt = cfg.auth.then(|| SECRET.to_vec());
     let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
@@ -134,7 +112,7 @@ pub(crate) fn state_with_backend(
     st.store = store;
     st.coordinator = coord;
     st.policy_inheritance = cfg.inheritance;
-    st.secrets_mount = Some(MOUNT.to_string());
+    st.secrets_backend = Some(backend);
     arm_state(&mut st, &cfg);
     let st = with_reown_policy(Arc::new(st), &["sub:op"]);
     if let Some(r) = runner {
@@ -213,8 +191,8 @@ async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
     raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/octet-stream"), "raw-bytes").await
 }
 
-async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw_send(st, seal_request(Some(&token(who)), path, "s3cret")).await
+async fn put_secret(st: &Arc<AppState>, who: &str, name: &str) -> R {
+    raw_send(st, put_secret_request(Some(&token(who)), name, "s3cret")).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
@@ -413,19 +391,22 @@ async fn a_blob_create_above_a_foreign_descendant_is_refused() {
     }
 }
 
-async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
+async fn a_secret_create_above_a_foreign_object_is_refused_before_the_backend() {
     for cfg in [Cfg::INHERIT, Cfg::STRICT] {
         for b in backends() {
             let n = b.name;
-            let st = state(b.store.clone(), cfg, None);
+            let vault = Arc::new(Vault::default());
+            let st = state_with_backend(b.store.clone(), cfg, None, vault.clone());
             let w = tag();
-            let x = format!("ws/{w}/secrets/s1");
+            let x = format!("ws/{w}/s1");
             seed(&st, &format!("{x}/c"), Some("alice"));
             let r = put_secret(&st, "bob", &x).await;
-            assert_claim(&r, &x, &format!("[{n}] a mount slot above a foreign object"));
-            assert!(!exists(&st, &x), "[{n}] no slot stored");
-            let free = format!("ws/{w}/secrets/s2");
-            assert!(put_secret(&st, "bob", &free).await.status.is_success(), "[{n}] control: a free slot");
+            assert_claim(&r, &x, &format!("[{n}] a secret above a foreign object"));
+            assert!(!exists(&st, &record_key(&x)), "[{n}] no record stored");
+            assert_eq!(vault.calls("put"), 0, "[{n}] the backend was sent nothing");
+            let free = format!("ws/{w}/s2");
+            assert!(put_secret(&st, "bob", &free).await.status.is_success(), "[{n}] control: a free name");
+            assert_eq!(vault.calls("put"), 1, "[{n}] control: the backend holds the free name's value");
         }
     }
 }
@@ -436,7 +417,7 @@ fn the_guard_premise_create_mount_cases() {
         unpaused;
         the_guard_follows_authentication_alone,
         a_blob_create_above_a_foreign_descendant_is_refused,
-        a_secret_mount_create_above_a_foreign_descendant_is_refused,
+        a_secret_create_above_a_foreign_object_is_refused_before_the_backend,
     );
 }
 
@@ -449,16 +430,17 @@ async fn updating_an_existing_ownerless_object_is_not_a_creation() {
             let st = state(b.store.clone(), cfg, None);
             let t = tag();
             for leaf in ["j", "k", "s"] {
-                let x = if leaf == "s" { format!("ws/{t}/secrets/u") } else { format!("{t}/{leaf}") };
-                seed_open(&st, &x, None);
+                let x = format!("{t}/{leaf}");
+                let row = if leaf == "s" { record_key(&x) } else { x.clone() };
+                seed_open(&st, &row, None);
                 seed(&st, &format!("{x}/c"), Some("alice"));
             }
             let r = put_json(&st, "bob", &format!("{t}/j")).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] json update of an ownerless object: {}", r.text);
             let r = put_blob(&st, "bob", &format!("{t}/k")).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] blob update of an ownerless object: {}", r.text);
-            let r = put_secret(&st, "bob", &format!("ws/{t}/secrets/u")).await;
-            assert!(r.status.is_success(), "[{n}] secret-slot update of an ownerless slot: {}", r.text);
+            let r = put_secret(&st, "bob", &format!("{t}/s")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] secret update of an ownerless record");
         }
     }
     // The verb tier: a bound set and a foreign set-at on an existing ownerless object.

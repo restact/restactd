@@ -62,19 +62,40 @@ pub(super) enum Projection<'a> {
     All,
     /// Every name, each value `null`.
     Names,
-    /// The `returned` members, and `filter`'s until the filter has been applied.
+    /// The `returned` members, and `filter`'s and `order`'s until the row has its place.
     Only {
         returned: &'a std::collections::BTreeSet<String>,
         filter: Option<&'a str>,
+        order: Option<&'a str>,
     },
 }
 
 impl Projection<'_> {
+    /// What a page load builds for an answer of this shape: `names` is filled with the members it uses, and of
+    /// the others the load says whether their values name `subject`.
+    pub(super) fn want<'w>(
+        &self,
+        names: &'w mut std::collections::BTreeSet<String>,
+        subject: Option<&'w str>,
+    ) -> crate::store::Want<'w> {
+        match self {
+            Self::All => return crate::store::Want::All,
+            Self::Names => names.clear(),
+            Self::Only { returned, filter, order } => {
+                let placing = filter.iter().chain(order).map(|key| (*key).to_string());
+                *names = returned.iter().cloned().chain(placing).collect();
+            }
+        }
+        crate::store::Want::Only { names, subject }
+    }
+
     /// Whether an admitted member of this name is in the answer.
     pub(super) fn lists(&self, name: &str) -> bool {
         match self {
             Self::All | Self::Names => true,
-            Self::Only { returned, filter } => returned.contains(name) || *filter == Some(name),
+            Self::Only { returned, filter, order } => {
+                returned.contains(name) || *filter == Some(name) || *order == Some(name)
+            }
         }
     }
 
@@ -87,11 +108,13 @@ impl Projection<'_> {
         }
     }
 
-    /// Drops the member kept for the filter alone.
+    /// Drops the members kept for the filter and the order alone.
     pub(super) fn after_filter(&self, members: &mut crate::store::Attrs) {
-        if let Self::Only { returned, filter: Some(key) } = self {
-            if !returned.contains(*key) {
-                members.remove(*key);
+        if let Self::Only { returned, filter, order } = self {
+            for key in filter.iter().chain(order) {
+                if !returned.contains(*key) {
+                    members.remove(*key);
+                }
             }
         }
     }
@@ -327,17 +350,6 @@ impl ExecCtx {
     /// `memory-limit`; only what it returns counts.
     pub(super) fn inherit_pass(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Pass, PassError> {
         let Ask { path, principal, held, keep, project, mut gate, defaults } = ask;
-        // A secret reference's own lists are never filled in, so nothing is looked for either.
-        let own_only = |r: &PropertyRule| {
-            crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, r.name())
-        };
-        let narrowed: Vec<&PropertyRule>;
-        let wanted = if wanted.iter().any(|r| own_only(r)) {
-            narrowed = wanted.iter().copied().filter(|r| !own_only(r)).collect();
-            &narrowed[..]
-        } else {
-            wanted
-        };
         let mut listed: Option<bool> = None;
         // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| a.contains_key("$policy") || self.owner_needs_no_walk(a, principal)) {
@@ -498,14 +510,7 @@ impl ExecCtx {
             };
             let mut own: Option<Option<bool>> = None;
             for (rule, slot) in wanted.iter().zip(&mut slots) {
-                // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-                if slot.covered() == possible
-                    || crate::secrets::is_mount_value_member(
-                        self.secrets_mount_pattern.as_deref(),
-                        &ancestor,
-                        rule.name(),
-                    )
-                {
+                if slot.covered() == possible {
                     continue;
                 }
                 let Some(value) = attrs.get(rule.name()) else { continue };

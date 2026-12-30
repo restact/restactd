@@ -16,7 +16,6 @@
 use super::rest_act::plugin::event::Host as _EventHost;
 use super::rest_act::plugin::object::Host as _ObjectHost;
 use super::*;
-use crate::registry::VerbSchemas;
 
 /// What [`NativeCtx::subject`] reads on this host (ADR-0173 D1): the same two forms the `identity`
 /// interface reports to a guest as `subject-kind`. Defined here because the bindgen enum cannot carry docs.
@@ -218,6 +217,59 @@ impl NativeCtx {
         self.probed(|s| s.set_at_value(super::strip_leading_slash(path.to_string()), name.to_string(), v, false))
     }
 
+    /// Write a string property only if an object is stored at `path` (`object.update-at`): never creates.
+    pub fn update_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
+        self.update_value_at(path, name, &serde_json::Value::String(value.to_string()))
+    }
+    /// [`Self::update_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn update_value_at(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.probed(|s| {
+            s.write_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, super::PropWrite::Update)
+        })
+    }
+    /// [`Self::update_at`], only if the property `compare` names (`name` with none) equals `expected`, or only
+    /// if it is absent when `expected` is `None` (`object.update-at-if`). The swap commits at the call; refused
+    /// `unsupported-consistency` at the `atomic-invocation` level.
+    pub fn update_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &str,
+        expected: Option<&str>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        let text = |v: &str| serde_json::Value::String(v.to_string());
+        let expected = expected.map(text);
+        self.update_value_at_if(path, name, &text(value), expected.as_ref(), compare)
+    }
+    /// [`Self::update_at_if`] of any JSON value but `null`, compared with its JSON type; the number rule applies to
+    /// both values (`invalid-input`).
+    pub fn update_value_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &serde_json::Value,
+        expected: Option<&serde_json::Value>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let stored_form = |v: &serde_json::Value| {
+            crate::canonical_json::normalize_value(v.clone()).map_err(|e| ie("invalid-input", e.to_string()))
+        };
+        let v = stored_form(value)?;
+        let expected = expected.map(stored_form).transpose()?;
+        let swap = super::Swap::Update { compare: compare.map(str::to_string) };
+        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, expected, swap))
+    }
+
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
@@ -258,6 +310,19 @@ impl NativeCtx {
         self.effects_open()?;
         // The child runs its own probe scopes; only this frame's own refusal can leave the flag set.
         let r = self.inner.compose_invoke_inner(verb.to_string(), input);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        r
+    }
+
+    /// [`Self::compose`] within `limits` (`compose.invoke-limited`): `call-limit` when one of them ended the call.
+    pub fn compose_limited(
+        &mut self,
+        verb: &str,
+        input: Vec<u8>,
+        limits: CallLimits,
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.effects_open()?;
+        let r = self.inner.compose_within(verb.to_string(), input, Some(limits));
         PROBE_TIMED_OUT.with(|c| c.set(false));
         r
     }
@@ -660,46 +725,6 @@ impl WasmtimeExecutor {
         let deny_shadow = spec.shadow == Shadow::Deny;
         let dv = native_definition(route, spec, handler);
         self.ctx.registry.insert_native(object_path, verb, dv, deny_shadow);
-    }
-
-    /// Registers the server-provided `seal` at the mount `pattern`, reserving the name, and returns the routes of the
-    /// stored definitions that stop being served.
-    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<String> {
-        // Nobody passes this policy: every list is empty and no credential can name the owner. The verb is
-        // answered at the HTTP edge, so whatever reaches it through the engine is refused (ADR-0087).
-        let policy = crate::policy::Policy {
-            owner: "\u{0}server".to_string(),
-            read: Vec::new(),
-            execute: Vec::new(),
-            write: Vec::new(),
-        };
-        let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
-        spec.limits.wall_clock_ms = self.request_deadline_ms;
-        let handler: NativeHandler = Arc::new(|_| {
-            Err(ie("forbidden", "the 'seal' verb is called over HTTP by the client that holds the secret".to_string()))
-        });
-        let mut dv = native_definition(&format!("{pattern}:seal"), spec, handler);
-        dv.description = Some("Stores the secret value held at this path; the value is never read back.".to_string());
-        dv.schemas = VerbSchemas {
-            input: Some(Arc::new(serde_json::json!({
-                "type": "object",
-                "properties": { "value": { "type": "string" }, "ifVersion": { "type": "string" } },
-                "required": ["value"],
-                "additionalProperties": false
-            }))),
-            output: Some(Arc::new(serde_json::json!({
-                "type": "object",
-                "properties": { "version": { "type": "string" } },
-                "required": ["version"]
-            }))),
-        };
-        self.ctx.registry.pin_seal(pattern, dv)
-    }
-
-    /// [`pin_secret_seal`](Self::pin_secret_seal) on the configured mount, if any: the one registration the server
-    /// and an isolation worker share.
-    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<String> {
-        self.ctx.secrets_mount_pattern().map_or_else(Vec::new, |p| self.pin_secret_seal(p))
     }
 }
 

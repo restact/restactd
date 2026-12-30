@@ -39,6 +39,6 @@ fn body() {
     assert!(code_is_1(ExitCode::from(e)));
 
     let e = refuse(&[("RESTACT_BIND", "127.0.0.1:9795"), ("RESTACT_EGRESS_ALLOW", "example.com:443")]);
-    assert!(e.to_string().contains("no secrets mount is in service"), "Display: {e}");
+    assert!(e.to_string().contains("no secrets are in service"), "Display: {e}");
     assert!(code_is_1(e.exit_code()));
 }

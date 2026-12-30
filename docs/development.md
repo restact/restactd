@@ -318,7 +318,7 @@ subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` com
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
-is any other branch runs every job but `postgres-lib`, because retargeting it to `main` starts no new run and a skipped job
+is any other branch runs every job but `postgres-lib` and `postgres-conformance`, because retargeting it to `main` starts no new run and a skipped job
 would carry over.
 
 The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
@@ -326,14 +326,16 @@ QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make qu
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
-`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job but `postgres-lib`. The ASan cells run when a changed path is under
+`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job but `postgres-lib` and `postgres-conformance`. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
 The `postgres` job runs the PostgreSQL store's own tests, the other library tests its steps name, the `admin_durable` test
 target, and the black-box PostgreSQL suites. A
 library test that uses a database and lives outside `host/src/pg/` needs its name in one of those steps to run with a database on a pull request. The
-`postgres-lib` job runs every library test with a database and both runners required. It is slower than every other job, so it runs in the clean nightly
-and on a manual run only. A failure there makes the nightly red; it is not part of the required check.
+`postgres-lib` job runs every library test with a database and both runners required. [`scripts/ci/pg-lib-part.py`](../scripts/ci/pg-lib-part.py)
+deals the tests over two jobs, each with a database of its own, and fails a part that did not run exactly its share. A new `#[ignore]` test needs its name in that script's list. The job is slow, so it
+runs in the clean nightly and on a manual run only. The `postgres-conformance` job runs the conformance suite against a host on PostgreSQL, in process
+and with process isolation, on the same occasions. A failure in either makes the nightly red; neither is part of the required check.
 
 The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
 second time.
@@ -379,7 +381,8 @@ lowering one is a hand edit that shows in review. The counting lexer is `scripts
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
 elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
-A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
+A failure adds an error annotation with its last `FAIL` lines. In CI, a failed suite's log also has the backtrace of any `bash`
+that crashed up to then, in that suite, an earlier one or another lane (`scripts/ci/shell-core-trace.sh`). The step summary lists wall time per suite, with CPU
 steal time from `/proc/stat`, the contention figure a hosted VM offers. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and

@@ -299,7 +299,7 @@ export function generate({ root, minWeight = 35, themePath }) {
     ['postgres', has('host/src/pg'), 'PostgreSQL', 'Optional shared storage for objects, blobs and verb deployments.', 'Stores data'],
     ['origins', has('host/src/egress.rs'), 'External HTTP services', 'Services that verbs can reach through a configured connector.', 'Sends requests'],
     ['otel', has('host/src/telemetry'), 'OTLP collector', 'Receives traces and metrics when telemetry is enabled.', 'Exports telemetry'],
-    ['secrets', has('docker-compose.openbao.yml'), 'Secrets store', 'OpenBao or a mounted directory holds credentials for outbound requests.', 'Reads secrets'],
+    ['secrets', has('docker-compose.openbao.yml'), 'Secrets store', 'OpenBao or a local file holds credentials for outbound requests.', 'Reads secrets'],
     ['conformance', has('conformance/Cargo.toml'), 'Conformance suite', 'Checks the features the server advertises.'],
   ].filter((e) => e[1]);
 

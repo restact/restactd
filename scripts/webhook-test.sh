@@ -4,7 +4,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Webhook verification (ADR-0161 D17 to D21) over a real socket, on both executor backends (in-process and
-# RESTACT_ISOLATION=process), each on a filesystem data directory with a file secrets mount and HS256 auth.
+# RESTACT_ISOLATION=process), each on a filesystem data directory with a file secrets backend and HS256 auth.
 # Deliveries are signed here with `openssl dgst -hmac` over the scheme's signed bytes, never by the host.
 # The verbs are JavaScript, so this suite needs the JS runner (RESTACT_REQUIRE_JS=1 fails without it).
 #
@@ -17,7 +17,7 @@
 #   limits        413 over the router's 12 MiB, 413 over a lowered RESTACT_WEBHOOK_MAX_BODY_BYTES, a trickled
 #                 body cut with 408 and its permits returned
 #   audit         `webhook-audit:` lines carry the reason and never the signature or the key
-#   rotation      a key rotated through the mount verifies at once, and the old key no longer does
+#   rotation      a key rotated at /secrets verifies at once, and the old key no longer does
 #   durable       an accepted delivery is still a replay after a restart, and after a checkpoint and restore
 #   quota         the boot line names the webhook account's default cap; a receiver past a lowered
 #                 RESTACT_QUOTA_CALLS is 429 naming the account while the owner's own call is admitted
@@ -98,21 +98,17 @@ no_www() { case "$RH" in *www-authenticate*) bad "$1: a WWW-Authenticate field w
 retry_after_1() { printf '%s\n' "$RH" | grep -qx 'retry-after: 1'; }
 replay_hdr() { case "$RH" in *'restact-webhook-replay: 1'*) return 0;; *) return 1;; esac; }
 
-verifiers() { printf '[{\\"route\\":\\"%s\\",\\"owner\\":\\"%s\\"}]' "$1" "$2"; }   # the member's text, escaped for a JSON string
-put_secret() { # put_secret <name> <value> [<verifiers member text, already escaped>]
+verifiers() { printf '[{"route":"%s","owner":"%s"}]' "$1" "$2"; }   # the member, as JSON
+put_secret() { # put_secret <name> <value> <verifiers, as JSON>
   local r
-  if [ $# -ge 3 ]; then
-    r="$(api PUT "/act/ws/1/secrets/$1" -d "{\"verifiers\":\"$3\"}")"
-    case "$(status_of "$r")" in 2??) ;; *) bad "setup: PUT secret $1: $r"; return 1;; esac
-  fi
-  r="$(api POST "/act/ws/1/secrets/$1:seal" -d "{\"value\":\"$2\"}")"
-  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: seal secret $1: $r"; return 1;; esac
+  r="$(api PUT "/secrets/ws/1/$1" -d "{\"value\":\"$2\",\"verifiers\":$3}")"
+  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: PUT secret $1: $(status_of "$r")"; return 1;; esac
 }
 # route <name> <scheme> <source> [extra deploy query]: the secret, then the verify-gated verb NAME:recv.
 route() {
   local n="$1" scheme="$2" src="$3" extra="${4:-}" r q
   put_secret "$n" "$KEY" "$(verifiers "$n:recv" alice)" || return 1
-  q="verb=$n:recv&kind=action&exec=public&http=true&verify=$scheme&verify_secret=ws/1/secrets/$n&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner$extra"
+  q="verb=$n:recv&kind=action&exec=public&http=true&verify=$scheme&verify_secret=ws/1/$n&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner$extra"
   [ "$scheme" = github ] && q="$q&request_headers=x-github-event"
   r="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" "$B/act/modules?$q")"
   [ "$(status_of "$r")" = 201 ] && return 0
@@ -147,7 +143,7 @@ launch_host() {
   local iso="$1"; shift
   local isoenv=(); [ -n "$iso" ] && isoenv=(RESTACT_ISOLATION=process)
   env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_SEED_DIRS= \
-      RESTACT_SECRETS_URL="file:$SECFILE" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+      RESTACT_SECRETS_URL="file:$SECFILE" \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on RESTACT_OBJECT_BINDING=implicit \
       ${isoenv[@]+"${isoenv[@]}"} "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -218,7 +214,7 @@ main_cells() { # main_cells <label> <iso>
   [ "$okcode" != 400 ] && chk "[$p] a bad signature is answered the same with or without a parameter (the signature comes first)" "$RS" "$okcode" || bad "[$p] control: a bad signature must not be 400 ($okcode)"
   for rq in tag '*'; do
     local dq; dq="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RUN" \
-      "$B/act/modules?verb=qv:other&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/qv&lang=text/javascript&runs_as=owner&wall_ms=30000&request_query=$rq")"
+      "$B/act/modules?verb=qv:other&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/qv&lang=text/javascript&runs_as=owner&wall_ms=30000&request_query=$rq")"
     chk "[$p] verify with request_query=$rq is refused at deploy (400)" "$(status_of "$dq")" 400
     has "[$p] ... naming request_query" 'request_query' "$dq"
     has "[$p] ... and verify" 'verify' "$dq"
@@ -306,15 +302,15 @@ main_cells() { # main_cells <label> <iso>
     names="$names s5$c"
   done
   nb; ghdl s5nolisting:recv "$BF" >/dev/null
-  # A mount PUT is an ordinary object write (ADR-0087 R1), where a null member removes the property.
-  r="$(api PUT /act/ws/1/secrets/s5nolisting -d '{"verifiers":null}')"
+  # A PUT that names no value keeps the value, so this route's key is still in service and only its listing is gone.
+  r="$(api PUT /secrets/ws/1/s5nolisting -d '{"verifiers":[]}')"
   case "$(status_of "$r")" in 2??) ;; *) bad "setup: removing the listing: $r";; esac
   put_secret s5revoked "$KEY" '[]'
   put_secret s5otherroute "$KEY" "$(verifiers some/other:route alice)"
   put_secret s5otherowner "$KEY" "$(verifiers s5otherowner:recv mallory)"
   # shellcheck disable=SC2016  # `$policy` is the member's name, not a variable
-  api PUT /act/ws/1/secrets/s5unreadable -d '{"$policy":{"read":["sub:nobody"],"write":["sub:alice"]}}' >/dev/null
-  api DELETE /act/ws/1/secrets/s5deleted >/dev/null
+  api PUT /secrets/ws/1/s5unreadable -d '{"$policy":{"read":["sub:nobody"],"write":["sub:alice"]}}' >/dev/null
+  api DELETE /secrets/ws/1/s5deleted >/dev/null
   local first=
   for c in $conds; do
     nb; ghdl "s5$c:recv" "$BF"
@@ -339,7 +335,7 @@ main_cells() { # main_cells <label> <iso>
   has "[$p] ... runs (the key serves no stored response)" 'ran:2' "$RB"
   replay_hdr && bad "[$p] a different body is not a replay" || ok "[$p] ... and is no replay"
 
-  say "[$p] key rotation through the mount takes effect at once"
+  say "[$p] key rotation at /secrets takes effect at once"
   route kr github "$RUN" || return 1
   nb; ghdl kr:recv "$BF"; expect_status "[$p] a delivery signed with the first key (the key is now cached)" 200
   put_secret kr "$KEY2" "$(verifiers kr:recv alice)"
@@ -503,7 +499,7 @@ boot_cell() {
   stop_host
   local out rc
   out="$(env -u RESTACT_DATA_DIR RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_SEED_DIRS= \
-      RESTACT_SECRETS_URL="file:$RUN_DIR/mem-secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+      RESTACT_SECRETS_URL="file:$RUN_DIR/mem-secrets.json" \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
   { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } && ok "the boot is refused (exit $rc)" || bad "a webhook host over Mem must refuse to start, exit $rc"
   has "the refusal names the switch" 'RESTACT_WEBHOOK_VERIFICATION' "$out"

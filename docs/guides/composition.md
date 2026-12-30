@@ -144,6 +144,60 @@ curl -g 'localhost:8080/act/fan:many?input=17'
 
 `fan:many` calls the leaf verb `input` times in a loop. A call that would close a cycle is refused with the same status, `508`, and a detail such as `cycle detected: 'loop:a' is already on the call stack`.
 
+## Limit one call
+
+A callee that loops can use up the budget and the time of the whole tree. To keep some for yourself, limit the call. You can limit its
+compute, its time in milliseconds, or both. The limit covers the verb you call and everything it calls.
+
+When you call a verb you do not trust, set wall-ms as well as fuel. Each language spells the two limits its own way:
+
+| Language | Call | Limits |
+|---|---|---|
+| JavaScript | `composeLimited(verb, input, limits)` | `fuel` and `wallMs`, members of `limits` |
+| Python | `compose_limited(verb, input="", fuel=None, wall_ms=None)` | `fuel` and `wall_ms` |
+| Rust SDK | `restact_sdk::compose_limited(verb, input, limits)` | `fuel` and `wall_ms`, fields of `CallLimits` |
+
+Deploy a verb that never returns, and a caller that gives it 50 milliseconds. Save the caller as patient.js.
+
+```js
+function hostCode(e) {
+  const m = String((e && e.message) || "");
+  return m.startsWith("\u0001restact-host-error\u0001") ? m.split("\u0001")[2] : null;
+}
+function invoke(input) {
+  try {
+    return composeLimited("lim:spin", input, { fuel: 100000000, wallMs: 50 });
+  } catch (e) {
+    if (hostCode(e) !== "call-limit") throw e;
+    return "no answer";
+  }
+}
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ for(;;){} }' \
+  'localhost:8080/act/modules?verb=lim:spin&kind=function&lang=text/javascript&produces=text/plain'
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @patient.js \
+  'localhost:8080/act/modules?verb=lim:patient&kind=function&lang=text/javascript&calls=lim:spin&produces=text/plain'
+curl -g 'localhost:8080/act/lim:patient'      # no answer
+```
+
+The error code tells you what ended the call:
+
+- `call-limit`: the call passed a limit you set. You keep the rest of your own budget and time.
+- `cpu-budget` or `timeout`: the callee met a limit of its own, or the whole tree ran out.
+- `invalid-input`: you gave no limit, or a limit of zero. The callee did not run.
+
+What the called verb had already committed stays, as after any failed call.
+
+A limit never gives a call more than it would have without one. The callee's own limits and what is left of the tree's budget
+and deadline still apply. The time counts from the moment the callee starts to run.
+
+Only the verb that set the limit sees `call-limit`. If you don't catch it, your own caller gets `cpu-budget` or
+`timeout` instead.
+
+The host supports limited calls if `service.features` in discovery lists `composition-limits`.
+
 ## The caller's identity follows the chain
 
 By default, a helper runs as the principal that called it. The host checks that principal’s permission to execute the helper. If the helper uses `runs_as=owner`, it then switches to its own owner’s subject. Its calls inherit that identity by default. For ordinary invocations, the original caller pays for the tree.

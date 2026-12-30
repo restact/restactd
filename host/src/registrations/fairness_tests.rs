@@ -560,3 +560,58 @@ async fn a_full_queue_skips_before_the_claim_is_spent() {
     fx.st.regs.firings_idle().await;
     assert_eq!(fx.probe.runs_of("alice2").len(), 1);
 }
+
+/// A stop counts the claimed firings that have not started, those of schedules and of subscriptions, and leaves out
+/// the running one. Once the pool is closed none of them starts and none is claimed, so nothing is lost uncounted.
+#[tokio::test]
+async fn closing_the_pool_counts_the_waiting_firings_and_starts_and_claims_no_more() {
+    let mut fx = Fx::new();
+    let topic = "@host/fair-close";
+    let held = fx.target("alice", 0, true);
+    fx.schedule("alice", &held);
+    assert_eq!(fx.sweep_at(1_000).await.unwrap(), 1);
+    let probe = fx.probe.clone();
+    wait_until("the held firing runs", 10, || probe.inflight.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(fx.st.regs.firings_waiting(), 0, "a running firing was counted as waiting");
+
+    let queued = fx.target("queued", 0, false);
+    fx.schedule("alice", &queued);
+    fx.subscription("alice", &queued, topic);
+    assert_eq!(fx.sweep_at(1_001).await.unwrap(), 1);
+    assert_eq!(fx.deliver(topic, 1).await.unwrap(), 1);
+    assert_eq!(fx.st.regs.firings_waiting(), 2);
+    assert_eq!(fx.st.regs.close_firings(), 2, "the stop did not count both waiting firings");
+
+    // Another owner has a free slot, so only the closed pool holds these two back.
+    let late = fx.target("bob", 0, false);
+    let due = fx.schedule("bob", &late);
+    fx.subscription("bob", &late, topic);
+    assert_eq!(fx.sweep_at(1_002).await.unwrap(), 0, "a schedule was claimed after the pool closed");
+    assert_eq!(fx.st.regs.snapshot()[&due].last_fired_unix, 0, "a schedule spent its claim after the pool closed");
+    assert_eq!(fx.deliver(topic, 2).await.unwrap(), 0, "a delivery was claimed after the pool closed");
+
+    fx.probe.gate_open.store(true, Ordering::SeqCst);
+    wait_until("the held firing ended", 10, || probe.runs_of("alice").len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.probe.total(), 1, "a waiting firing started after the pool closed");
+}
+
+/// A firing that has left the queue but waits for a wasm permit has not started: it is counted, and once the pool is
+/// closed it does not run when the permit comes.
+#[tokio::test]
+async fn a_firing_that_waits_for_a_permit_counts_as_not_started() {
+    let mut fx = Fx::new();
+    let limiter = fx.st.wasm_limiter.clone();
+    let all = u32::try_from(limiter.available_permits()).expect("a small limiter");
+    let held = limiter.acquire_many_owned(all).await.expect("permits");
+    let target = fx.target("alice", 0, false);
+    fx.schedule("alice", &target);
+    assert_eq!(fx.sweep_at(1_000).await.unwrap(), 1);
+    let regs = fx.st.regs.clone();
+    wait_until("the firing left the queue", 10, || regs.pool.inner.lock().unwrap().waiting_total == 0).await;
+    assert_eq!(fx.st.regs.firings_waiting(), 1, "a firing that waits for a permit was not counted");
+    assert_eq!(fx.st.regs.close_firings(), 1);
+    drop(held);
+    fx.st.regs.firings_idle().await;
+    assert_eq!(fx.probe.total(), 0, "a firing counted as lost ran after the pool closed");
+}

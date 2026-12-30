@@ -5,9 +5,12 @@
 # Connection bounds, black-box: a cap on open connections (reset at accept), a header-read deadline
 # that also closes idle keep-alive connections, a send-stall deadline, the request-head limit, the
 # open-file raise, the loopback probe listener, a per-source share of the cap (Boot S) and the boot
-# refusals of every new variable. Boots A, B and S run on both executor backends; the refusal, open-file and Boot C cells run once.
-# Guards that hold before and after the change: B9 (the head limit must not fall below the largest
-# servable deploy) and B10 (graceful shutdown already delivers an in-flight request).
+# refusals of every new variable. Boot D is the bounded stop on SIGTERM: what ends at once, what is delivered, what is
+# cut at the drain deadline or by a second signal, and what is never started. Boots A, B, S and D run on both executor
+# backends; the refusal, open-file and Boot C cells run once.
+# Guards that hold with or without their bound: B9 (the head limit must not fall below the largest servable deploy),
+# B10 (graceful shutdown delivers an in-flight request), H (a request that runs to its timeout still gets its 504),
+# I (a partial head on the probe listener) and J (a respond-async operation running at the signal).
 set -u
 # relay is the last stage of every cell pipeline; without lastpipe it runs in a subshell and its
 # ok/bad calls never reach the tally or the exit code.
@@ -22,7 +25,8 @@ PORT=$RESTACT_TEST_PORT
 PPORT=$((RESTACT_TEST_PORT + 1))
 B=127.0.0.1:$PORT
 BIN=./target/debug/restactd
-PASS=0; FAIL=0; HOST=; DATA=; SKIP=0; HC_ARGS=
+PASS=0; FAIL=0; HOST=; DATA=; SKIP=0; HC_ARGS=; AUX=
+. scripts/lib/mono.sh
 LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conn.XXXXXX.log")"
 CELLS="$(mktemp "${TMPDIR:-/tmp}/restact-conn.XXXXXX.py")"
 HOLDOUT="$(mktemp "${TMPDIR:-/tmp}/restact-conn.XXXXXX.hold")"
@@ -31,10 +35,20 @@ say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 skip() { SKIP=$((SKIP+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
-stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+# A host still draining after 10 s is killed outright, so a stuck stop fails its cell and never hangs the suite.
+stop_host() {
+  [ -n "$HOST" ] || return 0
+  kill "$HOST" 2>/dev/null
+  local n=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+  kill -9 "$HOST" 2>/dev/null
+  wait "$HOST" 2>/dev/null
+  HOST=
+}
 cleanup() {
   stop_host; test_host_kill_port; test_host_kill_port "$PPORT"
   [ -z "$DATA" ] || rm -rf "$DATA"
+  [ -z "$AUX" ] || rm -rf "$AUX"
   rm -f "$CELLS" "$HOLDOUT"
   if [ "$FAIL" -gt 0 ]; then echo "--- host log (tail) ---"; grep -niE 'fail|error|panic' "$LOG" | tail -30; tail -15 "$LOG"; fi
   rm -f "$LOG"
@@ -65,7 +79,7 @@ cell() {
 }
 
 cat >"$CELLS" <<'PY'
-import os, resource, select, signal, socket, sys, time, json, urllib.parse, urllib.request
+import os, resource, select, signal, socket, subprocess, sys, time, json, urllib.parse, urllib.request
 
 def wait_readable(s, t):
     # poll, not select: cell C holds more than 1024 descriptors.
@@ -406,7 +420,7 @@ def cell_B9(port, wasm):
     parts += [f"requires={q(t)}" for t in feats]
     def target(n_calls):
         # The server splits `calls` on a raw comma before decoding, so each entry is quoted and the join stays raw.
-        calls = ",".join(q(f"b9:{i:04d}" + "x" * 55) for i in range(n_calls))
+        calls = ",".join(q(f"b9:c{i:04d}" + "x" * 54) for i in range(n_calls))
         p = parts + ([f"calls={calls}"] if n_calls else [])
         return "/act/modules?" + "&".join(p)
     n = 0
@@ -460,19 +474,307 @@ def cell_C(port):
     st = healthz(port, 10)
     ok("C with the cap off, the 1101st connection is served") if (st or "").startswith("HTTP/1.1 200") else bad(f"C a further connection got {st} (a hidden default cap?)")
 
+# ---- Boot D: the bounded stop. Every wait is bounded, so a host that never exits fails the cell.
+
+def alive(pid):
+    """A zombie has exited: its parent shell reaps it after the cell."""
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(st) and not st.startswith("Z")
+
+def wait_exit(pid, t0, bound):
+    """Seconds from t0 to the process's exit, or None if it is alive bound seconds after t0."""
+    while time.monotonic() - t0 < bound:
+        if not alive(pid): return time.monotonic() - t0
+        time.sleep(0.05)
+    return None
+
+def sigterm(pid):
+    os.kill(pid, signal.SIGTERM); return time.monotonic()
+
+def exits(label, pid, t0, bound, least=0.0):
+    dt = wait_exit(pid, t0, bound)
+    if dt is None: bad(f"{label}: the host was still running {bound}s after SIGTERM")
+    elif dt < least: bad(f"{label}: the host exited after {dt:.1f}s, before the {least:.0f}s the request had")
+    else: ok(f"{label}: the host exits ({dt:.1f}s after SIGTERM)")
+
+def read_end(s, bound):
+    """(bytes, "eof" | "reset" | "open")."""
+    end = time.monotonic() + max(bound, 0.05); seen = b""
+    while time.monotonic() < end:
+        r, _, _ = wait_readable(s, 0.1)
+        if not r: continue
+        try: d = s.recv(65536)
+        except OSError: return seen, "reset"
+        if not d: return seen, "eof"
+        seen += d
+    return seen, "open"
+
+def response(s, bound=30):
+    """(status line, lowercased head, body) of a Content-Length response; status "" when there is none."""
+    t0 = time.monotonic(); buf = b""
+    while time.monotonic() - t0 < bound:
+        i = buf.find(b"\r\n\r\n")
+        if i >= 0:
+            response.raw_head = buf[:i].decode("latin1"); hd = response.raw_head.lower(); n = 0
+            for l in hd.split("\r\n")[1:]:
+                k, _, v = l.partition(":")
+                if k == "content-length": n = int(v)
+            if len(buf) >= i + 4 + n: return hd.split("\r\n")[0], hd, buf[i+4:i+4+n]
+        r, _, _ = wait_readable(s, 0.1)
+        if r:
+            try: d = s.recv(65536)
+            except OSError: break
+            if not d: break
+            buf += d
+    return "", "", buf
+
+def request(port, method, path, body=b"", extra="", bound=60):
+    s = conn(port)
+    s.sendall(head(path, f"Content-Length: {len(body)}\r\nConnection: close\r\n{extra}", method=method, port=port) + body)
+    r = response(s, bound); s.close(); return r
+
+def partial_head(port, path="/healthz"):
+    s = conn(port); s.sendall(f"GET {path} HTTP/1.1\r\nHost: {H}:{port}\r\nX-Slow: ".encode())
+    time.sleep(0.3); return s
+
+def held_put(port, path):
+    """A PUT whose head and half body are sent: (socket, the rest of the body)."""
+    body = b'{"v":"' + b"a" * 64 + b'"}'
+    s = conn(port)
+    s.sendall(head(path, f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n", method="PUT", port=port) + body[:20])
+    time.sleep(0.3); return s, body[20:]
+
+def subscribe(port, path):
+    s = conn(port); s.sendall(head(path, "Accept: text/event-stream\r\n", port=port))
+    buf = b""; t0 = time.monotonic()
+    while b"\r\n\r\n" not in buf and time.monotonic() - t0 < 10:
+        r, _, _ = wait_readable(s, 0.1)
+        if r:
+            d = s.recv(4096)
+            if not d: break
+            buf += d
+    head_ = buf.split(b"\r\n\r\n")[0].lower()
+    started = buf.startswith(b"HTTP/1.1 200") and b"transfer-encoding: chunked" in head_
+    time.sleep(0.2)
+    return s, started
+
+def ended_clean(label, s, t0):
+    seen, how = read_end(s, t0 + 3 - time.monotonic())
+    if how == "eof" and seen.endswith(b"0\r\n\r\n"): ok(f"{label}: the stream ends with its chunked terminator")
+    else: bad(f"{label}: the stream did not end cleanly within 3 s of SIGTERM ({how}, tail {seen[-16:]!r})")
+
+def cell_D1(port, pid):
+    put(port, "/act/conn", b'{"a":"1"}')
+    st = put(port, "/act/conn/drain", b'{"a":"1"}')
+    if not (st or "").startswith("HTTP/1.1 2"): bad(f"D1 could not create the object: {st}"); return
+    obj, a = subscribe(port, "/act/conn/drain")
+    tree, b = subscribe(port, "/act/conn?scope=subtree")
+    if not (a and b): bad("D1 a stream did not start"); return
+    t0 = sigterm(pid)
+    ended_clean("D1 object stream", obj, t0)
+    ended_clean("D1 subtree stream", tree, t0)
+    exits("D1 with only streams open", pid, t0, 5)
+
+def cell_D2(port, pid):
+    s = partial_head(port)
+    t0 = sigterm(pid)
+    # The 2 s request timeout plus 5 s, with slack for a loaded machine.
+    exits("D2 a partial request head", pid, t0, 15, least=6.5)
+
+def cell_D3(port, pid):
+    st = put(port, "/act/conn/big", b"x" * (8 * 1024 * 1024), "application/octet-stream")
+    if not (st or "").startswith("HTTP/1.1 2"): bad(f"D3 could not store the large object: {st}"); return
+    s = conn(port, rcvbuf=4096); s.sendall(head("/act/conn/big", port=port))
+    r, _, _ = wait_readable(s, 10)
+    if not (r and s.recv(12) == b"HTTP/1.1 200"): bad("D3 the large read did not start"); return
+    t0 = sigterm(pid)
+    exits("D3 a client that stopped reading", pid, t0, 15, least=6.5)
+
+def cell_D4(port, pid, log):
+    s = partial_head(port); source = s.getsockname()[1]
+    sigterm(pid); time.sleep(1.5)
+    if not alive(pid): bad("D4 the host exited on the first SIGTERM, long before the default deadline"); return
+    ok("D4 the first SIGTERM leaves the connection its 65 s")
+    t0 = sigterm(pid)
+    exits("D4 a second SIGTERM", pid, t0, 5)
+    lines = [l for l in open(log, errors="replace") if "closing 1 connection" in l]
+    if len(lines) == 1: ok("D4 one log line counts the connection closed")
+    else: bad(f"D4 wanted one 'closing 1 connection' line, found {len(lines)}")
+    if lines and f"127.0.0.1:{source}" not in lines[0] and str(source) not in lines[0].split("closing")[1]:
+        ok("D4 that line names no peer")
+    else: bad("D4 no line, or it names the peer")
+
+def cell_D5(port, pid):
+    st = put(port, "/act/conn/drain", b'{"a":"1"}')
+    stream, started = subscribe(port, "/act/conn/drain")
+    if not started: bad(f"D5 the stream did not start (put: {st})"); return
+    s, rest = held_put(port, "/act/conn/inflight")
+    t0 = sigterm(pid); time.sleep(0.3)
+    send_tolerant(s, rest)
+    st, _, _ = response(s, 10)
+    ok(f"D5 a request in progress at SIGTERM is delivered ({st})") if st.startswith("http/1.1 2") else bad(f"D5 the request in progress got '{st}'")
+    ended_clean("D5 the stream open beside it", stream, t0)
+    exits("D5 once the request finished", pid, t0, 5)
+
+def refused_stopping(label, r):
+    st, hd, body = r
+    if st.startswith("http/1.1 503") and "\r\nretry-after: 1" in hd and b'"restact_code":"unavailable"' in body:
+        ok(f"{label}: refused 503 unavailable with Retry-After: 1")
+    else: bad(f"{label}: wanted 503 unavailable with Retry-After: 1, got '{st}'")
+
+def cell_D6(port, pid):
+    put(port, "/act/conn/drain", b'{"a":"1"}')
+    s = partial_head(port, "/act/conn/drain")
+    t0 = sigterm(pid); time.sleep(0.5)
+    send_tolerant(s, b"1\r\n\r\n")
+    refused_stopping("D6 a request whose head completes after SIGTERM", response(s, 5))
+    exits("D6 after the refusal", pid, t0, 5)
+
+def cell_F(port, pid):
+    """RESTACT_MAX_INFLIGHT=1: a held PUT has the permit and an action waits for it."""
+    st, _, _ = request(port, "POST", "/act/drainfx/1:probe", b"set before yes")
+    if not st.startswith("http/1.1 200"): bad(f"F the control action failed: {st}"); return
+    s, rest = held_put(port, "/act/conn/held")
+    q = conn(port); body = b"set queued yes"
+    q.sendall(head("/act/drainfx/1:probe", f"Content-Length: {len(body)}\r\n", method="POST", port=port) + body)
+    r, _, _ = wait_readable(q, 0.7)
+    if r: bad("F the action did not wait for the permit, so the cell proves nothing"); return
+    ok("F the action waits while the held PUT has the only permit")
+    t0 = sigterm(pid)
+    refused_stopping("F the waiting action", response(q, 3))
+    send_tolerant(s, rest)
+    st, _, _ = response(s, 10)
+    ok(f"F the request holding the permit is served ({st})") if st.startswith("http/1.1 2") else bad(f"F the held PUT got '{st}'")
+    exits("F after both", pid, t0, 10)
+
+def cell_H(port, pid):
+    """The request begins just before the signal and runs to the 2 s request timeout."""
+    s = conn(port); s.sendall(head("/act/drainspin:run", "Content-Length: 4\r\n", method="POST", port=port) + b"loop")
+    time.sleep(0.2)
+    if wait_readable(s, 0)[0]: bad("H the looping action answered before the signal"); return
+    t0 = sigterm(pid)
+    st, _, _ = response(s, 15)
+    ok("H a request that runs to its timeout still receives its 504") if st.startswith("http/1.1 504") else bad(f"H wanted 504, got '{st}' (empty: the connection was cut)")
+    exits("H once the verb returns", pid, t0, 20)
+
+def cell_I(port, pid, pport):
+    s = partial_head(pport)
+    t0 = sigterm(pid)
+    exits("I a partial head on the probe listener", pid, t0, 12)
+
+def admin_paused(port, pid, pause, path, label):
+    s = conn(port); s.sendall(head(path, "Content-Length: 0\r\n", method="POST", port=port))
+    t0 = time.monotonic()
+    while not os.path.exists(os.path.join(pause, "reached")):
+        if time.monotonic() - t0 > 10: bad(f"{label} {path} never reached the test pause (debug build?)"); return
+        time.sleep(0.05)
+    sigterm(pid); time.sleep(0.5)
+    t0 = sigterm(pid)
+    seen, how = read_end(s, 5)
+    ok(f"{label} the second SIGTERM closes the caller's connection") if how != "open" and not seen else bad(f"{label} the connection was not closed unanswered ({how}, {seen[:20]!r})")
+    time.sleep(1.0)
+    ok(f"{label} the host waits for the unfinished {path}") if alive(pid) else bad(f"{label} the host exited with {path} unfinished")
+    open(os.path.join(pause, "release"), "w").close()
+    exits(f"{label} once it is released", pid, t0, 30)
+
+def cell_G(port, pid, pause, path):
+    st = put(port, "/act/drainseed/wiped", b'{"k":"gone"}')
+    if not (st or "").startswith("HTTP/1.1 2"): bad(f"G could not create the object: {st}"); return
+    admin_paused(port, pid, pause, path, "G")
+
+def cell_J(port, pid):
+    """A respond-async action that is still running at the signal: the host exits once it ends."""
+    if not mark(port, "J", "2"): return
+    # Seconds of work on a fast machine, and well under the verb's 30 s on a slow one.
+    loc = start_op(port, "J", "2", b"multi\nsetat drainrun/2 started yes\ncall drainburn:run burn 12000000000\nset async done")
+    if not (loc and op_running(port, "J", "2") and op_pending(port, "J", loc)): return
+    print(f"OPERATION {loc}", flush=True)
+    t0 = sigterm(pid)
+    exits("J with an operation running", pid, t0, 60)
+
+def start_op(port, label, obj, body):
+    """The Location of a respond-async start on drainfx/OBJ, or None (reported)."""
+    st, _, _ = request(port, "POST", f"/act/drainfx/{obj}:probe", body, "Prefer: respond-async\r\n")
+    # The id is case-sensitive, so it is read from the head as sent.
+    loc = [l.split(":", 1)[1].strip() for l in response.raw_head.split("\r\n") if l.lower().startswith("location:")]
+    if st.startswith("http/1.1 202") and loc: return loc[0]
+    bad(f"{label} the asynchronous start on drainfx/{obj} failed: {st}")
+
+def mark(port, label, obj):
+    st = put(port, f"/act/drainrun/{obj}", b'{"started":"no"}')
+    if (st or "").startswith("HTTP/1.1 2"): return True
+    bad(f"{label} could not create drainrun/{obj}: {st}")
+    return False
+
+def op_running(port, label, obj, bound=60):
+    """Wait for what the operation on drainfx/OBJ writes first: `done` is false while it waits to start as well.
+    A listing takes no permit, so it answers while the operation holds the only one. The object exists before the
+    start (mark), because the host's index of paths can miss one a running worker creates; values are read each time."""
+    t0 = time.monotonic(); page = b""
+    while time.monotonic() - t0 < bound:
+        st, _, page = request(port, "GET", "/act?prefix=drainrun/&filter=started=yes")
+        if not st.startswith("http/1.1 200"): bad(f"{label} the listing of drainrun answered {st}"); return False
+        if f'"drainrun/{obj}"'.encode() in page: return True
+        time.sleep(0.05)
+    bad(f"{label} the operation on drainfx/{obj} did not start within {bound} s ({page[:200]!r})")
+    return False
+
+def op_pending(port, label, loc):
+    st, _, op = request(port, "GET", loc)
+    if b'"done":false' in op: return True
+    bad(f"{label} an operation had ended before the signal ({st}, {op[:120]!r}), so the cell proves nothing")
+
+def two_ops(port, label):
+    """RESTACT_MAX_WASM_INFLIGHT=1: the first operation runs with the only permit, the second has not started."""
+    if not mark(port, label, "3"): return False
+    first = start_op(port, label, "3", b"multi\nsetat drainrun/3 started yes\ncall drainburn:run burn 12000000000\nset first done")
+    if not (first and op_running(port, label, "3")): return False
+    second = start_op(port, label, "4", b"set second done")
+    return bool(second) and op_pending(port, label, first) and op_pending(port, label, second)
+
+def cell_K(port, pid):
+    """An operation that was accepted and waits for a permit at the signal still runs."""
+    if not two_ops(port, "K"): return
+    t0 = sigterm(pid)
+    exits("K with an accepted operation waiting", pid, t0, 60)
+
+def cell_M(port, pid):
+    """No start fits the wall-clock ceiling before the deadline: one signal closes out the waiting operation."""
+    if not two_ops(port, "M"): return
+    t0 = sigterm(pid)
+    exits("M with no time left to start", pid, t0, 60)
+
+def cell_L(port, pid, log):
+    """A second signal: the waiting operation is not run, the running one completes."""
+    if not two_ops(port, "L"): return
+    t0 = sigterm(pid)
+    # Two signals close together can arrive as one, so the second waits for the line the first one logs.
+    while b"waiting to start at the stop" not in open(log, "rb").read():
+        if time.monotonic() - t0 > 20: bad("L no line in the log says that the first signal arrived"); return
+        time.sleep(0.05)
+    if not alive(pid): bad("L the host exited on the first signal with an operation running"); return
+    t0 = sigterm(pid)
+    exits("L after a second signal", pid, t0, 60)
+
 cmd, args = sys.argv[1], sys.argv[2:]
 fn = globals()["cell_" + cmd]
 fn(*[int(a) if a.isdigit() else a for a in args])
 PY
 
 build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+OBJ_PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 
 start_host() {  # start_host VAR=value ...  (env for the host; log in $LOG)
   stop_host; test_host_kill_port; test_host_kill_port "$PPORT"
   curl -sf "http://$B/healthz" >/dev/null 2>&1 && { bad "a host already answers on :$PORT"; return 1; }
   [ -z "$DATA" ] || rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conn.XXXXXX")"
+  run_host "$@"
+}
+
+run_host() {  # start a host over the current $DATA
   env RESTACT_DATA_DIR="$DATA" "$@" "$BIN" >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 300); do curl -sf "http://$B/healthz" >/dev/null 2>&1 && break; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
@@ -558,6 +860,146 @@ boot_b() {
   HOST=
 }
 
+# The exit status of a host a Boot D cell signalled; one still running is killed (the cell has already failed).
+drained_exit() {  # drained_exit LABEL
+  local n=0 rc=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n+1)); done
+  if kill -0 "$HOST" 2>/dev/null; then
+    bad "$1 the host never exited"; kill -9 "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  else
+    wait "$HOST" || rc=$?
+    [ "$rc" = 0 ] && ok "$1 the host exits 0" || bad "$1 the host exited $rc"
+  fi
+  HOST=
+}
+
+deploy() {  # deploy FILE QUERY: an action on the running host
+  local c
+  c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' --data-binary @"$1" "http://$B/act/modules?$2&kind=action")"
+  [ "$c" = 201 ] || { bad "deploy $2 answered $c"; return 1; }
+}
+BIG_BUDGET='fuel=100000000000000'
+deploy_probe() { deploy "$OBJ_PROBE" "verb=drainfx/%7Bid%7D:probe&object=allow&calls=drainburn:run&$BIG_BUDGET&wall_ms=30000"; }
+
+holds() {  # holds LABEL PATH WANT: the object's GET body contains WANT
+  local got; got="$(curl -gs -w ' [status %{http_code}]' "http://$B$2")"
+  grep -qF -- "$3" <<<"$got" && ok "$1" || bad "$1: GET $2 answered ${got:0:300}"
+}
+absent() {  # absent LABEL PATH: no object is stored there
+  local got; got="$(curl -gs -w ' [status %{http_code}]' "http://$B$2")"
+  [[ "$got" == *' [status 404]' ]] && ok "$1" || bad "$1: GET $2 answered ${got:0:300}"
+}
+deploy_burn() { deploy "$DEMO" "verb=drainburn:run&$BIG_BUDGET&wall_ms=30000"; }
+unstarted_lines() { grep -c 'accepted asynchronous operation(s) had not started' "$LOG"; }
+
+boot_d() {
+  local label="$1"; shift
+  # The 2 s request timeout makes the drain deadline 7 s; with the other two deadlines off, only the stop closes anything.
+  local short=(RESTACT_REQUEST_TIMEOUT_MS=2000 RESTACT_HEADER_READ_TIMEOUT_MS=off RESTACT_SEND_TIMEOUT_MS=off
+    RESTACT_MAX_BLOB_BYTES=41943040)
+  say "[$label] Boot D: the bounded stop"
+  local c
+  for c in D1 D2 D3 D5 D6; do
+    start_host "${short[@]}" "$@" || continue
+    cell "$c" "$PORT" "$HOST"
+    drained_exit "$c"
+  done
+  # The same refusal with the request cap off, where no permit is waited for.
+  if start_host "${short[@]}" RESTACT_MAX_INFLIGHT=0 "$@"; then
+    cell D6 "$PORT" "$HOST"
+    drained_exit "D6 with the cap off"
+  fi
+  if start_host RESTACT_HEADER_READ_TIMEOUT_MS=off "$@"; then
+    cell D4 "$PORT" "$HOST" "$LOG"
+    drained_exit D4
+  fi
+  if start_host RESTACT_HEADER_READ_TIMEOUT_MS=off RESTACT_PROBE_BIND="127.0.0.1:$PPORT" "${short[0]}" "$@"; then
+    cell I "$PORT" "$HOST" "$PPORT"
+    drained_exit I
+  fi
+  if start_host "${short[@]}" "$@" && deploy "$DEMO" "verb=drainspin:run&$BIG_BUDGET&wall_ms=4000"; then
+    cell H "$PORT" "$HOST"
+    drained_exit H
+  fi
+  # F: the waiting action is refused, and a restart over the same data shows it never ran.
+  if start_host RESTACT_MAX_INFLIGHT=1 "$@" && deploy_probe; then
+    cell F "$PORT" "$HOST"
+    drained_exit F
+    if run_host "$@"; then
+      holds "[$label] F control: the action run before the stop took effect" /act/drainfx/1 '"before"'
+      curl -gs "http://$B/act/drainfx/1" | grep -qF '"queued"' && bad "[$label] F the refused action ran" || ok "[$label] F the refused action left no effect"
+    fi
+  fi
+  # J: what a running respond-async operation leaves behind. Operations are in memory on this store.
+  if start_host RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
+    : >"$HOLDOUT"
+    python3 "$CELLS" J "$PORT" "$HOST" >"$HOLDOUT" 2>&1 || bad "cell J exited non-zero"
+    local op; op="$(awk '/^OPERATION / {print $2}' "$HOLDOUT")"
+    grep -v '^OPERATION ' "$HOLDOUT" | relay
+    drained_exit J
+    grep -q 'waiting to start at the stop' "$LOG" && bad "J the signal warns about a waiting operation although none waits" || ok "J no warning at the signal when no operation waits"
+    if [ -n "$op" ] && run_host "$@"; then
+      holds "[$label] J the verb's write is there after the restart" /act/drainfx/2 '"done"'
+      local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "http://$B/${op#/}")"
+      [ "$code" = 404 ] && ok "[$label] J the operation is gone after the restart" || bad "[$label] J the operation answered $code after the restart"
+    fi
+  fi
+  # K, L: one permit and two accepted operations, so the second has not started at the signal.
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
+    cell K "$PORT" "$HOST"
+    drained_exit K
+    [ "$(grep -cE '(^|[^0-9])1 accepted asynchronous operation\(s\) waiting to start at the stop; the host can need 65 s or more' "$LOG")" = 1 ] \
+      && ok "K one warning at the signal counts the waiting operation and names the wait" || bad "K no single warning at the signal counts the waiting operation"
+    [ "$(unstarted_lines)" = 0 ] && ok "K no log line counts an operation that did not run" || bad "K a log line counts an operation that did not run"
+    if run_host "$@"; then
+      holds "[$label] K the running operation's write is there" /act/drainfx/3 '"done"'
+      holds "[$label] K the waiting operation ran before the exit" /act/drainfx/4 '"done"'
+    fi
+  fi
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" && deploy_probe && deploy_burn; then
+    cell L "$PORT" "$HOST" "$LOG"
+    drained_exit L
+    [ "$(unstarted_lines)" = 1 ] && grep -qE '(^|[^0-9])1 accepted asynchronous operation\(s\) had not started' "$LOG" \
+      && ok "L one log line counts the operation that did not run" || bad "L wanted one line counting 1 operation, found $(unstarted_lines)"
+    if run_host "$@"; then
+      holds "[$label] L the running operation completed" /act/drainfx/3 '"done"'
+      absent "[$label] L the waiting operation did not run" /act/drainfx/4
+    fi
+  fi
+  # M: the verb wall-clock ceiling is the whole drain deadline (65 s), so nothing starts after the first signal.
+  if start_host RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_MAX_VERB_FUEL=100000000000000 RESTACT_MAX_VERB_WALL_MS=65000 "$@" && deploy_probe && deploy_burn; then
+    cell M "$PORT" "$HOST"
+    drained_exit M
+    [ "$(unstarted_lines)" = 1 ] && ok "M one log line for the operation that did not run" || bad "M wanted one line, found $(unstarted_lines)"
+    if run_host "$@"; then
+      holds "[$label] M the running operation completed" /act/drainfx/3 '"done"'
+      absent "[$label] M the waiting operation did not run" /act/drainfx/4
+    fi
+  fi
+  # G: a reset or checkpoint cut off by a second signal still runs to its end.
+  [ -z "$AUX" ] || rm -rf "$AUX"
+  AUX="$(mktemp -d "${TMPDIR:-/tmp}/restact-conn.XXXXXX")"
+  mkdir "$AUX/seeds" "$AUX/reset" "$AUX/checkpoint"
+  printf '%s' '{"restact_seed":1,"entries":[{"object":"drainseed/a","members":{"k":"seeded"}}]}' >"$AUX/seeds/restact-seed.json"
+  if start_host RESTACT_ADMIN_RESET=public RESTACT_SEED_DIRS="$AUX/seeds" RESTACT_TEST_RESET_PAUSE_DIR="$AUX/reset" "$@"; then
+    cell G "$PORT" "$HOST" "$AUX/reset" /admin/reset
+    drained_exit "G reset"
+    # No seeds on this boot, so only the reset itself can have put the seeded object back.
+    if run_host RESTACT_SEED_DIRS= "$@"; then
+      holds "[$label] G the reset reapplied the seeds" /act/drainseed/a '"seeded"'
+      local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "http://$B/act/drainseed/wiped")"
+      [ "$code" = 404 ] && ok "[$label] G the reset wiped the other object" || bad "[$label] G the object the reset wipes answered $code"
+    fi
+  fi
+  if start_host RESTACT_ADMIN_CHECKPOINT=public RESTACT_TEST_CHECKPOINT_PAUSE_DIR="$AUX/checkpoint" "$@"; then
+    cell G "$PORT" "$HOST" "$AUX/checkpoint" /admin/checkpoint
+    drained_exit "G checkpoint"
+    local stamps=("$DATA"/snapshots/*/CHECKPOINT.json)
+    [ -f "${stamps[0]}" ] && ok "[$label] G the checkpoint was published whole" || bad "[$label] G no published checkpoint"
+  fi
+  rm -rf "$AUX"; AUX=
+}
+
 # An isolating host also plans fd headroom for its workers, which moves the open-file plan and the cap A1/A6/A7 assert.
 for backend in inproc isolation; do
   extra=()
@@ -565,6 +1007,7 @@ for backend in inproc isolation; do
   boot_a "$backend" "${extra[@]}"
   boot_b "$backend" "${extra[@]}"
   boot_s "$backend" "${extra[@]}"
+  boot_d "$backend" "${extra[@]}"
 done
 
 # Each bad value must refuse to start, naming the variable, ending "refusing to start", with the

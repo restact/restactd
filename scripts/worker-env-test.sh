@@ -43,7 +43,7 @@ build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "Start a filesystem host with process isolation and a parent environment full of canaries"
 # RESTACT_FUTURE_SECRET_TOKEN stands for any RESTACT_* name no allowlist entry names. The host runs with
-# authentication, a secrets mount and egress, so their settings (RESTACT_JWT_SECRET, the RESTACT_OIDC_*
+# authentication, a secrets backend and egress, so their settings (RESTACT_JWT_SECRET, the RESTACT_OIDC_*
 # set, RESTACT_SECRETS_URL, RESTACT_EGRESS_ALLOW) are real canaries. The settings from RUST_LOG down
 # are ones a worker really reads, so a missing one means the allowlist dropped something it needs.
 # RESTACT_PARENT_DUMPABLE=1 keeps the workers readable: a non-dumpable worker refuses its /proc/<pid>/environ to us.
@@ -52,7 +52,7 @@ GITHUB_TOKEN=canary-gh SSH_AUTH_SOCK=/canary/agent.sock PGPASSWORD=canary-pg \
 RESTACT_SECRETS_TOKEN_FILE=/canary/secrets-token RESTACT_FUTURE_SECRET_TOKEN=canary-future \
 RESTACT_JWT_SECRET="$SECRET" RESTACT_OIDC_ISSUER=https://canary.example RESTACT_OIDC_AUDIENCE=canary-aud \
 RESTACT_OIDC_JWKS_URL=http://127.0.0.1:1/canary-jwks \
-RESTACT_SECRETS_URL="file:$DATA.sec/s.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+RESTACT_SECRETS_URL="file:$DATA.sec/s.json" \
 RESTACT_EGRESS_ALLOW=example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
 RUST_LOG=warn RUST_BACKTRACE=1 TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 RESTACT_DEMO_NATIVE=1 \
@@ -99,7 +99,7 @@ if [ -s "$ENVF" ]; then
   say "No canary and no unlisted variable reaches the worker"
   for v in AWS_SECRET_ACCESS_KEY FOO_TOKEN OIDC_CLIENT_SECRET GITHUB_TOKEN SSH_AUTH_SOCK PGPASSWORD \
            RESTACT_SECRETS_TOKEN_FILE RESTACT_FUTURE_SECRET_TOKEN RESTACT_ISOLATION RESTACT_DATABASE_URL \
-           RESTACT_JWT_SECRET RESTACT_OIDC_ISSUER RESTACT_OIDC_AUDIENCE RESTACT_OIDC_JWKS_URL RESTACT_SECRETS_URL RESTACT_SECRETS_MOUNT \
+           RESTACT_JWT_SECRET RESTACT_OIDC_ISSUER RESTACT_OIDC_AUDIENCE RESTACT_OIDC_JWKS_URL RESTACT_SECRETS_URL \
            RESTACT_EGRESS_ALLOW RESTACT_EGRESS_CONNECTOR_PREFIX RESTACT_PARENT_DUMPABLE; do
     grep -q "^$v=" "$ENVF" && bad "$v reached the worker" || ok "$v is absent from the worker"
   done

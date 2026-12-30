@@ -1880,7 +1880,13 @@ chain, else permissive. A declared half never consults the OpenAPI chain, even w
 MCP schema.
 
 - **Input.** A root whose `type` is exactly `"object"` is the tool's `inputSchema` verbatim (plus
-  the `__path` merge on a templated route). Anything else (`true`/`false`, another type, a `type`
+  the `__path` merge on a templated route and `__query` on an HTTP verb). When one of those is added and
+  the root has a `$ref`, the members of its definition move to the root first (the code D4 uses), since a
+  definition with `additionalProperties: false` would refuse the bridge's argument. A reference that a copy
+  would change stays, with one stderr line: a constraint beside it, a cycle, a reference to the root anywhere
+  in the schema, one that leads outside `$defs`, a definition that is not an object schema, or one that holds an identifier
+  such as `$id`, in data too. The tool then never
+  accepts more than the verb declares, and a closed definition still refuses the argument. Anything else (`true`/`false`, another type, a `type`
   array, no `type`) is wrapped as `{"type":"object","properties":{"input":S'},"required":["input"],
   "additionalProperties":false}`, because MCP tool arguments are always an object. `S'` is `S` with
   every `$ref` of the form `#...` prefixed by `/properties/input`. The host's profile (no `$id`, no
@@ -1943,8 +1949,8 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   one text block holding the body exactly as received plus `structuredContent` (the parsed value): any value for a
   2026-07-28 client, an object only for an older one (D29). A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
-- Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
-  `structuredContent`.
+- Text (`text/*`, XML, YAML, TOML, SQL, GraphQL, newline-delimited JSON, JavaScript, form-urlencoded) that is
+  UTF-8: one text block, body unchanged, no `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
 - An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything
@@ -2005,7 +2011,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 
 ### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
 
-A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret's name never
 appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
 discovery as the one source for "gated" and keeps no list of its own.
 
@@ -2017,10 +2023,10 @@ discovery as the one source for "gated" and keeps no list of its own.
   of the `201` body), and from what was asked only when the body carries no `http`. A code or options
   redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
   success answer shows a gate's scheme only: `host.http.verify` in a deploy answer is cut to `{scheme}`.
-  A refused secret check can name the reference, and only its owner reaches that check.
+  A refused secret check can name the secret, and only its owner reaches that check.
 - **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
   (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
-  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  sends neither, so the host keeps the gate; the secret's name is not in discovery to carry over.
   Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
   refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
   anonymously (D22) and the signature check is its authentication. This is the one place a call
@@ -2028,7 +2034,7 @@ discovery as the one source for "gated" and keeps no list of its own.
   existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
   answers it with an explicit `exec`).
 - **Gates.** `verify: "none"` removes the signature check, so it needs
-  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret's name do not.
   The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
   owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
   Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.

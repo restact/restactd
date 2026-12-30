@@ -145,11 +145,16 @@ async fn boot_with(
                 Tier::Js => crate::install_layout::Tier::Js,
                 Tier::Py => crate::install_layout::Tier::Py,
             };
-            crate::bootstrap::bootstrap_tier(
+            let gap = crate::bootstrap::bootstrap_tier(
                 &st,
                 t,
                 &crate::install_layout::RunnerChoice::Default(file.to_path_buf()),
                 &crate::install_layout::Pin::None,
+            );
+            // A stored runner that keeps serving is still a runner that did not register, and the limit is the reason.
+            assert!(
+                matches!(&gap, Err(crate::bootstrap::TierGap::Failed(r)) if r.contains("RESTACT_COMPILE_CPU_SECONDS")),
+                "{gap:?}"
             );
         }
     }

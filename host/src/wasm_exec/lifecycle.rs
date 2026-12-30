@@ -285,12 +285,12 @@ impl WasmtimeExecutor {
     /// The engine the executor serves on: a fresh one built from the production pool, except that the unit
     /// tests share one process-wide engine whenever they ask for the stock limits.
     #[cfg(not(test))]
-    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
         Self::production_engine(wasi_limits)
     }
 
     #[cfg(test)]
-    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
         if wasi_limits.table_elements == WasiLimits::default().table_elements
             && max_verb_memory_bytes() == DEFAULT_MAX_VERB_MEMORY_BYTES
         {
@@ -315,23 +315,28 @@ impl WasmtimeExecutor {
 
     /// Starts the epoch ticker for `engine` and builds the component linker ONCE (wasi + host + compose +
     /// object), reused for every per-component `InstancePre`.
-    fn start_engine(engine: Engine) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn start_engine(engine: Engine) -> Result<EngineParts> {
         // Weak, so dropping the executor frees the engine and its pool reservation, and the
         // ticker ends (restact#828).
         let weak = engine.weak();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(EPOCH_TICK_MS));
-            let Some(engine) = weak.upgrade() else { break };
-            engine.increment_epoch();
+        let clock = Arc::new(EpochClock::new());
+        let ticker = Arc::clone(&clock);
+        std::thread::spawn(move || {
+            let mut wait = EPOCH_TICK;
+            loop {
+                std::thread::sleep(wait);
+                let Some(engine) = weak.upgrade() else { break };
+                wait = ticker.catch_up(ticker.start.elapsed(), || engine.increment_epoch());
+            }
         });
         let linker = Arc::new(build_linker(&engine)?);
-        Ok((engine, linker))
+        Ok((engine, linker, clock))
     }
 
     /// The serving engine. In-process runtime hardening (E-4, ADR-0018): cross-tenant address-space
     /// isolation (OS process / microVM) is a deferred Executor backend; the pooling allocator bounds blast
     /// radius and resource exhaustion in-process, and falls back to on-demand if the pool can't initialize.
-    fn production_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn production_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
         let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
         let engine = match Self::new_engine(Some(pool)) {
             Ok(e) => e,
@@ -348,7 +353,7 @@ impl WasmtimeExecutor {
 
     /// Tests only: an engine whose pool holds exactly one component instance and one memory in total.
     #[cfg(test)]
-    fn single_slot_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn single_slot_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
         let mut pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
         pool.total_component_instances(1);
         // The memory pool is sharded per thread, so one component slot alone does not
@@ -361,7 +366,7 @@ impl WasmtimeExecutor {
 
     /// Tests only: an engine on the on-demand allocator.
     #[cfg(test)]
-    fn on_demand_engine(_wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+    fn on_demand_engine(_wasi_limits: &WasiLimits) -> Result<EngineParts> {
         Self::start_engine(Self::new_engine(None)?)
     }
 
@@ -372,8 +377,8 @@ impl WasmtimeExecutor {
     /// limits or on slot reuse builds its own engine ([`single_slot_engine`], `new_fresh_engine`) and is
     /// unaffected by its siblings.
     #[cfg(test)]
-    fn test_shared_engine() -> Result<(Engine, Arc<Linker<HostState>>)> {
-        type SharedEngine = std::result::Result<(Engine, Arc<Linker<HostState>>), String>;
+    fn test_shared_engine() -> Result<EngineParts> {
+        type SharedEngine = std::result::Result<EngineParts, String>;
         static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
         let res = SHARED.get_or_init(|| {
             let scale = shared_pool_scale();
@@ -392,7 +397,7 @@ impl WasmtimeExecutor {
             Self::start_engine(engine).map_err(|e| e.to_string())
         });
         match res {
-            Ok((e, l)) => Ok((e.clone(), Arc::clone(l))),
+            Ok((e, l, c)) => Ok((e.clone(), Arc::clone(l), Arc::clone(c))),
             Err(msg) => Err(anyhow::anyhow!("{msg}")),
         }
     }
@@ -409,12 +414,12 @@ impl WasmtimeExecutor {
         identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
         loaded_bound: u64,
-        make_engine: impl FnOnce(&WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)>,
+        make_engine: impl FnOnce(&WasiLimits) -> Result<EngineParts>,
     ) -> Result<Self> {
         let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("engine_init"));
         let tick_ms = EPOCH_TICK_MS;
-        let (engine, linker) = make_engine(&wasi_limits)?;
+        let (engine, linker, epoch) = make_engine(&wasi_limits)?;
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         drop(engine_init);
         let ctx = ExecCtx {
@@ -436,6 +441,7 @@ impl WasmtimeExecutor {
             page_token_key: Arc::new(page_token_key),
             identity: Arc::new(identity),
             linker,
+            epoch,
             // The anonymous share follows whether authentication is configured, which the cache learns where the
             // invoking key is carried to the load; the constructor has only the bound.
             pre_cache: Arc::new(Mutex::new(super::pre_cache::PreCache::new(loaded_bound, false))),
@@ -527,21 +533,15 @@ impl WasmtimeExecutor {
             object_delete_supported: true,
             site_checks: None,
             verb_cap: None,
-            // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
-            // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
-            // worker — mirrors `governed_creation` above. The backend handle
-            // itself is NOT set here (it doesn't exist until `serve()`'s boot
-            // interlock runs, after this constructor returns); see
-            // `set_secrets_backend`.
-            secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
             egress_connector_prefix: crate::egress::connector_prefix_from_env(),
             secrets_backend: None,
+            secret_lookup: None,
             // ADR-0095: not set here — mirrors `secrets_backend`
             // immediately above; wired in by `set_egress_config` once
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store, request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS };
+        let exec = Self { ctx, store };
         let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
@@ -584,22 +584,16 @@ impl WasmtimeExecutor {
         self.restore_refusal().map_or(Ok(()), Err)
     }
 
-    /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
-    /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
-    /// construction find nothing and the parent hands these over in the request.
-    pub(crate) fn worker_hand_over(&self) -> (Option<String>, Option<String>) {
-        (self.ctx.egress_connector_prefix.clone(), self.ctx.secrets_mount_pattern.clone())
+    /// The resolved connector prefix, which the creating-write rule checks. A worker's environment holds no egress
+    /// setting, so the parent hands it over in the request.
+    pub(crate) fn worker_hand_over(&self) -> Option<String> {
+        self.ctx.egress_connector_prefix.clone()
     }
 
-    /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
-    /// environment yielded, so both backends decide a verb's writes the same way.
-    pub(crate) fn adopt_worker_hand_over(
-        &mut self,
-        connector_prefix: Option<String>,
-        secrets_mount_pattern: Option<String>,
-    ) {
+    /// Install what [`worker_hand_over`](Self::worker_hand_over) gave, replacing whatever the worker's own environment
+    /// yielded, so both backends decide a verb's writes the same way.
+    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>) {
         self.ctx.egress_connector_prefix = connector_prefix;
-        self.ctx.secrets_mount_pattern = secrets_mount_pattern;
     }
 
     /// Rebuild the in-memory resolution index from the durable store. Each record goes
@@ -1493,6 +1487,68 @@ impl BlobMemo {
 
 /// Epoch tick of the engine's ticker thread.
 const EPOCH_TICK_MS: u64 = 10;
+const EPOCH_TICK: std::time::Duration = std::time::Duration::from_millis(EPOCH_TICK_MS);
+
+fn nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// An engine, its linker and the clock of its epoch.
+type EngineParts = (Engine, Arc<Linker<HostState>>, Arc<EpochClock>);
+
+/// Keeps the engine's epoch in step with elapsed time. A sleep can end late (macOS does this with short ones, and so
+/// does any starved machine), so a wake adds every tick that has passed and not one.
+pub(super) struct EpochClock {
+    start: std::time::Instant,
+    /// The time the epoch holds, a whole number of ticks.
+    counted_ns: std::sync::atomic::AtomicU64,
+}
+
+impl EpochClock {
+    /// The most ticks one wake adds (a minute), so the wake after a long pause of the process stays short. The time
+    /// over it is dropped.
+    const MAX_CATCH_UP: u64 = 60_000 / EPOCH_TICK_MS;
+
+    fn new() -> Self {
+        EpochClock { start: std::time::Instant::now(), counted_ns: Default::default() }
+    }
+
+    /// The whole ticks between what the epoch holds and `elapsed`, uncapped.
+    fn behind(&self, elapsed: std::time::Duration) -> u64 {
+        let counted = self.counted_ns.load(Ordering::Acquire);
+        nanos(elapsed).saturating_sub(counted) / nanos(EPOCH_TICK)
+    }
+
+    /// Bring the epoch up to `elapsed`, one `step` a tick, and return how long to sleep until the next one is due.
+    /// Only the ticker calls this. The ticks count as paid after the last step, so a call that starts in between
+    /// can only get too many of them and never too few.
+    fn catch_up(&self, elapsed: std::time::Duration, mut step: impl FnMut()) -> std::time::Duration {
+        let behind = self.behind(elapsed);
+        for _ in 0..behind.min(Self::MAX_CATCH_UP) {
+            step();
+        }
+        let counted = self.counted_ns.load(Ordering::Relaxed) + behind * nanos(EPOCH_TICK);
+        self.counted_ns.store(counted, Ordering::Release);
+        std::time::Duration::from_nanos((counted + nanos(EPOCH_TICK)).saturating_sub(nanos(elapsed)))
+    }
+
+    fn owed_at(&self, elapsed: std::time::Duration) -> u64 {
+        self.behind(elapsed).min(Self::MAX_CATCH_UP)
+    }
+
+    /// The ticks the next wake adds for time that is already over. A deadline counted from the epoch adds them, or
+    /// the call would be stopped early by time from before its start.
+    pub(super) fn owed(&self) -> u64 {
+        self.owed_at(self.start.elapsed())
+    }
+
+    /// Tests only: a clock no ticker serves, `behind` late.
+    #[cfg(test)]
+    pub(super) fn overdue(behind: std::time::Duration) -> Self {
+        let clock = Self::new();
+        EpochClock { start: clock.start.checked_sub(behind).expect("the machine has been up that long"), ..clock }
+    }
+}
 
 const POOL_COMPONENT_INSTANCES: u32 = 1000;
 const POOL_CORE_INSTANCES: u32 = 1000;
@@ -1906,6 +1962,90 @@ mod tests {
         });
         assert!(res.is_err(), "the upload must be refused");
         assert!(took < std::time::Duration::from_secs(10), "the refusal took {took:?}");
+    }
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    /// The ticks a wake at `at` adds, and how long the ticker then sleeps.
+    fn wake(clock: &EpochClock, at: std::time::Duration) -> (u64, std::time::Duration) {
+        let mut ticks = 0;
+        let wait = clock.catch_up(at, || ticks += 1);
+        (ticks, wait)
+    }
+
+    #[test]
+    fn a_late_wake_counts_every_tick_that_passed_and_carries_the_rest() {
+        let clock = EpochClock::new();
+        assert_eq!(wake(&clock, ms(10)), (1, ms(10)), "a wake on time is one tick");
+        assert_eq!(wake(&clock, ms(135)), (12, ms(5)), "125 ms later: twelve ticks, and 5 ms carried");
+        assert_eq!(wake(&clock, ms(140)), (1, ms(10)), "the carried 5 ms completes the next tick");
+        assert_eq!(wake(&clock, ms(147)), (0, ms(3)), "a tick that is not over is not counted");
+        assert_eq!(wake(&clock, ms(150)), (1, ms(10)));
+    }
+
+    #[test]
+    fn a_pause_past_the_cap_is_dropped_not_paid_out_later() {
+        let clock = EpochClock::new();
+        let day = ms(86_400_000);
+        assert_eq!(clock.owed_at(day), EpochClock::MAX_CATCH_UP, "a call that starts now waits for no more than comes");
+        assert_eq!(wake(&clock, day + ms(4)), (EpochClock::MAX_CATCH_UP, ms(6)));
+        assert_eq!(wake(&clock, day + ms(10)), (1, ms(10)), "the time over the cap is gone");
+    }
+
+    /// Ticks still owed are counted until the epoch holds them, so a call that starts during a catch-up never
+    /// takes ticks from before its start for its own.
+    #[test]
+    fn a_tick_stays_owed_until_the_epoch_holds_it() {
+        let clock = EpochClock::new();
+        assert_eq!(clock.owed_at(ms(9)), 0);
+        assert_eq!(clock.owed_at(ms(57)), 5);
+        clock.catch_up(ms(57), || assert_eq!(clock.owed_at(ms(57)), 5, "owed while the epoch is being raised"));
+        assert_eq!(clock.owed_at(ms(57)), 0, "and paid once it is");
+    }
+
+    /// Whenever a call starts and however late the ticker wakes, the epoch ends the call no more than one tick
+    /// before its wall, and at the first wake after it.
+    #[test]
+    fn a_wall_ends_at_the_first_wake_after_it_and_never_a_tick_early() {
+        let mut seed = 7_u64;
+        let mut late = |most: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            std::time::Duration::from_micros((seed >> 33) % (most * 1_000))
+        };
+        for lateness in [1, 12, 400] {
+            for wall_ticks in [1_u64, 5, 20] {
+                for _ in 0..200 {
+                    let clock = EpochClock::new();
+                    let (mut epoch, mut now, mut wait) = (0_u64, ms(0), EPOCH_TICK);
+                    let begins = late(3_000);
+                    let mut end_at = None;
+                    let wall = EPOCH_TICK * wall_ticks as u32;
+                    loop {
+                        let next = now + wait + late(lateness);
+                        if end_at.is_none() && begins < next {
+                            end_at = Some(epoch + wall_ticks + clock.owed_at(begins));
+                        }
+                        now = next;
+                        wait = clock.catch_up(now, || epoch += 1);
+                        if end_at.is_some_and(|end| epoch >= end) {
+                            break;
+                        }
+                        let over = begins + wall;
+                        assert!(
+                            end_at.is_none() || now < over,
+                            "a wake {:?} after the wall did not end it",
+                            now - over
+                        );
+                    }
+                    assert!(
+                        now + EPOCH_TICK > begins + wall,
+                        "began at {begins:?} with {wall:?}, ended at {now:?} (wakes up to {lateness} ms late)"
+                    );
+                }
+            }
+        }
     }
 
     /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space

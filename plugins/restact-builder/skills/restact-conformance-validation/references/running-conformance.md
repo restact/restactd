@@ -46,7 +46,8 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegated `seal` checks (`AUTHZ/DELEG-SECRET-*`) and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal, the owner-only birth policy, the `connectors` and `verifiers` lists). They write fake secrets under names that start with it and delete them. `OPT/SECRETS-LISTS-*` also writes the object at its parent path and deploys a verb on that path's children, and removes both; it skips when the parent already holds an object. |
+| `RESTACT_CONFORMANCE_WEBHOOK_OWNER` | *(unset)* | The subject that `RESTACT_CONFORMANCE_TOKEN` names. The `OPT/WEBHOOK-*` checks store a key at `/secrets` bound to it, and skip without it or without `secrets-management`. |
+| `RESTACT_CONFORMANCE_LLM_PORT` | *(unset)* | A free port on `localhost` that the server lets a connector reach over plain `http`. The runner listens there as the model provider for `OPT/SECRETS-BIND-CONNECTOR`, which skips without it. `0` takes any free port. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to skip initial fixture setup if the `conf:*` verbs are already deployed. Individual checks can still deploy verbs and change data. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
@@ -151,8 +152,8 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
   server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
   without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
-  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
-  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
+  the anonymous caller's key. The webhook check also needs `secrets-management`, to store
+  its key, and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
   if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
   setup then deploys that fixture again without it.
@@ -160,7 +161,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
-  wall-clock limit, wildcard targets, runs-as-owner); capability
+  wall-clock limit, limited calls (`OPT/COMPLIMIT-*`), wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `CORE/META-ENTRY` (`meta`'s `route`/`verb` equal the discovery entry) and `CORE/VPROP-HEAD` (`Allow` names `HEAD` wherever it names `GET`), `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async

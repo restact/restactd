@@ -238,6 +238,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
 const REGISTERED_CODES: &[&str] = &[
     "timeout",
     "cpu-budget",
+    "call-limit",
     "quota",
     "memory-limit",
     "composition-cycle",
@@ -300,7 +301,6 @@ const REGISTERED_CODES: &[&str] = &[
     "placeholder-in-caller-data",
     "secret-not-declared",
     "secret-not-bound",
-    "secret-not-mount",
     "secret-denied",
     "secret-too-short",
     "secret-unresolvable",
@@ -315,9 +315,9 @@ fn registered_code(code: &str) -> Option<&'static str> {
     REGISTERED_CODES.iter().find(|c| **c == code).copied()
 }
 
-/// Registered codes a custom route may not answer with: the first two name an outcome that is never a response's code,
-/// and the third promises a `Retry-After` and a first request that is still running.
-const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "request-in-flight"];
+/// Registered codes a custom route may not answer with: the first three name an outcome that is never a response's code,
+/// and the last promises a `Retry-After` and a first request that is still running.
+const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "call-limit", "request-in-flight"];
 
 /// The registered code spelled exactly `code`, if a custom route's error may carry it.
 pub(crate) fn route_code(code: &str) -> Option<&'static str> {
@@ -361,6 +361,7 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("timeout", 504, false),
     ("cpu-budget", 429, false),
+    ("call-limit", 422, false),
     ("quota", 429, false),
     ("memory-limit", 507, false),
     ("composition-cycle", 508, false),
@@ -389,7 +390,6 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("egress-blocked-address", 403, false),
     ("secret-not-declared", 403, false),
     ("secret-not-bound", 403, false),
-    ("secret-not-mount", 403, false),
     ("secret-denied", 403, false),
     ("secret-too-short", 403, false),
     ("placeholder-in-caller-data", 403, false),
@@ -548,7 +548,7 @@ macro_rules! task_failed {
         concat!("the ", $what, " task failed")
     }};
     ($target:expr, $what:literal, $route:expr, $join:expr) => {{
-        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        tracing::error!(target: $target, route = %crate::egress::escape_field(&$route), "{} task failed: {}", $what, $join);
         concat!("the ", $what, " task failed")
     }};
 }
@@ -608,6 +608,18 @@ pub(crate) fn body_budget_full_problem() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "the server's buffer for request bodies is full; retry later".to_string(),
+        "",
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// The host is shutting down: 503 `unavailable` + `Retry-After`, the request was not started (ADR-0166).
+pub(crate) fn draining_problem() -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server is shutting down and did not start this request; retry".to_string(),
         "",
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));

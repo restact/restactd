@@ -14,6 +14,10 @@
       "js": "compose",
       "py": "compose"
     },
+    "compose.invoke-limited": {
+      "js": "composeLimited",
+      "py": "compose_limited"
+    },
     "event.publish": {
       "js": "publish",
       "py": "publish"
@@ -87,6 +91,16 @@
       "py": "obj.set_at_if",
       "value_params": ["value", "expected"]
     },
+    "object.update-at": {
+      "js": "obj.updateAt",
+      "py": "obj.update_at",
+      "value_params": ["value"]
+    },
+    "object.update-at-if": {
+      "js": "obj.updateAtIf",
+      "py": "obj.update_at_if",
+      "value_params": ["value", "expected"]
+    },
     "object.set-subject": {
       "js": "obj.setSubject",
       "py": "obj.set_subject"
@@ -154,6 +168,10 @@
     "object.query": {
       "js": "obj.query",
       "py": "obj.query"
+    },
+    "object.query-select": {
+      "js": "obj.querySelect",
+      "py": "obj.query_select"
     },
     "request.method": {
       "js": "request.method",

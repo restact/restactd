@@ -73,8 +73,6 @@ pub(crate) struct WriteRules {
     ceiling: Limits,
     /// Whether the host offers `llm-connector`, which a script verb needs to be granted `llm`.
     llm_connector: bool,
-    /// The secrets-mount pattern (ADR-0087), if one is configured.
-    pub(crate) secrets_mount: Option<String>,
     /// The object-binding mode.
     pub(crate) binding: ObjectBinding,
     /// Whether the host applies folder rules (`RESTACT_POLICY_INHERITANCE`).
@@ -178,6 +176,48 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
     let (path, verb) = crate::wasm_exec::split_route(e);
     let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     format!("{}:{verb}", path.join("/"))
+}
+
+/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable,
+/// and its verb name is one a definition may have.
+fn is_callable_entry(e: &str) -> bool {
+    let e = canonical_call_entry(e);
+    let (path, verb) = crate::wasm_exec::split_route(&e);
+    (path.is_empty() || crate::wasm_exec::is_addressable_object_path(path)) && crate::wasm_exec::is_verb_name(verb)
+}
+
+/// The start of an entry, enough to find it in the request without repeating a long one.
+fn shown_entry(e: &str) -> String {
+    match e.char_indices().nth(64) {
+        Some((cut, _)) => format!("{}…", &e[..cut]),
+        None => e.to_string(),
+    }
+}
+
+/// The most placeholder entries one deploy's warnings name; the rest are counted.
+const MAX_NAMED_PLACEHOLDERS: usize = 8;
+
+/// One warning for each distinct entry with a `{…}` segment. It names the object called that, which is valid but
+/// rarely what the author of a `{id}` route meant.
+pub(crate) fn placeholder_call_warnings(entries: &[String]) -> Vec<String> {
+    let mut distinct: BTreeSet<String> = entries.iter().map(|e| canonical_call_entry(e)).collect();
+    distinct.retain(|e| !e.contains('*') && crate::registry::has_wild_segment(crate::wasm_exec::split_route(e).0));
+    let mut out: Vec<String> = distinct
+        .iter()
+        .take(MAX_NAMED_PLACEHOLDERS)
+        .map(|e| {
+            format!(
+                "calls entry '{}' names one object: a '{{...}}' segment here is matched as written, not as a pattern; list \
+                 the route of each object, or in an action that is not an HTTP verb declare '*:{}' to call any object's",
+                shown_entry(e),
+                shown_entry(crate::wasm_exec::split_route(e).1)
+            )
+        })
+        .collect();
+    if let Some(more @ 1..) = distinct.len().checked_sub(MAX_NAMED_PLACEHOLDERS) {
+        out.push(format!("{more} more calls entries with a '{{...}}' segment are matched as written too"));
+    }
+    out
 }
 
 /// Whether `s` begins with a URI scheme and `://` (RFC 3986 scheme grammar, any letter case).
@@ -331,6 +371,36 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
             .to_string());
     }
     Ok(serde_json::to_string(&rec).unwrap_or_default())
+}
+
+/// [`canonical_policy`] for a secret (ADR-0087), which governs nothing below it, has no topic and no subject property.
+/// The refusals are fixed texts, since the body they are about may hold a value.
+pub(crate) fn secret_policy(v: &serde_json::Value) -> Result<String, &'static str> {
+    const DETAIL: &str =
+        "'$policy' of a secret must be an object that names 'read', and may name 'write' and 'delete', \
+                          each an array of 1 to 64 known subject matchers";
+    for (name, member) in v.as_object().ok_or(DETAIL)? {
+        match name.as_str() {
+            "read" | "write" | "delete" => {}
+            "inherit" if *member == serde_json::Value::Bool(false) => {}
+            "inherit" => {
+                return Err("'$policy' of a secret takes 'inherit' only as false: it governs nothing below it")
+            }
+            "list" | "publish" => return Err("'$policy' of a secret takes neither 'list' nor 'publish'"),
+            _ => return Err(DETAIL),
+        }
+    }
+    let text = canonical_policy(v, false).map_err(|_| DETAIL)?;
+    let rec: store::ObjectPolicyRecord = serde_json::from_str(&text).map_err(|_| DETAIL)?;
+    for word in rec.read.iter().chain(&rec.write).chain(&rec.delete) {
+        if matches!(Subject::try_parse(word), Some(Subject::Prop(_))) {
+            return Err("'$policy' of a secret takes no 'prop:' matcher: a secret has no subject property");
+        }
+        if word.contains('\0') {
+            return Err(DETAIL);
+        }
+    }
+    Ok(text)
 }
 
 /// Why a `$policy` is refused from a writer who does not own the object (ADR-0031): the lists it leaves out.
@@ -492,7 +562,6 @@ impl WriteRules {
             max_route_bytes: state.max_route_bytes,
             ceiling: verb_limit_ceiling(),
             llm_connector: crate::egress::llm_connector_available(state.egress.as_ref()),
-            secrets_mount: state.secrets_mount.clone(),
             binding: state.object_binding,
             folder_rules: state.policy_inheritance,
         }
@@ -507,7 +576,6 @@ impl WriteRules {
             )?,
             ceiling: verb_limit_ceiling(),
             llm_connector: true,
-            secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
             binding,
             folder_rules: crate::wasm_exec::policy_inheritance_from_env(),
         })
@@ -515,12 +583,11 @@ impl WriteRules {
 
     /// Rules for a unit test: no connector, the default ceilings and a 512-byte route bound.
     #[cfg(test)]
-    pub(crate) fn for_tests(binding: ObjectBinding, secrets_mount: Option<&str>) -> Self {
+    pub(crate) fn for_tests(binding: ObjectBinding) -> Self {
         WriteRules {
             max_route_bytes: 512,
             ceiling: verb_limit_ceiling(),
             llm_connector: false,
-            secrets_mount: secrets_mount.map(String::from),
             binding,
             folder_rules: false,
         }
@@ -531,16 +598,8 @@ impl WriteRules {
         check_route_len(self.max_route_bytes, route)
     }
 
-    /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
-    /// `value` member there would store it in plain text.
-    fn at_or_below_secrets_mount(&self, path: &str) -> bool {
-        use crate::secrets::{below_mount, mount_matches};
-        self.secrets_mount.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path))
-    }
-
     /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
-    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing), and never at or below the
-    /// secrets mount. The data plane keeps accepting control characters (ADR-0028).
+    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing). The data plane keeps accepting control characters (ADR-0028).
     pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
         check_object_path(path)?;
         if path.chars().any(char::is_control) {
@@ -548,12 +607,6 @@ impl WriteRules {
         }
         if path.contains(':') {
             return Err(Refusal::invalid("object path may not contain ':'", ""));
-        }
-        if self.at_or_below_secrets_mount(path) {
-            return Err(Refusal::invalid(
-                "object path is at or below the secrets mount, where a value is written only by the 'seal' verb",
-                "",
-            ));
         }
         Ok(())
     }
@@ -584,10 +637,11 @@ impl WriteRules {
     }
 
     /// The declared `calls`: no URI scheme (the grammar reserves that form for calls to other servers, so a scheme
-    /// entry names no verb here), each entry within the route bound, and at most 256 of them.
+    /// entry names no verb here), each entry within the route bound, at most 256 of them, and none that no call can
+    /// match. An entry with a `*` is a pattern, which the call-graph check judges.
     pub(crate) fn check_calls(&self, entries: &[String], verb: &str) -> Result<(), Refusal> {
         if let Some(e) = entries.iter().find(|e| has_uri_scheme(e)) {
-            let shown: String = e.chars().take(64).collect();
+            let shown = shown_entry(e);
             return Err(Refusal::invalid(
                 format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
                 verb,
@@ -607,12 +661,22 @@ impl WriteRules {
             let detail = format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})");
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
+        if let Some(e) = entries.iter().find(|e| !e.contains('*') && !is_callable_entry(e)) {
+            let detail = format!(
+                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a \
+                 '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*)",
+                shown_entry(e),
+                crate::wasm_exec::MAX_OBJECT_PATH_BYTES
+            );
+            return Err(Refusal::invalid(detail, verb).about("calls"));
+        }
         Ok(())
     }
 
     /// M1.1: each uploader-requested limit is clamped to the server ceiling, so a malicious upload cannot
     /// self-grant unbounded fuel, memory or wall time. `mem_mb` is attacker-controlled: an overflowing byte
-    /// count is refused rather than wrapped (M1.2).
+    /// count is refused rather than wrapped (M1.2). A 0 is refused: a call ends on it at once, and the x-restact
+    /// schema has no `maxDurationSeconds` of 0.
     pub(crate) fn limits(
         &self,
         fuel: Option<u64>,
@@ -620,6 +684,13 @@ impl WriteRules {
         wall_ms: Option<u64>,
         verb: &str,
     ) -> Result<Limits, Refusal> {
+        for (name, zero) in [("fuel", fuel == Some(0)), ("mem_mb", mem_mb == Some(0)), ("wall_ms", wall_ms == Some(0))]
+        {
+            if zero {
+                let detail = format!("{name} must be at least 1 (got 0); omit it for the default");
+                return Err(Refusal::invalid(detail, verb).about(name));
+            }
+        }
         let d = Limits::default();
         let memory_bytes = match mem_mb {
             Some(m) => match m.checked_mul(1024 * 1024) {

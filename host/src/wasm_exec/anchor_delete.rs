@@ -329,7 +329,8 @@ impl ExecCtx {
             while !rest.is_empty() {
                 // Each load is judged and dropped before the next.
                 let asked = &rest[..ask.min(rest.len())];
-                let (rows, covered) = self.store.load_rows(asked, LOAD_BYTES, deadline).map_err(fault)?;
+                let (rows, covered) =
+                    self.store.load_rows(asked, crate::store::Want::All, LOAD_BYTES, deadline).map_err(fault)?;
                 ask = if covered < asked.len() { covered.saturating_mul(2) } else { ask.saturating_mul(2).min(PAGE) };
                 let (judged, after) = rest.split_at(covered);
                 rest = after;

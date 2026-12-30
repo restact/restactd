@@ -13,7 +13,8 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
 use crate::tests::grants_tests::{backends, backends_own_db, token};
-use crate::tests::test_support::seal;
+use crate::tests::test_support::put_secret;
+use crate::wasm_exec::secret_records::record_key;
 
 async fn send(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, String) {
     let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
@@ -499,26 +500,27 @@ async fn write_rules_char_put_owner_and_null() {
     }
 }
 
-/// On a secrets mount the host owns version; a value is mediated and never read back.
-async fn write_rules_char_put_secrets_mount() {
+/// The server sets a secret's version; a value goes to the backend and is never read back.
+async fn write_rules_char_put_secret() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let m = format!("/act/ws/{}/secrets/key", tag());
+        let name = format!("ws/{}/key", tag());
+        let m = format!("/secrets/{name}");
         for body in [r#"{"version":2}"#, r#"{"value":"s","version":1}"#] {
             let (s, out) = put(&st, &m, body.as_bytes()).await;
-            assert_eq!((s, code_of(&out).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {out}", b.name);
-            assert!(out.contains("'version' is mediation-owned"), "[{}] {out}", b.name);
+            assert_eq!((s, code_of(&out).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}]", b.name);
+            assert!(out.contains("'version' is set by the server and cannot be written"), "[{}]", b.name);
         }
-        assert!(absent(&st, &m).await, "[{}] the refused writes created no slot", b.name);
-        let (s, out) = seal(&st, Some(&token("alice")), &m, "s3cret").await;
-        assert!(s.is_success(), "[{}] {s} {out}", b.name);
-        let stored = get_json(&st, &m).await;
-        assert!(
-            !stored.to_string().contains("s3cret"),
-            "[{}] the value is mediated, never stored in the object: {stored}",
-            b.name
-        );
-        assert_eq!(stored["version"], "2", "[{}] version comes from the backend: {stored}", b.name);
+        assert!(absent(&st, &m).await, "[{}] the refused writes created no secret", b.name);
+        let (s, out) = put_secret(&st, Some(&token("alice")), &name, "s3cret").await;
+        assert!(s.is_success(), "[{}] a value alone is stored", b.name);
+        let read = get_json(&st, &m).await;
+        let stored = b.store.get_attrs(&record_key(&name)).expect("record");
+        assert!(!stored.is_empty(), "[{}] the record is stored", b.name);
+        assert!(!out.contains("s3cret"), "[{}] the answer holds the value", b.name);
+        assert!(!read.to_string().contains("s3cret"), "[{}] a read holds the value", b.name);
+        assert!(!format!("{stored:?}").contains("s3cret"), "[{}] the record holds the value", b.name);
+        assert!(read["version"].as_str().is_some_and(|v| !v.is_empty()), "[{}] {read}", b.name);
     }
 }
 
@@ -727,6 +729,12 @@ async fn write_rules_char_deploy_exact_and_precedence() {
             (400, "invalid-input", "object path is longer than 1024 bytes", ""),
             &mut misses,
         );
+        let q = |n: usize| format!("verb=long:v&kind=action&calls={}:v", "o".repeat(n));
+        let (s, body) = upload(&wide, &q(1025), WASM, component()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{}] a calls entry whose object part is over the cap: {body}", b.name);
+        assert!(body.contains("names no route a verb can have"), "[{}] {body}", b.name);
+        let (s, body) = upload(&wide, &q(1024), WASM, component()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] a calls entry whose object part is at the cap: {body}", b.name);
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
@@ -899,7 +907,7 @@ fn write_rules_char_put_core_cases() {
         write_rules_char_put_refusals,
         write_rules_char_put_paths,
         write_rules_char_put_owner_and_null,
-        write_rules_char_put_secrets_mount,
+        write_rules_char_put_secret,
     );
 }
 

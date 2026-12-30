@@ -194,7 +194,7 @@ async fn pg_reset_and_a_prepared_delete_both_complete() {
     let mut holder = raw_connect(&url).await.expect("holder connection");
     let mut deleter = raw_connect(&url).await.expect("deleter connection");
     let mut probe = raw_connect(&url).await.expect("probe connection");
-    let sql = super::store::delete_attrs_sql();
+    let sql = super::store::delete_attrs_sql("");
     // The first execution prepares the statement; the later ones reach the server's cached plan.
     for n in 0..8 {
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))

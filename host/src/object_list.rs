@@ -63,6 +63,31 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
     None
 }
 
+/// The problem for a page that could not be made, of this listing and of `GET /secrets`.
+pub(crate) fn page_token_problem(e: crate::PageTokenError) -> Response {
+    match e {
+        crate::PageTokenError::Refused => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "pageToken is not a token this server issued for this listing and caller".into(),
+            "",
+        ),
+        e @ crate::PageTokenError::Unready(_) => {
+            let busy = crate::wasm_exec::InvokeError::Busy { detail: e.to_string(), retry_after_secs: 1 };
+            crate::http_util::invoke_error_to_problem("", busy)
+        }
+        // The scan stops at the request's own deadline, and answers as the timeout layer does.
+        crate::PageTokenError::DeadlinePassed => crate::http_util::deadline_problem(),
+        crate::PageTokenError::StoreUnavailable => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the object store could not be read (see the server log)".into(),
+            "",
+        ),
+        e => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string(), ""),
+    }
+}
+
 /// `GET /act` — list the objects that have stored data and are readable by
 /// `principal`, paginated (AIP-158). Response:
 /// `{ "objects": [ { "path": <str>, "properties"?: <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
@@ -128,31 +153,7 @@ pub(crate) fn list_objects_op(
     let asked: std::collections::BTreeSet<String> = mask.iter().flatten().cloned().collect();
     let (rows, next) = match state.exec.list_page(prefix, predicate, &asked, limit, token, principal, deadline) {
         Ok(r) => r,
-        Err(crate::PageTokenError::Refused) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "pageToken is not a token this server issued for this listing and caller".into(),
-                "",
-            );
-        }
-        Err(e @ crate::PageTokenError::Unready(_)) => {
-            let busy = crate::wasm_exec::InvokeError::Busy { detail: e.to_string(), retry_after_secs: 1 };
-            return crate::http_util::invoke_error_to_problem("", busy);
-        }
-        // The scan stops at the request's own deadline, and answers as the timeout layer does.
-        Err(crate::PageTokenError::DeadlinePassed) => return crate::http_util::deadline_problem(),
-        Err(crate::PageTokenError::StoreUnavailable) => {
-            return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the object store could not be read (see the server log)".into(),
-                "",
-            );
-        }
-        Err(e) => {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string(), "");
-        }
+        Err(e) => return page_token_problem(e),
     };
 
     let objects: Vec<serde_json::Value> = rows

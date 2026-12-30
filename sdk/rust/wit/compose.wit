@@ -16,4 +16,27 @@ interface compose {
     /// callee's own error, passed up, or one the host raises for the call itself
     /// (a limit, a refused or undeclared edge, a missing route).
     invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;
+
+    /// The most that one `invoke-limited` call may use. At least one member is given,
+    /// and a given member is above zero.
+    record call-limits {
+        /// Compute of the called verb and everything it calls, in the unit of the
+        /// host's compute limits (fuel on the reference host).
+        fuel: option<u64>,
+        /// Time in milliseconds, from the moment the called verb starts to run.
+        wall-ms: option<u32>,
+    }
+
+    /// `invoke` with limits for this one call (feature `composition-limits`). The
+    /// called verb and everything it calls run within the smallest of `limits`, the
+    /// called verb's own limits and what is left of the request's: a limit only
+    /// tightens. When the call passes one of `limits`, the host ends it and returns
+    /// `call-limit`, and the caller goes on with the rest of its own fuel and time.
+    /// `cpu-budget` and `timeout` keep their meaning: the request's budget ran out, or a
+    /// verb met the limit it was deployed with. A host call that is running at the
+    /// limit may finish first. What the called verbs had already committed stays, as
+    /// after any failed call. Without a member, or with a zero, the call fails with
+    /// `invalid-input` and nothing runs. Every edge that `invoke` accepts is accepted.
+    invoke-limited: func(verb: string, input: payload, limits: call-limits)
+        -> result<payload, invocation-error>;
 }

@@ -26,7 +26,7 @@ On [GitHub Releases](https://github.com/restact/restactd/releases), look for the
 
 Source builds on other platforms, including Intel Macs, are untested. Windows is unsupported.
 
-Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.3` and x86-64 Linux as examples. Replace both values with the ones you selected.
+Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.4` and x86-64 Linux as examples. Replace both values with the ones you selected.
 
 ### Pick an archive
 
@@ -42,7 +42,7 @@ Choose `restactd-full` if you need PostgreSQL, OpenBao for secrets or OpenTeleme
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
 | `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
-| `PRODUCT-vVERSION.cdx.json` | The CycloneDX SBOM of one archive product (all its targets) or of one runner component. v0.1.0-rc.1 has none. |
+| `PRODUCT-vVERSION.cdx.json` | The CycloneDX SBOM of one archive product (all its targets) or of one runner component. |
 | `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
@@ -50,7 +50,7 @@ Choose `restactd-full` if you need PostgreSQL, OpenBao for secrets or OpenTeleme
 Download the archives and `checksums.txt` into a fresh directory, then check them. The commands include the optional client. For a server-only install, skip the `restact-v` download and extraction. For the full server, substitute `restactd-full-v` for `restactd-v` in the filenames and paths.
 
 ```sh
-VERSION=0.1.0-rc.3
+VERSION=0.1.0-rc.4
 TARGET=x86_64-unknown-linux-gnu
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
@@ -87,7 +87,7 @@ Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA
 Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
 
 ```text
-restactd-v0.1.0-rc.3-x86_64-unknown-linux-gnu/
+restactd-v0.1.0-rc.4-x86_64-unknown-linux-gnu/
   bin/restactd
   share/restactd/runners/js_runner.wasm
   share/restactd/runners/py_runner.wasm
@@ -129,7 +129,7 @@ crate version without the leading `v`. Include the full `-rc.N` suffix for
 a release candidate. Cargo skips prereleases unless you name one explicitly.
 
 ```sh
-VERSION=0.1.0-rc.3
+VERSION=0.1.0-rc.4
 cargo install --locked --version "$VERSION" restactd
 ```
 
@@ -167,7 +167,7 @@ Releases publish two images to `ghcr.io/restact/restactd`:
 
 Set `VERSION` in your shell to the image tag from
 [GitHub Releases](https://github.com/restact/restactd/releases), for example
-`VERSION=0.1.0-rc.3` for the slim image of release `v0.1.0-rc.3`. Omit the leading `v`.
+`VERSION=0.1.0-rc.4` for the slim image of release `v0.1.0-rc.4`. Omit the leading `v`.
 Release candidates have only the exact `VERSION` and `VERSION-full` tags.
 
 ```sh
@@ -250,7 +250,7 @@ restact --url http://127.0.0.1:8080 discover
 
 ### Optional pieces
 
-The server starts even if a runner is missing. It leaves that language out of discovery and returns `415` for uploads in that language. When loading a seed bundle, the server skips `optional` entries whose modules are missing. See [Seed content at startup](../seeding.md).
+The server starts even if a runner is missing, unless [`RESTACT_REQUIRE_SCRIPT_TIERS`](../configuration.md#seeding-and-runners) names its language. It leaves that language out of discovery and returns `415` for uploads in that language. When loading a seed bundle, the server skips `optional` entries whose modules are missing. See [Seed content at startup](../seeding.md).
 
 | You want | Run | Notes |
 |---|---|---|

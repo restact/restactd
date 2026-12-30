@@ -113,7 +113,7 @@ launch() { # BIND LOG [KEY=VAL...] -> LAUNCHED
   env RESTACT_BIND="$bind" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" "${OIDC[@]}" \
     RESTACT_TRUSTED_IDENTITY_HEADER=X-Test-User RESTACT_MCP=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
     RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_SECRETS_URL="file:$SECFILE" \
-    RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=1 \
+    RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=1 \
     "${STORE[@]}" "$@" "$BIN" >"$log" 2>&1 &
   LAUNCHED=$!
 }
@@ -472,9 +472,9 @@ c5_owner_run() {
   dep "$sh" "$p-oc:run" 'kind=action&runs_as=owner&exec=owner' "$(count_src "$p-oc")"
   dep "$sh" "$p-oa/{id}:get" 'kind=function&runs_as=owner' "$(say_src got)"
   dep "$bh" "$p-op:run" "kind=action&calls=$p-ow:run" "$(pass_src "$p-ow:run")"
-  put "$sh" "ws/$p/secrets/hook" "{\"verifiers\":\"[{\\\"route\\\":\\\"$p-oh:recv\\\",\\\"owner\\\":\\\"$p-osam\\\"}]\"}"
-  post "$sh" "ws/$p/secrets/hook:seal" "{\"value\":\"$HOOKKEY\"}"; [ "$ST" = 200 ] || bad "setup: seal -> $ST ${BODY:0:200}"
-  dep "$sh" "$p-oh:recv" "kind=action&http=true&runs_as=owner&verify=github&verify_secret=ws/$p/secrets/hook&request_headers=x-github-event" \
+  req -H "$sh" -X PUT -H "$JA" -d "{\"value\":\"$HOOKKEY\",\"verifiers\":[{\"route\":\"$p-oh:recv\",\"owner\":\"$p-osam\"}]}" "$B/secrets/ws/$p/hook"
+  [ "$ST" = 201 ] || bad "setup: PUT /secrets/ws/$p/hook -> $ST"
+  dep "$sh" "$p-oh:recv" "kind=action&http=true&runs_as=owner&verify=github&verify_secret=ws/$p/hook&request_headers=x-github-event" \
     'function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
   printf '{"d":1,"run":"%s"}' "$$" >"$d.1"; printf '{"d":2,"run":"%s"}' "$$" >"$d.2"
   ctl "[$p] bob calls it" says ran "$bh" "$p-ow:run"

@@ -34,8 +34,8 @@ A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours 
 Pin the image by digest so a change to a tag can’t change what you deploy.
 Set `VERSION` to the image tag from
 [GitHub Releases](https://github.com/restact/restactd/releases), omitting the
-leading `v`. For example, `VERSION=0.1.0-rc.3` selects the slim image of release
-`v0.1.0-rc.3`. Inspect your chosen tag.
+leading `v`. For example, `VERSION=0.1.0-rc.4` selects the slim image of release
+`v0.1.0-rc.4`. Inspect your chosen tag.
 
 ```sh
 docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
   "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
 ```
 
-`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. For a release later than v0.1.0-rc.1, add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance. Add `--predicate-type https://cyclonedx.org/bom` to check its SBOM, which lists the Rust crates and the Debian packages in the image.
 
 ## Run it
 
@@ -94,24 +94,29 @@ docker run --rm -v restact-data:/data busybox:1.38.0@sha256:850f8d5ddea5167d5818
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev checkpoint
 ```
 
 To restore, set `SNAPSHOT` to the full path printed by the checkpoint
 command, for example `SNAPSHOT=/data/snapshots/checkpoint-1792512000-0`.
-Confirm it’s the backup you want before running the restore.
+Confirm it’s the backup you want before running the restore. The last line
+starts the server again; run it after a checkpoint too.
 
 ```sh
 docker run --rm -v restact-data:/data restactd:dev restore \
   --from "${SNAPSHOT:?Set SNAPSHOT to the checkpoint path}"
+docker start restactd
 ```
 
-If the volume contains data from before pairwise caller identity, create its key once before starting this version or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. Otherwise the host refuses to start.
+If the volume holds data that has never had an identity key, create the key once before you start the host, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1`. If the key is missing, for example after a restore onto a new volume, put your backup of `identity.key` in the volume's root instead, owned by uid 65532 with mode `0600`. Otherwise the host refuses to start.
 
-Run the key creation command in a one-off container or a Kubernetes Job. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
+Run the key creation command in a one-off container or a Kubernetes Job, while the server's container is stopped. You can run it on every deploy because exit `3` means the key already exists. Back up `identity.key` from the volume's root separately. Checkpoints carry only its ID. See [The identity key](storage.md#the-identity-key).
 
 ```sh
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev identity-key create
+docker start restactd
 ```
 
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_PROBE_BIND` when it names one, else on `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
@@ -123,11 +128,12 @@ The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds.
 
 The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a web page in your browser reaches the host under a name it controls.
 
-The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
+The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use. The first line stops and removes the container from [Run it](#run-it), which holds the port and the volume. The data stays in the volume, and everyone can read the objects written without authentication.
 
 ```sh
+docker stop -t 75 restactd && docker rm restactd
 SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
-docker run -d -p 8080:8080 -v restact-data:/data \
+docker run -d --name restactd -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
   restactd:dev
@@ -150,7 +156,7 @@ docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd t
 docker exec "${CONTAINER:?Set CONTAINER to the container name or ID}" restactd healthcheck --ready
 ```
 
-`token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
+`token mint` reads `RESTACT_JWT_SECRET` from the container's environment, so it needs a container started with that variable, as in [Allowed host names](#allowed-host-names).
 
 To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
 
@@ -198,6 +204,7 @@ services:
   restactd:
     build: .
     restart: unless-stopped
+    stop_grace_period: 75s
     environment:
       RESTACT_ALLOWED_HOSTS: restact.example.com
       RESTACT_JWT_SECRET: ${RESTACT_JWT_SECRET:?set RESTACT_JWT_SECRET in .env}
@@ -236,6 +243,8 @@ restact.example.com {
 }
 ```
 
+It forwards every path, [`/secrets`](../http-api.md#secrets) included. If you list paths or add `encode`, read [the proxy rules](production.md#running-behind-a-filtering-proxy) first.
+
 Create the secret and start the stack:
 
 ```sh
@@ -243,6 +252,26 @@ echo "RESTACT_JWT_SECRET=$(openssl rand -base64 48)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```
+
+### Stop a host
+
+On the first `SIGTERM` or `SIGINT` the host accepts no new connection, ends every event stream, so that a client reconnects with `Last-Event-ID`, and finishes the requests in progress. A request that has not started, because it waits for a `RESTACT_MAX_INFLIGHT` permit or its head is still arriving, gets `503` `unavailable` with `Retry-After: 1` and does nothing.
+
+Usually the host exits as soon as the running requests are answered. A slow client can hold it for `RESTACT_REQUEST_TIMEOUT_MS` plus 5 seconds, 65 seconds by default. The host then closes the connections still open and logs how many. A second signal is the hard stop: it closes every connection at once, so a caller whose request is still running gets no answer and must check whether it took effect. A checkpoint or a reset that is running still completes before the exit, and so does a verb that is already executing.
+
+The host also waits, for the same 65 seconds at most, for the [asynchronous operations](../http-api.md#async-operations) it has answered with `202`. It goes on starting the waiting ones until `RESTACT_MAX_VERB_WALL_MS` before the end of that wait, 35 seconds after the signal by default, so that one started last can still finish in time. After that, or at a second signal, an operation that has not started is not run. It ends as failed with `unavailable`, which another node on the same PostgreSQL database shows to a poll, and its `Idempotency-Key` is released, so a retry with the same key runs the action. The host logs how many there were. When operations are waiting at the first signal it also logs a warning with their number and the length of that wait. If your supervisor kills the host before it starts or settles them, that warning is their only sign. It does not count operations already running or accepted after the signal. An operation that has started always runs to its end, and it can outlast the wait: the time to compile a verb and load its data does not count against the wall-clock limit, and a verb built into the host has no such limit.
+
+The host does not wait for [schedule and subscription firings](../guides/schedules.md) that are due but still waiting for their turn. They can start while the stop goes on, and one that has not started when the host exits is lost. If any wait at the first signal, a warning says how many, and if any are lost, a second one at the exit says how many. A host that is killed before it exits logs only the first.
+
+Set the grace period above that wait. Docker kills a container 10 seconds after `docker stop`, and Kubernetes a pod after 30 seconds, unless you say otherwise:
+
+| Where | Setting |
+|---|---|
+| Docker | `docker stop -t 75 restactd` |
+| Compose | `stop_grace_period: 75s` |
+| Kubernetes | `terminationGracePeriodSeconds: 75` in the pod spec |
+
+A running checkpoint has no cap. If you take checkpoints of a large store, [allow for the copy too](storage.md#containers-and-kubernetes).
 
 Clients send `Authorization: Bearer <HS256 JWT>` signed with that secret; see [Authentication](../configuration.md#authentication--authorization) for the claims. With authentication on, anonymous callers can read and invoke public verbs but cannot deploy or write data (`401`).
 

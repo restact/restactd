@@ -155,7 +155,13 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         &[
             "Introduction",
             "Relationship to REST:ACT",
-            "The mediated secrets mount",
+            "Using a secret",
+            "Managing secrets",
+            "The members of a secret",
+            "Writing, reading and deleting",
+            "Who may do what",
+            "Listing secrets",
+            "What cannot reach a secret",
             "The mediated outbound call",
             "Codes of the mediated call",
             "Model Completion",
@@ -262,6 +268,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/LIST-HANDDOWN",
     "AUTHZ/LIST-REFUSED-FORMS",
     "AUTHZ/CAS-NONREADER",
+    "AUTHZ/UPDATE-NONREADER",
+    "AUTHZ/UPDATE-COMPARE-ACL",
     "AUTHZ/CASCADE-FAILCLOSED",
     "AUTHZ/CASCADE-PARITY",
     "AUTHZ/CASCADE-REFUSE-PARITY",
@@ -299,8 +307,6 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-REGISTRATION",
     "AUTHZ/DELEG-REVOKE",
     "AUTHZ/DELEG-ROLLBACK-RESTAMP",
-    "AUTHZ/DELEG-SECRET-COMPOSE",
-    "AUTHZ/DELEG-SECRET-FACET",
     "AUTHZ/DELEG-SECRET-VALUE",
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN",
     "AUTHZ/DELEG-TRACES",
@@ -343,6 +349,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/REDEPLOY-GRANTEE",
     "AUTHZ/REDEPLOY-MANAGE-403",
     "AUTHZ/REDEPLOY-NONGRANTEE-403",
+    "AUTHZ/REDEPLOY-NONREADER-409",
     "AUTHZ/ROOT-SCOPE-DEFINE-403",
     "OPT/JSG-ASYNC-HANDLE",
     "OPT/JSG-ASYNC-PENDING",
@@ -410,6 +417,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/WSCOPE-SET",
     "OPT/WSCOPE-SETAT",
     "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-UPDATEAT",
+    "OPT/WSCOPE-UPDATEATIF",
     "OPT/WSCOPE-REMOVE",
     "OPT/WSCOPE-REMOVEAT",
     "OPT/WSCOPE-SETBYTES",
@@ -474,6 +483,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/LIM-02",
     "CORE/LIM-04",
     "CORE/LIM-05",
+    "CORE/COMPLIMIT-TOKEN",
     "CORE/META-ENTRY",
     "CORE/METH-01",
     "CORE/METH-02",
@@ -568,6 +578,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COMP-04",
     "OPT/COMP-05",
     "OPT/COMP-06",
+    "OPT/COMPLIMIT-FITS",
+    "OPT/COMPLIMIT-FUEL",
+    "OPT/COMPLIMIT-INVALID",
+    "OPT/COMPLIMIT-LAST",
+    "OPT/COMPLIMIT-OWN",
+    "OPT/COMPLIMIT-PASSED-ON",
+    "OPT/COMPLIMIT-TIME",
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
@@ -667,20 +684,36 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DEPLOY-UNKNOWN-PARAM",
     "OPT/DEPLOY-KIND-REQUIRED",
     "OPT/DEPLOY-LANGUAGE",
+    "OPT/SECRETS-ABSENT",
+    "OPT/SECRETS-BIND-CONNECTOR",
+    "OPT/SECRETS-BIND-WEBHOOK",
     "OPT/SECRETS-BIRTH-POLICY",
+    "OPT/SECRETS-CODE",
+    "OPT/SECRETS-CREATE-AUTHORITY",
+    "OPT/SECRETS-CREDENTIALS",
+    "OPT/SECRETS-CRUD",
+    "OPT/SECRETS-FACET",
+    "OPT/SECRETS-HIDDEN",
+    "OPT/SECRETS-INHERITED-USE",
+    "OPT/SECRETS-LATER-ANCHOR",
+    "OPT/SECRETS-LIST",
     "OPT/SECRETS-LISTS-CONNECTORS",
     "OPT/SECRETS-LISTS-VERIFIERS",
-    "OPT/SECRETS-PUT-VALUE",
-    "OPT/SECRETS-SEAL",
-    "OPT/SECRETS-SEAL-COMPOSE",
-    "OPT/SECRETS-SEAL-DEPLOY",
-    "OPT/SECRETS-SEAL-DISCOVERY",
-    "OPT/SECRETS-SEAL-FACET",
-    "OPT/SECRETS-SEAL-IFVERSION",
-    "OPT/SECRETS-SEAL-OFF-MOUNT",
-    "OPT/SECRETS-SEAL-QUERY",
-    "OPT/SECRETS-SEAL-REFUSALS",
-    "OPT/SECRETS-SEAL-REGISTRATION",
+    "OPT/SECRETS-MERGE",
+    "OPT/SECRETS-METHODS",
+    "OPT/SECRETS-NAMES",
+    "OPT/SECRETS-NO-HOOK",
+    "OPT/SECRETS-OBJECT-APART",
+    "OPT/SECRETS-POLICY-FORMS",
+    "OPT/SECRETS-PRECONDITION",
+    "OPT/SECRETS-PRECONDITION-NONREADER",
+    "OPT/SECRETS-QUERY",
+    "OPT/SECRETS-REFUSED-BODY",
+    "OPT/SECRETS-SUBTOKEN",
+    "OPT/SECRETS-SYNC",
+    "OPT/SECRETS-UNLISTED",
+    "OPT/SECRETS-VALUE-HIDDEN",
+    "OPT/SECRETS-WSCOPE",
     "OPT/WEBHOOK-GITHUB",
     "OPT/WEBHOOK-IN-FLIGHT",
     "OPT/WEBHOOK-METHOD",
@@ -736,9 +769,11 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJQUERY-PREFIX-02",
+    "OPT/OBJQUERY-SELECT-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
+    "OPT/OBJUPDATE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
     "OPT/OPS-LIST-01",
@@ -805,11 +840,16 @@ fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
-        Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
-                .join("\n")
-                .replace("\r\n", "\n")
-        }
+        Some((head, _)) => [
+            head,
+            include_str!("write_scope.rs"),
+            include_str!("guest_contract.rs"),
+            include_str!("failure_detail.rs"),
+            include_str!("compose_limits.rs"),
+            include_str!("secrets.rs"),
+        ]
+        .join("\n")
+        .replace("\r\n", "\n"),
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -953,18 +993,15 @@ fn document_and_section_mappings() {
         assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 
-    // Delegation rows (36 AUTHZ/DELEG-* ids, four of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
+    // Delegation rows (34 AUTHZ/DELEG-* ids, three of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 36, "the base has 36 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
             "AUTHZ/DELEG-PROVENANCE" => "The provenance facet",
-            // The MCP draft defines these four (pinned in the mcp test below).
-            "AUTHZ/DELEG-MCP-READONLY"
-            | "AUTHZ/DELEG-MCP-WRITE"
-            | "AUTHZ/DELEG-MCP-REVOKE"
-            | "AUTHZ/DELEG-SECRET-FACET" => continue,
+            // The MCP draft defines these three (pinned in the mcp test below).
+            "AUTHZ/DELEG-MCP-READONLY" | "AUTHZ/DELEG-MCP-WRITE" | "AUTHZ/DELEG-MCP-REVOKE" => continue,
             _ => "Delegated tokens",
         };
         let r = row(id);
@@ -1005,11 +1042,10 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 14] = [
+const MCP_ROWS: [(&str, &str); 13] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
-    ("AUTHZ/DELEG-SECRET-FACET", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),
@@ -1309,12 +1345,11 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
         assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
     }
 
-    // A check of the secret reference, gated on the mount and on the webhook token.
+    // A check of the `verifiers` a secret holds, which needs no webhook to run.
     let r = row(SECRETS_VERIFIERS_ROW);
     assert_eq!((r.doc, r.section), (Doc::HttpVerbs, "The verifiers member"));
     assert!(registered.contains(SECRETS_VERIFIERS_ROW));
     assert!(!Profile::Core.includes(SECRETS_VERIFIERS_ROW));
-    assert!(src.contains("gate(r, \"OPT/SECRETS-LISTS-VERIFIERS\", \"webhook-verification\")"));
 
     // REC/IDEM-01 gating.
     assert!(
@@ -1324,7 +1359,7 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+const HTTPV_GATED_OPS: [(&str, &str); 9] = [
     ("query", "verb-http-query"),
     ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
@@ -1332,6 +1367,8 @@ const HTTPV_GATED_OPS: [(&str, &str); 7] = [
     ("set-at-if", "object-cas"),
     ("remove", "object-remove"),
     ("remove-at", "object-remove"),
+    ("update-at", "object-update"),
+    ("update-at-if", "object-update"),
 ];
 
 /// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate

@@ -59,6 +59,7 @@ owner-only, `403` for others).
 | `data-plane` | bare-object `GET`/`PUT`/`DELETE /act/<obj>` |
 | `code-management` | `:verb/code` and the verb-property plane (`POST /act/modules` is `verb-reference-deployment`, though older hosts offer it unadvertised) |
 | `composition` | verbs calling verbs (`?calls=` declarations) |
+| `composition-limits` | a verb can limit one call it makes by fuel, time or both (`compose.invoke-limited`) |
 | `source-languages` | non-wasm source uploads (with `acceptedSourceLanguages`) |
 | `conditional-requests` | `ETag` / `If-Match` / `If-None-Match` |
 | `async-operations` | `202` + `/operations/{id}` |
@@ -66,6 +67,8 @@ owner-only, `403` for others).
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
+| `verb-object-query` / `verb-object-query-select` | verb `query` / `query-select` (the same page with named properties only) |
+| `object-update` | verb `update-at` / `update-at-if`: write only if the object exists |
 | `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`readMask=` |
 | `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |

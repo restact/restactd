@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::store::{sha256_hex, Attrs, Cursor, FsStore, MemStore, Query, QueryRow, Store};
+use crate::store::{sha256_hex, Attrs, Cursor, FsStore, MemStore, Query, QueryRow, Store, Want};
 use crate::tests::fault_store_tests::FaultStore;
 #[cfg(feature = "postgres")]
 use crate::tests::grants_tests::backends_exclusive_with_spare;
@@ -136,7 +136,7 @@ fn walk(store: &Arc<dyn Store>, q: &Query, n: usize) -> Vec<QueryRow> {
         let q = Query { cursor, limit: n, ..q.clone() };
         let (keys, next) = store.page_keys(&q).expect("keys");
         let paths: Vec<String> = keys.iter().map(|k| k.path.clone()).collect();
-        let loaded = store.load_rows(&paths, usize::MAX, None).expect("load").0;
+        let loaded = store.load_rows(&paths, Want::All, usize::MAX, None).expect("load").0;
         assert_eq!(loaded.len(), paths.len(), "no limit, every row");
         rows.extend(loaded);
         cursor = next;
@@ -148,7 +148,7 @@ fn walk(store: &Arc<dyn Store>, q: &Query, n: usize) -> Vec<QueryRow> {
 }
 
 fn shown(rows: &[QueryRow]) -> Vec<(String, Attrs)> {
-    rows.iter().map(|r| (r.path.clone(), r.attrs.clone())).collect()
+    rows.iter().map(|r| (r.path.clone(), Attrs::clone(&r.attrs))).collect()
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn a_load_stops_after_the_record_that_crosses_its_limit() {
             put(&b.store, path, &[("body", json!("b".repeat(100 * 1024)))]);
         }
         let load = |paths: &[String], max: usize| -> Vec<String> {
-            b.store.load_rows(paths, max, None).expect("load").0.into_iter().map(|r| r.path).collect()
+            b.store.load_rows(paths, Want::All, max, None).expect("load").0.into_iter().map(|r| r.path).collect()
         };
         assert_eq!(load(&paths, 0), paths[..1], "{}: at least one record", b.name);
         assert_eq!(load(&paths, 1), paths[..1], "{}: at least one record", b.name);
@@ -228,7 +228,7 @@ fn a_load_ends_before_a_record_it_cannot_read() {
             put(&b.store, path, &[("body", json!("b"))]);
         }
         let load = |paths: &[String]| {
-            let (rows, covered) = b.store.load_rows(paths, usize::MAX, None)?;
+            let (rows, covered) = b.store.load_rows(paths, Want::All, usize::MAX, None)?;
             Ok::<_, std::io::Error>((rows.into_iter().map(|r| r.path).collect::<Vec<_>>(), covered))
         };
         for bad in [2, 64, 66] {
@@ -238,7 +238,7 @@ fn a_load_ends_before_a_record_it_cannot_read() {
             assert!(load(&paths[bad..]).is_err(), "{at}: met first");
             let after_none = [format!("{tag}none"), paths[bad].clone()];
             assert_eq!(load(&after_none).expect("load"), (vec![], 1), "{at}: a path with no record counts");
-            let past = b.store.load_rows(&paths, usize::MAX, Some(std::time::Instant::now()));
+            let past = b.store.load_rows(&paths, Want::All, usize::MAX, Some(std::time::Instant::now()));
             assert_eq!(past.expect_err("past the deadline").kind(), std::io::ErrorKind::TimedOut, "{at}");
             repair();
             assert_eq!(load(&paths).expect("load"), (paths.clone(), 70), "{at}: repaired");
@@ -326,10 +326,10 @@ fn the_pool_is_usable_after_a_load_that_stopped_early() {
         put(&store, path, &[("body", json!("b".repeat(4096)))]);
     }
     for max in [1, 40_000, 600_000] {
-        let first = store.load_rows(&paths, max, None).expect("load").0;
+        let first = store.load_rows(&paths, Want::All, max, None).expect("load").0;
         assert!(!first.is_empty() && first.len() < paths.len(), "the load stopped early");
         let started = std::time::Instant::now();
-        let rest = store.load_rows(&paths[first.len()..], usize::MAX, None).expect("the next load").0;
+        let rest = store.load_rows(&paths[first.len()..], Want::All, usize::MAX, None).expect("the next load").0;
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "the next statement waited");
         let got: Vec<&String> = first.iter().chain(&rest).map(|r| &r.path).collect();
         assert_eq!(got, paths.iter().collect::<Vec<_>>(), "no row left over and none lost");
@@ -353,7 +353,7 @@ fn a_load_statement_is_sized_by_what_the_last_load_used() {
         put(&store, path, &[("body", json!("b".repeat(4096)))]);
     }
     let load = |max: usize| {
-        let n = store.load_rows(&paths, max, None).expect("load").0.len();
+        let n = store.load_rows(&paths, Want::All, max, None).expect("load").0.len();
         (n, take_statement_sizes())
     };
     assert_eq!(load(usize::MAX), (300, vec![64, 128, 108]));

@@ -183,7 +183,8 @@ fn bound_get_case(r: &Rig, leaf: &str) {
 /// The `set-at-if` compare: `get-at`'s answer for this caller, plus whether the caller may read `p` at all.
 fn write_check_case(r: &Rig, leaf: &str) {
     let current = r.exec.ctx.store.get_attrs(leaf).expect("record");
-    let pre = WritePrecondition::Cas { name: "p".to_string(), expected: Some(serde_json::Value::from("guess")) };
+    let expected = Some(serde_json::Value::from("guess"));
+    let pre = WritePrecondition::Cas { compare: "p".to_string(), expected, called: "set-at-if" };
     let got = r.exec.ctx.check_write_precondition(leaf, &bob(), &current, &pre);
     assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "the compare fails, got {got:?}");
 }
@@ -946,29 +947,12 @@ fn which_holder_answers_over_the_filesystem_store() {
 mod pg {
     use super::*;
 
-    /// A store per call over `RESTACT_DATABASE_URL`, or `None` (skip) when it is unset.
     fn pg_stores() -> Option<impl Fn() -> Arc<dyn Store>> {
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-            assert!(
-                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
-                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
-            );
-            eprintln!("SKIP postgres leg of inherit_get_reads_tests: RESTACT_DATABASE_URL unset");
-            return None;
-        };
-        let backend = crate::pg::test_support::backend(&url).expect("connect the PostgreSQL test backend");
-        Some(move || {
-            Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn Store>
-        })
-    }
-
-    fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
-        crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner())
+        crate::pg::test_support::scratch_stores("iget", "inherit_get_reads_tests")
     }
 
     #[test]
     fn pg_sf_inherited_get_reads_are_linear() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         assert_linear("pg get-at", &store, [16, 32], &get_at_case);
         assert_linear("pg bound get", &store, [16, 32], &bound_get_case);
@@ -976,14 +960,12 @@ mod pg {
 
     #[test]
     fn pg_sf_inherited_compare_reads_are_linear() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         assert_linear("pg set-at-if compare", &store, [16, 32], &write_check_case);
     }
 
     #[test]
     fn pg_sf_inherited_get_guards() {
-        let _shared = shared();
         let Some(store) = pg_stores() else { return };
         a_later_call_sees_what_was_written_since(&store);
         an_anchor_read_earlier_does_not_judge_a_value_written_later(&store);

@@ -106,8 +106,10 @@ HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
+    .require_script_tier(ScriptTier::JavaScript)  // refuse to start without this script runner
     .register_site_check(scope, revision, hook)   // a rule on what leaves an address, see Site checks
     .register_site_prepare(route, revision, prepare)
+    .secret_lookup(lookup)                        // your own source of secrets, see Secrets from your own store
 ```
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
@@ -139,7 +141,7 @@ deploy them again.
 **From a release.** Download and verify the archive, then unpack it:
 
 ```sh
-VERSION=0.1.0-rc.3
+VERSION=0.1.0-rc.4
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-runners-v$VERSION.tar.gz
 curl -fLO $base/checksums.txt
@@ -192,6 +194,11 @@ With `cargo run` the executable is in `target/debug/`, so the same rule finds `t
 is no `share/restactd/` directory, the host looks under `examples/` in the working directory instead. To keep a runner
 anywhere else, set `RESTACT_JS_RUNNER_WASM` or `RESTACT_PY_RUNNER_WASM` to its full path. The value `off` turns that
 language off.
+
+**Require a language your program needs.** A runner that is missing or refused only turns its language off, and the
+server starts. If your program cannot work without it, call `.require_script_tier(ScriptTier::JavaScript)` or
+`.require_script_tier(ScriptTier::Python)`. The server then refuses to start when that runner does not load, and says why.
+`RESTACT_REQUIRE_SCRIPT_TIERS=js,python` does the same from the environment.
 
 **Pin the hashes.** The runners are trusted code: every script verb runs inside one. A build of your own has
 no runner hash built in, so it loads whatever file it finds. With `sha256sum` (`shasum -a 256` on macOS), take the
@@ -290,14 +297,15 @@ an uploaded verb. The host applies the same routing, composition, accessor
 dispatch, caller permissions, policy checks and tenant quotas to both.
 
 Native code consumes no WebAssembly fuel and has no guest memory or compute
-limit. In discovery, `:verb/meta` and `/openapi.json`, its descriptor includes
+limit. Its name follows the same rule as an uploaded verb's (camelCase,
+`[a-z][a-zA-Z0-9]*`); with any other name the server does not start. In discovery, `:verb/meta` and `/openapi.json`, its descriptor includes
 `maxDurationSeconds` and omits `maxComputeUnits` and `maxMemoryBytes`.
 
 The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
 verb starts a call chain, its deadline also limits the verbs it calls.
 
-- After the deadline, `set_at`, `set_value_at`, `set_subject_at`, `remove_at`,
-  `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on` fail with
+- After the deadline, `set_at`, `set_value_at`, `update_at`, `update_at_if` (and their `update_value_*` forms), `set_subject_at`, `remove_at`,
+  `delete_at`, `remove_bytes_at`, `publish`, `compose`, `compose_limited` and `block_on` fail with
   `timeout` and take no effect.
 - On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
   return `Ok`. The host discards those buffered writes.
@@ -345,12 +353,14 @@ identical capability cores so native and wasm behavior match:
 | `input()` | the request payload bytes |
 | `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
+| `update_at` / `update_at_if`, `update_value_at` / `update_value_at_if` | write only to an object that exists, and compare a property first (feature `object-update`), with string or JSON values; see [Write only to an object that exists](guides/object-data.md#write-only-to-an-object-that-exists) |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
 | `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
+| `compose_limited(verb, input, limits)` | `compose` with a [limit on this call](guides/composition.md#limit-one-call) (`CallLimits`: `fuel`, `wall_ms` or both, neither zero) |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`; the topic's [publish list](http-api.md#who-may-publish-to-a-topic) must admit it |
 | `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none when anonymous). `invoker()` fails the invocation with `forbidden` unless the spec sets `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner. Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
@@ -457,6 +467,59 @@ has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_head
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
 
+### Secrets from your own store
+
+A [connector](guides/egress.md) and a [verified webhook](guides/webhooks.md) each name a secret. By default the server looks it up in its own secrets (`RESTACT_SECRETS_URL`). If your application already keeps its users' secrets, register a lookup instead. You then need no secrets backend, and no second copy of each secret.
+
+```rust
+use restactd::{HostBuilder, SecretLookup, SecretRefusal, SecretRequest, SecretUse, SecretValue};
+
+struct Vault { /* your client */ }
+
+impl SecretLookup for Vault {
+    fn lookup(&self, request: &SecretRequest<'_>) -> Result<SecretValue, SecretRefusal> {
+        // An error of your own code becomes `Failed`, and its text is dropped.
+        let Some(secret) = self.find(request.name)? else { return Err(SecretRefusal::Denied) };
+        // 1. May this principal use it?
+        if !secret.users.iter().any(|u| Some(u) == request.principal.subject.as_ref()) {
+            return Err(SecretRefusal::Denied);
+        }
+        // 2. Is it meant for this use?
+        let bound = match request.usage {
+            SecretUse::Connector { path, .. } => secret.connectors.iter().any(|c| c == path),
+            SecretUse::Webhook { route, owner, .. } => secret.webhooks.iter().any(|(r, o)| r == route && o == owner),
+            _ => false,
+        };
+        if !bound {
+            return Err(SecretRefusal::NotBound);
+        }
+        Ok(SecretValue::from(secret.value))
+    }
+}
+
+let builder = HostBuilder::new().secret_lookup(Vault { /* … */ });
+```
+
+Both decisions are yours, and the server checks neither again. Whoever writes a connector or deploys a verb chooses `request.name`, so treat it as untrusted. `request.principal` is the caller for a connector and the deployer for a webhook's deployment. For a delivery it is the verb's owner, as a subject with no roles, groups, scopes or claims.
+
+| Your answer | A call through a connector | Deploying a webhook | A delivery (always the same `503`), as the audit log names it |
+|---|---|---|---|
+| `Denied`: may not use it, or it does not exist | `403` `secret-denied` | `403` `secret-denied` | `secret-denied` |
+| `NotBound`: not meant for this use | `403` `secret-not-bound` | `403` `secret-not-bound` | `not-bound` |
+| `NoValue`, or an empty value: permitted, but not filled in yet | `503` `secret-unresolvable` | deployed | `secret-unavailable` |
+| `Failed`, any error, or a panic: could not decide | `503` `secret-unresolvable` | `503` `unavailable`, nothing deployed | `secret-unavailable` |
+
+- The server asks at every use and keeps neither the value nor the answer, so a permission you take away is gone at the next call. If your lookup calls another service, cache there, within your own rules.
+- The call is synchronous and nothing interrupts it, so set a time limit on what it waits for, well below `RESTACT_REQUEST_TIMEOUT_MS`. While it waits, a connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots (8 by default), and an `llm` call also holds its verb's run permit and its budget reservation. Eight lookups that hang make the server refuse every other connector call. A deployment holds a run permit too, but no lock.
+- A delivery asks before its signature is checked, so anybody who knows a webhook's URL can cause one lookup per request. The server runs at most 32 of them at once, 16 for one owner. This is one more reason to cache in the lookup.
+- The server logs one `secret-lookup:` line when your lookup fails or panics, with the secret's name and the use, and none of your text.
+- The [metrics](operate/observability.md#metrics) count a refused call or delivery under the code in the table: the `reason` of `restact.webhook.deliveries`, and the outcome of `restact.egress.calls` and `restact.llm.calls`. No metric label holds the secret's name or any text of your lookup.
+- To test a lookup, build its input with `SecretRequest::new` and `SecretUse::connector` or `SecretUse::webhook`.
+- Never put a value in a log line or a panic message. The server drops the text of your errors, but it does not see what you print.
+- A lookup and `RESTACT_SECRETS_URL` together refuse the boot, and so do two lookups.
+- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`, and `/secrets` is `404`: there is nothing to manage here.
+- With `RESTACT_ISOLATION=process` only the server process asks. Build the lookup in `main` as usual; a worker never calls it, so connect to your service at the first lookup and not while you build it.
+
 ## Site checks
 
 A site check lets your application decide which results a caller can receive.
@@ -543,7 +606,7 @@ A check that refuses, fails or is late on an action's answer drops the writes he
 
 | Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| `conditional` | Writes to other objects and a `set-at-if` on any object, with the lifecycle hooks they fired |
+| `conditional` | Writes to other objects and a `set-at-if` or `update-at-if` on any object, with the lifecycle hooks they fired |
 | Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
 
 `Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
@@ -611,8 +674,8 @@ A preparation may cover `:get`. Storage runs no predicate, so a plain read of st
 and a listing withholds the object's values.
 
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
-subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
-mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+subject you name owns the object. It never returns an inherited, default or shared value, or a secret, and its path has no
+leading slash. A read that fails refuses the call whatever the hook does next, and the error
 does not say why. Returning `None` refuses the call too.
 
 A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it

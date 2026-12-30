@@ -76,7 +76,7 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | **`grants.rs`** | The delegation grants API (`/act/tokens/grants`), the token exchange, and client-actor code redemption. Answers 404 while `delegated-tokens` is not advertised. |
 | **`delegation.rs`** | The delegation record that rides beside a delegated principal, and the two refusals every edge draws from it. |
 | **`sub_tokens.rs`** | Path-scoped sub-tokens: minting (`POST /act/tokens/sub`) and the deny-only gate consulted at every `/act` entry point. |
-| **`secrets.rs`** | The external secrets backend seam. A value is written only by the server's `seal` verb (`server/seal.rs`). No verb or response ever resolves one; the mediated-egress splice and webhook verification are the only resolvers. |
+| **`secrets.rs`** | The external secrets backend seam. A value is written only by `PUT /secrets/<name>` (`server/secrets.rs`, records in `wasm_exec/data/secret_records.rs`). No verb or response ever resolves one; the mediated-egress splice and webhook verification are the only resolvers. |
 | **`llm.rs`** | The `llm` typed connector's dispatch, sent through the same `egress.rs` machinery as the mediated call. |
 | **`events.rs`** | The in-memory event bus: a bounded ring per topic for replay, plus a broadcast channel for live SSE fan-out. |
 | **`checkpoint.rs`** | Durable checkpoints (`POST /admin/checkpoint`, off unless `RESTACT_ADMIN_CHECKPOINT` is set) and the `@host/checkpoint` events. |
@@ -118,7 +118,7 @@ A component can reach only the capabilities its WIT world imports.
   as JavaScript globals. The runner is itself a component, so scripts follow the same execution
   path, capability checks and limits as WebAssembly verbs. Interpreting scripts avoids both
   per-upload compilation and exposure to a script compiler. A shared monty runner interprets
-  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `publish`, `obj`,
+  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`,
   `caller` and `llm` to their matching imports.
 
 ### Composition
@@ -198,7 +198,7 @@ The data plane uses the store for both collection queries and binary values.
   predicate-filtered, keyset-paginated read that backs `GET /act` object listing and the native `query`
   capability (ACL-filtered above the store: a row shows the path, and to a reader its readable properties); a verb's query prefix outside the listing grammar fails the invocation with `invalid-input` before any store read. It takes a page's sort keys
   first (`Store::page_keys`) and the records a few MiB at a time (`Store::load_rows`), so it does not
-  hold every row it examines at once. A default scan on Mem/Fs; a real indexed SQL query with a
+  hold every row it examines at once. The object listing names the values it needs, and the store builds only those. A default scan on Mem/Fs; a real indexed SQL query with a
   `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so

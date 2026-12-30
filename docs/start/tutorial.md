@@ -130,7 +130,9 @@ curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @visit.js \
 
 Each successful deploy in this tutorial returns `201 Created` and a JSON
 object with `verb`, `kind`, `sha256`, `imports` and `warnings`. The `warnings`
-array is empty when the server has no warnings to report.
+array is empty when the server has no warnings to report. For a script action
+it says `event is withheld`. Nothing is wrong: the verbs here publish no events.
+Add `event=allow` when you deploy one that does.
 
 A new verb is private to its owner by default. `exec=public` lets anyone
 call `visit`. That alone wouldn't let Bob change Alice's counter, because

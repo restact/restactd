@@ -44,8 +44,8 @@ const SECRET: &str = "reown-392-test-secret-0123456789abcdef-xyz";
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
 const INPROC: &[(&str, &str)] = &[];
 const BACKENDS: [(&str, &[(&str, &str)]); 2] = [("in-process", INPROC), ("process", PROCESS)];
-/// Every real run needs these: `--yes` (off a terminal) and `--no-secrets` (D5).
-const GO: &[&str] = &["--yes", "--no-secrets"];
+/// Every real run off a terminal needs it.
+const GO: &[&str] = &["--yes"];
 const JS_OK: &str = r#"function invoke(i){ return "ok"; }"#;
 const JS_WHO: &str = r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null}); }"#;
 /// A hook that records a hit on carol's own object when it fires.
@@ -568,7 +568,7 @@ fn counts(done: &str) -> (u64, u64, u64) {
     let f = |k: &str| -> u64 {
         done.split(' ').find_map(|t| t.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {done:?}")).parse().unwrap()
     };
-    (f("verbs="), f("objects="), f("secret-slots-skipped="))
+    (f("verbs="), f("objects="), f("secrets-skipped="))
 }
 
 /// A real run's refusal contract: exit `code`, nothing on stdout, `needle` on stderr, and the
@@ -589,26 +589,19 @@ fn refused(o: &Out, code: i32, needle: &str, dir: &Path, before: &Tree, what: &s
 fn d1_usage_errors_exit_2_with_clap_on_stderr() {
     require_js!();
     let d = fresh(&plain_base());
-    let ok = go(d.path(), "bob", "alice", "ws/acme", &["--dry-run", "--no-secrets"], &[]);
+    let ok = go(d.path(), "bob", "alice", "ws/acme", &["--dry-run"], &[]);
     assert_eq!(ok.code, 0, "control: the command exists and a dry run works: {}", ok.dump());
     assert!(ok.done().is_some(), "control: {}", ok.dump());
     let before = tree(d.path(), false);
     let cases: &[(&str, &[&str])] = &[
-        ("no --from", &["reown", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"]),
-        ("no --to", &["reown", "--from", "bob", "--path", "ws/acme", "--yes", "--no-secrets"]),
-        ("no --path", &["reown", "--from", "bob", "--to", "alice", "--yes", "--no-secrets"]),
-        (
-            "unknown flag",
-            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--bogus", "--yes", "--no-secrets"],
-        ),
-        (
-            "a value that begins with -",
-            &["reown", "--from", "-x", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"],
-        ),
-        (
-            "a positional",
-            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "extra", "--yes", "--no-secrets"],
-        ),
+        ("no --from", &["reown", "--to", "alice", "--path", "ws/acme", "--yes"]),
+        ("no --to", &["reown", "--from", "bob", "--path", "ws/acme", "--yes"]),
+        ("no --path", &["reown", "--from", "bob", "--to", "alice", "--yes"]),
+        // A secret is never moved, so there is nothing to opt out of.
+        ("a removed flag", &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"]),
+        ("unknown flag", &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--bogus", "--yes"]),
+        ("a value that begins with -", &["reown", "--from", "-x", "--to", "alice", "--path", "ws/acme", "--yes"]),
+        ("a positional", &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "extra", "--yes"]),
     ];
     for (what, args) in cases {
         let o = run(args, Some(d.path()), &[]);
@@ -622,11 +615,7 @@ fn d1_usage_errors_exit_2_with_clap_on_stderr() {
         assert_eq!(tree(d.path(), false), before, "[{what}] a usage error touches nothing");
     }
     // A value that begins with `-` is accepted in the `--from=-x` form only.
-    let eq = run(
-        &["reown", "--from=-x", "--to", "alice", "--path", "ws/acme", "--dry-run", "--no-secrets"],
-        Some(d.path()),
-        &[],
-    );
+    let eq = run(&["reown", "--from=-x", "--to", "alice", "--path", "ws/acme", "--dry-run"], Some(d.path()), &[]);
     assert_eq!(eq.code, 0, "{}", eq.dump());
     assert!(eq.done().is_some_and(|l| l.contains("from=-x")), "{}", eq.dump());
 }
@@ -693,7 +682,7 @@ fn d1_reads_no_authentication_setting_and_not_admin_reown() {
         "bob",
         "alice",
         "ws/acme0",
-        &["--subtree", "--yes", "--no-secrets"],
+        &["--subtree", "--yes"],
         &[
             ("RESTACT_JWT_SECRET", "short"),
             ("RESTACT_ADMIN_REOWN", "public"),
@@ -720,10 +709,10 @@ fn d1_reads_no_authentication_setting_and_not_admin_reown() {
 fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened() {
     require_js!();
     let d = fresh(&plain_base());
-    let dry = go(d.path(), "bob", "alice", "ws/acme", &["--dry-run", "--no-secrets"], &[]);
+    let dry = go(d.path(), "bob", "alice", "ws/acme", &["--dry-run"], &[]);
     assert_eq!(dry.code, 0, "control: a dry run needs no --yes: {}", dry.dump());
     let before = tree(d.path(), false);
-    let o = go(d.path(), "bob", "alice", "ws/acme", &["--no-secrets"], &[]);
+    let o = go(d.path(), "bob", "alice", "ws/acme", &[], &[]);
     refused(
         &o,
         2,
@@ -734,11 +723,7 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
     );
     assert!(o.stderr.contains("--yes"), "the message says how to proceed: {}", o.dump());
     // Piped input is still not a terminal: an answer on stdin is not read.
-    let mut c = base_cmd(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"],
-        Some(d.path()),
-        &[],
-    );
+    let mut c = base_cmd(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme"], Some(d.path()), &[]);
     c.stdin(Stdio::piped());
     let mut child = c.spawn_owned().unwrap();
     // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
@@ -756,7 +741,7 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
 /// `y`/`yes` exits 2 with `not confirmed; nothing was moved`.
 fn d1_the_terminal_prompt_confirms_or_declines() {
     require_js!();
-    let args = ["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--no-secrets"];
+    let args = ["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree"];
     let probe = fresh(&plain_base());
     let dry = gogo(probe.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
     assert_eq!(dry.code, 0, "{}", dry.dump());
@@ -792,30 +777,16 @@ fn d1_the_terminal_prompt_confirms_or_declines() {
 fn d1_an_empty_selection_and_a_dry_run_never_ask() {
     require_js!();
     let d = fresh(&plain_base());
-    let empty = run_pty(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "nothing/here", "--no-secrets"],
-        d.path(),
-        &[],
-        "n\n",
-    );
+    let empty = run_pty(&["reown", "--from", "bob", "--to", "alice", "--path", "nothing/here"], d.path(), &[], "n\n");
     assert_eq!(empty.code, 0, "{}", empty.dump());
     assert!(!empty.stdout.contains("[y/N]"), "an empty selection asks nothing: {}", empty.dump());
     assert!(empty.stdout.contains("done from=bob"), "{}", empty.dump());
-    let dry = run_pty(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--dry-run", "--no-secrets"],
-        d.path(),
-        &[],
-        "",
-    );
+    let dry =
+        run_pty(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--dry-run"], d.path(), &[], "");
     assert_eq!(dry.code, 0, "{}", dry.dump());
     assert!(!dry.stdout.contains("[y/N]"), "a dry run never asks: {}", dry.dump());
     // Control: the same terminal and arguments without --dry-run does ask.
-    let real = run_pty(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"],
-        d.path(),
-        &[],
-        "n\n",
-    );
+    let real = run_pty(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme"], d.path(), &[], "n\n");
     assert_eq!(real.code, 2, "{}", real.dump());
     assert!(real.stdout.contains("[y/N]"), "control: it asks: {}", real.dump());
 }
@@ -834,7 +805,7 @@ fn d1_no_executor_no_verb_runs_and_no_hook_fires() {
         "bob",
         "alice",
         "ws/acme",
-        &["--subtree", "--yes", "--no-secrets"],
+        &["--subtree", "--yes"],
         &[("RESTACT_JS_RUNNER_WASM", runner.as_str()), ("RESTACT_ISOLATION", "process")],
     );
     assert_eq!(o.code, 0, "{}", o.dump());
@@ -1018,23 +989,15 @@ fn filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown() {
         );
         assert_eq!(
             out.done().unwrap(),
-            format!("done from=bob to=alice path=ws/acme subtree=true dry-run=false verbs={v} objects={o} secret-slots-skipped=0"),
+            format!("done from=bob to=alice path=ws/acme subtree=true dry-run=false verbs={v} objects={o} secrets-skipped=0"),
             "[{name}] {}",
             out.dump()
         );
         // D6: the audit line on stderr names the actor.
         let audit = format!(
-            "warning: admin reown by 'restactd:reown': 'bob' -> 'alice' at 'ws/acme' (subtree=true): {v} verbs, {o} objects, 0 secret slots skipped"
+            "warning: admin reown by 'restactd:reown': 'bob' -> 'alice' at 'ws/acme' (subtree=true): {v} verbs, {o} objects, 0 secrets skipped"
         );
         assert!(out.stderr.lines().any(|l| l == audit), "[{name}] the audit line {audit:?}: {}", out.dump());
-        // D5: --no-secrets alone runs and says so.
-        assert!(
-            out.stderr
-                .lines()
-                .any(|l| l.starts_with("restactd reown: ") && l.contains("--no-secrets") && l.contains("mount")),
-            "[{name}] a stderr line says --no-secrets declared no mount: {}",
-            out.dump()
-        );
         // The result, read on a host over the store (this is where the change goes live).
         let h = boot(d.path(), &auth_env(be, &[]));
         assert_moved_state(&h, "restactd:reown", &hist);
@@ -1061,7 +1024,7 @@ fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_print
     let a = fresh(&plain_base());
     bloat_log(a.path());
     let before = tree(a.path(), false);
-    let dry = go(a.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
+    let dry = go(a.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"], &[]);
     assert_eq!(dry.code, 0, "{}", dry.dump());
     assert_eq!(tree(a.path(), false), before, "a dry run leaves the store, the lock file included, byte-identical");
     let b = fresh(&plain_base());
@@ -1074,7 +1037,7 @@ fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_print
     let h = boot(c.path(), &auth_env(INPROC, &[]));
     bloat_log(c.path());
     let live_before = tree(c.path(), false);
-    let live = go(c.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
+    let live = go(c.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"], &[]);
     assert_eq!(live.code, 0, "a dry run runs beside a live server: {}", live.dump());
     assert_eq!(counts(live.done().unwrap()).0, 5, "{}", live.dump());
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps serving");
@@ -1218,11 +1181,8 @@ fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_i
 fn d3_the_lock_is_held_through_the_prompt_with_the_holder_reown() {
     require_js!();
     let d = fresh(&plain_base());
-    let mut child = spawn_pty(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--no-secrets"],
-        d.path(),
-        &[],
-    );
+    let mut child =
+        spawn_pty(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree"], d.path(), &[]);
     let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
@@ -1360,11 +1320,11 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
 
 /// ADR-0131 D3 step 1 / D8: no `RESTACT_DATA_DIR` and no database URL is exit 2.
 fn d3_no_store_configured_is_exit_2() {
-    let o = run(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"], None, &[]);
+    let o = run(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes"], None, &[]);
     assert_eq!(o.code, 2, "{}", o.dump());
     assert_eq!(o.stdout, "", "{}", o.dump());
     assert!(o.stderr.contains("RESTACT_DATA_DIR"), "names the variable: {}", o.dump());
-    let ctl = run(&["reown", "--from", "bob", "--to", "bob", "--path", "ws/acme", "--yes", "--no-secrets"], None, &[]);
+    let ctl = run(&["reown", "--from", "bob", "--to", "bob", "--path", "ws/acme", "--yes"], None, &[]);
     assert!(
         ctl.stderr.contains("must differ"),
         "control: a value refusal is the route's reason, not this one: {}",
@@ -1379,7 +1339,7 @@ fn d3_no_store_configured_is_exit_2() {
 fn d3_a_database_url_on_a_build_without_postgres_is_exit_2() {
     let url = "postgres://reown:s3cr3tpw@127.0.0.1:1/db?sslmode=require";
     let o = run(
-        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"],
+        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes"],
         None,
         &[("RESTACT_DATABASE_URL", url)],
     );
@@ -1401,7 +1361,7 @@ fn a_second_run_and_a_misspelled_from_exit_0_with_zero_counts_and_the_note() {
     assert_eq!(again.code, 0, "{}", again.dump());
     assert_eq!(
         again.done().unwrap(),
-        "done from=bob to=alice path=ws/acme subtree=true dry-run=false verbs=0 objects=0 secret-slots-skipped=0",
+        "done from=bob to=alice path=ws/acme subtree=true dry-run=false verbs=0 objects=0 secrets-skipped=0",
         "{}",
         again.dump()
     );
@@ -1547,7 +1507,7 @@ fn d7_a_newline_in_a_path_cannot_forge_a_line() {
     }
     let forged = "things/x\ndone c7sforged verbs=9";
     let esc = "things/x\\x0adone\\x20c7sforged\\x20verbs=9";
-    let ctl = go(d.path(), "bob", "alice", forged, &["--dry-run", "--no-secrets"], &[]);
+    let ctl = go(d.path(), "bob", "alice", forged, &["--dry-run"], &[]);
     assert_eq!(ctl.code, 0, "control: the path is accepted: {}", ctl.dump());
     let o = gogo(d.path(), "bob", "alice", forged, &[]);
     assert_eq!(o.code, 0, "{}", o.dump());
@@ -1592,7 +1552,7 @@ fn d7_json_prints_one_line_the_http_body() {
     assert_eq!(v["subtree"], true);
     assert_eq!(v["objects"], SUBTREE_OBJECTS);
     assert_eq!(v["verbs"].as_array().unwrap().len(), 5, "{v}");
-    assert_eq!(v["skipped"]["secretSlots"], 0);
+    assert_eq!(v["skipped"]["secrets"], 0);
 }
 
 // =================================================================================================
@@ -1707,7 +1667,7 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         h.stop();
         // The move runs with the cap set in its own environment and is not refused.
         let moved = fresh(&base);
-        let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--no-secrets", "--json"], CAP);
+        let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--json"], CAP);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
         let tallies: BTreeMap<String, serde_json::Value> =
@@ -1726,7 +1686,7 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         h.stop();
         // A dry run moves nothing, so the counts stay as they were.
         let dry = fresh(&base);
-        let o = go(dry.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], CAP);
+        let o = go(dry.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"], CAP);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         let h = boot(dry.path(), &auth_env(be, CAP));
         assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob"), 429, "{tag} a dry run left bob over the cap");
@@ -1738,134 +1698,47 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
 // D5: secrets
 // =================================================================================================
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
-
-/// ADR-0131 D5 "A pair with one half missing, an unknown scheme ... exits 2, since the server
-/// would refuse to start with it", before the store is opened (a dry run included).
-fn d5_a_half_pair_or_an_unknown_scheme_exits_2() {
+/// ADR-0131 D5: a secret under the path is counted and stays with its owner, its value is not touched, and the command
+/// needs no secrets setting: with one that names no backend it opens none.
+fn d5_a_secret_is_counted_and_never_moved() {
     require_js!();
+    let kept = private_tempdir::private_tempdir();
+    let url = format!("file:{}", kept.path().join("secrets.json").display());
+    let absent = kept.path().join("never-created.json");
+    let other = format!("file:{}", absent.display());
     let d = fresh(&plain_base());
-    let ok = go(
-        d.path(),
-        "bob",
-        "alice",
-        "ws/acme",
-        &["--subtree", "--dry-run"],
-        &[("RESTACT_SECRETS_URL", "file:/nonexistent/s.json"), ("RESTACT_SECRETS_MOUNT", MOUNT)],
-    );
-    assert_eq!(ok.code, 0, "control: a full pair runs: {}", ok.dump());
-    let before = tree(d.path(), false);
-    type SecretCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
-    let cases: Vec<SecretCase> = vec![
-        ("url only", vec![("RESTACT_SECRETS_URL", "file:/nonexistent/s.json")], "RESTACT_SECRETS_MOUNT"),
-        ("mount only", vec![("RESTACT_SECRETS_MOUNT", MOUNT)], "RESTACT_SECRETS_URL"),
-        (
-            "unknown scheme",
-            vec![("RESTACT_SECRETS_URL", "s3://bucket/key"), ("RESTACT_SECRETS_MOUNT", MOUNT)],
-            "RESTACT_SECRETS_URL",
-        ),
-    ];
-    for (what, env, needle) in cases {
-        for extra in [&["--yes"][..], &["--dry-run"][..]] {
-            let mut a = vec!["--subtree"];
-            a.extend_from_slice(extra);
-            let o = go(d.path(), "bob", "alice", "ws/acme", &a, &env);
-            refused(&o, 2, needle, d.path(), &before, &format!("{what} {extra:?}"));
-        }
-    }
-}
+    let with_secrets = auth_env(INPROC, &[("RESTACT_SECRETS_URL", url.as_str())]);
+    let h = boot(d.path(), &with_secrets);
+    let secret = "/secrets/ws/acme/keys/k";
+    let (status, _) =
+        h.call(Some(&mint("bob")), "PUT", secret, "application/json", br#"{"value":"reown-planted-value"}"#);
+    assert_eq!(status, 201, "bob's secret");
+    let stored = h.json(&mint("bob"), secret);
+    h.stop();
+    let values = std::fs::read(kept.path().join("secrets.json")).expect("the secrets file");
 
-/// ADR-0131 D5 "A usable pair gives its pattern": the slot is skipped and counted, never moved,
-/// and no backend is opened (the file named by the URL is not created).
-fn d5_a_full_pair_skips_and_counts_the_slot() {
-    require_js!();
-    let secrets = private_tempdir::private_tempdir();
-    let file = secrets.path().join("never-created.json");
-    let url = format!("file:{}", file.display());
-    let env = [("RESTACT_SECRETS_URL", url.as_str()), ("RESTACT_SECRETS_MOUNT", MOUNT)];
-    for dry in [true, false] {
-        let d = fresh(&plain_base());
-        let mut a = vec!["--subtree", "--yes"];
-        if dry {
-            a.push("--dry-run");
+    let unset: &[(&str, &str)] = &[];
+    let set = [("RESTACT_SECRETS_URL", other.as_str())];
+    for (mode, env) in [("--dry-run", unset), ("--dry-run", &set[..]), ("--yes", unset)] {
+        let args = ["--subtree", mode];
+        let o = go(d.path(), "bob", "alice", "ws/acme", &args, env);
+        assert_eq!(o.code, 0, "{args:?} {}", o.dump());
+        assert_eq!(counts(o.done().unwrap()), (5, SUBTREE_OBJECTS, 1), "{args:?}: {}", o.dump());
+        for shown in ["keys/k", "reown-planted-value"] {
+            assert!(!o.stdout.contains(shown) && !o.stderr.contains(shown), "{args:?} shows {shown}: {}", o.dump());
         }
-        let o = go(d.path(), "bob", "alice", "ws/acme", &a, &env);
-        assert_eq!(o.code, 0, "[dry={dry}] {}", o.dump());
-        assert_eq!(
-            counts(o.done().unwrap()),
-            (5, SUBTREE_OBJECTS - 1, 1),
-            "[dry={dry}] the slot is counted, not moved: {}",
-            o.dump()
-        );
-        assert!(!o.stdout.contains("secrets/k"), "[dry={dry}] the slot is not listed: {}", o.dump());
-        assert!(!file.exists(), "[dry={dry}] the command opened the secrets backend");
-        assert!(
-            o.stderr.lines().any(|l| l.starts_with("restactd reown: ") && l.contains(MOUNT)),
-            "[dry={dry}] one stderr line names the mount in effect: {}",
-            o.dump()
-        );
-        if !dry {
-            assert!(o.stderr.contains("1 secret slots skipped"), "{}", o.dump());
-            let h = boot(d.path(), &auth_env(INPROC, &[]));
-            let v = h.json(&mint("bob"), "/act/ws/acme/secrets/k?meta=policy");
-            assert_eq!(v["owner"], "bob", "the slot stays with from: {v}");
-            let v = h.json(&mint("alice"), "/act/ws/acme/x?meta=policy");
-            assert_eq!(v["owner"], "alice", "control: the other objects moved: {v}");
+        assert!(!absent.exists(), "{args:?}: the command opened the secrets backend");
+        if mode == "--yes" {
+            assert!(o.stderr.contains(", 1 secrets skipped"), "the audit line: {}", o.dump());
         }
     }
-}
+    assert!(std::fs::read(kept.path().join("secrets.json")).unwrap() == values, "the secrets file changed");
 
-/// ADR-0131 D5 "The mount is never assumed absent": with neither variable and no `--no-secrets`
-/// the command exits 2 before opening the store, a dry run included, byte-identical store, and
-/// the message names both variables.
-fn d5_neither_variable_and_no_flag_is_exit_2_before_the_store_is_opened() {
-    require_js!();
-    let d = fresh(&plain_base());
-    let ctl = go(d.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
-    assert_eq!(ctl.code, 0, "control: --no-secrets runs: {}", ctl.dump());
-    let before = tree(d.path(), false);
-    for extra in [&["--yes"][..], &["--dry-run"][..], &["--yes", "--json"][..]] {
-        let mut a = vec!["--subtree"];
-        a.extend_from_slice(extra);
-        let o = go(d.path(), "bob", "alice", "ws/acme", &a, &[]);
-        refused(&o, 2, "no secrets mount is configured", d.path(), &before, &format!("{extra:?}"));
-        for needle in ["RESTACT_SECRETS_URL", "RESTACT_SECRETS_MOUNT", "--no-secrets"] {
-            assert!(o.stderr.contains(needle), "{extra:?}: the message names {needle}: {}", o.dump());
-        }
-    }
-    // Before the store is opened: a directory that is no store still gets this message.
-    let parent = private_tempdir::private_tempdir();
-    let missing = parent.path().join("no-such-dir");
-    let o = go(&missing, "bob", "alice", "ws/acme", &["--dry-run"], &[]);
-    assert_eq!(o.code, 2, "{}", o.dump());
-    assert!(o.stderr.contains("no secrets mount is configured"), "{}", o.dump());
-    assert!(!missing.exists());
-}
-
-/// ADR-0131 D5: `--no-secrets` beside a set variable exits 2, naming the variable that is set.
-fn d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it() {
-    require_js!();
-    let d = fresh(&plain_base());
-    let before = tree(d.path(), false);
-    for (var, val) in [("RESTACT_SECRETS_URL", "file:/nonexistent/s.json"), ("RESTACT_SECRETS_MOUNT", MOUNT)] {
-        for dry in [false, true] {
-            let mut a = vec!["--subtree", "--yes", "--no-secrets"];
-            if dry {
-                a.push("--dry-run");
-            }
-            let o = go(d.path(), "bob", "alice", "ws/acme", &a, &[(var, val)]);
-            refused(&o, 2, var, d.path(), &before, &format!("{var} dry={dry}"));
-        }
-    }
-    let both = go(
-        d.path(),
-        "bob",
-        "alice",
-        "ws/acme",
-        &["--subtree", "--yes", "--no-secrets"],
-        &[("RESTACT_SECRETS_URL", "file:/nonexistent/s.json"), ("RESTACT_SECRETS_MOUNT", MOUNT)],
-    );
-    assert_eq!(both.code, 2, "{}", both.dump());
+    let h = boot(d.path(), &with_secrets);
+    assert_eq!(h.json(&mint("bob"), secret), stored, "the secret stays bob's");
+    assert_eq!(h.get(Some(&mint("alice")), secret).0, 404, "alice was given the objects, not the secret");
+    let moved = h.json(&mint("alice"), "/act/ws/acme/x?meta=policy");
+    assert_eq!(moved["owner"], "alice", "control: the objects moved: {moved}");
 }
 
 // =================================================================================================
@@ -2048,7 +1921,7 @@ mod pg {
 
     /// A pg run of the command: no data directory.
     pub fn go_pg(db: &Db, from: &str, to: &str, path: &str, extra: &[&str]) -> Out {
-        let mut a = vec!["reown", "--from", from, "--to", to, "--path", path, "--no-secrets"];
+        let mut a = vec!["reown", "--from", from, "--to", to, "--path", path];
         a.extend_from_slice(extra);
         run(&a, None, &envs(db, &[]))
     }
@@ -2167,11 +2040,7 @@ fn pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap() {
         h.stop();
         // The command on B, with the same cap in its environment.
         let ev = pg::envs(&b, &[("RESTACT_QUOTA_OBJECTS", "3")]);
-        let o = run(
-            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--yes", "--no-secrets"],
-            None,
-            &ev,
-        );
+        let o = run(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--yes"], None, &ev);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         let want = format!("alice={SUBTREE_OBJECTS}\nbob={}\ncarol=2", 5 - SUBTREE_OBJECTS);
         assert_eq!(table(&a), want, "{tag} the HTTP door's counts");
@@ -2257,7 +2126,7 @@ fn pg_a_future_migration_row_is_exit_2_with_nothing_changed() {
 #[cfg(feature = "postgres")]
 fn pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_password() {
     let url = "postgres://reown:s3cr3tpw@127.0.0.1:1/db?sslmode=disable";
-    let args = ["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"];
+    let args = ["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--yes"];
     // Control: with the loopback opt-out the same URL gets past the TLS rule and fails to connect (exit 1).
     let ctl = run(&args, None, &[("RESTACT_DATABASE_URL", url), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")]);
     assert_eq!(ctl.code, 1, "control: unreachable, not refused: {}", ctl.dump());
@@ -2279,7 +2148,7 @@ fn pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_passwor
 fn pg_an_unreachable_database_is_exit_1() {
     let url = "postgres://reown:s3cr3tpw@127.0.0.1:1/db?sslmode=disable";
     for extra in [&["--yes"][..], &["--dry-run"][..]] {
-        let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"];
+        let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme"];
         a.extend_from_slice(extra);
         let o = run(&a, None, &[("RESTACT_DATABASE_URL", url), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")]);
         assert_eq!(o.code, 1, "{extra:?} {}", o.dump());
@@ -2356,22 +2225,13 @@ fn reown_offline_392_batch_07() {
         d7_json_prints_one_line_the_http_body,
         d2_the_command_and_the_http_route_answer_and_write_identically,
         fs_the_count_follows_the_owner_and_the_move_ignores_the_cap,
-        d5_a_half_pair_or_an_unknown_scheme_exits_2,
-    );
-}
-
-#[test]
-fn reown_offline_392_batch_08() {
-    batch!(
-        d5_a_full_pair_skips_and_counts_the_slot,
-        d5_neither_variable_and_no_flag_is_exit_2_before_the_store_is_opened,
-        d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it,
+        d5_a_secret_is_counted_and_never_moved,
     );
 }
 
 #[cfg(feature = "postgres")]
 #[test]
-fn reown_offline_392_batch_09() {
+fn reown_offline_392_batch_08() {
     batch!(
         the_dump_comparison_ignores_row_order_but_not_rows,
         pg_the_move_and_parity_with_the_http_route,
@@ -2382,7 +2242,7 @@ fn reown_offline_392_batch_09() {
 
 #[cfg(feature = "postgres")]
 #[test]
-fn reown_offline_392_batch_10() {
+fn reown_offline_392_batch_09() {
     batch!(
         pg_a_future_migration_row_is_exit_2_with_nothing_changed,
         pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_password,

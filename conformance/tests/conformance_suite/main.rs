@@ -16,6 +16,8 @@ mod reserved_segments;
 mod rollback_checks;
 mod rule_gap_checks;
 mod runner_contract;
+mod secrets_checks;
 mod setup_fixtures;
 mod src_layout;
+mod success_statuses;
 mod wscope_fixtures;

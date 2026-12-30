@@ -529,7 +529,7 @@ run_noconnector_round() {
   HOST_PID=""; DATA_DIR=""
   EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
   printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
-  start_host "$HOSTENV" RESTACT_DATA_DIR="$KEEP_DIR" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+  start_host "$HOSTENV" RESTACT_DATA_DIR="$KEEP_DIR" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" \
     RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR" "$KEEP_DIR"; exit 1; }
   A=$(meta_of demo:nc | jq -c '.capabilities | [.interfaces, .networkAccess]')
   B=$(meta_of demo:nc2 | jq -c '.capabilities | [.interfaces, .networkAccess]')
@@ -546,12 +546,12 @@ run_noconnector_round() {
 run_withhold_round() {
   say "ADR-0108 task 8b — a withhold carries across an options redeploy; a function turned action gains llm only"
   # restactd#932: a script verb lists llm only when granted AND the host has a connector, so this
-  # round runs with mediated egress configured (ADR-0094 D8 interlock: allowlist + secrets mount +
+  # round runs with mediated egress configured (ADR-0094 D8 interlock: allowlist + secrets backend +
   # connector prefix). Nothing is ever sent: no verb calls out, the host only has to advertise
   # llm-connector. Without it "grant held" and "grant withheld" would both show no llm.
   EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
   printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
-  start_host "$HOSTENV" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+  start_host "$HOSTENV" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" \
     RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR"; exit 1; }
   if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector")' >/dev/null 2>&1; then
     ok "withhold round host advertises llm-connector (the cells below can tell held from withheld)"
@@ -569,16 +569,16 @@ run_withhold_round() {
   PBEFORE=$(policy_of demo:wh)
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
-  # This host has no authentication, so it lists seal to nobody: the bridge refuses the unlisted route.
+  # This host keeps secrets: the bridge has no tool for one, and an input it cannot deliver is not repeated.
   mcp_req tools/list '{}'
-  printf '%s' "$BODY" | jq -e '(.result.tools | length) > 0 and [.result.tools[].name | select(contains("seal"))] == []' >/dev/null 2>&1 \
-    && ok "tools/list has no seal" || bad "a seal tool is listed: $BODY"
-  mcp_req tools/call '{"name":"call_action","arguments":{"route":"ws/1/secrets/gh:seal","input":{"value":"m9-canary-value-never-sent"}}}'
+  printf '%s' "$BODY" | jq -e '(.result.tools | length) > 0 and [.result.tools[].name | select(test("secret|seal"))] == []' >/dev/null 2>&1 \
+    && ok "tools/list has no tool for a secret" || bad "a secret tool is listed: $BODY"
+  mcp_req tools/call '{"name":"call_action","arguments":{"route":"ws/1/gh:seal","input":{"value":"m9-canary-value-never-sent"}}}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true or .error != null' >/dev/null 2>&1 \
-     && printf '%s' "$BODY" | grep -q 'restact call' && ! printf '%s' "$BODY" | grep -q 'm9-canary'; then
-    ok "call_action on an unlisted mount seal is refused, naming restact call and not the input"
+     && ! printf '%s' "$BODY" | grep -q 'm9-canary'; then
+    ok "call_action on a route nobody deployed is refused without repeating the input"
   else
-    bad "call_action on a mount seal: $BODY"
+    bad "call_action on an absent route: $BODY"
   fi
 
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"wh","kind":"action","source":"function invoke(i){ return 2; }","wall_ms":1500}}'

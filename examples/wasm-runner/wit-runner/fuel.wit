@@ -5,6 +5,7 @@ package restactd:wasm-runner@0.1.0;
 /// prefixes, so it refuses every restactd: interface.
 interface fuel {
     use rest-act:plugin/types@0.1.0.{payload, invocation-error};
+    use rest-act:plugin/compose@0.1.0.{call-limits};
 
     record metered {
         reply: result<payload, invocation-error>,
@@ -14,6 +15,9 @@ interface fuel {
 
     /// compose.invoke for the verb, lending the frame's remaining fuel to the tree.
     compose: func(verb: string, input: payload, lent: u64) -> metered;
+
+    /// compose.invoke-limited for the verb, lending as `compose` does.
+    compose-limited: func(verb: string, input: payload, limits: call-limits, lent: u64) -> metered;
 
     /// Once per RUN that built a store, as the runner's last import function call: the fuel the frame did not use.
     settle: func(left: u64);

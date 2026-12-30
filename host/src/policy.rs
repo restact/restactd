@@ -488,6 +488,8 @@ impl Subject {
 
 /// The subjects the value of a `prop:` property names (ADR-0042): a string names one, a list names each of
 /// its strings, anything else nobody. No matcher is read out of a value, and `anonymous` names nobody.
+/// A store answers the same question for a value it leaves out of a load: `NamesSubject` in `store.rs`,
+/// `Scan::names` in `store/record_scan.rs` and `LOAD_ONLY_SQL` in `pg/store.rs` follow any change here.
 fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
     items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")

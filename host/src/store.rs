@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,6 +28,8 @@ use crate::policy::{
 };
 use crate::sync::LockExt;
 use crate::wasm_exec::{VerbKind, UNKNOWN_KIND};
+
+mod record_scan;
 
 /// An object's attribute map: property name to typed JSON value (ADR-0136).
 pub type Attrs = BTreeMap<String, serde_json::Value>;
@@ -1067,11 +1070,90 @@ pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
     Some(chars.into_iter().collect())
 }
 
-/// One row of a [`Query`] result: the object path and its full attribute map.
+/// A stored record as a read hands it out. `MemStore` shares the one it holds; a record from any other store has
+/// one holder. Nobody edits a shared record: a write puts a new one in its place.
+#[derive(Clone, Debug)]
+pub struct Record(Arc<Measured>);
+
+#[derive(Debug)]
+struct Measured {
+    attrs: Attrs,
+    parsed: std::sync::OnceLock<usize>,
+}
+
+impl From<Attrs> for Record {
+    fn from(attrs: Attrs) -> Self {
+        Self(Arc::new(Measured { attrs, parsed: std::sync::OnceLock::new() }))
+    }
+}
+
+impl std::ops::Deref for Record {
+    type Target = Attrs;
+    fn deref(&self) -> &Attrs {
+        &self.0.attrs
+    }
+}
+
+impl Record {
+    /// [`row_parsed_size`], worked out once per record.
+    pub(crate) fn parsed_size(&self) -> usize {
+        *self.0.parsed.get_or_init(|| row_parsed_size(&self.0.attrs))
+    }
+
+    /// The attributes to keep: moved out where this is the only holder, else borrowed, so that a reader copies
+    /// only what it returns. Call it last: moving them out leaves this record empty, with its old size.
+    pub(crate) fn take_or_borrow(&mut self) -> std::borrow::Cow<'_, Attrs> {
+        match Arc::get_mut(&mut self.0) {
+            Some(sole) => std::borrow::Cow::Owned(std::mem::take(&mut sole.attrs)),
+            None => std::borrow::Cow::Borrowed(&self.0.attrs),
+        }
+    }
+
+    /// The sort value of `col`, without a copy where this is the only holder.
+    fn into_sort_value(mut self, col: &str) -> (u8, String) {
+        match Arc::get_mut(&mut self.0) {
+            Some(sole) => take_sort_value(sole.attrs.remove(col)),
+            None => sort_value(self.get(col)),
+        }
+    }
+}
+
+/// What [`Store::load_rows`] is asked to build of each record.
+#[derive(Clone, Copy, Debug)]
+pub enum Want<'a> {
+    All,
+    /// Every `$` member and the members in `names`; of any other, whether its value names `subject`.
+    Only {
+        names: &'a BTreeSet<String>,
+        subject: Option<&'a str>,
+    },
+}
+
+impl Want<'_> {
+    /// Whether the value of `name` is asked for.
+    pub(crate) fn builds(&self, name: &str) -> bool {
+        match self {
+            Want::All => true,
+            Want::Only { names, .. } => name.starts_with('$') || names.contains(name),
+        }
+    }
+}
+
+/// The subject a value can name: `anonymous` names nobody, and no stored text holds U+0000 (ADR-0140).
+pub(crate) fn nameable(subject: Option<&str>) -> Option<&str> {
+    subject.filter(|s| *s != "anonymous" && !s.contains('\0'))
+}
+
+/// The members a load left out, each with whether its value names the subject. Empty for a whole record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut(pub(crate) BTreeMap<String, bool>);
+
+/// One row of a [`Query`] result: the object path and its record.
 #[derive(Clone, Debug)]
 pub struct QueryRow {
     pub path: String,
-    pub attrs: Attrs,
+    pub attrs: Record,
+    pub left_out: LeftOut,
 }
 
 /// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
@@ -1332,7 +1414,7 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 fn query_path_ordered_resume(
     index: &BTreeSet<String>,
     q: &Query,
-    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     use std::ops::Bound;
     debug_assert!(cursor_in_scope(&q.prefix, q.cursor.as_ref()));
@@ -1365,7 +1447,7 @@ fn query_path_ordered_resume(
                     continue;
                 }
             }
-            rows.push(QueryRow { path: path.clone(), attrs });
+            rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
             if rows.len() >= want {
                 break;
             }
@@ -1387,7 +1469,7 @@ fn query_path_ordered_resume(
                     continue;
                 }
             }
-            rows.push(QueryRow { path: path.clone(), attrs });
+            rows.push(QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() });
             if rows.len() >= want {
                 break;
             }
@@ -1421,7 +1503,7 @@ fn note_prefix_pass() {
 fn query_full_prefix_scan(
     index: &BTreeSet<String>,
     q: &Query,
-    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
@@ -1440,7 +1522,7 @@ fn query_full_prefix_scan(
                 continue;
             }
         }
-        let row = QueryRow { path: path.clone(), attrs };
+        let row = QueryRow { path: path.clone(), attrs, left_out: LeftOut::default() };
         match page.as_mut() {
             Some(sel) => sel.offer(row),
             None => rows.push(row),
@@ -1535,7 +1617,7 @@ impl<'a> PageSelector<'a> {
 fn query_over_index(
     index: &BTreeSet<String>,
     q: &Query,
-    get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     if q.order_by.is_none() && cursor_in_scope(&q.prefix, q.cursor.as_ref()) && (!q.descending || q.cursor.is_some()) {
         query_path_ordered_resume(index, q, get_attrs)
@@ -1549,7 +1631,7 @@ fn query_over_index(
 fn keys_over_index(
     index: &BTreeSet<String>,
     q: &Query,
-    get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
     match q.order_by.as_deref() {
         None => path_keys(index, q, get_attrs),
@@ -1561,7 +1643,7 @@ fn keys_over_index(
 fn path_keys(
     index: &BTreeSet<String>,
     q: &Query,
-    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
@@ -1591,7 +1673,7 @@ fn path_keys(
     for path in paths.take_while(|p| p.starts_with(prefix)) {
         if let Some(p) = &pred {
             deadline_check(q.deadline)?;
-            if !p.matches(&get_attrs(path)?) {
+            if !p.matches(&*get_attrs(path)?) {
                 continue;
             }
         }
@@ -1613,7 +1695,7 @@ fn ordered_keys(
     index: &BTreeSet<String>,
     q: &Query,
     col: &str,
-    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
@@ -1632,12 +1714,11 @@ fn ordered_keys(
             break;
         }
         deadline_check(q.deadline)?;
-        let mut attrs = get_attrs(path)?;
+        let attrs = get_attrs(path)?;
         if pred.as_ref().is_some_and(|p| !p.matches(&attrs)) {
             continue;
         }
-        let (rank, value) = take_sort_value(attrs.remove(col));
-        drop(attrs);
+        let (rank, value) = attrs.into_sort_value(col);
         kept.offer(path, rank, value, &mut get_attrs)?;
     }
     kept.finish(&mut get_attrs)
@@ -1669,10 +1750,10 @@ impl KeyList<'_> {
     fn reread(
         &self,
         key: &PageKey,
-        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Record>,
     ) -> io::Result<Option<String>> {
         deadline_check(self.q.deadline)?;
-        let (rank, value) = take_sort_value(get_attrs(&key.path)?.remove(self.col));
+        let (rank, value) = get_attrs(&key.path)?.into_sort_value(self.col);
         Ok((PageKey::cut(key.path.clone(), rank, &value) == *key).then_some(value))
     }
 
@@ -1683,7 +1764,7 @@ impl KeyList<'_> {
         &mut self,
         i: usize,
         (rank, value, path): (u8, &str, &str),
-        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Record>,
     ) -> io::Result<Option<std::cmp::Ordering>> {
         let key = &self.keys[i];
         let listed = if i == 0 { &self.head } else { &key.value };
@@ -1712,7 +1793,7 @@ impl KeyList<'_> {
         path: &str,
         rank: u8,
         value: String,
-        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Record>,
     ) -> io::Result<()> {
         use std::cmp::Ordering::{Greater, Less};
         let row = (rank, value.as_str(), path);
@@ -1757,7 +1838,7 @@ impl KeyList<'_> {
 
     fn finish(
         mut self,
-        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Record>,
     ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let limit = self.q.limit;
         if limit == 0 || (self.keys.len() <= limit && !self.more) {
@@ -1783,25 +1864,166 @@ impl KeyList<'_> {
     }
 }
 
-/// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
+/// The error of a state file that does not parse. ADR-0100 D10: a `Category::Data` error quotes the stored
+/// value and reaches logs and responses, so only its position is kept; the other categories quote no input.
+fn state_error(e: serde_json::Error) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
+    } else {
+        io::Error::other(e)
+    }
+}
+
+/// A state file read without building every value: the members `keep` accepts, and for each other one whether
+/// its value names `subject`. The last of two equal names wins, as in the map. A file with broken syntax is refused
+/// as in a whole parse; other damage inside a skipped value, which no write stores, is met when that value is read.
+fn parse_members(
+    data: &[u8],
+    keep: impl Fn(&str) -> bool,
+    subject: Option<&str>,
+) -> serde_json::Result<(Attrs, LeftOut)> {
+    match record_scan::members(data, &keep, subject) {
+        Some(row) => Ok(row),
+        None => parse_members_by_token(data, keep, subject),
+    }
+}
+
+/// [`parse_members`] of any JSON, one token at a time.
+fn parse_members_by_token(
+    data: &[u8],
+    keep: impl Fn(&str) -> bool,
+    subject: Option<&str>,
+) -> serde_json::Result<(Attrs, LeftOut)> {
+    let mut de = serde_json::Deserializer::from_slice(data);
+    let row = serde::Deserializer::deserialize_map(&mut de, Members { keep, subject })?;
+    de.end()?;
+    Ok(row)
+}
+
+struct Members<'a, F> {
+    keep: F,
+    subject: Option<&'a str>,
+}
+
+impl<'de, F: Fn(&str) -> bool> Visitor<'de> for Members<'_, F> {
+    type Value = (Attrs, LeftOut);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut attrs, mut left_out) = (Attrs::new(), LeftOut::default());
+        while let Some(name) = map.next_key::<String>()? {
+            if (self.keep)(&name) {
+                attrs.insert(name, map.next_value()?);
+            } else {
+                let seed = NamesSubject { subject: self.subject, element: false };
+                left_out.0.insert(name, map.next_value_seed(seed)?);
+            }
+        }
+        Ok((attrs, left_out))
+    }
+}
+
+/// Whether a value names `subject` by the `prop:` rule of ADR-0042: a text equal to it, or a list with an own
+/// text element equal to it. Nothing is kept. The rule itself is `named_subjects` in `policy.rs`.
+#[derive(Clone, Copy)]
+struct NamesSubject<'a> {
+    subject: Option<&'a str>,
+    /// The value is an element of a list, where a further list names nobody.
+    element: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for NamesSubject<'_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NamesSubject<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        Ok(self.subject == Some(v))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        if self.element {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(false);
+        }
+        let mut named = false;
+        while let Some(found) = seq.next_element_seed(NamesSubject { element: true, ..self })? {
+            named |= found;
+        }
+        Ok(named)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+/// [`load_rows_by_path`] of whole records.
+#[cfg(test)]
 pub(crate) fn load_by_path(
     paths: &[String],
     max_bytes: usize,
     deadline: Option<std::time::Instant>,
-    mut read: impl FnMut(&str) -> io::Result<Option<Attrs>>,
+    mut read: impl FnMut(&str) -> io::Result<Option<Record>>,
+) -> io::Result<(Vec<QueryRow>, usize)> {
+    load_rows_by_path(paths, Want::All, max_bytes, deadline, |p| Ok(read(p)?.map(|a| (a, LeftOut::default()))))
+}
+
+/// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
+fn load_rows_by_path(
+    paths: &[String],
+    want: Want<'_>,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    mut read: impl FnMut(&str) -> io::Result<Option<(Record, LeftOut)>>,
 ) -> io::Result<(Vec<QueryRow>, usize)> {
     let mut rows = Vec::new();
     let mut held = 0usize;
     for (at, path) in paths.iter().enumerate() {
         deadline_check(deadline)?;
-        let attrs = match read(path) {
-            Ok(Some(attrs)) => attrs,
+        let (attrs, left_out) = match read(path) {
+            Ok(Some(found)) => found,
             Ok(None) => continue,
             Err(e) if at == 0 => return Err(e),
             Err(_) => return Ok((rows, at)),
         };
-        held = held.saturating_add(row_parsed_size(&attrs));
-        rows.push(QueryRow { path: path.clone(), attrs });
+        let row = QueryRow { path: path.clone(), attrs, left_out };
+        held = held.saturating_add(loaded_row_size(want, &row));
+        rows.push(row);
         if held > max_bytes {
             return Ok((rows, at + 1));
         }
@@ -1809,9 +2031,40 @@ pub(crate) fn load_by_path(
     Ok((rows, paths.len()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROW_PARSED_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many records and maps this thread has measured.
+#[cfg(test)]
+pub(crate) fn row_parsed_walks() -> usize {
+    ROW_PARSED_WALKS.with(std::cell::Cell::get)
+}
+
 /// The estimate a load is bounded by: it reads lengths and counts only, so every store agrees on it.
 pub(crate) fn row_parsed_size(attrs: &Attrs) -> usize {
-    crate::strict_json::parsed_map_size(attrs.iter().map(|(k, v)| (k.as_str(), v)))
+    measured(attrs.iter().map(|(k, v)| (k.as_str(), v)))
+}
+
+fn measured<'a>(members: impl Iterator<Item = (&'a str, &'a serde_json::Value)>) -> usize {
+    #[cfg(test)]
+    ROW_PARSED_WALKS.with(|c| c.set(c.get() + 1));
+    crate::strict_json::parsed_map_size(members)
+}
+
+/// What a load counts for one row: the values asked for, and a null for each other name, so a store counts the
+/// same whatever it left out.
+pub(crate) fn loaded_row_size(want: Want<'_>, row: &QueryRow) -> usize {
+    static NULL: serde_json::Value = serde_json::Value::Null;
+    match want {
+        Want::All => row.attrs.parsed_size(),
+        Want::Only { .. } => {
+            let held = row.attrs.iter().map(|(k, v)| (k.as_str(), if want.builds(k) { v } else { &NULL }));
+            let names = row.left_out.0.keys().map(|k| (k.as_str(), &NULL));
+            measured(held.chain(names))
+        }
+    }
 }
 
 /// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
@@ -1908,7 +2161,7 @@ fn probe_over_index(
     prefix: &str,
     owner: Option<&str>,
     bound: usize,
-    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<Probe> {
     check_probe_prefix(prefix)?;
     let lo = format!("{prefix}/");
@@ -2064,6 +2317,16 @@ impl std::error::Error for ObjectQuotaRefusal {}
 /// The typed refusal inside `e`, if `e` is one.
 pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<ObjectQuotaRefusal>())
+}
+
+/// Whether a failed write certainly changed nothing and never will. After any other error it may still commit: the
+/// answer can be lost, and a statement goes on when its caller has stopped waiting.
+pub(crate) fn definitely_refused(e: &io::Error) -> bool {
+    #[cfg(feature = "postgres")]
+    if crate::pg::refused_by_the_database(e) {
+        return true;
+    }
+    object_quota_refusal(e).is_some()
 }
 
 pub(crate) fn object_quota_error(owner: &str) -> io::Error {
@@ -2658,6 +2921,24 @@ pub trait Store: Send + Sync {
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
+    /// [`put_attrs`](Self::put_attrs) while the row is still `read`, what the caller read before (empty: there was no row).
+    /// `false`: it is not, and nothing was written. The owner and the bytes charged to it may not change. The caller holds
+    /// the path's lock; the condition is for what the lock cannot stop, a write whose answer was lost and that lands later.
+    /// The default suits a store where no write lands after its error.
+    fn put_attrs_if(&self, object_path: &str, attrs: &Attrs, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.put_attrs(object_path, attrs).map(|()| true)
+    }
+    /// [`delete_attrs`](Self::delete_attrs) while the row is still `read`, as in [`put_attrs_if`](Self::put_attrs_if).
+    fn delete_attrs_if(&self, object_path: &str, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.delete_attrs(object_path).map(|()| true)
+    }
+
     /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
     /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
     /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
@@ -2785,36 +3066,46 @@ pub trait Store: Send + Sync {
                 continue;
             }
             deadline_check(q.deadline)?;
-            let attrs = self.get_attrs(&path)?;
+            let attrs = Record::from(self.get_attrs(&path)?);
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
                     continue;
                 }
             }
-            rows.push(QueryRow { path, attrs });
+            rows.push(QueryRow { path, attrs, left_out: LeftOut::default() });
         }
         Ok(finish_query(rows, q))
     }
 
     /// The first `q.limit` rows of `query` as keys, without their records, and the cursor after them when
     /// more remain. That cursor carries the whole sort value of the last key; an array or object has none. A
-    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record.
+    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
+    /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
-        keys_over_index(&index, q, |p| self.get_attrs(p))
+        keys_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
     }
 
-    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one. A load
-    /// ends after the record that takes the estimated parsed sizes past `max_bytes`, and before a record it
-    /// cannot read; only the first path's read error is the answer. A covered path with no record is left out.
-    /// `TimedOut` once `deadline` has passed.
+    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one.
+    ///
+    /// `Want::All` gives whole records. `Want::Only` gives every `$` member and every named one. Each other stored
+    /// member is in the row's `left_out`, which says whether its value names the subject as `prop:` does; a
+    /// store with no reduced read may leave it in `attrs` instead, as this default does.
+    ///
+    /// A load ends after the record that takes the sizes ([`loaded_row_size`]) past `max_bytes`, and before a
+    /// record it cannot read; only the first path's read error is the answer. A covered path with no record is
+    /// left out. `TimedOut` once `deadline` has passed.
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty())))
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| {
+            let whole = Some(self.get_attrs(p)?).filter(|a| !a.is_empty());
+            Ok(whole.map(|a| (Record::from(a), LeftOut::default())))
+        })
     }
 
     /// True when a property-ordered `query` reads the whole prefix on every call whatever its `limit`
@@ -3450,7 +3741,7 @@ pub struct MemStore {
     /// only while `blob_meta` is held, and after it.
     pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
-    attrs: Mutex<HashMap<String, Attrs>>,
+    attrs: Mutex<HashMap<String, Record>>,
     /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
     /// to it is made, so a count and the rows it tallies move together.
     /// Per owner (rows, charged bytes) under the same lock rule.
@@ -3473,12 +3764,15 @@ pub struct MemStore {
     identity_key: Mutex<Option<[u8; 32]>>,
     identity_key_id: Mutex<Option<[u8; 32]>>,
     identity_mode: Mutex<Option<crate::identity::IdentityMode>>,
-    /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
+    /// Records read, shared or copied (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Whole records that reads copied out of the map (test-only).
+    #[cfg(test)]
+    records_copied: std::sync::atomic::AtomicUsize,
     /// Index entries copied for `query` and `page_keys` (test-only).
     #[cfg(test)]
     index_copied: std::sync::atomic::AtomicUsize,
@@ -3519,7 +3813,7 @@ impl MemStore {
                     let row = rows.get(key);
                     (
                         row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a)))),
-                        row.and_then(row_blob).map(str::to_string),
+                        row.and_then(|a| row_blob(a)).map(str::to_string),
                     )
                 }
             };
@@ -3557,7 +3851,7 @@ impl MemStore {
         for (key, attrs) in writes {
             match attrs {
                 Some(a) => {
-                    rows.insert((*key).to_string(), (*a).clone());
+                    rows.insert((*key).to_string(), Record::from((*a).clone()));
                     index.insert((*key).to_string());
                 }
                 None => {
@@ -3649,7 +3943,7 @@ impl MemStore {
         let mut rows = self.attrs.lock_safe();
         let old_row = rows.get(object_path);
         let old = old_row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a))));
-        let old_blob = old_row.and_then(row_blob).map(str::to_string);
+        let old_blob = old_row.and_then(|a| row_blob(a)).map(str::to_string);
         let new_blob = row_blob(attrs);
         let deltas = owner_charge_deltas([(
             old.as_ref().map(|(o, c)| (o.as_str(), *c)),
@@ -3667,7 +3961,7 @@ impl MemStore {
         if let Some(counts) = counts.as_mut() {
             apply_owner_deltas(&mut **counts, &deltas);
         }
-        rows.insert(object_path.to_string(), attrs.clone());
+        rows.insert(object_path.to_string(), Record::from(attrs.clone()));
         // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
         // path-ordered resume ranges this, not `attrs` itself (a `HashMap`, unordered).
         self.index.lock_safe().insert(object_path.to_string());
@@ -3677,12 +3971,30 @@ impl MemStore {
         Ok(())
     }
 
-    /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
+    /// The stored record, shared, so that no reader copies one under the lock of all objects.
+    fn record(&self, object_path: &str) -> Option<Record> {
+        #[cfg(test)]
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.attrs.lock_safe().get(object_path).cloned()
+    }
+
+    /// [`Self::record`], empty for a path with none.
+    fn record_or_empty(&self, object_path: &str) -> io::Result<Record> {
+        Ok(self.record(object_path).unwrap_or_else(|| Record::from(Attrs::new())))
+    }
+
+    /// Cumulative record read count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
     #[cfg(test)]
     pub(crate) fn read_calls(&self) -> usize {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many whole records reads have copied.
+    #[cfg(test)]
+    pub(crate) fn records_copied(&self) -> usize {
+        self.records_copied.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -3870,8 +4182,8 @@ impl Store for MemStore {
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
         #[cfg(test)]
-        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.attrs.lock_safe().get(object_path).cloned().unwrap_or_default())
+        self.records_copied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.record(object_path).map(|r| Attrs::clone(&r)).unwrap_or_default())
     }
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_counted(object_path, attrs, true)
@@ -3936,23 +4248,21 @@ impl Store for MemStore {
     /// case; see `Store::query`'s doc comment).
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_under(&q.prefix);
-        query_over_index(&index, q, |p| self.get_attrs(p))
+        query_over_index(&index, q, |p| self.record_or_empty(p))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index = self.index_under(&q.prefix);
-        keys_over_index(&index, q, |p| self.get_attrs(p))
+        keys_over_index(&index, q, |p| self.record_or_empty(p))
     }
+    /// The record is shared as it is, so nothing is left out.
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| {
-            #[cfg(test)]
-            self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(self.attrs.lock_safe().get(p).cloned())
-        })
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| Ok(self.record(p).map(|r| (r, LeftOut::default()))))
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true
@@ -3979,7 +4289,7 @@ impl Store for MemStore {
             .take(bound)
             .cloned()
             .collect();
-        probe_over_index(&window, prefix, owner, bound, |p| self.get_attrs(p))
+        probe_over_index(&window, prefix, owner, bound, |p| self.record_or_empty(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         self.deployments.lock_safe().clear();
@@ -4041,8 +4351,9 @@ impl Store for MemStore {
             .iter()
             .map(|(k, v)| (k.clone(), v.iter().map(|b| format!("{b:02x}")).collect()))
             .collect();
-        let state: BTreeMap<String, Attrs> =
+        let records: BTreeMap<String, Record> =
             self.attrs.lock_safe().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let state: BTreeMap<&str, &Attrs> = records.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
         let dump = serde_json::json!({
             "format": "restact-memstore-dump/1",
             "state": state,
@@ -4139,6 +4450,9 @@ pub struct FsStore {
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Member values built from state files (test-only).
+    #[cfg(test)]
+    values_built: std::sync::atomic::AtomicUsize,
     /// Reads served to a listing that went to disk, whole file or tail.
     #[cfg(test)]
     index_parses: std::sync::atomic::AtomicUsize,
@@ -4694,6 +5008,8 @@ impl FsStore {
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            values_built: Default::default(),
+            #[cfg(test)]
             index_parses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index_bytes: Default::default(),
@@ -5093,6 +5409,17 @@ impl FsStore {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many member values reads of state files have built.
+    #[cfg(test)]
+    pub(crate) fn values_built(&self) -> usize {
+        self.values_built.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_values_built(&self, _n: usize) {
+        #[cfg(test)]
+        self.values_built.fetch_add(_n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Reads served to a listing that went to disk (test-only, ADR-0077 item 2).
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
@@ -5287,36 +5614,33 @@ impl FsStore {
         Ok(())
     }
 
-    /// The record at `object_path`, or `None` when there is no state file.
+    /// The record at `object_path`, or `None` when there is no state file. A file that does not parse is an
+    /// error, never an empty map, which the next write would store over the object.
     fn read_state(&self, object_path: &str) -> io::Result<Option<Attrs>> {
+        let Some(data) = self.state_bytes(object_path)? else { return Ok(None) };
+        let attrs: Attrs = serde_json::from_slice(&data).map_err(state_error)?;
+        self.note_values_built(attrs.len());
+        Ok(Some(attrs))
+    }
+
+    /// [`Self::read_state`] building only the members `keep` accepts ([`parse_members`]).
+    fn read_members(
+        &self,
+        object_path: &str,
+        keep: impl Fn(&str) -> bool,
+        subject: Option<&str>,
+    ) -> io::Result<Option<(Attrs, LeftOut)>> {
+        let Some(data) = self.state_bytes(object_path)? else { return Ok(None) };
+        let row = parse_members(&data, keep, subject).map_err(state_error)?;
+        self.note_values_built(row.0.len());
+        Ok(Some(row))
+    }
+
+    fn state_bytes(&self, object_path: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(test)]
         self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match fs::read(self.state_path(object_path)) {
-            // Propagate a parse failure rather than defaulting to an empty map: a
-            // corrupt/truncated state file is an error, not "no data" — masking
-            // it lets the next write truncate the object (review H2).
-            //
-            // ADR-0100 D10: a `Category::Data`
-            // error (`invalid type`/`invalid value`/`missing field`) Displays the
-            // offending JSON content VERBATIM -- a hand-corrupted (or, on a
-            // rolling-upgrade schema drift, legitimately mismatched) state file
-            // would otherwise quote the STORED value's own bytes into this fn's
-            // `io::Error`, which reaches every caller: `data.rs`'s query/listing
-            // `store_error` line, `wasm_exec.rs`'s two `reload failed`/`DISCARDED`
-            // lines, and (via those) an HTTP response. Substitute a
-            // position-only message here, mirroring `secrets.rs`'s
-            // `FileSecretsBackend::read_map`; `Category::Syntax`/`Category::Eof`
-            // never quote input (`"EOF while parsing a value at line 1 column
-            // 0"`, `"expected value"`, ...), so those keep `serde_json`'s own
-            // `Display` unchanged -- every existing byte pin for an
-            // empty/malformed-syntax state file stays byte-identical.
-            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
-                if e.classify() == serde_json::error::Category::Data {
-                    io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
-                } else {
-                    io::Error::other(e)
-                }
-            }),
+            Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -6762,19 +7086,31 @@ impl Store for FsStore {
     /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
-        query_over_index(&index, q, |p| self.get_attrs(p))
+        query_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index = self.index_for_read()?;
-        keys_over_index(&index, q, |p| self.get_attrs(p))
+        let order = q.order_by.as_deref();
+        let filter = q.predicate.as_ref().map(|(k, _)| k.as_str());
+        keys_over_index(&index, q, |p| {
+            let row = self.read_members(p, |n| order == Some(n) || filter == Some(n), None)?;
+            Ok(Record::from(row.map(|(attrs, _)| attrs).unwrap_or_default()))
+        })
     }
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
-        load_by_path(paths, max_bytes, deadline, |p| self.read_state(p))
+        load_rows_by_path(paths, want, max_bytes, deadline, |p| {
+            let row = match want {
+                Want::All => self.read_state(p)?.map(|a| (a, LeftOut::default())),
+                Want::Only { subject, .. } => self.read_members(p, |n| want.builds(n), nameable(subject))?,
+            };
+            Ok(row.map(|(attrs, left_out)| (Record::from(attrs), left_out)))
+        })
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true
@@ -6797,7 +7133,7 @@ impl Store for FsStore {
         check_probe_deadline()?;
         let index = self.catch_up_unlocked(false)?;
         self.maybe_fold();
-        probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
+        probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p).map(Record::from))
     }
     fn wipe_all(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -12481,17 +12817,17 @@ mod scan_deadline_tests {
     /// scan's result and how many reads it made.
     fn run_held(
         q: Query,
-        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Attrs>) -> Scanned,
+        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Record>) -> Scanned,
     ) -> (Scanned, usize) {
         let deadline = Instant::now() + Duration::from_millis(300);
         let q = Query { deadline: Some(deadline), ..q };
         let reads = Cell::new(0usize);
-        let mut get = |_: &str| -> io::Result<Attrs> {
+        let mut get = |_: &str| -> io::Result<Record> {
             reads.set(reads.get() + 1);
             if reads.get() == HELD {
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
             }
-            Ok(Attrs::new())
+            Ok(Attrs::new().into())
         };
         let r = scan(&index(), &q, &mut get);
         (r, reads.get())
@@ -12573,7 +12909,7 @@ mod page_key_tests {
             let (keys, next) = keys_over_index(&index, &q, |p| {
                 b_reads += usize::from(p == "p/b");
                 let v = if p == "p/b" && b_reads > 1 { "z".to_string() } else { value(p) };
-                Ok(Attrs::from([("k".to_string(), v.into())]))
+                Ok(Attrs::from([("k".to_string(), v.into())]).into())
             })
             .expect("keys");
             assert_eq!(b_reads, 2, "read once by the pass and once to compare");
