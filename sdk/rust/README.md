@@ -10,7 +10,7 @@ Add these settings to Cargo.toml, keeping the package section.
 
 ```toml
 [dependencies]
-restact-sdk = "0.1.0-rc.3"
+restact-sdk = "0.1.0-rc.4"
 
 [lib]
 crate-type = ["cdylib"]
