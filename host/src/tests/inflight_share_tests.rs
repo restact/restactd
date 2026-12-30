@@ -462,7 +462,8 @@ impl PingStore {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(now, Ordering::SeqCst);
         let g = self.open.lock().unwrap();
-        let (_, waited) = self.cv.wait_timeout_while(g, LIMIT, |open| !*open).unwrap();
+        let (guard, waited) = self.cv.wait_timeout_while(g, LIMIT, |open| !*open).unwrap();
+        drop(guard);
         self.active.fetch_sub(1, Ordering::SeqCst);
         if waited.timed_out() {
             return Err(io::Error::other("the test never released this ping"));
