@@ -68,7 +68,7 @@ granted only with `event=allow`, `llm=allow` or `webhook=allow`
 withheld because its flag was left out. On later deployments, omitting a flag keeps
 the previous decision. A newly declared capability gets the first-deployment default.
 
-Inspect the contract with `wasm-tools`.
+Inspect the contract with `wasm-tools`, which [`scripts/bootstrap.sh`](start/install.md#optional-pieces) installs.
 
 ```sh
 wasm-tools component wit wit/
@@ -989,7 +989,14 @@ def handle(input):
     return {"headers": {"content-type": "text/plain"}, "body": value}
 ```
 
-Deploy lookup.py on its own route with `lang=text/x-python` and `kind=function`. Enable HTTP handling and declare plain text as an allowed response type, as in the JavaScript example.
+Deploy lookup.py on its own route and call it.
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @lookup.py \
+  'localhost:8080/act/modules?verb=demo:lookup&kind=function&exec=public&lang=text/x-python&http=true&http_produces=text/plain'
+curl -si localhost:8080/act/demo:lookup
+# HTTP/1.1 404 Not Found, body "no note yet"
+```
 
 ### Rust: the SDK `http` feature
 
@@ -1125,7 +1132,7 @@ To document a verb in an OpenAPI 3.1 spec, use the [`x-restact`](../openapi/) ex
 `kind`, `binding`, `capabilities`, `callGraph`, `consistency`, and async support, aligned
 field-for-field with the WIT contract. The schema is strict and enforces spec rules as cross-field
 constraints (a function can't invoke an action, composition requires `plugin-compose`, accessor
-names are the reserved data-method names, etc.). Validate with:
+names are the reserved data-method names, etc.). Validate with the script below, which needs the Python packages PyYAML and jsonschema:
 
 ```sh
 python3 openapi/scripts/validate.py

@@ -102,6 +102,9 @@ curl -sS -X POST "$BASE/act/modules?verb=library:pick&kind=action&lang=text/java
   }'
 ```
 
+The `warnings` in the reply say that `event is withheld`. Nothing is wrong: `pick`
+publishes no events. Add `event=allow` when you deploy a verb that does.
+
 Send the title in the request body.
 
 ```sh
