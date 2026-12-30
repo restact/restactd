@@ -4,7 +4,7 @@
 
 use super::{Attrs, LeftOut};
 
-/// One bit of `Scan::skip`'s stack each. A stored value is never deeper (`MAX_VALUE_DEPTH`).
+/// One bit of `Scan::names`'s stack each. A stored value is never deeper (`MAX_VALUE_DEPTH`).
 const MAX_DEPTH: u32 = 64;
 /// A longer number is read by serde, which knows the largest one.
 const MAX_PLAIN_NUMBER: usize = 64;
@@ -41,6 +41,13 @@ pub(super) fn members(data: &[u8], keep: impl Fn(&str) -> bool, subject: Option<
 struct Scan<'a> {
     data: &'a [u8],
     at: usize,
+}
+
+/// Marks the bytes that are no digit. The lowest mark is exact; a higher one can be a carry.
+#[inline]
+fn no_digit(word: u64) -> u64 {
+    let x = word ^ (ONES * u64::from(b'0'));
+    (x.wrapping_add(ONES * 0x76) | x) & HIGH
 }
 
 /// A text between its quotes, as stored.
@@ -187,9 +194,7 @@ impl<'a> Scan<'a> {
     fn digits(&mut self) -> usize {
         let start = self.at;
         while let Some(w) = self.word(self.at) {
-            // As in `text`: the lowest byte marked is the first that is no digit.
-            let x = w ^ (ONES * u64::from(b'0'));
-            let marks = (x.wrapping_add(ONES * 0x76) | x) & HIGH;
+            let marks = no_digit(w);
             if marks != 0 {
                 self.at += marks.trailing_zeros() as usize / 8;
                 return self.at - start;
@@ -209,6 +214,14 @@ impl<'a> Scan<'a> {
         if self.peek()? != b'-' && matches!(self.data.get(start + 1), Some(b',' | b']' | b'}')) {
             self.at += 1;
             return Some(());
+        }
+        // Up to seven digits, with the byte after them in the same word.
+        if let Some(w) = self.word(start) {
+            let digits = no_digit(w).trailing_zeros() / 8;
+            if (1..8).contains(&digits) && w as u8 != b'0' && matches!((w >> (digits * 8)) as u8, b',' | b']' | b'}') {
+                self.at += digits as usize;
+                return Some(());
+            }
         }
         if self.peek() == Some(b'-') {
             self.at += 1;
@@ -250,14 +263,21 @@ impl<'a> Scan<'a> {
     }
 
     /// Passes over one value of any depth.
-    #[inline]
     fn skip(&mut self) -> Option<()> {
+        self.names(None).map(|_| ())
+    }
+
+    /// Passes over one value of any depth and says whether it names `subject`, as `NamesSubject` does.
+    fn names(&mut self, subject: Option<&str>) -> Option<bool> {
+        let mut named = false;
         // The open lists (0) and maps (1), the innermost in the lowest bit.
         let (mut open, mut depth) = (0u64, 0u32);
         loop {
             match self.peek()? {
                 b'"' => {
-                    self.text_is(None)?;
+                    // The value itself, or an own element of the list that it is.
+                    let own = depth == 0 || (depth == 1 && open == 0);
+                    named |= self.text_is(if own { subject } else { None })?;
                 }
                 b'-' | b'0'..=b'9' => self.number()?,
                 b @ (b'[' | b'{') => {
@@ -284,7 +304,7 @@ impl<'a> Scan<'a> {
             }
             loop {
                 if depth == 0 {
-                    return Some(());
+                    return Some(named);
                 }
                 let map = open & 1 == 1;
                 if !self.ends(if map { b'}' } else { b']' })? {
@@ -296,32 +316,6 @@ impl<'a> Scan<'a> {
                 depth -= 1;
                 open >>= 1;
             }
-        }
-    }
-
-    /// Passes over one value and says whether it names `subject`, as `NamesSubject` does.
-    fn names(&mut self, subject: Option<&str>) -> Option<bool> {
-        match self.peek()? {
-            b'"' => self.text_is(subject),
-            b'[' => {
-                self.at += 1;
-                if self.peek()? == b']' {
-                    self.at += 1;
-                    return Some(false);
-                }
-                let mut named = false;
-                loop {
-                    if self.peek()? == b'"' {
-                        named |= self.text_is(subject)?;
-                    } else {
-                        self.skip()?;
-                    }
-                    if self.ends(b']')? {
-                        return Some(named);
-                    }
-                }
-            }
-            _ => self.skip().map(|()| false),
         }
     }
 }
@@ -438,10 +432,10 @@ mod tests {
         ] {
             assert!(!agrees(format!("{{\"body\":{body}}}").as_bytes()), "accepted: {body}");
         }
-        assert!(!agrees(&serde_json::to_vec(&json!({ "deep": nested(66) })).unwrap()));
+        assert!(!agrees(&serde_json::to_vec(&json!({ "deep": nested(65) })).unwrap()));
         assert!(agrees(&serde_json::to_vec(&json!({ "deep": nested(64) })).unwrap()));
         // Lists alone: a lost bracket kind would not show.
-        assert!(!agrees(format!("{{\"deep\":{}1{}}}", "[".repeat(66), "]".repeat(66)).as_bytes()));
+        assert!(!agrees(format!("{{\"deep\":{}1{}}}", "[".repeat(65), "]".repeat(65)).as_bytes()));
     }
 
     #[test]
