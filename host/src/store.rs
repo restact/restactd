@@ -29,6 +29,8 @@ use crate::policy::{
 use crate::sync::LockExt;
 use crate::wasm_exec::{VerbKind, UNKNOWN_KIND};
 
+mod record_scan;
+
 /// An object's attribute map: property name to typed JSON value (ADR-0136).
 pub type Attrs = BTreeMap<String, serde_json::Value>;
 
@@ -1876,6 +1878,18 @@ fn state_error(e: serde_json::Error) -> io::Error {
 /// its value names `subject`. The last of two equal names wins, as in the map. A file with broken syntax is refused
 /// as in a whole parse; other damage inside a skipped value, which no write stores, is met when that value is read.
 fn parse_members(
+    data: &[u8],
+    keep: impl Fn(&str) -> bool,
+    subject: Option<&str>,
+) -> serde_json::Result<(Attrs, LeftOut)> {
+    match record_scan::members(data, &keep, subject) {
+        Some(row) => Ok(row),
+        None => parse_members_by_token(data, keep, subject),
+    }
+}
+
+/// [`parse_members`] of any JSON, one token at a time.
+fn parse_members_by_token(
     data: &[u8],
     keep: impl Fn(&str) -> bool,
     subject: Option<&str>,

@@ -18,6 +18,7 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/store/record_scan.rs
   - path: host/src/object_log.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -269,9 +270,10 @@ returns the same children in the same order.
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
 The caller says what it wants of each record: all of it, or every name, every `$` member and the values of the names it
 gives (`Want`). For any other member the row says that it is stored and whether its value names the caller's subject,
-which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values, PostgreSQL leaves them
-out in SQL, and `MemStore` leaves nothing out. The byte limit counts the values asked for, so it falls at the same row
-on every store. The object listing and a verb's `shape` name their members; a verb's `query`, the walk below a governing
+which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values:
+`store/record_scan.rs` checks them as JSON without building them, and a record it does not take is parsed by
+`serde_json`, which decides what is damaged. PostgreSQL leaves them out in SQL, and `MemStore` leaves nothing out. The
+byte limit counts the values asked for, so it falls at the same row on every store. The object listing and a verb's `shape` name their members; a verb's `query`, the walk below a governing
 anchor and a row that a site check judges load whole records. Code above the store that needs a value the load left out
 fails with `unavailable` and never treats it as absent. `Store::query` returns whole rows and serves the replay
 floor's scan. A row carries a `Record`. `MemStore` hands out the record it holds, shared, so a listing copies only
