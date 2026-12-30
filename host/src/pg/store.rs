@@ -201,6 +201,22 @@ thread_local! {
     static STATEMENT_SIZES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The record and rule reads this thread has sent.
+#[cfg(test)]
+pub(crate) fn read_trips() -> usize {
+    READ_TRIPS.get()
+}
+
+#[cfg(test)]
+fn note_read_trip() {
+    READ_TRIPS.set(READ_TRIPS.get() + 1);
+}
+
 /// How many paths each load statement of this thread asked for, since the last call.
 #[cfg(test)]
 pub(crate) fn take_statement_sizes() -> Vec<usize> {
@@ -227,6 +243,13 @@ const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
     FROM (SELECT e.key, e.value, starts_with(e.key, '$') OR e.key = ANY($2::text[]) AS asked \
     FROM jsonb_each(CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN o.attrs ELSE '{}' END) e) m) r \
     ORDER BY k.n";
+
+/// The `$policy` and the `$owner` of each record of `$1`. The whole record comes with them where that policy can hold a `prop:`
+/// matcher, whose property is then needed too, and where the record is no object, to fail its decode.
+const RULE_SQL: &str = "SELECT r.object_path, r.attrs->'$policy', r.attrs->'$owner', \
+    CASE WHEN jsonb_typeof(r.attrs) <> 'object' OR strpos(r.attrs->>'$policy', 'prop:') > 0 \
+    OR strpos(r.attrs->>'$policy', chr(92)) > 0 THEN r.attrs END \
+    FROM (SELECT object_path, attrs #> '{}' AS attrs FROM object_attrs WHERE object_path = ANY($1::text[]) OFFSET 0) r";
 
 /// One row of [`LOAD_ONLY_SQL`], its kept members decoded once.
 fn reduced_row(row: &sqlx::postgres::PgRow) -> io::Result<(Attrs, LeftOut)> {
@@ -1411,6 +1434,8 @@ impl Store for PgStore {
         if has_nul(object_path) {
             return Ok(BTreeMap::new());
         }
+        #[cfg(test)]
+        note_read_trip();
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
@@ -1432,6 +1457,38 @@ impl Store for PgStore {
                 None => Ok(BTreeMap::new()),
             }
         })
+    }
+
+    fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
+        self.get_rules(&mut std::iter::once(object_path.to_string()))?
+            .remove(object_path)
+            .unwrap_or_else(|| Ok(Attrs::new()))
+    }
+
+    fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
+        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
+        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
+        if keys.is_empty() {
+            return Ok(rules);
+        }
+        #[cfg(test)]
+        note_read_trip();
+        type Member = Option<serde_json::Value>;
+        let pool = self.backend.pool();
+        let rows: Vec<(String, Member, Member, Member)> = self
+            .backend
+            .block(async move { sqlx::query_as(RULE_SQL).bind(&keys).fetch_all(&pool).await.map_err(to_io) })?;
+        for (path, policy, owner, whole) in rows {
+            let record = match whole {
+                Some(whole) => serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object")),
+                None => Ok([("$policy", policy), ("$owner", owner)]
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|v| (name.to_string(), v)))
+                    .collect()),
+            };
+            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
+        }
+        Ok(rules)
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
@@ -2818,7 +2875,7 @@ mod tests {
                 "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
+                "get_attrs" | "get_rules" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
                 "grants"
                 | "grant"

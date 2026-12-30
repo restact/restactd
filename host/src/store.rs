@@ -23,6 +23,8 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod rule_files;
+
 use crate::policy::{
     parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, PublishList, Subject,
 };
@@ -66,9 +68,14 @@ pub fn value_size(v: &serde_json::Value) -> usize {
 
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(2 * digest.len());
+    for b in digest {
+        hex.push(char::from(DIGITS[usize::from(b >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(b & 0xf)]));
+    }
+    hex
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before it).
@@ -864,6 +871,18 @@ impl ObjectPolicyRecord {
         self.list.as_deref().map(parse_subjects)
     }
 
+    /// The properties the `prop:` matchers of its lists name.
+    fn named_properties(&self) -> std::collections::BTreeSet<String> {
+        let policy = self.to_policy();
+        let list = self.list_subjects().unwrap_or_default();
+        let lists = [&policy.read, &policy.write, &policy.delete, &list];
+        let named = lists.into_iter().flatten().filter_map(|s| match s {
+            Subject::Prop(name) => Some(name.clone()),
+            _ => None,
+        });
+        named.chain(self.publish.iter().flat_map(PublishList::named_properties).map(str::to_string)).collect()
+    }
+
     /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
     /// [`to_policy`](Self::to_policy)) — used by the `?meta=policy` read-back
     /// channel (ADR-0031). `Subject::Never` is **dropped**, never emitted: it has
@@ -909,6 +928,25 @@ pub(crate) fn parse_object_policy(raw: &str) -> Option<ObjectPolicyRecord> {
     #[cfg(test)]
     policy_parses::note();
     serde_json::from_str(raw).ok()
+}
+
+/// The members of a record that what is below it is judged by: its `$policy`, its `$owner` and the properties that
+/// policy names. Empty where the record stores no `$policy`. A `$policy` that does not parse is among them.
+pub(crate) fn rule_of(record: &Attrs) -> Attrs {
+    let Some(policy) = record.get("$policy") else { return Attrs::new() };
+    let named = policy.as_str().filter(|raw| may_name_properties(raw)).and_then(parse_object_policy);
+    let named = named.map(|p| p.named_properties()).unwrap_or_default();
+    ["$policy", "$owner"]
+        .into_iter()
+        .chain(named.iter().map(String::as_str))
+        .filter_map(|name| record.get_key_value(name).map(|(k, v)| (k.clone(), v.clone())))
+        .collect()
+}
+
+/// Whether a stored `$policy` can hold a `prop:` matcher, a JSON escape being able to spell one. PostgreSQL asks the
+/// same (`RULE_SQL` in `pg/store.rs`).
+fn may_name_properties(raw: &str) -> bool {
+    raw.contains("prop:") || raw.contains('\\')
 }
 
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
@@ -2904,6 +2942,17 @@ pub trait Store: Send + Sync {
     /// core (`restact`-ABI) verb reads and mutates; keyed by the concrete path,
     /// so two entities under one `{id}` definition keep independent state.
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs>;
+    /// [`rule_of`] the record [`get_attrs`](Self::get_attrs) would answer, without the cost of the whole one. It is as
+    /// current, and fails where that does.
+    fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
+        self.get_attrs(object_path).map(|record| rule_of(&record))
+    }
+    /// What [`get_rule`](Self::get_rule) answers for each of `paths`, all as of one moment, where asking for them
+    /// together saves round trips. Empty where it does not, and `paths` is then not asked for.
+    fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
+        let _ = paths;
+        Ok(BTreeMap::new())
+    }
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
@@ -4171,6 +4220,9 @@ impl Store for MemStore {
         self.records_copied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.record(object_path).map(|r| Attrs::clone(&r)).unwrap_or_default())
     }
+    fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
+        Ok(self.record(object_path).map(|r| rule_of(&r)).unwrap_or_default())
+    }
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_counted(object_path, attrs, true)
     }
@@ -4381,6 +4433,7 @@ pub struct FsStore {
     /// the executor's per-storage-key lock (`ExecCtx::lock_for`). No store-level
     /// global lock is needed — one would only serialize unrelated objects (PERF-H3).
     state_dir: PathBuf,
+    rule_files: rule_files::RuleFiles,
     /// The object-path index, an append-only log (`objects.log`, `object_log`). The state filename is a hash of
     /// the path (`state_path`), so a path is otherwise unrecoverable from disk; this records every key written so
     /// `list_objects` can enumerate them (ADR-0028). Holds raw keys (concrete paths and the internal
@@ -4972,6 +5025,7 @@ impl FsStore {
             grants_path,
             grants: Mutex::new(grants),
             state_dir,
+            rule_files: Default::default(),
             log_path,
             index: Mutex::new(IndexView::default()),
             counts_path,
@@ -5384,6 +5438,12 @@ impl FsStore {
         *self.log_copy_pause_dir.lock_safe() = Some(dir);
     }
 
+    /// Puts `bytes` in place of the state file of `object_path`, as a disk fault or an operator would.
+    #[cfg(test)]
+    pub(crate) fn damage_state(&self, object_path: &str, bytes: &[u8]) {
+        fs::write(self.state_path(object_path), bytes).expect("damage the state file");
+    }
+
     #[cfg(test)]
     pub(crate) fn torn_warnings(&self) -> usize {
         self.torn_warnings.load(std::sync::atomic::Ordering::Relaxed)
@@ -5604,9 +5664,13 @@ impl FsStore {
     /// error, never an empty map, which the next write would store over the object.
     fn read_state(&self, object_path: &str) -> io::Result<Option<Attrs>> {
         let Some(data) = self.state_bytes(object_path)? else { return Ok(None) };
-        let attrs: Attrs = serde_json::from_slice(&data).map_err(state_error)?;
+        self.parse_state(&data).map(Some)
+    }
+
+    fn parse_state(&self, data: &[u8]) -> io::Result<Attrs> {
+        let attrs: Attrs = serde_json::from_slice(data).map_err(state_error)?;
         self.note_values_built(attrs.len());
-        Ok(Some(attrs))
+        Ok(attrs)
     }
 
     /// [`Self::read_state`] building only the members `keep` accepts ([`parse_members`]).
@@ -6513,7 +6577,9 @@ impl FsStore {
     }
 
     fn state_path(&self, object_path: &str) -> PathBuf {
-        self.state_dir.join(format!("{}.json", sha256_hex(object_path.as_bytes())))
+        let mut name = sha256_hex(object_path.as_bytes());
+        name.push_str(".json");
+        self.state_dir.join(name)
     }
 
     fn write_regs(&self, map: &HashMap<String, RegistrationRecord>) -> io::Result<()> {
@@ -6959,6 +7025,9 @@ impl Store for FsStore {
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
         Ok(self.read_state(object_path)?.unwrap_or_default())
+    }
+    fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
+        self.rule_files.read(object_path, &self.state_path(object_path), |data| Ok(rule_of(&self.parse_state(data)?)))
     }
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_row(object_path, attrs, true)
@@ -8289,6 +8358,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod rule_read_tests;
 
 #[cfg(test)]
 mod tests {

@@ -18,6 +18,7 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/store/rule_files.rs
   - path: host/src/object_log.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -277,6 +278,13 @@ fails with `unavailable` and never treats it as absent. `Store::query` returns w
 floor's scan. A row carries a `Record`. `MemStore` hands out the record it holds, shared, so a listing copies only
 the readable values its projection keeps, and it copies them without the lock of all objects. A write puts a new
 record in the map and never edits one. The size estimate is kept with the record.
+
+**Access rules above an object.** `Store::get_rule` answers the part of a record that what is below it is judged by.
+`MemStore` takes it from the record without a copy of the rest. `Store::get_rules` answers all the ancestors of one walk
+in one PostgreSQL query, as of one moment. `FsStore` keeps the last few rules with their state files open
+(`host/src/store/rule_files.rs`) and uses one again only while the path still names that file, unchanged. This holds
+across processes, an isolation worker's included, because every write puts a new file in the place of the old one. A
+file it has not kept is parsed whole, so a damaged record fails the read here as it does in `get_attrs`.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

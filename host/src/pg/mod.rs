@@ -45,6 +45,8 @@ mod rt_claim_tests;
 mod shared;
 mod store;
 #[cfg(test)]
+pub(crate) use store::read_trips;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 pub use coordinator::PgCoordinator;
