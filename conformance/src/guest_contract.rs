@@ -148,6 +148,7 @@ const SERVER_CODES: &[(&str, Option<&str>)] = &[
     ("trap", None),
     ("request-in-flight", None),
     ("invalid-verb-response", Some(HTTP_TOKEN)),
+    ("call-limit", Some("composition-limits")),
 ];
 
 /// The `SERVER_CODES` that apply to a server with these features.

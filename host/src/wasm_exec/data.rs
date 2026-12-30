@@ -1547,6 +1547,43 @@ impl ExecCtx {
         deadline: Option<std::time::Instant>,
         page_bytes: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.verb_page(prefix, order_by, descending, predicate, limit, token, principal, deadline, page_bytes, None)
+    }
+
+    /// `verb_query` whose rows carry only the members `select` names (feature
+    /// `verb-object-query-select`, ADR-0071).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verb_query_select(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        page_bytes: usize,
+        select: &BTreeSet<String>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        let select = Some(select);
+        self.verb_page(prefix, order_by, descending, predicate, limit, token, principal, deadline, page_bytes, select)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verb_page(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        page_bytes: usize,
+        select: Option<&BTreeSet<String>>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 { MAX_VERB_QUERY_LIMIT } else { (limit as usize).min(MAX_VERB_QUERY_LIMIT) };
         self.query_objects_bounded(
             TokenPlane::Query,
@@ -1561,7 +1598,7 @@ impl ExecCtx {
             &ReadLimits { page: page_bytes, window: page_bytes, ..ReadLimits::default() },
             MAX_QUERY_ANCESTOR_READS,
             deadline,
-            None,
+            select,
         )
     }
 
@@ -2925,7 +2962,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: &crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
         origin: CreateOrigin,
@@ -2938,7 +2975,8 @@ impl ExecCtx {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
         // too). Before any store read, so an absent and an existing object answer alike.
-        if verb_remove {
+        // `never_creates` is the verb tier's removal and update: `not-found` where nothing is stored.
+        if never_creates {
             if let Some(n) = removals.iter().find(|n| is_reserved_property(n)) {
                 return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
             }
@@ -2951,9 +2989,9 @@ impl ExecCtx {
         write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
-        // A verb-tier removal (ADR-0127 D1) never creates: no object stored is `not-found`,
-        // decided before authority, as the free path answers.
-        if verb_remove && was_created {
+        // A verb-tier removal or update (ADR-0127 D1, ADR-0230) never creates: no object stored is
+        // `not-found`, decided before authority, as the free path answers.
+        if never_creates && was_created {
             return Err(InvokeError::NotFound);
         }
         // What the same request's precondition answers at a path with nothing stored.
@@ -2984,7 +3022,7 @@ impl ExecCtx {
             // Creation-admission (ADR-0062 rule 5, ADR-0085), for a stored object decided as a creation: a
             // no-op for any other. Placed before the precondition's comparison, so a CAS create under a
             // governed anchor still passes the admission gate.
-            let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
+            let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, never_creates, e);
             let governors = self
                 .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"), false)
                 .map_err(gated)?;
@@ -2995,10 +3033,10 @@ impl ExecCtx {
             let effective = self.write_policy(object_path, &fresh, principal);
             effective.require_resolved().map_err(gated)?;
             // A refusal to a caller who may not read a stored object is answered as at an empty path.
-            // For a verb-tier removal that is `not-found`, since a removal never creates.
+            // For a write that never creates that is `not-found`.
             let hide = |e: InvokeError| -> InvokeError {
                 let e = gated(e);
-                if verb_remove {
+                if never_creates {
                     e
                 } else {
                     self.hide_unreadable(&effective, &fresh, principal, e, || met.refuse())
@@ -3033,12 +3071,10 @@ impl ExecCtx {
             {
                 if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), incoming) {
                     return Err(match precondition {
-                        Some(WritePrecondition::Cas { name, .. })
-                            if !self.may_read_property(object_path, name, principal, &fresh)? =>
+                        Some(WritePrecondition::Cas { compare, called, .. })
+                            if !self.may_read_property(object_path, compare, principal, &fresh)? =>
                         {
-                            InvokeError::PreconditionFailed(format!(
-                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                            ))
+                            cas_unmet(called, compare, object_path)
                         }
                         _ => e,
                     });
@@ -3046,14 +3082,12 @@ impl ExecCtx {
             }
             judged.or_else(|e| {
                 Err(match (e, precondition) {
-                    // A set-at-if on a final property would tell a non-reader the member is already set.
-                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) => {
-                        if self.may_read_property(object_path, name, principal, &fresh)? {
+                    // A compare-and-swap on a final property would tell a non-reader the member is already set.
+                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { compare, called, .. })) => {
+                        if self.may_read_property(object_path, compare, principal, &fresh)? {
                             hide(InvokeError::PropertyFinal(m))
                         } else {
-                            InvokeError::PreconditionFailed(format!(
-                                "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                            ))
+                            cas_unmet(called, compare, object_path)
                         }
                     }
                     (e, _) => hide(e),
@@ -3071,7 +3105,7 @@ impl ExecCtx {
             }
             // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
             // no event, no hook (ADR-0127 D5).
-            if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
+            if never_creates && !removals.is_empty() && !removals.iter().any(|n| fresh.contains_key(n)) {
                 return Ok((false, None));
             }
             governors
@@ -3239,7 +3273,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3249,7 +3283,7 @@ impl ExecCtx {
             principal,
             incoming,
             removals,
-            verb_remove,
+            never_creates,
             precondition,
             origin,
             pending,
@@ -3265,7 +3299,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3276,7 +3310,7 @@ impl ExecCtx {
             principal,
             incoming,
             removals,
-            verb_remove,
+            never_creates,
             precondition,
             origin,
             pending,
@@ -3294,7 +3328,7 @@ impl ExecCtx {
         principal: &Principal,
         incoming: crate::store::Attrs,
         removals: &BTreeSet<String>,
-        verb_remove: bool,
+        never_creates: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -3377,7 +3411,7 @@ impl ExecCtx {
                 principal,
                 &incoming,
                 removals,
-                verb_remove,
+                never_creates,
                 precondition.as_ref(),
                 actor.as_deref(),
                 origin,
@@ -4997,6 +5031,23 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
     ) -> std::result::Result<(), InvokeError> {
+        self.object_write_at(path, name, value, principal, pending, check_only, false)
+    }
+
+    /// `object.update-at` (ADR-0230): [`Self::object_set_at`] on a stored object only,
+    /// `not-found` where there is none.
+    pub(crate) fn object_update_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_write_at(path, name, value, principal, 0, false, true)
+    }
+
+    /// The refusals of a foreign path and name that need no store read.
+    fn refuse_foreign_name(&self, path: &str, name: &str) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -5004,6 +5055,21 @@ impl ExecCtx {
         if is_reserved_property(name) {
             return Err(InvokeError::Forbidden(format!("'{name}' is in a reserved namespace")));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn object_write_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+        pending: u64,
+        check_only: bool,
+        never_creates: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
@@ -5012,7 +5078,7 @@ impl ExecCtx {
             principal,
             incoming,
             &BTreeSet::new(),
-            false,
+            never_creates,
             None,
             CreateOrigin::VerbFrame,
             pending,
@@ -5031,13 +5097,7 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        refuse_over_cap(path)?;
-        if !is_addressable_object_path(path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
-        }
-        if is_reserved_property(name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is in a reserved namespace")));
-        }
+        self.refuse_foreign_name(path, name)?;
         let removals: BTreeSet<String> = std::iter::once(name.to_string()).collect();
         self.write_object_props_as(path, principal, BTreeMap::new(), &removals, true, None, CreateOrigin::VerbFrame, 0)
             .map(|_| ())
@@ -5065,13 +5125,47 @@ impl ExecCtx {
         principal: &Principal,
         pending: u64,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
-        refuse_over_cap(path)?;
-        if !is_addressable_object_path(path) {
-            return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
+        let pre = WritePrecondition::Cas { compare: name.to_string(), expected, called: "set-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, pending, false)
+    }
+
+    /// `object.update-at-if` (ADR-0230): write `name` on a stored object only, while its property
+    /// `compare` (default `name`) equals `expected`. `not-found` where nothing is stored, before any
+    /// comparison. Commits at the call, as [`Self::object_set_at_if`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn object_update_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+        compare: Option<&str>,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        let compare = compare.unwrap_or(name);
+        if compare != name {
+            // Refused as `name` is; the write core judges `name` itself.
+            self.refuse_foreign_name(path, compare)?;
+            if self.registry.resolve_property(path, compare).is_some_and(|r| r.is_shared()) {
+                return Err(InvokeError::Forbidden(format!("property '{compare}' is shared-scoped")));
+            }
         }
-        if is_reserved_property(name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is in a reserved namespace")));
-        }
+        let pre = WritePrecondition::Cas { compare: compare.to_string(), expected, called: "update-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, 0, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn object_cas_at(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        pre: WritePrecondition,
+        principal: &Principal,
+        pending: u64,
+        never_creates: bool,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.refuse_foreign_name(path, name)?;
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         self.write_object_props_row(
@@ -5079,8 +5173,8 @@ impl ExecCtx {
             principal,
             incoming,
             &BTreeSet::new(),
-            false,
-            Some(WritePrecondition::Cas { name: name.to_string(), expected }),
+            never_creates,
+            Some(pre),
             CreateOrigin::VerbFrame,
             pending,
             false,
@@ -5116,24 +5210,27 @@ impl ExecCtx {
                 }
                 Ok(())
             }
-            WritePrecondition::Cas { name, expected } => {
+            WritePrecondition::Cas { compare, expected, called } => {
                 // Compare against precisely what a `get-at` would return for this
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
                 // A principal who may not read the property is told only that the swap did not
                 // apply, whatever `expected` is: a comparison would otherwise leak the value.
-                if !current.is_empty() && !self.may_read_property(object_path, name, principal, current)? {
-                    return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                    )));
+                if !current.is_empty() && !self.may_read_property(object_path, compare, principal, current)? {
+                    return Err(cas_unmet(called, compare, object_path));
                 }
-                let observed =
-                    self.object_get_at_in(object_path, name, principal, current, false, Held::NOTHING, &mut |_, _| ())?;
+                let observed = self.object_get_at_in(
+                    object_path,
+                    compare,
+                    principal,
+                    current,
+                    false,
+                    Held::NOTHING,
+                    &mut |_, _| (),
+                )?;
                 if &observed != expected {
-                    return Err(InvokeError::PreconditionFailed(format!(
-                        "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
-                    )));
+                    return Err(cas_unmet(called, compare, object_path));
                 }
                 Ok(())
             }
@@ -6127,7 +6224,7 @@ impl ExecCtx {
     }
 
     /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same
-    /// write is told with nothing stored: `not-found` for a removal, and past the depth limit, which a
+    /// write is told with nothing stored: `not-found` for a write that never creates, and past the depth limit, which a
     /// creating write meets before any gate, the limit (ADR-0028). Everything else stands, as does a store
     /// fault told to the row's recorded owner: their object is not new and the fault may pass.
     pub(crate) fn hidden_gate_refusal(
@@ -6135,16 +6232,16 @@ impl ExecCtx {
         object_path: &str,
         current: &crate::store::Attrs,
         principal: &Principal,
-        removal: bool,
+        never_creates: bool,
         refused: InvokeError,
     ) -> InvokeError {
         let reshaped = match &refused {
             InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
-            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if removal => true,
+            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if never_creates => true,
             InvokeError::NotFound
             | InvokeError::Forbidden(_)
             | InvokeError::PropertyForbidden(_)
-            | InvokeError::Unavailable(_) => !removal && past_new_object_depth(object_path),
+            | InvokeError::Unavailable(_) => !never_creates && past_new_object_depth(object_path),
             _ => false,
         };
         // The policy is resolved only for a refusal that could change, so no other write reads more.
@@ -6152,7 +6249,7 @@ impl ExecCtx {
         {
             return refused;
         }
-        if removal {
+        if never_creates {
             InvokeError::NotFound
         } else {
             InvokeError::BadRequest(new_object_depth_detail())
@@ -6460,10 +6557,17 @@ pub(crate) enum WritePrecondition {
     /// nothing included.
     /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
-    /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
-    /// value (as `get-at` returns) must equal `expected` (`None` = the property is
-    /// currently absent).
-    Cas { name: String, expected: Option<serde_json::Value> },
+    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`): property `compare`'s current
+    /// committed value (as `get-at` returns) must equal `expected` (`None` = the property is
+    /// currently absent). It need not be the property written; `called` names the function.
+    Cas { compare: String, expected: Option<serde_json::Value>, called: &'static str },
+}
+
+/// The refusal of an unmet compare-and-swap.
+fn cas_unmet(called: &str, compare: &str, object_path: &str) -> InvokeError {
+    InvokeError::PreconditionFailed(format!(
+        "{called}: property '{compare}' of /act/{object_path} did not match the expected value"
+    ))
 }
 
 /// The source of an object's effective policy (ADR-0062), reported through
@@ -8264,6 +8368,9 @@ mod page_end_tests;
 
 #[cfg(test)]
 mod page_limit_tests;
+
+#[cfg(test)]
+mod query_select_tests;
 
 #[cfg(test)]
 mod tests {

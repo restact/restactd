@@ -6,4 +6,4 @@ export const identity = family('identity', ['actor', 'claim', 'groups', 'invoker
 export const llm = family('llm', ['complete']);
 export const request = family('request', ['header', 'method', 'query', 'queryAll']);
 export const response = family('response', ['setContentType', 'setHeader', 'setStatus']);
-export const object = family('object', ['delete', 'deleteAt', 'get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'removeBytes', 'removeBytesAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'setSubject', 'setSubjectAt', 'shape', 'shapeAt']);
+export const object = family('object', ['delete', 'deleteAt', 'get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'querySelect', 'remove', 'removeAt', 'removeBytes', 'removeBytesAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'setSubject', 'setSubjectAt', 'shape', 'shapeAt', 'updateAt', 'updateAtIf']);

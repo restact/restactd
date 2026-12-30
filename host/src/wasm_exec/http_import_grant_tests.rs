@@ -120,6 +120,55 @@ fn a_capability_look_alike_is_refused_as_an_unknown_interface() {
     assert!(wrong.is_empty(), "wanted disallowed-import naming the import:\n{}", wrong.join("\n"));
 }
 
+/// The types of the `object` and `compose` interfaces that the gate fixture's functions use, as an instance type body.
+const CONTRACT_TYPES: &str = r#"
+  (type $e0 (record (field "code" string) (field "message" string)))
+  (export "invocation-error" (type $error (eq $e0)))
+  (type $v0 (variant (case "text" string) (case "json" string)))
+  (export "property-value" (type $value (eq $v0)))
+  (type $c0 (record (field "order-value" string) (field "path" string)))
+  (export "query-cursor" (type $cursor (eq $c0)))
+  (type $o0 (record (field "path" string) (field "properties" (list (tuple string $value))) (field "order-value" $value)))
+  (export "query-object" (type $object (eq $o0)))
+  (type $p0 (record (field "objects" (list $object)) (field "cursor" (option $cursor))))
+  (export "query-page" (type $page (eq $p0)))
+  (type $l0 (record (field "fuel" (option u64)) (field "wall-ms" (option u32))))
+  (export "call-limits" (type $limits (eq $l0)))
+"#;
+
+/// The contract functions behind their own feature tokens are accepted at upload, imported with their contract types.
+#[test]
+fn a_function_behind_an_advertised_token_deploys() {
+    let set_at = r#"(param "path" string) (param "name" string) (param "value" $value)"#;
+    let query = r#"(param "prefix" string) (param "order-by" (option string)) (param "descending" bool)
+      (param "predicate" (option (tuple string string))) (param "limit" u32) (param "cursor" (option $cursor))"#;
+    let invoke = r#"(param "verb" string) (param "input" (list u8))"#;
+    let written = "(result (result (error $error)))";
+    let answered = "(result (result (list u8) (error $error)))";
+    let cases = [
+        ("object", "set-at", format!("{set_at} {written}")),
+        ("object", "query", format!("{query} (result $page)")),
+        ("compose", "invoke", format!("{invoke} {answered}")),
+        ("object", "update-at", format!("{set_at} {written}")),
+        (
+            "object",
+            "update-at-if",
+            format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
+        ),
+        ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#)),
+        ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#)),
+    ];
+    for (interface, function, signature) in cases {
+        let name = format!("rest-act:plugin/{interface}@0.1.0");
+        let import =
+            format!(r#"(import "{name}" (instance {CONTRACT_TYPES} (export "{function}" (func {signature}))))"#);
+        let bytes = crate::tests::link_at_deploy_tests::verb_component(&import);
+        if let Err(e) = exec(&["composition"]).prepare_deploy("o:v", &bytes, true, &opts(None)) {
+            panic!("{function}: {e:?}");
+        }
+    }
+}
+
 #[test]
 fn a_component_importing_the_http_interfaces_needs_the_declaration() {
     let e = exec(&[TOKEN_HANDLERS, "composition"]);
@@ -196,7 +245,7 @@ fn the_conformance_probe_imports_no_gated_op() {
 }
 
 /// The second fixture carries every op that needs a token of its own, so a host test that exercises
-/// `publish`, `set-at-if`, `remove`, `delete` or `set-bytes-at` deploys it.
+/// `publish`, `set-at-if`, `update-at`, `remove`, `delete` or `set-bytes-at` deploys it.
 #[test]
 fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
     let got = plugin_imports(&gated_probe_bytes());
@@ -214,6 +263,8 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
                 "set",
                 "set-at",
                 "set-at-if",
+                "update-at",
+                "update-at-if",
                 "remove",
                 "remove-at",
                 "set-bytes-at",
