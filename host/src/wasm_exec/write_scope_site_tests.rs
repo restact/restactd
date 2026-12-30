@@ -87,6 +87,7 @@ pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: boo
         inherit_checked: HashSet::new(),
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
+        updated: std::collections::BTreeSet::new(),
     }
 }
 

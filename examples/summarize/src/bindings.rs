@@ -193,6 +193,28 @@ pub mod rest_act {
             use super::super::super::_rt;
             pub type Payload = super::super::super::rest_act::plugin::types::Payload;
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            /// The most that one `invoke-limited` call may use. At least one member is given,
+            /// and a given member is above zero.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            pub struct CallLimits {
+                /// Compute of the called verb and everything it calls, in the unit of the
+                /// host's compute limits (fuel on the reference host).
+                pub fuel: Option<u64>,
+                /// Time in milliseconds, from the moment the called verb starts to run.
+                pub wall_ms: Option<u32>,
+            }
+            impl ::core::fmt::Debug for CallLimits {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("CallLimits")
+                        .field("fuel", &self.fuel)
+                        .field("wall-ms", &self.wall_ms)
+                        .finish()
+                }
+            }
             #[allow(unused_unsafe, clippy::all)]
             /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
             /// Returns the callee's output payload, or an `invocation-error`: the
@@ -296,6 +318,146 @@ pub mod rest_act {
                     result14
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// `invoke` with limits for this one call (feature `composition-limits`). The
+            /// called verb and everything it calls run within the smallest of `limits`, the
+            /// called verb's own limits and what is left of the request's: a limit only
+            /// tightens. When the call passes one of `limits`, the host ends it and returns
+            /// `call-limit`, and the caller goes on with the rest of its own fuel and time.
+            /// `cpu-budget` and `timeout` keep their meaning: the request's budget ran out, or a
+            /// verb met the limit it was deployed with. A host call that is running at the
+            /// limit may finish first. What the called verbs had already committed stays, as
+            /// after any failed call. Without a member, or with a zero, the call fails with
+            /// `invalid-input` and nothing runs. Every edge that `invoke` accepts is accepted.
+            pub fn invoke_limited(
+                verb: &str,
+                input: &[u8],
+                limits: CallLimits,
+            ) -> Result<Payload, InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = verb;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = input;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let CallLimits { fuel: fuel2, wall_ms: wall_ms2 } = limits;
+                    let (result3_0, result3_1) = match fuel2 {
+                        Some(e) => (1i32, _rt::as_i64(e)),
+                        None => (0i32, 0i64),
+                    };
+                    let (result4_0, result4_1) = match wall_ms2 {
+                        Some(e) => (1i32, _rt::as_i32(e)),
+                        None => (0i32, 0i32),
+                    };
+                    let ptr5 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/compose@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "invoke-limited"]
+                        fn wit_import6(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: i64,
+                            _: i32,
+                            _: i32,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import6(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: i64,
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import6(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            result3_0,
+                            result3_1,
+                            result4_0,
+                            result4_1,
+                            ptr5,
+                        )
+                    };
+                    let l7 = i32::from(*ptr5.add(0).cast::<u8>());
+                    let result17 = match l7 {
+                        0 => {
+                            let e = {
+                                let l8 = *ptr5
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr5
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                _rt::Vec::from_raw_parts(l8.cast(), len10, len10)
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l11 = *ptr5
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l12 = *ptr5
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len13 = l12;
+                                let bytes13 = _rt::Vec::from_raw_parts(
+                                    l11.cast(),
+                                    len13,
+                                    len13,
+                                );
+                                let l14 = *ptr5
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l15 = *ptr5
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len16 = l15;
+                                let bytes16 = _rt::Vec::from_raw_parts(
+                                    l14.cast(),
+                                    len16,
+                                    len16,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes13),
+                                    message: _rt::string_lift(bytes16),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result17
+                }
+            }
         }
         /// Minimal ambient host capability granted to every verb: structured logging
         /// and the path of the API root.
@@ -387,6 +549,88 @@ mod _rt {
             unsafe { core::hint::unreachable_unchecked() }
         }
     }
+    pub fn as_i64<T: AsI64>(t: T) -> i64 {
+        t.as_i64()
+    }
+    pub trait AsI64 {
+        fn as_i64(self) -> i64;
+    }
+    impl<'a, T: Copy + AsI64> AsI64 for &'a T {
+        fn as_i64(self) -> i64 {
+            (*self).as_i64()
+        }
+    }
+    impl AsI64 for i64 {
+        #[inline]
+        fn as_i64(self) -> i64 {
+            self as i64
+        }
+    }
+    impl AsI64 for u64 {
+        #[inline]
+        fn as_i64(self) -> i64 {
+            self as i64
+        }
+    }
+    pub fn as_i32<T: AsI32>(t: T) -> i32 {
+        t.as_i32()
+    }
+    pub trait AsI32 {
+        fn as_i32(self) -> i32;
+    }
+    impl<'a, T: Copy + AsI32> AsI32 for &'a T {
+        fn as_i32(self) -> i32 {
+            (*self).as_i32()
+        }
+    }
+    impl AsI32 for i32 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u32 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for i16 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u16 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for i8 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u8 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for char {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for usize {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     pub fn run_ctors_once() {
         wit_bindgen_rt::run_ctors_once();
@@ -436,14 +680,16 @@ pub(crate) use __export_plugin_compose_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 646] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x81\x04\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 732] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd7\x04\x01A\x02\x01\
 A\x0e\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x07payload\x02\x03\0\0\x10invocation-error\x01B\x07\x02\x03\x02\x01\x01\x04\
+\0\0\x07payload\x02\x03\0\0\x10invocation-error\x01B\x0d\x02\x03\x02\x01\x01\x04\
 \0\x07payload\x03\0\0\x02\x03\x02\x01\x02\x04\0\x10invocation-error\x03\0\x02\x01\
-j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\
+kw\x01ky\x01r\x02\x04fuel\x04\x07wall-ms\x05\x04\0\x0bcall-limits\x03\0\x06\x01j\
+\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x08\x04\0\x06invoke\x01\x09\x01\
+@\x03\x04verbs\x05input\x01\x06limits\x07\0\x08\x04\0\x0einvoke-limited\x01\x0a\x03\
 \0\x1drest-act:plugin/compose@0.1.0\x05\x03\x03\0\x07payload\x03\0\x01\x03\0\x10\
 invocation-error\x03\0\x02\x02\x03\0\0\x09log-level\x01B\x06\x02\x03\x02\x01\x06\
 \x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\

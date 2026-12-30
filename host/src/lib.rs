@@ -39,7 +39,7 @@ pub use secrets::SecretValue;
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
-pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, Shadow, SubjectForm, VerbKind};
+pub use wasm_exec::{CallLimits, Limits, NativeCtx, NativeHandler, NativeVerbSpec, Shadow, SubjectForm, VerbKind};
 
 pub(crate) use executors::Executor;
 

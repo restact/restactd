@@ -147,9 +147,9 @@ clippy-features: ## Clippy on the host with the `openbao`, `otel` and `postgres`
 	cargo clippy -p restactd --features openbao,otel,postgres --all-targets -- -D warnings
 
 .PHONY: clippy-guests
-clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (object,json) and both runner TCBs, + the SDK unit tests
-	cargo clippy --manifest-path $(SDK_MANIFEST) --features object,json --all-targets -- -D warnings
-	cargo test --manifest-path $(SDK_MANIFEST) --features object,json
+clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (compose,object,json) and both runner TCBs, + the SDK unit tests
+	cargo clippy --manifest-path $(SDK_MANIFEST) --features compose,object,json --all-targets -- -D warnings
+	cargo test --manifest-path $(SDK_MANIFEST) --features compose,object,json
 	cargo clippy --manifest-path $(JS_MANIFEST) --all-targets -- -D warnings
 	cargo clippy --manifest-path $(PY_MANIFEST) --all-targets -- -D warnings
 

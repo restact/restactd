@@ -213,6 +213,9 @@ fn direct_wasi_fixtures_and_probe_wasi_commands() {
 fn direct_denying_double_and_clock_wait_clamping() {
     let calls = [
         ("compose other:verb x", "compose.invoke("),
+        ("compose-limited other:verb 5,7 x", "compose.invoke-limited("),
+        ("obj-update-at /p k v", "object.update-at("),
+        ("obj-update-at-if /p k - - v", "object.update-at-if("),
         ("publish t n d", "event.publish("),
         ("obj-set k v", "object.set("),
         ("obj-set-at /p k v", "object.set-at("),

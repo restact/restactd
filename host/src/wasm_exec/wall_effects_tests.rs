@@ -59,6 +59,7 @@ fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
         inherit_checked: HashSet::new(),
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
+        updated: std::collections::BTreeSet::new(),
     });
     st
 }

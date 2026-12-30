@@ -249,6 +249,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     let mut features = vec![
         "data-plane",
         "composition",
+        // `compose.invoke-limited`: one composed call within limits its caller sets (ADR-0231).
+        "composition-limits",
         "code-management",
         "conditional-requests",
         // Guaranteed atomic single-resource conditional writes (ADR-0061): the
@@ -287,6 +289,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `atomic-conditional`: a component importing `query` cannot LINK on an older
         // host, so the capability must be advertised in its own right.
         "verb-object-query",
+        // `object.query-select` (ADR-0071 C1): a component importing it cannot LINK on an older host.
+        "verb-object-query-select",
         // Verb self-path (ADR-0080): the `object.path` capability method (and its
         // `obj.path()` script binding) — the CONCRETE path of the bound object the
         // verb was invoked on, so a verb can address its own object without the
@@ -299,6 +303,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
         // a component importing `remove` cannot LINK on an older host.
         "object-remove",
+        // `object.update-at` / `update-at-if` (ADR-0230): a write that needs a stored object, advertised at every
+        // consistency level. A component importing them cannot LINK on an older host.
+        "object-update",
         // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
         "object-set-subject",
         // Data-plane property removal: a `null` member in a `PUT /act/<obj>` body removes

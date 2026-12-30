@@ -6,7 +6,7 @@
 //! target; the refusal is `403 forbidden` and the target is untouched. The two-user cells need `RESTACT_TOKEN_ALICE`
 //! and `RESTACT_TOKEN_BOB`; the Wasm cells need `RESTACT_FIX_OBJPROBE` (examples/obj-probe-wscope-sdk, base object ops
 //! only) and `RESTACT_FIX_BYTES` (examples/bytes-sdk); the publish cell needs `RESTACT_FIX_OBJPROBE_EVENT`
-//! (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if and set-subject cells need the
+//! (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if, update-at and set-subject cells need the
 //! JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
 //! `scripts/verb-contract-test.sh` sets up.
 
@@ -24,6 +24,8 @@ const IDS: &[&str] = &[
     "OPT/WSCOPE-SET",
     "OPT/WSCOPE-SETAT",
     "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-UPDATEAT",
+    "OPT/WSCOPE-UPDATEATIF",
     "OPT/WSCOPE-REMOVE",
     "OPT/WSCOPE-REMOVEAT",
     "OPT/WSCOPE-SETBYTES",
@@ -164,6 +166,8 @@ fn deploy_js(c: &Client, auth: &str, verb: &str, kind: &str, src: &str, extra: &
 const JS_PROBE: &str = r#"function invoke(i){ var w = i.split(" "), c = w[0];
   if (c === "set") obj.set(w[1], w[2]);
   else if (c === "setatif") obj.setAtIf(w[1], w[2], w[3], null);
+  else if (c === "updat") obj.updateAt(w[1], w[2], w[3]);
+  else if (c === "updatif") obj.updateAtIf(w[1], w[2], w[3], null);
   else if (c === "rm") obj.remove(w[1]);
   else if (c === "rmat") obj.removeAt(w[1], w[2]);
   else if (c === "subj") obj.setSubject(w[1]);
@@ -224,6 +228,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // A host at the atomic-invocation level withdraws object-cas and refuses set-at-if outright (501), so the cell
     // has nothing to scope there.
     let object_cas = r.features.contains("object-cas");
+    let object_update = r.features.contains("object-update");
     let accessor_dispatch = r.features.contains("bare-path-accessor-dispatch");
     let accessor_verbs = r.features.contains("active-properties");
 
@@ -360,6 +365,44 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
                 "wssetatif/t",
                 || lacks(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"),
                 || has(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"),
+            )
+        });
+    }
+    if !object_update {
+        r.absent("OPT/WSCOPE-UPDATEAT", "object-update");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-UPDATEAT") {
+        r.run("OPT/WSCOPE-UPDATEAT", opt, |c| {
+            deploy_js(c, &b, "wsupdat:act", "action", JS_PROBE, "")?;
+            seed(c, &a, "wsupdat/t", r#"{"seed":"1"}"#)?;
+            deny_then_allow(
+                c,
+                &a,
+                "wsupdat:act",
+                "updat wsupdat/t k v1",
+                "wsupdat-elsewhere",
+                "wsupdat/t",
+                || lacks(c, &a, "wsupdat/t", r#""k":"v1""#, "update-at"),
+                || has(c, &a, "wsupdat/t", r#""k":"v1""#, "update-at"),
+            )
+        });
+    }
+    if !object_update {
+        r.absent("OPT/WSCOPE-UPDATEATIF", "object-update");
+    } else if !object_cas {
+        r.absent("OPT/WSCOPE-UPDATEATIF", "object-cas");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-UPDATEATIF") {
+        r.run("OPT/WSCOPE-UPDATEATIF", opt, |c| {
+            deploy_js(c, &b, "wsupdatif:act", "action", JS_PROBE, "")?;
+            seed(c, &a, "wsupdatif/t", r#"{"seed":"1"}"#)?;
+            deny_then_allow(
+                c,
+                &a,
+                "wsupdatif:act",
+                "updatif wsupdatif/t k v1",
+                "wsupdatif-elsewhere",
+                "wsupdatif/t",
+                || lacks(c, &a, "wsupdatif/t", r#""k":"v1""#, "update-at-if"),
+                || has(c, &a, "wsupdatif/t", r#""k":"v1""#, "update-at-if"),
             )
         });
     }

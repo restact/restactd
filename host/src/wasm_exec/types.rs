@@ -764,6 +764,25 @@ pub struct Limits {
     pub wall_clock_ms: u64,
 }
 
+/// What one limited call may use (`compose.invoke-limited`, ADR-0231): at least one member, none zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallLimits {
+    /// Fuel of the called verb and everything it calls.
+    pub fuel: Option<u64>,
+    /// Milliseconds from the moment the called verb starts to run.
+    pub wall_ms: Option<u32>,
+}
+
+/// Which of a call's own limits ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallLimit {
+    Fuel,
+    Time,
+}
+
+/// The code of a call that met one of its own limits. Only the verb that set the limits reads it.
+pub(crate) const CALL_LIMIT_CODE: &str = "call-limit";
+
 /// A verb's default fuel budget; the webhook account's fuel default is a count of these.
 pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
 

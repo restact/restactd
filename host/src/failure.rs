@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::wasm_exec::CallLimit;
+
 /// The `detail` of each way a verb can fail outside its own error. They name nothing about the verb.
 pub(crate) const TRAP_DETAIL: &str = "a verb stopped with a trap";
 pub(crate) const SCRIPT_ERROR_DETAIL: &str = "a script raised an error that it did not handle";
@@ -474,9 +476,20 @@ impl std::fmt::Debug for Failure {
 pub(crate) struct ChildFailures {
     trap: Option<Box<Failure>>,
     script: Option<Box<Failure>>,
+    limit: Option<CallLimit>,
 }
 
 impl ChildFailures {
+    /// A limit this frame set for a call ended it, and the frame was answered `call-limit`.
+    pub(crate) fn met_limit(&mut self, limit: CallLimit) {
+        self.limit = Some(limit);
+    }
+
+    /// The limit this frame was last told of, if any.
+    pub(crate) fn limit(&self) -> Option<CallLimit> {
+        self.limit
+    }
+
     pub(crate) fn keep(&mut self, failure: Box<Failure>) {
         match failure.kind {
             FailureKind::Trap => self.trap = Some(failure),

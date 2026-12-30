@@ -76,7 +76,12 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed { file: "wasm_exec.rs", function: "buffer_foreign_set", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "buffer_foreign_remove", calls: &["write_policy"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "remove", calls: &["write_policy", "resolve_property"], why: VERB },
+    Reviewed {
+        file: "wasm_exec.rs",
+        function: "bound_stored_target",
+        calls: &["write_policy", "resolve_property"],
+        why: VERB,
+    },
     Reviewed { file: "wasm_exec.rs", function: "persist_object_data_checked", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "add_rule_records", calls: &["resolve_property"], why: VERB },
     Reviewed {
@@ -110,6 +115,7 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["resolve_property"],
         why: VERB,
     },
+    Reviewed { file: "wasm_exec/data.rs", function: "object_update_at_if", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "buffered_set_check", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "bound_policy", calls: &["write_policy"], why: VERB },
     Reviewed {

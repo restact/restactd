@@ -229,7 +229,7 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 - `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
   filter could show it to this caller on every declaration of that name: instance scope and a read ACL
   that statically admits the caller. The listing's is always none.
-  Otherwise (a `shared`-scope declaration, or or a read ACL that needs the row or does not admit the
+  Otherwise (a `shared`-scope declaration, or a read ACL that needs the row or does not admit the
   caller) each row is placed by what this caller may read on it, on Mem and
   Fs: a row whose value the caller may read orders on its stored value (not an inherited one); any other
   row orders as one where the column is absent, with the order value `text("")`. Rows with equal keys
@@ -453,8 +453,8 @@ and PostgreSQL end a page at the same row. A row the caller may not read, and a 
 weigh nothing.
 
 **B2. How a page is built.** The store first returns the keys of the next rows (type rank, sort key, path), then
-the records behind them, up to 4 MiB at a time in path order and 16 MiB in property order, and at least one. The
-page loop judges each record, keeps what the caller may read and drops the rest. Where such a load ends is not
+the records behind them (B7), up to 4 MiB at a time in path order and 16 MiB in property order, and at least one.
+The page loop judges each record, keeps what the caller may read and drops the rest. Where such a load ends is not
 visible.
 
 - A sort key longer than 1,024 bytes is held as its first 1,024 bytes and a SHA-256 digest. Two keys that share
@@ -499,6 +499,22 @@ follows from the deployment, so it has no setting, and it is the same on both ex
 page empty: a page holds its first row whatever that weighs. A single row larger than the verb's memory still ends
 the verb with `memory-limit`.
 
+**B7. What a load builds.** The object listing, `shape`, `shape-at` and `query-select` do not ask the store for
+whole records. Of each record they get every property name, every `$` member, and the values that are returned,
+filtered on or ordered by. Any other value may be left out. The store then marks it as left out and says one thing
+about it: whether it names the caller's subject, as ADR-0042 defines it for a `prop:` matcher. A load counts the
+size of what was asked for, the same on every store.
+
+- The read rules decide as they would over the whole record. They use names, `$owner`, `$policy` and, for a `prop:`
+  matcher, whether the value names the caller. That answer comes from the same read of the record as the rest. A
+  matcher that asks anything else of a value must have it loaded.
+- A value left out is never returned as empty, null or shortened. A read that needs one fails with `unavailable`.
+- A row that a site check judges (ADR-0221) is loaded whole, and so is an ancestor. Writes, deletes and publishing
+  read whole records.
+- The memory store shares its records and leaves nothing out. The file store reads the whole file and skips the
+  values. PostgreSQL leaves them out in SQL. All three compare a list with the subject by the same rule: its own
+  text elements, byte for byte.
+
 ### Alternatives considered
 
 - **End the page after a fixed amount of examined data.** The simplest bound, and page ends would then tell a
@@ -542,6 +558,30 @@ the verb with `memory-limit`.
 HTTP API: `GET /act` and verbs that call `object.query`. Host MCP facet: inherited through the listing. `restact
 mcp`: forwards tokens unread, no change. Plugins: the data-plane cheat-sheet says that a page may be short for
 any reason and that only a missing token ends the walk. JavaScript, Python and Rust guests: no change.
+
+## Selected properties (restactd#2756)
+
+**C1.** `query-select` is `query` with a list of property names, additive under ADR-0116, token
+`verb-object-query-select`, which needs `verb-object-query`. A host without it refuses the import at upload. The
+reference host has no switch for it.
+
+**C2.** The selection is applied after the read rules and the filter. It never changes which rows a page can hold,
+only how many fit. Filter and order may use names that are not selected; their values are dropped once the row is
+placed.
+
+**C3.** A name that is unset, unreadable or reserved is left out without an error. An empty list gives paths and
+order values only. More than 1024 names, the most an object holds, fail the invocation with `invalid-input`.
+
+**C4.** The page limit weighs what the row carries after the selection. A verb that may meet a row too large to
+hold selects the small names it needs, or none, and reads the rest with `get-at`. A cursor is not bound to the
+selection.
+
+**C5.** The store builds only the values that the selection, the filter and the order name (B7). It may still read the
+whole record from disk.
+
+Alternatives: an option on `query` (a breaking edit, and ignored by a script on an older runner); a list of names
+to leave out (a new property would appear unasked). Channel reach: verbs only; the object listing has `readMask`.
+Residual risk: none beyond `query`, since every selection is a subset of what the same caller gets from it.
 
 ## References
 

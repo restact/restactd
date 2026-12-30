@@ -1,8 +1,8 @@
 //! Typed property values (ADR-0136 D1) and binary writes (`set_bytes`/`set_bytes_at`) on the
 //! SDK's `object` module (feature `object`), plus optional RFC 8785 JSON conversions (feature
-//! `json`).
+//! `json`). The signatures of the update, select and limited compose wrappers are pinned here too.
 //!
-//! Run: `cargo test --features object,json --test object_api`.
+//! Run: `cargo test --features object,json,compose --test object_api`.
 //!
 //! The `set_bytes` contract: content type first, then the bytes (the WIT argument order); `_at` takes the
 //! path first, like `set_at`. The error is `restact_sdk::Error`, the WIT `invocation-error` passed through
@@ -35,6 +35,36 @@ fn property_value_variants_and_set_bytes_signatures() {
     let set_bytes_fn: fn(&str, &[u8]) -> Result<(), Error> = object::set_bytes;
     let set_bytes_at_fn: fn(&str, &str, &[u8]) -> Result<(), Error> = object::set_bytes_at;
     let _ = (set_bytes_fn, set_bytes_at_fn);
+}
+
+#[test]
+fn update_and_query_select_signatures() {
+    // Path first, like `set_at`; `compare` follows `expected` (WIT argument order).
+    let update_at_fn: fn(&str, &str, PropertyValue) -> Result<(), Error> = object::update_at;
+    type UpdateAtIf = fn(&str, &str, PropertyValue, Option<PropertyValue>, Option<&str>) -> Result<(), Error>;
+    let update_at_if_fn: UpdateAtIf = object::update_at_if;
+    // `query`'s arguments, then the selected names.
+    type QuerySelect = fn(
+        &str,
+        Option<&str>,
+        bool,
+        Option<(&str, &str)>,
+        u32,
+        Option<&object::QueryCursor>,
+        &[&str],
+    ) -> object::QueryPage;
+    let query_select_fn: QuerySelect = object::query_select;
+    let _ = (update_at_fn, update_at_if_fn, query_select_fn);
+}
+
+#[cfg(feature = "compose")]
+#[test]
+fn compose_limited_signature() {
+    use restact_sdk::{CallLimits, Payload};
+
+    let compose_limited_fn: fn(&str, &[u8], CallLimits) -> Result<Payload, Error> = restact_sdk::compose_limited;
+    // Each member is optional on its own.
+    let _ = (compose_limited_fn, CallLimits { fuel: Some(1_u64), wall_ms: None::<u32> });
 }
 
 #[cfg(feature = "json")]

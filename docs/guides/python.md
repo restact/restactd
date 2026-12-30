@@ -179,7 +179,7 @@ The runner stores each property as text or JSON.
 | an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
 | a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
 
-For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
+For `obj.set_at_if` and `obj.update_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 
 | Call | Does |
 |---|---|
@@ -192,7 +192,9 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
 | `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
+| `obj.update_at(path, name, value)`, `obj.update_at_if(path, name, value, expected=None, compare=None)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Raises `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See below. |
+| `obj.query_select(prefix, properties, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `obj.query` whose rows carry only the names in `properties`, which may be empty (feature `verb-object-query-select`). `prefix` must be given; `None` is the whole store. |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
@@ -216,13 +218,13 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 ### What a read sees after a write
 
 `obj.get` and `obj.get_at` see writes from the current call. `obj.query`,
-`obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
+`obj.query_select`, `obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
 
 On the bound object, the host holds `set`, `remove`, `delete` and `remove_bytes`
-until the call succeeds. On another object, `set_at`, `remove_at`, `delete_at`
+until the call succeeds. On another object, `set_at`, `update_at`, `remove_at`, `delete_at`
 and `remove_bytes_at` normally commit immediately, so a later `query` can see
 them. With `atomic-invocation` or an HTTP verb, the host holds those writes too.
 
@@ -313,7 +315,7 @@ a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string.
+`compose(verb, input)` runs another verb and returns its output as a string. `compose_limited` does the same [within a limit you set for that call](composition.md#limit-one-call).
 List every verb you call in `calls=` at deploy time. Before you try this example,
 deploy the shout function from the JavaScript guide linked below, then save
 this action as loud.py.
@@ -373,7 +375,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 ## Editor completion and type checks
 
-`obj`, `caller`, `llm`, `log`, `api_root`, `compose` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. A release carries both files too: in `share/restactd/types/python/` in the `restactd` archives (and at `/usr/local/share/restactd/types/python/` in the images), in `share/restact/types/python/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
+`obj`, `caller`, `llm`, `log`, `api_root`, `compose`, `compose_limited` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. A release carries both files too: in `share/restactd/types/python/` in the `restactd` archives (and at `/usr/local/share/restactd/types/python/` in the images), in `share/restact/types/python/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
 
 ## Next steps
 
