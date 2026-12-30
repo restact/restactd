@@ -488,8 +488,8 @@ impl Subject {
 
 /// The subjects the value of a `prop:` property names (ADR-0042): a string names one, a list names each of
 /// its strings, anything else nobody. No matcher is read out of a value, and `anonymous` names nobody.
-/// A store answers the same question for a value it leaves out of a load: `NamesSubject` in `store.rs` and
-/// `LOAD_ONLY_SQL` in `pg/store.rs` follow any change here.
+/// A store answers the same question for a value it leaves out of a load: `NamesSubject` in `store.rs`,
+/// `Scan::names` in `store/record_scan.rs` and `LOAD_ONLY_SQL` in `pg/store.rs` follow any change here.
 fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
     items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")
@@ -864,7 +864,7 @@ impl PropScope {
 
 /// A per-property access list. Any matching subject in the list admits the
 /// principal; an empty list denies (but the defaults below grant sensibly).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PropAcl {
     /// Subjects allowed to read the property.
     pub read: Vec<Subject>,
@@ -906,7 +906,7 @@ impl PropAcl {
 }
 
 /// A declared data property on an object (data-properties profile, ADR-0020).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PropertyDef {
     /// The property's name, unique within the object.
     pub name: String,

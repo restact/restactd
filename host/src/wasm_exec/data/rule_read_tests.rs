@@ -165,6 +165,31 @@ fn a_rule_changed_between_two_reads_decides_the_second() {
     }
 }
 
+/// A read made again because a declaration changed asks for the folder's rule again, also under an open memo.
+#[test]
+fn a_rule_narrowed_before_a_read_is_made_again_refuses_it() {
+    for b in backends() {
+        for inheritance in [false, true] {
+            let exec = executor(b.store.clone(), inheritance);
+            let folder = uniq("rule");
+            let path = format!("{folder}/d/o");
+            object(&exec, &path);
+            large_folder(&exec, &folder, Some(&json!({"inherit": ["read"], "read": ["prop:team"]})));
+            let _memo = AncestorMemoScope::open();
+            let mut reads = Vec::new();
+            settle::settle(&exec.ctx.registry, |turn| {
+                reads.push(exec.ctx.object_get_at(&path, "title", &bob()).is_some());
+                if reads.len() == 1 {
+                    large_folder(&exec, &folder, Some(&json!({"inherit": ["read"], "read": ["owner"]})));
+                    page_limit_tests::declare(&exec, &folder, "examine", "title", Subject::Public, false);
+                }
+                turn.check(&path, ["title"]);
+            });
+            assert_eq!(reads, [true, false], "{} inheritance {inheritance}", b.name);
+        }
+    }
+}
+
 /// A read sends one request for all the folders above, however many, and none where they do not decide.
 #[cfg(feature = "postgres")]
 #[test]

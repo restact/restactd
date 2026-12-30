@@ -675,7 +675,8 @@ impl WriteRules {
 
     /// M1.1: each uploader-requested limit is clamped to the server ceiling, so a malicious upload cannot
     /// self-grant unbounded fuel, memory or wall time. `mem_mb` is attacker-controlled: an overflowing byte
-    /// count is refused rather than wrapped (M1.2).
+    /// count is refused rather than wrapped (M1.2). A 0 is refused: a call ends on it at once, and the x-restact
+    /// schema has no `maxDurationSeconds` of 0.
     pub(crate) fn limits(
         &self,
         fuel: Option<u64>,
@@ -683,6 +684,13 @@ impl WriteRules {
         wall_ms: Option<u64>,
         verb: &str,
     ) -> Result<Limits, Refusal> {
+        for (name, zero) in [("fuel", fuel == Some(0)), ("mem_mb", mem_mb == Some(0)), ("wall_ms", wall_ms == Some(0))]
+        {
+            if zero {
+                let detail = format!("{name} must be at least 1 (got 0); omit it for the default");
+                return Err(Refusal::invalid(detail, verb).about(name));
+            }
+        }
         let d = Limits::default();
         let memory_bytes = match mem_mb {
             Some(m) => match m.checked_mul(1024 * 1024) {

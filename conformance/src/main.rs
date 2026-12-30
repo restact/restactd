@@ -17109,7 +17109,16 @@ fn issued(id: String) -> String {
 /// "fresh object" assertions lie.
 fn run_uid() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    issued(format!("{t:x}"))
+    issued(format!("{:x}", next_uid(&LAST_UID, u64::try_from(t).unwrap_or(u64::MAX))))
+}
+
+static LAST_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `now`, or one more than `last` where the clock has not moved on: some clocks step in microseconds.
+fn next_uid(last: &std::sync::atomic::AtomicU64, now: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = last.try_update(Relaxed, Relaxed, |l| Some(now.max(l.saturating_add(1)))).unwrap_or_else(|l| l);
+    now.max(before.saturating_add(1))
 }
 
 /// One `created`/`updated` member of a provenance body: only `subject`, `actor`, `at`; the given
@@ -18381,12 +18390,22 @@ mod chain_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, record_line,
+        detail_names, detail_names_any, next_uid, problem_detail, qin, reading_of, reads_real, record_line,
         repeated_field_outcome, Outcome, Record, Resp,
     };
 
     fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Resp {
         Resp { status, headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..problem(body) }
+    }
+
+    /// Some clocks step in microseconds, so two ids are often taken at one reading, and a clock can step back.
+    #[test]
+    fn ids_taken_at_one_clock_reading_differ() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let at = 1_798_700_000_000_000_000;
+        let ids: Vec<u64> = [at, at, at, at - 5_000, at + 1_000].into_iter().map(|now| next_uid(&last, now)).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "each id is new and greater: {ids:?}");
+        assert_eq!((ids[0], ids[4]), (at, at + 1_000), "an id is the clock's reading when that is new");
     }
 
     #[test]

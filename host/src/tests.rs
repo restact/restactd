@@ -348,6 +348,37 @@ pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
+// A running verb answers a read by the declaration in force.
+// A plain read answers by the declaration in force.
+#[cfg(test)]
+mod plain_read_rules_batch_tests;
+#[cfg(test)]
+mod plain_read_rules_page_tests;
+#[cfg(test)]
+mod plain_read_rules_places_tests;
+#[cfg(test)]
+mod plain_read_rules_reference_tests;
+#[cfg(test)]
+mod plain_read_rules_scan_tests;
+#[cfg(test)]
+mod plain_read_rules_tests;
+#[cfg(test)]
+mod plain_read_rules_trees_tests;
+#[cfg(test)]
+mod plain_read_rules_turns_tests;
+#[cfg(test)]
+mod running_read_rules_case_tests;
+#[cfg(test)]
+mod running_read_rules_change_tests;
+#[cfg(test)]
+mod running_read_rules_moment_tests;
+#[cfg(test)]
+mod running_read_rules_tests;
+#[cfg(test)]
+mod running_read_rules_turns_tests;
+// A running verb's write is judged by the declarations in force when it is stored.
+#[cfg(test)]
+pub(crate) mod running_write_rules_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;

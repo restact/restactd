@@ -349,15 +349,12 @@ async fn a_set_from_below_that_arrives_during_the_step_ends_after_the_delete() {
         let set = set.await.expect("set task");
         assert!(waits, "[{n}] the set's write waits for the delete");
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
-        assert_eq!(set.status, StatusCode::OK, "[{n}] {}", set.text);
-        assert!(set.text.contains("none"), "[{n}] it read nothing of the deleted object: {}", set.text);
-        // The verb and its declaration are gone by then, so the member is an ordinary one of the child.
+        // The verb and its declaration are gone by then, so the value has no place to go.
+        assert_eq!(set.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] {}", set.text);
+        assert!(set.text.contains("declaration changed"), "[{n}] the refusal names its cause: {}", set.text);
+        assert!(!set.text.contains(HELD), "[{n}] it says nothing of the deleted object: {}", set.text);
         assert_eq!(value_at(&fx, &key), None, "[{n}] no state is left for the removed verb");
-        assert_eq!(
-            value_at(&fx, &format!("{}/child", held.path)),
-            Some(json!("bumped")),
-            "[{n}] its whole write is there"
-        );
+        assert!(!fx.exists(&format!("{}/child", held.path)), "[{n}] and none is stored on the child");
     }
 }
 

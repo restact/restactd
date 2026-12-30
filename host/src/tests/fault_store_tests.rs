@@ -132,6 +132,8 @@ pub(crate) struct FaultStore {
     before_query: Mutex<Option<QueryHook>>,
     after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_load: Mutex<Option<QueryHook>>,
+    /// Runs once, after the next `load_rows` has its rows, before it returns.
+    after_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
@@ -159,6 +161,7 @@ pub(crate) struct FaultStore {
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     route_scans: AtomicUsize,
     deployment_reads: AtomicUsize,
+    declaration_visits: AtomicUsize,
     park_routes: Mutex<Option<Arc<Park>>>,
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// Every `get_attrs` path in call order, faulted reads included.
@@ -218,6 +221,7 @@ impl FaultStore {
             after_snapshot: Mutex::new(None),
             snapshots_hooked: AtomicUsize::new(0),
             after_blob: Mutex::new(None),
+            after_load: Mutex::new(None),
             before_wipe: Mutex::new(None),
             before_query: Mutex::new(None),
             after_page_keys: Mutex::new(None),
@@ -243,6 +247,7 @@ impl FaultStore {
             on_deployment_read: Mutex::new(None),
             route_scans: AtomicUsize::new(0),
             deployment_reads: AtomicUsize::new(0),
+            declaration_visits: AtomicUsize::new(0),
             park_routes: Mutex::new(None),
             fail_deployment_reads: Mutex::new(HashSet::new()),
             get_log: Mutex::new(Vec::new()),
@@ -279,6 +284,10 @@ impl FaultStore {
     }
     pub(crate) fn deployment_reads(&self) -> usize {
         self.deployment_reads.load(Ordering::SeqCst)
+    }
+    /// How many `visit_declarations` calls reached this store.
+    pub(crate) fn declaration_visits(&self) -> usize {
+        self.declaration_visits.load(Ordering::SeqCst)
     }
     /// Arm (restact#1197): the NEXT `deployment_routes` call parks until the handle is released (30 s backstop).
     pub(crate) fn park_next_deployment_routes(&self) -> Arc<Park> {
@@ -598,6 +607,9 @@ impl FaultStore {
     pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_query.lock().unwrap() = Some((skip, f));
     }
+    pub(crate) fn after_next_load(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_load.lock().unwrap() = Some(f);
+    }
     pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) {
         *self.after_blob.lock().unwrap() = Some(f);
     }
@@ -881,6 +893,45 @@ impl Store for FaultStore {
         }
         self.inner.deployment_routes(prefix, verb)
     }
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(crate::store::StoredDeclarations),
+    ) -> io::Result<()> {
+        self.declaration_visits.fetch_add(1, Ordering::SeqCst);
+        // PostgreSQL has its own override, which reads past the methods faulted here, so their faults are asked too.
+        let pg = self.inner.backend_tag() == "pg";
+        let faulted = (prefixes.is_empty() && self.fail_deployments.load(Ordering::SeqCst))
+            || (pg
+                && (self.fail_routes.load(Ordering::SeqCst)
+                    || self.fail_deployment_reads.lock().unwrap().iter().any(|r| {
+                        (prefixes.is_empty() || prefixes.iter().any(|p| r.starts_with(p.as_str()))) && keep(r)
+                    })));
+        if faulted {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected visit_declarations failure"));
+        }
+        if pg {
+            return self.inner.visit_declarations(prefixes, keep, visit);
+        }
+        // The trait default, through this store's own methods, so their counts and faults apply.
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            routes.extend(self.deployments_where(keep)?.into_iter().map(|r| r.route));
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        for route in routes {
+            if let Some(rec) = self.deployment(&route)? {
+                visit(rec.into());
+            }
+        }
+        Ok(())
+    }
     fn delete_deployment(&self, r: &str) -> io::Result<()> {
         Self::park_if(&self.park_delete_deployment, |_| true);
         let refuse = {
@@ -1116,6 +1167,10 @@ impl Store for FaultStore {
         self.loads.lock().unwrap().push(loaded);
         if let Some(names) = &names {
             self.leaving.lock().unwrap().apply(&mut rows, names, subject.as_deref());
+        }
+        let hook = self.after_load.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
         }
         Ok((rows, covered))
     }

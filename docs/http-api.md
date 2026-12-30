@@ -227,7 +227,8 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - A write that a declared property's `final` or `acl` refuses at commit answers `409`
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
-  the call: none of those writes commit, and the request can be sent again.
+  the call, or that its declaration was removed and none applies any more: none of those writes commit, and the request
+  can be sent again.
 - A held `update-at` whose object was deleted before the commit answers `409` `conflict`, and none of the call's
   held writes is stored.
 - A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
@@ -255,6 +256,10 @@ curl localhost:8080/act/docs/page          # -> {"document":"# Hello\n\nbody"}
 per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. A JSON object read carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller) and `Vary` over the identity headers the host reads. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. A `PUT` that creates the object answers `201 Created` and one that replaces or merges into an existing object answers `204 No Content`; neither carries a body. `DELETE` removes the object (`204`). Where the server keeps its event log past a restart (on PostgreSQL, or with `RESTACT_DURABLE_EVENTS`) and cannot write the deletion to it, the `DELETE` is refused `503` and nothing is deleted, with events switched off too. A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' refusal where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
+
+When a property's declaration changes while a `GET` of the object or a listing runs, the server reads the object again
+under the new declaration. After three such changes in a row it answers `503` `unavailable` with `Retry-After: 1`. Send
+the request again.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
@@ -794,6 +799,9 @@ query parameters, so any there is refused the same way.
 
 `kind` is required: `function` or `action`, in lower case. An upload without it, or with any other value, an
 empty one included, is refused `400 invalid-input` naming `kind`, and nothing is deployed.
+
+`fuel`, `mem_mb` and `wall_ms` are whole numbers of at least 1. The server lowers a value above its ceiling to the
+ceiling, and refuses 0 with `400 invalid-input`. Omit the parameter for the default.
 
 A route that a native verb (one the embedding program registered in Rust) provides is not writable.
 `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
