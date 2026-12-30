@@ -578,6 +578,9 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
     fi
   }
   reads "control" 200 200
+  # The tag comes from the attributes, so a matching one is answered without the bytes, on either backend.
+  local tag; tag="$(curl -gs -o /dev/null -D - "$B/act/$obj" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  [ -n "$tag" ] || bad "[$label] no ETag on the control read"
   # Absent: the plain answers, unchanged by the faults below.
   absent() {
     code "[$label] $1: GET of an absent object stays 404" 404 "$B/act/users/dave/nope"
@@ -587,12 +590,14 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 
   rm -f "$f"
   reads "blob file deleted (dangling ref)" 500 500
+  code "[$label] blob file deleted: GET with the matching tag" 304 -H "If-None-Match: $tag" "$B/act/$obj"
   absent "blob file deleted"
   cp "$TMP/dave.blob" "$f"
   reads "restored" 200 200
 
   printf 'tampered-bytes-that-do-not-hash-to-the-name' > "$f"
   reads "blob file corrupt (hash mismatch)" 500 500
+  code "[$label] blob file corrupt: GET with the matching tag" 304 -H "If-None-Match: $tag" "$B/act/$obj"
   code "[$label] PUT the same bytes over the corrupt file" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/act/$obj"
   reads "corrupt file replaced by the same upload" 200 200
 

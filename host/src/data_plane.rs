@@ -156,7 +156,11 @@ pub(crate) fn data_plane_op(
                         Some(_) => "private, no-cache",
                         None => "private, max-age=3600",
                     });
-                    if let (Some(j), Some(bytes)) = (&judge, &bytes) {
+                    if let Some(j) = &judge {
+                        // A covered read is asked for with its bytes; without them there is nothing to judge.
+                        let Some(bytes) = &bytes else {
+                            return store_fault_problem(object_path);
+                        };
                         if let Err(e) = j.stored_read(bytes, &ct) {
                             return invoke_error_to_problem(object_path, e);
                         }
