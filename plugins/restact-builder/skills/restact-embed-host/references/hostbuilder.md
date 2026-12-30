@@ -20,7 +20,8 @@ restactd::run_default()             -> Result<(), restactd::BootError>   // stoc
 `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies the builder,
 bootstraps, and serves. `run_default()` is `run(configure_host())`. A refusal is logged once and
 returned as the `BootError` (`exit_code()` 1); map it with `fn main() -> ExitCode`, not by returning
-the `Result` from `main`, which prints a second `Error:` line.
+the `Result` from `main`, which prints a second `Error:` line. Exported telemetry carries restactd's version as
+`service.version`; set your application's own in `OTEL_RESOURCE_ATTRIBUTES`.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
