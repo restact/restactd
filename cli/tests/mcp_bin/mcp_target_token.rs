@@ -139,9 +139,8 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> std::io::Result<(Stri
     })
 }
 
-/// The session id `child`'s bridge answers `initialize` with, or how the child ended. A connection that is
-/// accepted proves nothing: a process another test is starting holds a copy of the listener `free_port` tried
-/// the port with until its exec, and that copy takes a connection and then refuses the next one.
+/// The session id `child`'s bridge answers `initialize` with, or how the child ended. An accepted connection
+/// alone does not show that the bridge is the one listening.
 async fn bridge_session(port: u16, child: &mut Child, stderr_of: &dyn Fn() -> String) -> Result<String, ExitStatus> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -149,12 +148,14 @@ async fn bridge_session(port: u16, child: &mut Child, stderr_of: &dyn Fn() -> St
         if let Some(status) = child.try_wait().unwrap() {
             return Err(status);
         }
-        let sid = answer.as_ref().ok().and_then(|(head, _)| {
-            head.lines()
-                .find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()))
-        });
-        if let Some(sid) = sid {
-            return Ok(sid);
+        if let Ok((head, body)) = &answer {
+            let sid = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string()));
+            if let Some(sid) = sid {
+                return Ok(sid);
+            }
+            assert!(head.is_empty(), "initialize missing sid; head={head:?} body={body:?}; stderr: {}", stderr_of());
         }
         assert!(
             Instant::now() < deadline,
@@ -210,6 +211,9 @@ async fn listen_run(
             panic!("{body}: {e}; the bridge's exit: {:?}; stderr: {stderr}", child.try_wait());
         }
     }
+    if let Some(status) = child.try_wait().unwrap() {
+        panic!("bridge exited ({status}); stderr: {}", std::fs::read_to_string(&err_path).unwrap_or_default());
+    }
     let _ = child.kill();
     let _ = child.wait();
     host.requests()
@@ -225,7 +229,13 @@ async fn a_leftover_listener_is_not_taken_for_the_bridge() {
         drop(leftover.accept().unwrap());
         drop(leftover);
         std::thread::sleep(Duration::from_millis(300));
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        // A process another test is starting can still hold a copy of the leftover.
+        let listener = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
         let (mut s, _) = listener.accept().unwrap();
         // The whole request is read first: closing with unread bytes resets the connection.
         let mut request = Vec::new();
