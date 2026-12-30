@@ -64,8 +64,8 @@ pub enum SecretUse<'a> {
         path: &'a str,
     },
     /// Checking the signature of a webhook delivery, or the deployment of the verb that receives them.
-    /// A deployment asks before the server has decided whether the deployer may use the route, so the
-    /// question is no proof that the verb exists or ever will.
+    /// A deployment asks before the server's last checks of the deployer and the route, so the question is no proof
+    /// that the verb exists or ever will.
     #[non_exhaustive]
     Webhook {
         /// The verb's route as discovery writes it, for example `hooks/{id}:receive`.
@@ -116,8 +116,6 @@ impl<E: std::error::Error> From<E> for SecretRefusal {
 /// Why a use got no value, for the caller to word: each use has its own codes and details.
 #[derive(Debug)]
 pub(crate) enum Refused {
-    /// The name is not a path under the configured mount.
-    NotMount,
     /// The secret's record could not be read.
     Fault(InvokeError),
     Denied,
@@ -170,7 +168,6 @@ pub(crate) enum SecretSource<'a> {
 
 /// The server's own secrets: the record's policy, then the list it stores, then the backend's value.
 pub(crate) struct BuiltIn<'a> {
-    pub(crate) mount: Option<&'a str>,
     pub(crate) backend: Option<&'a Arc<dyn SecretsBackend>>,
     pub(crate) read: &'a RecordRead<'a>,
 }
@@ -179,26 +176,24 @@ pub(crate) struct BuiltIn<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct SecretParts {
     pub(crate) embedder: Option<Arc<dyn SecretLookup>>,
-    pub(crate) mount: Option<String>,
     pub(crate) backend: Option<Arc<dyn SecretsBackend>>,
 }
 
 impl SecretParts {
     pub(crate) fn source<'a>(&'a self, read: &'a RecordRead<'a>) -> SecretSource<'a> {
-        SecretSource::of(self.embedder.as_ref(), self.mount.as_deref(), self.backend.as_ref(), read)
+        SecretSource::of(self.embedder.as_ref(), self.backend.as_ref(), read)
     }
 }
 
 impl<'a> SecretSource<'a> {
     pub(crate) fn of(
         embedder: Option<&'a Arc<dyn SecretLookup>>,
-        mount: Option<&'a str>,
         backend: Option<&'a Arc<dyn SecretsBackend>>,
         read: &'a RecordRead<'a>,
     ) -> Self {
         match embedder {
             Some(l) => SecretSource::Embedder(l.as_ref()),
-            None => SecretSource::BuiltIn(BuiltIn { mount, backend, read }),
+            None => SecretSource::BuiltIn(BuiltIn { backend, read }),
         }
     }
 
@@ -257,13 +252,8 @@ fn log_undecided(what: &'static str, request: &SecretRequest<'_>) {
 
 impl BuiltIn<'_> {
     fn check(&self, request: &SecretRequest<'_>) -> Result<Granted, Refused> {
-        let name = request.name;
-        let canonical = name.split('/').all(|seg| !seg.is_empty());
-        if !canonical || !self.mount.is_some_and(|m| crate::secrets::mount_matches(m, name)) {
-            return Err(Refused::NotMount);
-        }
         // Absent and unreadable are one refusal, so a reader learns nothing of a record they may not use.
-        let record = (self.read)(name, request.principal).map_err(Refused::Fault)?.ok_or(Refused::Denied)?;
+        let record = (self.read)(request.name, request.principal).map_err(Refused::Fault)?.ok_or(Refused::Denied)?;
         let malformed = |why| Refused::NotBound(NotBound::Malformed(why));
         let (bound, several_routes) = match request.usage {
             // Byte for byte, with no normalization on either side.
@@ -293,33 +283,26 @@ impl BuiltIn<'_> {
     }
 }
 
-/// The connectors a record lists. A malformed member lists nothing, and `Err` says why.
+/// The connectors a record lists. The write path stores only well-formed lists, so a malformed one is damage: it lists
+/// nothing, and `Err` says why.
 fn listed_connectors(record: &Attrs) -> Result<Vec<String>, &'static str> {
-    let raw = match record.get("connectors") {
-        None => return Ok(Vec::new()),
-        Some(serde_json::Value::String(raw)) => raw,
-        Some(_) => return Err("`connectors` is not a string"),
-    };
-    const NOT_ARRAY: &str = "`connectors` is not a JSON array of strings";
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Array(a)) => a.iter().map(|c| c.as_str().map(str::to_string).ok_or(NOT_ARRAY)).collect(),
-        Ok(_) => Err(NOT_ARRAY),
-        Err(_) => Err("`connectors` is not JSON"),
+    const NOT_ARRAY: &str = "`connectors` is not an array of strings";
+    match record.get("connectors") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => {
+            a.iter().map(|c| c.as_str().map(str::to_string).ok_or(NOT_ARRAY)).collect()
+        }
+        Some(_) => Err(NOT_ARRAY),
     }
 }
 
 /// The entries a record's `verifiers` member lists, as `(route, owner)`, parsed as `connectors` is.
 fn listed_verifiers(record: &Attrs) -> Result<Vec<(String, String)>, &'static str> {
-    let raw = match record.get("verifiers") {
+    const NOT_ARRAY: &str = "`verifiers` is not an array of {route, owner} objects";
+    let items = match record.get("verifiers") {
         None => return Ok(Vec::new()),
-        Some(serde_json::Value::String(raw)) => raw,
-        Some(_) => return Err("`verifiers` is not a string"),
-    };
-    const NOT_ARRAY: &str = "`verifiers` is not a JSON array of {route, owner} objects";
-    let serde_json::Value::Array(items) =
-        serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "`verifiers` is not JSON")?
-    else {
-        return Err(NOT_ARRAY);
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => return Err(NOT_ARRAY),
     };
     let entry = |item: &serde_json::Value| {
         let o = item.as_object()?;

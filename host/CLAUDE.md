@@ -19,14 +19,14 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark and site-check (checked request, judge, prepare) frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp filter on sockets, exec and new processes; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
-  **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
+  **`server/secrets.rs`** (the HTTP edge of `/secrets`, ADR-0087: what the request alone refuses, body parse, answers and the audit line; the records at `@secrets/<name>`, their authority and the order of backend and store writes are `wasm_exec/data/secret_records.rs`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/static_guards/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /act/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
-  idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
+  idempotency, async operations (counted by `accepted_ops.rs`, which a stop drains; ADR-0166), per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /act/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade (`Store::deployments_anchored_under`, built on `Store::deployments_where`, refined by `registry::anchored_at`: every definition anchored at the object, read from the store, so one another node deployed counts before this node has loaded it) are ADR-0030/0118; after a successful mutation the
   engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
@@ -41,11 +41,11 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
-  D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
+  D4 destination affinity (two-sided binding, the `read` gate on each secret)
   and the host-side splice. Its secrets come through **`secret_lookup.rs`**, the one question every use of a secret asks (this call,
   `llm.rs`, the deploy-time verify check in `http_verb/verify_deploy.rs` and a webhook delivery): an embedder's `SecretLookup`
   (`HostBuilder::secret_lookup`), asked at every use and never cached, or the server's own secrets, whose `BuiltIn` form and the webhook
-  key cache in `http_verb/webhook/keys.rs` are the two callers of `SecretsBackend::resolve()` (ADR-0087's reserved seam). The values live in a `SecretValue` newtype that zeroizes on drop and whose
+  key cache in `http_verb/webhook/keys.rs` are the two callers of `SecretsBackend::resolve()` (ADR-0087 D1). The values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -61,6 +61,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
   **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
   What a failed verb's runtime said lives in **`failure.rs`** and reaches a response only through `management::may_replace_code`; never copy it into a `detail`, a record or a stored `error` (ADR-0214).
+  Which characters a log line or a terminal line must show escaped is **`invisible.rs`** (`with_unseen`); `cli/src/invisible.rs` is the same file, and a static guard compares them.
   RFC 9457 error mapping, the shared `404` for an unrouted path and the `/healthz` handler are in **`http_util.rs`** (the host serves no website, ADR-0194),
   and startup wiring (runner registration, then the `RESTACT_SEED_DIRS` apply) in **`bootstrap.rs`**; **`seed.rs`** plans and applies the seed manifests (ADR-0193).
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
@@ -71,7 +72,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
   ~depth× while its frames return (C3, ADR-0022; a trapped child's stale reading is refunded to the pool, so then the root wall, fan-out and depth bound the tree, and `run_tree` adds the capped forfeit of `CallStack::forfeit` to the quota charge), the gated `object` data
   capability (ADR-0023 +
-  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, plus `delete`/`delete-at` (feature `object-delete`, restactd#2234: the data plane's own `ExecCtx::delete_checks_locked` and `object_delete_checked`, so a verb delete meets the same `$policy.delete`, governing-anchor, `onDelete` boundary and hook rules; a bound `delete` is buffered and runs both at commit, its checks before any buffered name is judged, `delete-at` at the call (where the frame's writes commit together both join `persist_atomic`'s write set as deletions of one `Store::put_delete_batch`), and the mode `CascadeMode::RefuseIfAnchored` refuses with `object-binding` where the data plane would cascade, so no verb removes a verb), plus `remove-bytes`/`remove-bytes-at` (feature `object-binary-write`, restactd#2234: take the whole binary reference off, authorized as a binary `PUT` by the caller would be and answering `not-found` to a caller who may neither read nor write; the bound and atomic removals are buffered tombstones whose no-op is decided from the stored row at commit), deadlock-safe snapshot+merge; the read/write
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0230's `update-at`/`update-at-if` (feature `object-update`: needs a stored object, never creates), plus ADR-0127's `remove`/`remove-at`, plus `delete`/`delete-at` (feature `object-delete`, restactd#2234: the data plane's own `ExecCtx::delete_checks_locked` and `object_delete_checked`, so a verb delete meets the same `$policy.delete`, governing-anchor, `onDelete` boundary and hook rules; a bound `delete` is buffered and runs both at commit, its checks before any buffered name is judged, `delete-at` at the call (where the frame's writes commit together both join `persist_atomic`'s write set as deletions of one `Store::put_delete_batch`), and the mode `CascadeMode::RefuseIfAnchored` refuses with `object-binding` where the data plane would cascade, so no verb removes a verb), plus `remove-bytes`/`remove-bytes-at` (feature `object-binary-write`, restactd#2234: take the whole binary reference off, authorized as a binary `PUT` by the caller would be and answering `not-found` to a caller who may neither read nor write; the bound and atomic removals are buffered tombstones whose no-op is decided from the stored row at commit), deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
@@ -84,7 +85,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
-  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at`/`remove-bytes`/`remove-bytes-at`/`delete`/`delete-at` and `event.publish`
+  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`update-at`/`update-at-if`/`remove`/`remove-at`/`remove-bytes`/`remove-bytes-at`/`delete`/`delete-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
   `GET` root yields a side-effect-free, cacheable tree). Each edge's kind is recorded at the record write
   (`DeploymentRecord.action_calls`; a deploy, code replacement or rollback records it, policy/props/reown/restore keep it), and a call
@@ -135,7 +136,6 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward, and a redeploy that omits a flag keeps them for each capability in the record's `grants_held`, ADR-0205: `write_rules::Grants::resolve`). A
   `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
   route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_act` before any store read).
-  `pin_seal` holds the server's `seal` at the mount's exact depth and reserves the name everywhere else: no trie entry of that name resolves while it is set, it survives a registry clear, and a stored upload stays dormant.
   `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` / `effective_properties` return a `PropertyRule` (`registry/property_rule.rs`): every declaration at
   the nearest level that declares the name, combined (ADR-0220). Its lists are private, so a caller asks the rule

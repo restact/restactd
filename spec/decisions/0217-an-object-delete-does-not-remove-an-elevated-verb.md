@@ -39,8 +39,8 @@ Only a caller authorized to remove every anchored verb (D7) gets this far, so th
 **D3. No acknowledgement.** No parameter lets the DELETE take the verbs along. Each elevated verb is removed by its own
 `DELETE :verb/code`. An acknowledgement that names the verbs can be added later without breaking a client.
 
-**D4. Order.** After existence, `$policy.delete`, the anchor authority, the authority over the verbs (D7), the preconditions
-and the secrets-mount pre-check. Before `governing-anchor` and before the `onDelete` boundary, tombstone, purge and every
+**D4. Order.** After existence, `$policy.delete`, the anchor authority, the authority over the verbs (D7), and the preconditions.
+Before `governing-anchor` and before the `onDelete` boundary, tombstone, purge and every
 removal.
 
 **D5. Who it applies to.** Every HTTP caller, delegated and write-scoped ones included. A verb's own delete keeps the wider

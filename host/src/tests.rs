@@ -354,6 +354,9 @@ pub(crate) mod elevated_delete_tests;
 // The order of the steps of an object delete under strict binding.
 #[cfg(test)]
 pub(crate) mod delete_order_tests;
+// object.update-at / update-at-if: a write only to an object that exists, never a create.
+#[cfg(test)]
+pub(crate) mod object_update_tests;
 // ADR-0127: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -386,26 +389,11 @@ mod inherited_matcher_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
-/// restactd#2531: nothing is written below a secrets mount path.
-#[cfg(test)]
-pub(crate) mod below_slot_tests;
 // restactd#2329: a creation holds its missing parents against their creation.
 #[cfg(test)]
 pub(crate) mod creation_parent_lock_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_authz_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_registry_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_reserved_tests;
-#[cfg(test)]
-pub(crate) mod secret_seal_tests;
-#[cfg(test)]
-pub(crate) mod secret_slot_grant_tests;
-#[cfg(test)]
-pub(crate) mod secret_slot_path_tests;
 // ADR-0149: a deploy under an accessor name carries the accessor-name notice.
 #[cfg(test)]
 pub(crate) mod accessor_name_warning_tests;
@@ -601,18 +589,6 @@ pub(crate) mod http_verb_verify_deploy_tests;
 #[cfg(test)]
 pub(crate) mod webhook_verify_tests;
 
-// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
-#[cfg(test)]
-pub(crate) mod object_read_tier_tests;
-#[cfg(test)]
-pub(crate) mod requires_features_1159_tests;
-#[cfg(test)]
-pub(crate) mod requires_invoke_paths_tests;
-// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
-// `compile_cache` and the `restact-cwasm` crate exist.
-#[cfg(test)]
-pub(crate) mod compile_cache_tests;
-// The secrets-mount DELETE is one critical section (restact#584).
 /// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
 #[cfg(test)]
 pub(crate) mod binary_reaction_tests;
@@ -627,16 +603,24 @@ pub(crate) mod blob_repair_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
+/// ADR-0119 D1-D6: the verified compile cache (in-process).
+#[cfg(test)]
+pub(crate) mod compile_cache_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 pub(crate) mod invocation_memory_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
+/// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+pub(crate) mod requires_features_1159_tests;
+#[cfg(test)]
+pub(crate) mod requires_invoke_paths_tests;
 /// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
 #[cfg(test)]
 pub(crate) mod restore_blob_read_tests;
-#[cfg(test)]
-pub(crate) mod secret_mount_lock_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 pub(crate) mod stack_overflow_tests;
@@ -790,6 +774,9 @@ pub(crate) mod leftover_state_tests;
 /// Who finds an object, apart from who reads it (`$policy.list`).
 #[cfg(test)]
 mod list_permission_tests;
+/// Whom a deployment asks an embedder's secret lookup for (ADR-0087).
+#[cfg(test)]
+mod lookup_gate_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
@@ -797,3 +784,8 @@ mod policy_write_graph_tests;
 #[cfg(test)]
 mod read_resolver_tests;
 mod registration_allow_tests;
+/// Secrets at /secrets/<name> (ADR-0087).
+#[cfg(test)]
+pub(crate) mod secrets_rig;
+#[cfg(test)]
+pub(crate) mod secrets_tests;

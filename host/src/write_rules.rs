@@ -73,8 +73,6 @@ pub(crate) struct WriteRules {
     ceiling: Limits,
     /// Whether the host offers `llm-connector`, which a script verb needs to be granted `llm`.
     llm_connector: bool,
-    /// The secrets-mount pattern (ADR-0087), if one is configured.
-    pub(crate) secrets_mount: Option<String>,
     /// The object-binding mode.
     pub(crate) binding: ObjectBinding,
     /// Whether the host applies folder rules (`RESTACT_POLICY_INHERITANCE`).
@@ -375,6 +373,36 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
     Ok(serde_json::to_string(&rec).unwrap_or_default())
 }
 
+/// [`canonical_policy`] for a secret (ADR-0087), which governs nothing below it, has no topic and no subject property.
+/// The refusals are fixed texts, since the body they are about may hold a value.
+pub(crate) fn secret_policy(v: &serde_json::Value) -> Result<String, &'static str> {
+    const DETAIL: &str =
+        "'$policy' of a secret must be an object that names 'read', and may name 'write' and 'delete', \
+                          each an array of 1 to 64 known subject matchers";
+    for (name, member) in v.as_object().ok_or(DETAIL)? {
+        match name.as_str() {
+            "read" | "write" | "delete" => {}
+            "inherit" if *member == serde_json::Value::Bool(false) => {}
+            "inherit" => {
+                return Err("'$policy' of a secret takes 'inherit' only as false: it governs nothing below it")
+            }
+            "list" | "publish" => return Err("'$policy' of a secret takes neither 'list' nor 'publish'"),
+            _ => return Err(DETAIL),
+        }
+    }
+    let text = canonical_policy(v, false).map_err(|_| DETAIL)?;
+    let rec: store::ObjectPolicyRecord = serde_json::from_str(&text).map_err(|_| DETAIL)?;
+    for word in rec.read.iter().chain(&rec.write).chain(&rec.delete) {
+        if matches!(Subject::try_parse(word), Some(Subject::Prop(_))) {
+            return Err("'$policy' of a secret takes no 'prop:' matcher: a secret has no subject property");
+        }
+        if word.contains('\0') {
+            return Err(DETAIL);
+        }
+    }
+    Ok(text)
+}
+
 /// Why a `$policy` is refused from a writer who does not own the object (ADR-0031): the lists it leaves out.
 /// `None` when it names all three. `text` is the canonical form, which holds no list that was not sent.
 pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {
@@ -534,7 +562,6 @@ impl WriteRules {
             max_route_bytes: state.max_route_bytes,
             ceiling: verb_limit_ceiling(),
             llm_connector: crate::egress::llm_connector_available(state.egress.as_ref()),
-            secrets_mount: state.secrets_mount.clone(),
             binding: state.object_binding,
             folder_rules: state.policy_inheritance,
         }
@@ -549,7 +576,6 @@ impl WriteRules {
             )?,
             ceiling: verb_limit_ceiling(),
             llm_connector: true,
-            secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
             binding,
             folder_rules: crate::wasm_exec::policy_inheritance_from_env(),
         })
@@ -557,12 +583,11 @@ impl WriteRules {
 
     /// Rules for a unit test: no connector, the default ceilings and a 512-byte route bound.
     #[cfg(test)]
-    pub(crate) fn for_tests(binding: ObjectBinding, secrets_mount: Option<&str>) -> Self {
+    pub(crate) fn for_tests(binding: ObjectBinding) -> Self {
         WriteRules {
             max_route_bytes: 512,
             ceiling: verb_limit_ceiling(),
             llm_connector: false,
-            secrets_mount: secrets_mount.map(String::from),
             binding,
             folder_rules: false,
         }
@@ -573,16 +598,8 @@ impl WriteRules {
         check_route_len(self.max_route_bytes, route)
     }
 
-    /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
-    /// `value` member there would store it in plain text.
-    fn at_or_below_secrets_mount(&self, path: &str) -> bool {
-        use crate::secrets::{below_mount, mount_matches};
-        self.secrets_mount.as_deref().is_some_and(|m| mount_matches(m, path) || below_mount(m, path))
-    }
-
     /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
-    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing), and never at or below the
-    /// secrets mount. The data plane keeps accepting control characters (ADR-0028).
+    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing). The data plane keeps accepting control characters (ADR-0028).
     pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
         check_object_path(path)?;
         if path.chars().any(char::is_control) {
@@ -590,12 +607,6 @@ impl WriteRules {
         }
         if path.contains(':') {
             return Err(Refusal::invalid("object path may not contain ':'", ""));
-        }
-        if self.at_or_below_secrets_mount(path) {
-            return Err(Refusal::invalid(
-                "object path is at or below the secrets mount, where a value is written only by the 'seal' verb",
-                "",
-            ));
         }
         Ok(())
     }

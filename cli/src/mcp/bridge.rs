@@ -486,8 +486,7 @@ impl BridgeServer {
             .collect()
     }
 
-    /// The refusal for such an argument. Every built-in dispatcher asks this before it sends anything,
-    /// except that a call naming `seal` reads discovery first, so the seal refusal can win.
+    /// The refusal for such an argument. Every built-in dispatcher asks this before it sends anything.
     fn refuse_unlisted(&self, tool: &str, arguments: Option<&rmcp::model::JsonObject>) -> Result<(), McpError> {
         let Some(name) = self.unlisted_argument(tool, arguments) else {
             return Ok(());
@@ -1499,20 +1498,6 @@ impl BridgeServer {
         if let Some(refused) = admin_tools::if_match_refusal(tool, arguments.as_ref()) {
             return Ok(refused);
         }
-        // A seal call is refused before the arguments are parsed, so a parse error cannot repeat a
-        // secret from a malformed input.
-        let route = arguments.as_ref().and_then(|args| args.get("route")).and_then(serde_json::Value::as_str);
-        let mut fetched = None;
-        if let Some(route) = route.filter(|r| tools::seal_object(r).is_some()) {
-            let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
-                Ok(catalog) => catalog,
-                Err(result) => return Ok(result),
-            };
-            if let Some(refused) = catalog.seal_refusal(host_idx, route) {
-                return Ok(refused);
-            }
-            fetched = Some(catalog);
-        }
         let raw_arguments = arguments.clone();
         let args = tools::parse_call_verb_args(arguments, tool)?;
         // After the parser, whose refusals of `input` and `idempotency_key` say more.
@@ -1522,12 +1507,9 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = match fetched {
-            Some(catalog) => catalog,
-            None => match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
-                Ok(catalog) => catalog,
-                Err(result) => return Ok(result),
-            },
+        let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
         };
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         let http = catalog.http_verb(host_idx, &args.route);
@@ -1763,10 +1745,6 @@ impl BridgeServer {
         } else {
             (entry.route.clone(), arguments)
         };
-        if let Some(refused) = catalog.seal_refusal(entry.host, &route) {
-            return Ok(refused);
-        }
-
         // An HTTP verb's declared query parameters ride in the URL under the reserved `__query` argument.
         let mut arguments = arguments;
         // Taken out and checked for every verb: a plain verb has no declared names, so any name is refused.

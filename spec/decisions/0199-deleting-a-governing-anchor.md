@@ -47,7 +47,7 @@ On a host with `RESTACT_POLICY_INHERITANCE` on, for an object whose stored `$pol
   block; one below an unmarked policy does, because an
   unmarked policy governs only its own object.
 - **D3. Order.** D1 is decided with the delete authority. D2 is the last refusal: after the strict-binding verb
-  authority (ADR-0030), the preconditions and the secrets mount's own checks, and before the `onDelete` boundary
+  authority (ADR-0030), and the preconditions, and before the `onDelete` boundary
   (ADR-0143), the tombstone and any removal. A refused delete publishes nothing. Only a caller every other check
   admits can learn from the `409` that a governed descendant exists.
 - **D4. Bound.** The walk reads the stored objects below the anchor in path order, through the paged prefix query

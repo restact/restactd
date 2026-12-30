@@ -669,7 +669,6 @@ pub(crate) enum EgressOutcome {
     Ok,
     SecretNotDeclared,
     SecretNotBound,
-    SecretNotMount,
     SecretDenied,
     SecretTooShort,
     SecretNotUtf8,
@@ -701,7 +700,6 @@ impl EgressOutcome {
             EgressOutcome::Ok => "ok",
             EgressOutcome::SecretNotDeclared => "secret-not-declared",
             EgressOutcome::SecretNotBound => "secret-not-bound",
-            EgressOutcome::SecretNotMount => "secret-not-mount",
             EgressOutcome::SecretDenied => "secret-denied",
             EgressOutcome::SecretTooShort => "secret-too-short",
             EgressOutcome::SecretNotUtf8 => "secret-not-utf8",
@@ -731,7 +729,6 @@ impl EgressOutcome {
         match code {
             "secret-not-declared" => EgressOutcome::SecretNotDeclared,
             "secret-not-bound" => EgressOutcome::SecretNotBound,
-            "secret-not-mount" => EgressOutcome::SecretNotMount,
             "secret-denied" => EgressOutcome::SecretDenied,
             "secret-too-short" => EgressOutcome::SecretTooShort,
             "secret-not-utf8" => EgressOutcome::SecretNotUtf8,
@@ -1687,11 +1684,12 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
-/// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal and one for the second
-/// (`shutdown_signals`). Fully static text; never guest- or caller-authored.
+/// `server/serve.rs`'s process-lifecycle notices: one line for the first shutdown signal, one for the second
+/// (`shutdown_signals`), and two warnings that count the accepted operations waiting at a stop and those it did not
+/// start. Never guest- or caller-authored.
 ///
-/// **body exported: path-free** (ADR-0100 D6; TWO production sites in `host/src/server/serve.rs`, each an INFO
-/// string literal with no interpolation). Listed in [`EXPORT_BODY_TARGETS`] below.
+/// **body exported: path-free** (ADR-0100 D6; FOUR production sites in `host/src/server/serve.rs`: two INFO string
+/// literals with no interpolation and two WARN literals that interpolate only a count and the configured wait). Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// `server/listen.rs`'s connection events: the throttled warnings (connection cap reached, per-source
 /// share reached, send buffer not set), the warning that counts what a bounded stop closed, and the debug line
@@ -1754,7 +1752,7 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// unrecognized-scheme fatal refusals, and (feature `openbao`) the
 /// missing-token-file / cannot-open / boot-check-failed OpenBao fatal
 /// refusals. Every interpolated value on this target is OPERATOR-supplied
-/// env (`RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT`/
+/// env (`RESTACT_SECRETS_URL`/
 /// `RESTACT_SECRETS_TOKEN_FILE`, or their raw values echoed back verbatim
 /// on a scheme/config error) or host/library error text (`io::Error`,
 /// `secrets.rs::read_map`'s `serde_json` error — a syntax/EOF error's own

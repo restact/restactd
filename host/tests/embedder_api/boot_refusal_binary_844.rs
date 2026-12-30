@@ -53,10 +53,10 @@ fn unauthenticated_non_loopback_bind() {
 }
 
 /// The egress interlock logs `error:` (not `fatal:`) today; the exit is 1 all the same.
-fn egress_allowlist_without_a_secrets_mount() {
+fn egress_allowlist_without_secrets() {
     refused(
         &[("RESTACT_BIND", "127.0.0.1:9798"), ("RESTACT_EGRESS_ALLOW", "example.com:443")],
-        "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service",
+        "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service",
     );
 }
 
@@ -65,6 +65,6 @@ fn boot_refusal_binary_844_batch_01() {
     batch!(
         non_loopback_bind_without_allowed_hosts,
         unauthenticated_non_loopback_bind,
-        egress_allowlist_without_a_secrets_mount,
+        egress_allowlist_without_secrets,
     );
 }

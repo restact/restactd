@@ -233,7 +233,6 @@ pub(crate) struct Env<'a> {
     pub(crate) store: &'a dyn Store,
     pub(crate) coordinator: &'a dyn Coordinator,
     pub(crate) verbs: &'a dyn MoveVerb,
-    pub(crate) secrets_mount: Option<&'a str>,
     /// Who the object provenance names: the HTTP operator, or `restactd:reown` (ADR-0131 D6).
     pub(crate) updated_by: &'a str,
     /// Take the coupled anchor object's lock around each verb move (coupled binding; #1169).
@@ -253,7 +252,7 @@ pub(crate) enum Item<'a> {
 pub(crate) struct Progress {
     pub(crate) verbs: Vec<(String, ReownVerbOutcome)>,
     pub(crate) objects: u64,
-    pub(crate) secret_slots: u64,
+    pub(crate) secrets: u64,
 }
 
 impl Progress {
@@ -272,7 +271,7 @@ impl Progress {
                 "paused": o.paused,
             })).collect::<Vec<_>>(),
             "objects": self.objects,
-            "skipped": { "secretSlots": self.secret_slots },
+            "skipped": { "secrets": self.secrets },
         })
     }
 
@@ -280,7 +279,7 @@ impl Progress {
     pub(crate) fn audit_message(&self, operator: &str, req: &ReownRequest, part_way: bool) -> String {
         use crate::egress::escape_field;
         format!(
-            "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secret slots skipped{}",
+            "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secrets skipped{}",
             escape_field(operator),
             escape_field(&req.from),
             escape_field(&req.to),
@@ -288,10 +287,24 @@ impl Progress {
             req.subtree,
             self.verbs.len(),
             self.objects,
-            self.secret_slots,
+            self.secrets,
             if part_way { " (stopped part-way)" } else { "" },
         )
     }
+}
+
+/// How many secrets `from` owns at the path of the request.
+fn secrets_kept(store: &dyn Store, req: &ReownRequest) -> Result<u64, String> {
+    let mut kept = 0;
+    for key in store.list_objects().map_err(|e| format!("could not list secrets: {e}"))? {
+        let Some(name) = key.strip_prefix(crate::wasm_exec::secret_records::RECORD_PREFIX) else { continue };
+        if !selected(name, &req.path, req.subtree) {
+            continue;
+        }
+        let record = store.get_attrs(&key).map_err(|e| format!("could not read a secret's record: {e}"))?;
+        kept += u64::from(!record.is_empty() && owner_of(&record) == req.from);
+    }
+    Ok(kept)
 }
 
 /// The store work: verbs, then objects. `Err` carries the failure text (progress stays in `prog`).
@@ -346,15 +359,12 @@ pub(crate) fn run(
         .filter(|p| selected(p, &req.path, req.subtree))
         .collect();
     paths.sort();
+    // A secret never moves: the new owner's connectors could then send the old owner's credential. It is counted by its
+    // name, so the answer says what is left behind.
+    prog.secrets = secrets_kept(env.store, req)?;
     for p in paths {
         let attrs = env.store.get_attrs(&p).map_err(|e| format!("could not read object: {e}"))?;
         if attrs.is_empty() || owner_of(&attrs) != req.from {
-            continue;
-        }
-        // A secret-mount slot is skipped and counted (D5): moving it would let the new owner's
-        // connectors splice the old owner's credential.
-        if env.secrets_mount.is_some_and(|pat| crate::secrets::mount_matches(pat, &p)) {
-            prog.secret_slots += 1;
             continue;
         }
         if req.dry_run {

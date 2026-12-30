@@ -58,7 +58,7 @@ fn a1_round_trip_both_planes_and_shapes() {
         (big.as_str(), "p/big"),
         ("caf\u{e9}-\u{65e5}\u{672c}-\u{1f980}", "p/\u{e9}\u{65e5}"),
     ];
-    for plane in [TokenPlane::Listing, TokenPlane::Query] {
+    for plane in [TokenPlane::Listing, TokenPlane::Query, TokenPlane::Secrets] {
         for (ov, path) in cases {
             let tok = k.seal(plane_of(&plane), &id, &pos(ov, path)).expect("seal");
             let got = k.open(plane_of(&plane), &id, &tok).expect("open");
@@ -71,6 +71,7 @@ fn plane_of(p: &TokenPlane) -> TokenPlane {
     match p {
         TokenPlane::Listing => TokenPlane::Listing,
         TokenPlane::Query => TokenPlane::Query,
+        TokenPlane::Secrets => TokenPlane::Secrets,
     }
 }
 

@@ -54,7 +54,7 @@ fn bare_server(doc: Value) -> stub::Stub {
                 headers: Vec::new(),
             }
         } else {
-            Reply::json(404, json!({"title": "not found"}))
+            Reply::json(404, json!({"title": "not found", "restact_code": "not-found"}))
         }
     })
 }
@@ -1121,7 +1121,7 @@ fn leg_gated_checks_run_hop_with_composition() {
 /// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
 /// `missing-header`.
 fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
-    let mut features = vec!["verb-http-handler", "webhook-verification"];
+    let mut features = vec!["verb-http-handler", "webhook-verification", "secrets-management"];
     if runs_as_owner {
         features.push("runs-as-owner");
     }
@@ -1140,10 +1140,7 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
                 Reply::json(201, json!({}))
             }
         }
-        ("PUT", p) if p.starts_with("/act/confsecrets/") => Reply::json(201, json!({})),
-        ("POST", p) if p.starts_with("/act/confsecrets/") && p.ends_with(":seal") => {
-            Reply::json(200, json!({"version": "1"}))
-        }
+        ("PUT", p) if p.starts_with("/secrets/") => Reply::json(201, json!({"version": "1"})),
         ("POST", p) if p.ends_with(":recv") => Reply::json(
             403,
             json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
@@ -1160,7 +1157,6 @@ fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
     let mut fixtures = with_all_fixtures(dir.path());
     fixtures.push(("RESTACT_FIX_HTTP", dummy_fixture(dir.path(), "http.wasm")));
     let mut env = as_env(&fixtures);
-    env.push(("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH", "confsecrets"));
     env.push(("RESTACT_CONFORMANCE_WEBHOOK_OWNER", "alice"));
     env.push(("RESTACT_CONFORMANCE_ONLY", only));
     run_conformance(&srv.base, &env)
@@ -1224,7 +1220,8 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
     let secrets: Mutex<std::collections::HashMap<String, String>> = Mutex::default();
     let delivered: Mutex<Vec<String>> = Mutex::default();
     let mut doc = discovery_doc(json!([]));
-    doc["service"]["features"] = json!(["verb-http-handler", "webhook-verification", "runs-as-owner"]);
+    doc["service"]["features"] =
+        json!(["verb-http-handler", "webhook-verification", "secrets-management", "runs-as-owner"]);
     let refuse = |why: &str| {
         Reply::json(
             403,
@@ -1243,22 +1240,20 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
                 Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "refused"}))
             }
             ("POST", "/act/modules") => Reply::json(201, json!({})),
-            ("PUT", p) if p.starts_with("/act/confsecrets/") => Reply::json(201, json!({})),
-            ("POST", p) if p.starts_with("/act/confsecrets/") && p.ends_with(":seal") => {
+            ("PUT", p) if p.starts_with("/secrets/") => {
                 let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                let path = p.trim_end_matches(":seal").to_string();
-                secrets.lock().unwrap().insert(path, v["value"].as_str().unwrap_or("").to_string());
-                Reply::json(200, json!({"version": "1"}))
+                assert_eq!(v["verifiers"][0]["owner"], "alice", "the key is not bound with an array: {v}");
+                secrets.lock().unwrap().insert(wh_name(p).into(), v["value"].as_str().unwrap_or("").to_string());
+                Reply::json(201, json!({"version": "1"}))
             }
             (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => {
                 Reply::json(500, json!({"title": "boom"}))
             }
-            (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/act/confsecrets/")) => Reply::empty(204),
+            (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/secrets/")) => Reply::empty(204),
             ("POST", p) if p.ends_with(":recv") && mode == WhMode::Verify && p.contains("confwh-github") => {
                 let Some(sig) = req.header("x-hub-signature-256") else { return refuse("missing-header") };
-                let secret_path =
-                    format!("/act/confsecrets/{}", p.trim_start_matches("/act/").trim_end_matches(":recv"));
-                let key = secrets.lock().unwrap().get(&secret_path).cloned().unwrap_or_default();
+                let name = p.trim_start_matches("/act/").trim_end_matches(":recv");
+                let key = secrets.lock().unwrap().get(name).cloned().unwrap_or_default();
                 let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key.as_bytes()).unwrap();
                 m.update(&req.body);
                 if sig != format!("sha256={}", hex_of(&m.finalize().into_bytes())) {
@@ -1286,6 +1281,16 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
     (srv, log)
 }
 
+/// The last segment of a secret's path; the folder above it is new in each check.
+fn wh_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// The first request of `method` on the secret `name`.
+fn wh_secret_pos(log: &[(String, String, Vec<u8>)], method: &str, name: &str) -> Option<usize> {
+    log.iter().position(|(m, t, _)| m == method && t.starts_with("/secrets/confwh") && wh_name(t) == name)
+}
+
 fn wh_entries(log: &WhLog) -> Vec<(String, String, Vec<u8>)> {
     log.lock().unwrap().clone()
 }
@@ -1305,11 +1310,10 @@ const WH_CHECKS: [(&str, &str); 5] = [
 /// The value written to each secret in a run, by secret name.
 fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
     log.iter()
-        .filter(|(m, t, _)| m == "POST" && t.starts_with("/act/confsecrets/") && t.ends_with(":seal"))
+        .filter(|(m, t, _)| m == "PUT" && t.starts_with("/secrets/"))
         .map(|(_, t, b)| {
             let v: Value = serde_json::from_slice(b).unwrap();
-            let name = t.trim_start_matches("/act/confsecrets/").trim_end_matches(":seal");
-            (name.to_string(), v["value"].as_str().unwrap().to_string())
+            (wh_name(t).to_string(), v["value"].as_str().unwrap().to_string())
         })
         .collect()
 }
@@ -1322,7 +1326,7 @@ fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &s
         .iter()
         .rposition(|(_, t, _)| t.split('?').next() == Some(recv.as_str()))
         .unwrap_or_else(|| panic!("{ctx}: the check never sent a request to {recv}"));
-    let del_secret = wh_pos(log, "DELETE", &format!("/act/confsecrets/{route_name}"));
+    let del_secret = wh_secret_pos(log, "DELETE", route_name);
     let del_verb = wh_pos(log, "DELETE", &format!("{recv}/code"));
     let (Some(secret), Some(verb)) = (del_secret, del_verb) else {
         panic!("{ctx}: teardown incomplete for {route_name}: verb delete {del_verb:?}, secret delete {del_secret:?}")
@@ -1482,11 +1486,10 @@ fn webhook_teardown_on_fail_pass_and_refused_deploy() {
         let entries = wh_entries(&log);
         for (id, name) in WH_CHECKS {
             assert_ne!(r.tag(id), "PASS", "{id}: {}", r.dump());
-            let put = wh_pos(&entries, "POST", &format!("/act/confsecrets/{name}:seal"))
-                .unwrap_or_else(|| panic!("{id}: no secret write"));
+            let put = wh_secret_pos(&entries, "PUT", name).unwrap_or_else(|| panic!("{id}: no secret write"));
             assert!(
-                wh_pos(&entries, "DELETE", &format!("/act/confsecrets/{name}")).is_some_and(|i| i > put),
-                "{id}: the secret {name} written before the refused deploy was left in the mount"
+                wh_secret_pos(&entries, "DELETE", name).is_some_and(|i| i > put),
+                "{id}: the secret {name} written before the refused deploy was left behind"
             );
         }
     }
@@ -1928,7 +1931,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 20] = [
+const PROPS_WRITERS: [(&str, &str, bool); 21] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1944,6 +1947,7 @@ const PROPS_WRITERS: [(&str, &str, bool); 20] = [
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
     ("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "acgv/{id}:bump", true),
+    ("AUTHZ/UPDATE-COMPARE-ACL", "confupdacl*/{id}:swap", true),
     ("AUTHZ/OBJLIST-FILTER", "confvault/{id}:op", true),
     ("AUTHZ/OBJLIST-PREFIX", "confpvault/{id}:op", true),
     ("ACL/PROP-MATCHER", "confmail/{id}:op", true),
@@ -1951,8 +1955,10 @@ const PROPS_WRITERS: [(&str, &str, bool); 20] = [
     ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
 
-const PROPS_WRITER_FEATURES: [&str; 12] = [
+const PROPS_WRITER_FEATURES: [&str; 14] = [
     "data-properties",
+    "object-cas",
+    "object-update",
     "object-binding",
     "put-null-removes",
     "property-inheritance",

@@ -2305,6 +2305,16 @@ pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<ObjectQuotaRefusal>())
 }
 
+/// Whether a failed write certainly changed nothing and never will. After any other error it may still commit: the
+/// answer can be lost, and a statement goes on when its caller has stopped waiting.
+pub(crate) fn definitely_refused(e: &io::Error) -> bool {
+    #[cfg(feature = "postgres")]
+    if crate::pg::refused_by_the_database(e) {
+        return true;
+    }
+    object_quota_refusal(e).is_some()
+}
+
 pub(crate) fn object_quota_error(owner: &str) -> io::Error {
     io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Objects })
 }
@@ -2896,6 +2906,24 @@ pub trait Store: Send + Sync {
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs>;
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
+
+    /// [`put_attrs`](Self::put_attrs) while the row is still `read`, what the caller read before (empty: there was no row).
+    /// `false`: it is not, and nothing was written. The owner and the bytes charged to it may not change. The caller holds
+    /// the path's lock; the condition is for what the lock cannot stop, a write whose answer was lost and that lands later.
+    /// The default suits a store where no write lands after its error.
+    fn put_attrs_if(&self, object_path: &str, attrs: &Attrs, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.put_attrs(object_path, attrs).map(|()| true)
+    }
+    /// [`delete_attrs`](Self::delete_attrs) while the row is still `read`, as in [`put_attrs_if`](Self::put_attrs_if).
+    fn delete_attrs_if(&self, object_path: &str, read: &Attrs) -> io::Result<bool> {
+        if self.get_attrs(object_path)? != *read {
+            return Ok(false);
+        }
+        self.delete_attrs(object_path).map(|()| true)
+    }
 
     /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
     /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn

@@ -304,8 +304,8 @@ limit. Its name follows the same rule as an uploaded verb's (camelCase,
 The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
 verb starts a call chain, its deadline also limits the verbs it calls.
 
-- After the deadline, `set_at`, `set_value_at`, `set_subject_at`, `remove_at`,
-  `delete_at`, `remove_bytes_at`, `publish`, `compose` and `block_on` fail with
+- After the deadline, `set_at`, `set_value_at`, `update_at`, `update_at_if` (and their `update_value_*` forms), `set_subject_at`, `remove_at`,
+  `delete_at`, `remove_bytes_at`, `publish`, `compose`, `compose_limited` and `block_on` fail with
   `timeout` and take no effect.
 - On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
   return `Ok`. The host discards those buffered writes.
@@ -353,12 +353,14 @@ identical capability cores so native and wasm behavior match:
 | `input()` | the request payload bytes |
 | `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
+| `update_at` / `update_at_if`, `update_value_at` / `update_value_at_if` | write only to an object that exists, and compare a property first (feature `object-update`), with string or JSON values; see [Write only to an object that exists](guides/object-data.md#write-only-to-an-object-that-exists) |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
 | `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
+| `compose_limited(verb, input, limits)` | `compose` with a [limit on this call](guides/composition.md#limit-one-call) (`CallLimits`: `fuel`, `wall_ms` or both, neither zero) |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`; the topic's [publish list](http-api.md#who-may-publish-to-a-topic) must admit it |
 | `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none when anonymous). `invoker()` fails the invocation with `forbidden` unless the spec sets `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner. Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
@@ -514,8 +516,8 @@ Both decisions are yours, and the server checks neither again. Whoever writes a 
 - The [metrics](operate/observability.md#metrics) count a refused call or delivery under the code in the table: the `reason` of `restact.webhook.deliveries`, and the outcome of `restact.egress.calls` and `restact.llm.calls`. No metric label holds the secret's name or any text of your lookup.
 - To test a lookup, build its input with `SecretRequest::new` and `SecretUse::connector` or `SecretUse::webhook`.
 - Never put a value in a log line or a panic message. The server drops the text of your errors, but it does not see what you print.
-- A lookup and `RESTACT_SECRETS_URL` or `RESTACT_SECRETS_MOUNT` together refuse the boot, and so do two lookups.
-- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`: there is nothing to manage here.
+- A lookup and `RESTACT_SECRETS_URL` together refuse the boot, and so do two lookups.
+- Discovery lists `webhook-verification` and `mediated-egress` as with the server's own secrets, but not `secrets-management`, and `/secrets` is `404`: there is nothing to manage here.
 - With `RESTACT_ISOLATION=process` only the server process asks. Build the lookup in `main` as usual; a worker never calls it, so connect to your service at the first lookup and not while you build it.
 
 ## Site checks
@@ -604,7 +606,7 @@ A check that refuses, fails or is late on an action's answer drops the writes he
 
 | Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| `conditional` | Writes to other objects and a `set-at-if` on any object, with the lifecycle hooks they fired |
+| `conditional` | Writes to other objects and a `set-at-if` or `update-at-if` on any object, with the lifecycle hooks they fired |
 | Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
 
 `Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
@@ -672,8 +674,8 @@ A preparation may cover `:get`. Storage runs no predicate, so a plain read of st
 and a listing withholds the object's values.
 
 `PrepareCall::read` reads one member of one stored object, once, with the caller's own permissions, and only if the
-subject you name owns the object. It never returns an inherited, default or shared value, or anything on the secrets
-mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does next, and the error
+subject you name owns the object. It never returns an inherited, default or shared value, or a secret, and its path has no
+leading slash. A read that fails refuses the call whatever the hook does next, and the error
 does not say why. Returning `None` refuses the call too.
 
 A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it

@@ -131,6 +131,63 @@ orderrows_of() { grep -o '"orderValue":"[^"]*"' | sed 's/^"orderValue":"//; s/"$
 qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
+# querySelect (feature verb-object-query-select) takes query's options and a list of names: each page is held against
+# query's for the same options, so only the carried properties may differ. Rank order differs from path order.
+Q_SEL='function invoke(i){ return JSON.stringify(obj.querySelect(JSON.parse(i))); }'
+# sel_page: the rows of a page and whether it continues. sel_keep NAMES: the same, each row cut down to NAMES.
+sel_page() { jq -cS '{objects, more: (.cursor != null)}'; }
+sel_keep() { jq -cS --argjson k "$1" '{objects: [.objects[] | .properties |= with_entries(select(.key as $n | $k | index($n)))], more: (.cursor != null)}'; }
+# sel_same DESC OPTIONS NAMES: query_select with OPTIONS and NAMES is query with OPTIONS, cut down to NAMES.
+sel_same() {
+  local d="$1" opts="$2" names="$3" full got want
+  full="$(q q:selbase "$opts")"
+  want="$(printf '%s' "$full" | sel_keep "$names" 2>/dev/null)"
+  got="$(q q:sel "$(jq -c --argjson k "$names" '. + {properties: $k}' <<<"$opts")")"
+  if [ -n "$want" ] && [ "$(printf '%s' "$got" | sel_page 2>/dev/null)" = "$want" ]; then ok "$d"; else bad "$d - wanted '$want', got '$got'"; fi
+}
+
+select_leg() { # select_leg <mode>
+  local m="$1" i row all got first next full cur
+  say "[$m] querySelect: query with a list of property names"
+  body "[$m] discovery advertises verb-object-query-select" '"verb-object-query-select"' "$B/.well-known/restact"
+  code "[$m] deploy q:selbase" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/act/modules?verb=q:selbase&kind=function&lang=text/javascript&$WALL"
+  code "[$m] deploy q:sel" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_SEL" "$B/act/modules?verb=q:sel&kind=function&lang=text/javascript&$WALL"
+  i=0
+  for row in 'c g' 'e h' 'a g' 'd g' 'b h'; do
+    i=$((i+1))
+    code "[$m] seed sel/$i" 201 -X PUT -H 'Content-Type: application/json' --data "{\"rk\":\"${row% *}\",\"grp\":\"${row#* }\",\"name\":\"n$i\",\"extra\":\"x$i\"}" "$B/act/sel/$i"
+  done
+  all='{"prefix":"sel/","limit":50}'
+  qbody "[$m] control: query carries every property" '"extra":"x1"' q:selbase "$all"
+  sel_same "[$m] querySelect: prefix and one name" "$all" '["name"]'
+  sel_same "[$m] querySelect: two names" "$all" '["name","extra"]'
+  sel_same "[$m] querySelect: orderBy a name not selected" '{"prefix":"sel/","orderBy":"rk","limit":50}' '["name"]'
+  sel_same "[$m] querySelect: descending" '{"prefix":"sel/","orderBy":"rk","descending":true,"limit":50}' '["name"]'
+  sel_same "[$m] querySelect: predicate on a name not selected" '{"prefix":"sel/","predicate":{"key":"grp","value":"g"},"limit":50}' '["name"]'
+  sel_same "[$m] querySelect: limit" '{"prefix":"sel/","orderBy":"rk","limit":2}' '["name"]'
+  got="$(q q:sel '{"prefix":"sel/","properties":["name"],"orderBy":"rk","descending":true,"predicate":{"key":"grp","value":"g"},"limit":2}' | jq -r '[.objects[].path] | join(",")' 2>/dev/null)"
+  [ "$got" = "sel/4,sel/1" ] && ok "[$m] querySelect: every option at once" || bad "[$m] querySelect: every option at once - got '$got'"
+  sel_same "[$m] querySelect: a name that is set nowhere is left out" "$all" '["name","nosuch"]'
+  sel_same "[$m] querySelect: the empty list selects nothing" '{"prefix":"sel/","orderBy":"rk","limit":50}' '[]'
+  got="$(q q:sel '{"prefix":"sel/","properties":[],"limit":50}' | jq -c '[.objects[].properties] | unique' 2>/dev/null)"
+  [ "$got" = '[{}]' ] && ok "[$m] querySelect: each row of the empty list has no property" || bad "[$m] querySelect: the empty list - got '$got'"
+
+  first="$(q q:sel '{"prefix":"sel/","properties":["name"],"orderBy":"rk","limit":2}')"
+  cur="$(printf '%s' "$first" | jq -c .cursor 2>/dev/null)"
+  next="$(q q:sel "{\"prefix\":\"sel/\",\"properties\":[\"grp\"],\"orderBy\":\"rk\",\"limit\":2,\"cursor\":${cur:-null}}")"
+  full="$(q q:selbase "{\"prefix\":\"sel/\",\"orderBy\":\"rk\",\"limit\":2,\"cursor\":$(q q:selbase '{"prefix":"sel/","orderBy":"rk","limit":2}' | jq -c .cursor 2>/dev/null)}" | sel_keep '["grp"]' 2>/dev/null)"
+  if [ -n "$full" ] && [ "$cur" != null ] && [ "$(printf '%s' "$next" | sel_page 2>/dev/null)" = "$full" ]; then
+    ok "[$m] querySelect: the cursor continues, with another selection"
+  else
+    bad "[$m] querySelect: the next page - wanted '$full', got '$next'"
+  fi
+
+  qbody "[$m] querySelect without properties is invalid-input" 'invalid-input' q:sel '{"prefix":"sel/"}'
+  qbody "[$m] querySelect with a string for properties is invalid-input" 'invalid-input' q:sel '{"prefix":"sel/","properties":"name"}'
+  qbody "[$m] querySelect with a number among the names is invalid-input" 'invalid-input' q:sel '{"prefix":"sel/","properties":["name",1]}'
+  qbody "[$m] querySelect with more than 1024 names is invalid-input" 'invalid-input' q:sel "$(jq -cn '{prefix:"sel/",properties:[range(1025)|"n\(.)"]}')"
+}
+
 # Just the cursor of a page (JSON `{"orderValue":..,"path":..}`, or `null`).
 Q_CUR='function invoke(i){ var p=obj.query(i ? JSON.parse(i) : {}); return JSON.stringify(p.cursor); }'
 # A child that sends a FORGED cursor, and a parent that composes it and reports whether
@@ -699,6 +756,7 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 
 matrix "inproc"
 typed_query_matrix "inproc"
+select_leg "inproc"
 # obj.query shows an object to a caller who may both read it and list it (ADR-0228). Runs as alice and bob.
 list_leg() { # list_leg <mode>
   local m="$1" AL=(-H "Authorization: Bearer $(mint alice)") BO=(-H "Authorization: Bearer $(mint bob)") J=(-H 'Content-Type: application/json')
@@ -790,6 +848,7 @@ say "Under process isolation (the capability runs in the worker over the same st
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
+select_leg "isolation"
 query_names_leg "isolation"
 wide_rows_leg "isolation"
 verb_page_leg "isolation"

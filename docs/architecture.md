@@ -76,7 +76,7 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | **`grants.rs`** | The delegation grants API (`/act/tokens/grants`), the token exchange, and client-actor code redemption. Answers 404 while `delegated-tokens` is not advertised. |
 | **`delegation.rs`** | The delegation record that rides beside a delegated principal, and the two refusals every edge draws from it. |
 | **`sub_tokens.rs`** | Path-scoped sub-tokens: minting (`POST /act/tokens/sub`) and the deny-only gate consulted at every `/act` entry point. |
-| **`secrets.rs`** | The external secrets backend seam. A value is written only by the server's `seal` verb (`server/seal.rs`). No verb or response ever resolves one; the mediated-egress splice and webhook verification are the only resolvers. |
+| **`secrets.rs`** | The external secrets backend seam. A value is written only by `PUT /secrets/<name>` (`server/secrets.rs`, records in `wasm_exec/data/secret_records.rs`). No verb or response ever resolves one; the mediated-egress splice and webhook verification are the only resolvers. |
 | **`llm.rs`** | The `llm` typed connector's dispatch, sent through the same `egress.rs` machinery as the mediated call. |
 | **`events.rs`** | The in-memory event bus: a bounded ring per topic for replay, plus a broadcast channel for live SSE fan-out. |
 | **`checkpoint.rs`** | Durable checkpoints (`POST /admin/checkpoint`, off unless `RESTACT_ADMIN_CHECKPOINT` is set) and the `@host/checkpoint` events. |
@@ -118,7 +118,7 @@ A component can reach only the capabilities its WIT world imports.
   as JavaScript globals. The runner is itself a component, so scripts follow the same execution
   path, capability checks and limits as WebAssembly verbs. Interpreting scripts avoids both
   per-upload compilation and exposure to a script compiler. A shared monty runner interprets
-  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `publish`, `obj`,
+  `text/x-python` uploads the same way, mapping `log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`,
   `caller` and `llm` to their matching imports.
 
 ### Composition

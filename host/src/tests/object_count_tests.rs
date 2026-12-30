@@ -45,10 +45,10 @@ use crate::store::{
 use crate::tests::anchored_definitions_tests::have_runner;
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
-use crate::tests::test_support::seal_request;
+use crate::tests::secrets_rig::Vault;
+use crate::tests::test_support::put_secret_request;
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::WasmtimeExecutor;
-
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 
 // ---- backends ------------------------------------------------------------------------------
 
@@ -135,35 +135,11 @@ impl Cfg {
     }
 }
 
-/// A secrets backend that counts the values written to it.
-struct CountingSink(AtomicUsize);
-impl crate::secrets::SecretsBackend for CountingSink {
-    fn put(&self, _key: &str, _value: &[u8]) -> io::Result<crate::secrets::SecretMeta> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, _key: &str) -> io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> io::Result<()> {
-        Ok(())
-    }
-    fn resolve(&self, _key: &str, _version: &str) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (object_count_tests)"
-    }
-}
-
 /// A host over `store` whose executor and state share ONE coordinator (as `serve()` wires them),
-/// with the JS tier when `runner` is given, a secrets mount over `sink`, and `sub:op` as the
+/// with the JS tier when `runner` is given, secrets over `vault`, and `sub:op` as the
 /// operator for `/admin/reown` and `/admin/reset`.
-fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>, sink: Arc<CountingSink>) -> Arc<AppState> {
-    state_with(store, cfg, runner, sink, |_| {})
+fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>, vault: Arc<Vault>) -> Arc<AppState> {
+    state_with(store, cfg, runner, vault, |_| {})
 }
 
 /// [`state`], with `setup` run on the executor before the host is built (native verbs).
@@ -171,7 +147,7 @@ fn state_with(
     store: Arc<dyn Store>,
     cfg: Cfg,
     runner: Option<&str>,
-    sink: Arc<CountingSink>,
+    vault: Arc<Vault>,
     setup: impl FnOnce(&mut WasmtimeExecutor),
 ) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> =
@@ -186,8 +162,7 @@ fn state_with(
     setup(&mut exec);
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-    exec.set_secrets_backend(sink);
+    exec.set_secrets_backend(vault.clone());
     let guard_on = cfg.auth;
     exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled()));
     let jwt = cfg.auth.then(|| SECRET.to_vec());
@@ -196,8 +171,8 @@ fn state_with(
     st.store = store;
     st.coordinator = coord;
     st.policy_inheritance = cfg.inheritance;
-    st.secrets_mount = Some(MOUNT.to_string());
     st.ancestry_guard = guard_on;
+    st.secrets_backend = Some(vault);
     st.reset_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
     let st = with_reown_policy(Arc::new(st), &["sub:op"]);
     if let Some(r) = runner {
@@ -207,7 +182,7 @@ fn state_with(
 }
 
 fn plain(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
-    state(store, cfg, runner, Arc::new(CountingSink(AtomicUsize::new(0))))
+    state(store, cfg, runner, Arc::new(Vault::default()))
 }
 
 // ---- requests and assertions ---------------------------------------------------------------
@@ -265,8 +240,8 @@ async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
     req(st, "PUT", &format!("/act/{path}"), Some(who), Some("application/octet-stream"), "raw-bytes").await
 }
 
-async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    respond(st, seal_request(Some(&token(who)), path, "s3cret")).await
+async fn put_secret(st: &Arc<AppState>, who: &str, name: &str) -> R {
+    respond(st, put_secret_request(Some(&token(who)), name, "s3cret")).await
 }
 
 async fn delete(st: &Arc<AppState>, who: &str, path: &str) -> R {
@@ -381,13 +356,13 @@ async fn h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing() {
     }
 }
 
-// ---- H2: blobs and secret mounts -----------------------------------------------------------
+// ---- H2: blobs and secrets ------------------------------------------------------------------
 
 async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret() {
     for b in backends(Some(2)) {
         let n = b.name;
-        let sink = Arc::new(CountingSink(AtomicUsize::new(0)));
-        let st = state(b.store.clone(), Cfg::PLAIN, None, sink.clone());
+        let vault = Arc::new(Vault::default());
+        let st = state(b.store.clone(), Cfg::PLAIN, None, vault.clone());
         let t = tag();
         let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
         assert_created(&put_json(&st, &alice, &format!("{t}/j")).await, &format!("[{n}]"));
@@ -396,23 +371,21 @@ async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret()
 
         assert_quota(&put_blob(&st, &alice, &format!("{t}/bl2")).await, &format!("[{n}] a blob creation"));
         assert!(!exists(&st, &format!("{t}/bl2")), "[{n}] no blob row stored");
-        let slot = format!("ws/{t}/secrets/s1");
-        assert_quota(&put_secret(&st, &alice, &slot).await, &format!("[{n}] a secret-slot creation"));
-        assert!(!exists(&st, &slot), "[{n}] no slot stored");
-        assert_eq!(
-            sink.0.load(Ordering::SeqCst),
-            0,
-            "[{n}] the refused creation wrote no value to the secrets backend"
-        );
+        let refused = format!("ws/{t}/s1");
+        assert_quota(&put_secret(&st, &alice, &refused).await, &format!("[{n}] a secret's creation"));
+        assert!(!exists(&st, &record_key(&refused)), "[{n}] no secret's record stored");
+        assert_eq!(vault.calls("put"), 0, "[{n}] the refused creation wrote no value to the secrets backend");
 
         let r = put_blob(&st, &alice, &format!("{t}/bl")).await;
         assert!(r.status.is_success(), "[{n}] overwriting a blob at the cap succeeds: {} {}", r.status, r.text);
 
-        // Controls: below the cap the same writes go through and the sink is live (the check above is not vacuous).
+        // Controls: below the cap the same writes go through and the backend is live (the check above is not vacuous).
         assert_created(&put_blob(&st, &bob, &format!("{t}/bb")).await, &format!("[{n}] control blob"));
-        let r = put_secret(&st, &bob, &format!("ws/{t}/secrets/s2")).await;
-        assert!(r.status.is_success(), "[{n}] control secret: {} {}", r.status, r.text);
-        assert_eq!(sink.0.load(Ordering::SeqCst), 1, "[{n}] control: an in-cap secret write reaches the backend");
+        let stored = format!("ws/{t}/s2");
+        let r = put_secret(&st, &bob, &stored).await;
+        assert!(r.status.is_success(), "[{n}] control secret");
+        assert!(exists(&st, &record_key(&stored)), "[{n}] control: its record is stored");
+        assert_eq!(vault.calls("put"), 1, "[{n}] control: an in-cap secret write reaches the backend");
         assert_eq!(count(&st, &alice), 2, "[{n}] alice's count is unchanged by all of it");
     }
 }
@@ -839,22 +812,16 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
             );
             spec.granted_data = true;
             let route = format!("{t}/{{id}}:mk");
-            let st = state_with(
-                spy.clone(),
-                Cfg::PLAIN.atomic(atomic),
-                None,
-                Arc::new(CountingSink(AtomicUsize::new(0))),
-                |exec| {
-                    exec.register_native_verb(
-                        &route,
-                        spec,
-                        Arc::new(|ctx| {
-                            ctx.set("k", "v")?;
-                            Ok(Vec::new())
-                        }),
-                    );
-                },
-            );
+            let st = state_with(spy.clone(), Cfg::PLAIN.atomic(atomic), None, Arc::new(Vault::default()), |exec| {
+                exec.register_native_verb(
+                    &route,
+                    spec,
+                    Arc::new(|ctx| {
+                        ctx.set("k", "v")?;
+                        Ok(Vec::new())
+                    }),
+                );
+            });
             let (held, target, intruder) = (format!("{t}/held"), format!("{t}/7"), format!("{t}/intruder"));
             seed(&st, &held, &alice);
             let inner = b.store.clone();
@@ -1779,6 +1746,52 @@ async fn h5e_a_binary_writes_hook_counts_the_pending_creations() {
     }
 }
 
+/// The same, fired by an update at the call; only a component reaches `update-at-if` and `update-at` here.
+async fn h5e_an_updates_hook_counts_the_pending_creations() {
+    let Some(runner) = have_runner() else { return };
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+    let Ok(wasm) = std::fs::read(probe) else {
+        crate::tests::require_artifact::missing(
+            crate::tests::require_artifact::Artifact::Demo,
+            "obj_remove_probe.wasm",
+        );
+        return;
+    };
+    for (what, op) in [("an update-at hook", "updat $t/h/1 j w"), ("an update-at-if hook", "updatif $t/h/1 j w v")] {
+        let case = HookCase {
+            stored: &[("a", "alice"), ("h/1", "alice")],
+            marks: vec![("mark", serde_json::json!(["quota"]))],
+            ..HookCase::new(what, 2, Value::Null, Value::Null)
+        };
+        for b in backends(Some(case.cap)) {
+            let n = format!("{}: {}", b.name, case.what);
+            let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+            let t = tag();
+            let alice = who(&t, "alice");
+            seed_for_hook(&st, &t, "h/1", "alice");
+            seed_mark(&st, &t, "mark");
+            let deploy = Request::builder()
+                .method("POST")
+                .uri(format!("/act/modules?verb={t}/{{id}}:upd&kind=action&exec=public&object=allow&wall_ms=30000"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token(&alice)))
+                .header(header::CONTENT_TYPE, "application/wasm")
+                .body(Body::from(wasm.clone()))
+                .expect("request");
+            let r = respond(&st, deploy).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy obj-remove-probe: {}", r.text);
+            deploy_hook(&st, &t, &n, &on("onChange", serde_json::json!([["at", "$t/x"]]), "mark")).await;
+            let ops = format!("set k v\n{}", op.replace("$t", &t));
+            let r = req(&st, "POST", &format!("/act/{t}/a:upd"), Some(&alice), Some("text/plain"), &ops).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation is admitted: {}", r.text);
+            assert_eq!(r.text, "ok\nok", "[{n}] what each call saw");
+            assert_left(&st, &t, &case, &n);
+            let attrs = st.store.get_attrs(&format!("{t}/h/1")).expect("get_attrs");
+            assert_eq!(attrs.str_of("j"), Some("w"), "[{n}] the update is stored");
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Skip {
     HooksOff,
@@ -1806,19 +1819,13 @@ async fn h5e_a_skipped_hook_leaves_the_call_as_it_was() {
         for b in backends(Some(case.cap)) {
             let n = format!("{}: {what}", b.name);
             let mut quotas = None;
-            let st = state_with(
-                b.store.clone(),
-                Cfg::PLAIN,
-                Some(&runner),
-                Arc::new(CountingSink(AtomicUsize::new(0))),
-                |exec| {
-                    exec.set_hooks_enabled(skip != Skip::HooksOff);
-                    if skip == Skip::RegistrantOverQuota {
-                        exec.set_quotas(None, Some(1000));
-                    }
-                    quotas = Some(exec.ctx().quotas().clone());
-                },
-            );
+            let st = state_with(b.store.clone(), Cfg::PLAIN, Some(&runner), Arc::new(Vault::default()), |exec| {
+                exec.set_hooks_enabled(skip != Skip::HooksOff);
+                if skip == Skip::RegistrantOverQuota {
+                    exec.set_quotas(None, Some(1000));
+                }
+                quotas = Some(exec.ctx().quotas().clone());
+            });
             let t = tag();
             seed_mark(&st, &t, "mark");
             deploy_run_and_own(&st, &t, &n).await;
@@ -2452,6 +2459,7 @@ async fn h5e_object_count_across_a_lifecycle_hook_cases() {
     crate::tests::test_support::run_async_cases!(
         h5e_a_hooks_creation_counts_the_pending_creations_of_the_invocation_that_fired_it,
         h5e_a_binary_writes_hook_counts_the_pending_creations,
+        h5e_an_updates_hook_counts_the_pending_creations,
         h5e_a_skipped_hook_leaves_the_call_as_it_was,
         h5e_hooks_at_the_depth_limit_leave_the_call_as_it_was,
         h5e_a_cap_adds_no_row_read_for_a_composed_write,

@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0131 — Offline reown: `restactd reown` (restact#392)
 
-Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Driven by restact#392, the offline
+Proposed 2026-10-27; accepted 2026-10-27. Driven by restact#392, the offline
 half; the audit half is
 ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door to D3's recovery that
 `RESTACT_ADMIN_REOWN` does not gate, and the provenance subject it records; D1, D6), ADR-0124 (its
@@ -49,21 +49,19 @@ An offline reset stays out of scope.
 
 ```
 restactd reown --from SUBJECT --to SUBJECT --path PATH [--subtree] [--dry-run] [--yes] [--json]
-               [--no-secrets]
 ```
 
 - The flags are the HTTP body's members under the names `restact admin reown` uses, so a runbook
   line reads the same for both doors. `--path` is required, as `path` is in the body (ADR-0111,
   alternative 11). ADR-0124's grammar holds: clap 4 derive through `try_parse_from`, a value that
   begins with `-` only in the `--from=-x` form, a usage error exits 2 with clap's message on stderr,
-  and no server setting comes from argv. `--no-secrets` sets nothing: it declares that the server
-  runs without a secrets mount (D5).
+  and no server setting comes from argv.
 - The values pass ADR-0111 D3's rules through the function the handler uses (D2), with the same
   reason text. A value the route answers `400` for exits 2 here before anything is opened.
   `from: anonymous` is allowed; `to` may not be `anonymous` or begin with `client:`.
 - The command reads, through the server's own parsing functions, `RESTACT_DATA_DIR`,
-  `RESTACT_DATABASE_URL` with its TLS rule and `RESTACT_PG_ALLOW_PLAINTEXT`, the PostgreSQL pool
-  settings, and `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` (D5). It reads no authentication
+  `RESTACT_DATABASE_URL` with its TLS rule and `RESTACT_PG_ALLOW_PLAINTEXT` and the PostgreSQL pool
+  settings. It reads no secrets setting (D5), no authentication
   setting and not `RESTACT_ADMIN_REOWN`, needs no token, and runs whether or not the server's
   configuration has authentication. Its authority is access to the store: write access to the data
   directory, or the credentials in the database URL.
@@ -97,7 +95,7 @@ A new module, `host/src/reown.rs`, holds everything both doors share. Neither do
    write through `put_attrs_owner_move`, which moves ADR-0129's count with the owner. It returns
    whether it moved the object. This is the only object owner write in the host, and both doors use it.
 5. `run(env, request, progress, on_item)` is `reown_blocking` without the `AppState`: verbs
-   then objects, each sorted, every verb inside `management::verb_section`, the secret-mount skip,
+   then objects, each sorted, every verb inside `management::verb_section`, the count of secrets left behind,
    dry-run counting, and `Progress` updated item by item. `on_item` is called after each item
    commits (or is selected, on a dry run). The command prints from it; the handler passes a no-op.
 6. `Progress`, with `body()` (the HTTP `200` body) and `audit_message(operator, request, progress,
@@ -122,7 +120,6 @@ pub(crate) struct Env<'a> {
     pub store: &'a dyn Store,
     pub coordinator: &'a dyn Coordinator,
     pub verbs: &'a dyn MoveVerb,
-    pub secrets_mount: Option<&'a str>,
     pub updated_by: &'a str, // the HTTP operator, or "restactd:reown" (D6)
 }
 pub(crate) fn run(env: &Env<'_>, req: &ReownRequest, progress: &mut Progress,
@@ -205,18 +202,8 @@ An object changes only in `$owner` and `$provenance`. No hook fires and no event
 Schedules, subscriptions, grants, sub-tokens, explicit `sub:` entries and byte tallies stay where
 ADR-0111 D5 leaves them; the per-owner object count (ADR-0129) moves with the owner.
 
-Secret-mount slots are skipped and counted, which needs the mount pattern. The command classifies
-`RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` with the server's decision function and opens no
-backend. A usable pair gives its pattern. A pair with one half missing, an unknown scheme or an
-`http(s)` URL on a build without OpenBao exits 2, since the server would refuse to start with it.
-
-The mount is never assumed absent. With both variables unset, the command
-refuses unless `--no-secrets` declares that the server runs without a mount: it exits 2 before
-opening the store, a dry run included, with
-`restactd reown: no secrets mount is configured; set RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT
-as the server has them, or pass --no-secrets if the server runs without one`. `--no-secrets` with
-either variable set exits 2 too, naming the variable that is set. One stderr line names the mount in
-effect, or says `--no-secrets` declared none (residual risk 2).
+Secrets are counted and never moved ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) D9). Their records have keys of their
+own in the store, so the command needs no secrets setting and opens no backend.
 
 ### D6. The actor
 
@@ -225,12 +212,12 @@ Each moved object's provenance gets `updated: {"subject": "restactd:reown", "at"
 names no principal. It contains `:`, which ADR-0121 refuses in subjects from OIDC and the trusted
 header unless `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon` admits it, so by default only an HS256 token
 signed with the server's secret can carry it, and that signer can already act as any subject.
-Provenance is display-only and grants nothing (residual risk 8).
+Provenance is display-only and grants nothing (residual risk 7).
 
 Every real move writes the audit line on stderr, finished or not, with the text the server logs for
 an HTTP reown, from `audit_message`:
 `warning: admin reown by 'restactd:reown': '<from>' -> '<to>' at '<path>' (subtree=<b>): <v> verbs,
-<o> objects, <s> secret slots skipped[ (stopped part-way)]`. The command installs a stderr-only
+<o> objects, <s> secrets skipped[ (stopped part-way)]`. The command installs a stderr-only
 operator-log layer at `warn`, so store and coordinator warnings raised during the run reach the
 operator too, and it starts no exporter whatever the `OTEL_*` variables say.
 
@@ -242,7 +229,7 @@ verbs then objects in the HTTP body's order, then one line when the run is done:
 ```
 verb <route> runs-as-cleared=<b> invoker-cleared=<b> paused=<b>
 object <path>
-done from=<from> to=<to> path=<path> subtree=<b> dry-run=<b> verbs=<n> objects=<n> secret-slots-skipped=<n>
+done from=<from> to=<to> path=<path> subtree=<b> dry-run=<b> verbs=<n> objects=<n> secrets-skipped=<n>
 ```
 
 - Every field from argv or the store goes through `egress::escape_field`, so each is one token with
@@ -250,7 +237,7 @@ done from=<from> to=<to> path=<path> subtree=<b> dry-run=<b> verbs=<n> objects=<
   `true` or `false`, counts are decimal. Each line is flushed as it is written.
 - A dry run prints the same lines with `dry-run=true`. With no change to the store in between, a
   dry run's stdout and the real run's differ only in that field.
-- Secret slots are counted and not listed, as on HTTP.
+- Secrets are counted and not listed, as on HTTP.
 - The done line is printed only on success. After a failure stdout ends at the last committed item,
   stderr has the reason and the audit line, and the exit is 1.
 - `--json` prints, instead, one line on success: the HTTP `200` body for the same request
@@ -270,7 +257,7 @@ ADR-0125 D4's table, as that ADR anticipated:
 |---|---|
 | 0 | Done, including a dry run and a run that matched nothing. |
 | 1 | Could not complete: a restore marker; a store error before or during the move (stdout lists what committed, and the audit line ends `(stopped part-way)`); a PostgreSQL connection or query failure; a panic in the engine, caught, audited and reported. |
-| 2 | Usage or configuration: bad flags; a value ADR-0111 D3 refuses; a real move without `--yes` off a terminal; a declined prompt; no store; a database URL on a build without PostgreSQL, or one the TLS rule refuses; a data directory that is not a store root; a partial secrets configuration; secrets settings neither set nor declared off with `--no-secrets`, or `--no-secrets` beside a set one; a schema mismatch. |
+| 2 | Usage or configuration: bad flags; a value ADR-0111 D3 refuses; a real move without `--yes` off a terminal; a declined prompt; no store; a database URL on a build without PostgreSQL, or one the TLS rule refuses; a data directory that is not a store root; a schema mismatch. |
 | 3 | The filesystem cannot lock. |
 | 6 | Busy: a server or another command holds the data directory. |
 
@@ -291,9 +278,8 @@ code. What it can gain:
   redeploys or re-registers.
 - A forged lock holder text changes only a message or an exit code, and forging it takes write
   access to the data directory (ADR-0125 D1).
-- No slot moves by omission: an operator who runs the command without the server's secrets settings
-  is refused (D5), so a forgotten environment cannot hand `from`'s secret-mount slots to `to`, which
-  ADR-0111 D5 forbids.
+- No secret moves by omission: secrets are told apart from objects by their key, not by a setting (D5), so a forgotten
+  environment cannot hand `from`'s secrets to `to`, which ADR-0111 D5 forbids.
 
 Argv and the environment are the operator's (ADR-0124 D1). No caller reaches the command over the
 network, so the M3 posture, which governs HTTP callers, is not involved. The command adds a second
@@ -330,11 +316,7 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
    all three commands. Not adopted.
 9. **A dry run that takes the lock.** Previewing would need downtime. Rejected (D3).
 10. **No confirmation**, as `restore` has none. Rejected (D1).
-11. **Persist the secrets mount in the store, or assume none when the variables are unset.** The
-    first changes the store format for one command. The second moves slots whenever the operator
-    forgets the server's environment, which ADR-0111 D5 forbids. Rejected for the refusal and
-    `--no-secrets` (D5), at the cost of one flag for operators without secrets.
-12. **Text output only.** Scripts that handle both doors would parse two formats, and the parity
+11. **Text output only.** Scripts that handle both doors would parse two formats, and the parity
     test could not compare bytes. Rejected for `--json`.
 
 ## Consequences
@@ -364,24 +346,18 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
    (ADR-0111 residual risks 7 and 9). On a single node the command adds the deploy race the HTTP
    route's critical section would have covered. A second `--dry-run` shows whether anything was
    undone, and a re-run finishes the move.
-2. **The secrets mount comes from the command's environment.** Slots cannot be told apart from
-   other objects by their stored content, so the command trusts the mount the operator gives it. A
-   forgotten environment is refused (D5). What remains is an operator who passes `--no-secrets` for
-   a server that has a mount, or a pair that differs from the server's: either moves the slots the
-   server would skip. The stderr line names the mount in effect, and the documentation says to run
-   with the server's environment, as for `checkpoint`.
-3. **No durable audit line.** It lasts as long as the stderr the operator keeps; the server's
+2. **No durable audit line.** It lasts as long as the stderr the operator keeps; the server's
    operator log and exporter never see it. Object provenance records the move; a verb record does
    not, as on HTTP.
-4. **Not atomic** (ADR-0111 residual risk 4). An interrupted run leaves a partial move; stdout
+3. **Not atomic** (ADR-0111 residual risk 4). An interrupted run leaves a partial move; stdout
    lists every committed item, and a re-run finishes.
-5. **Demo routes revert.** Bootstrap re-deploys them as anonymous-owned on start (ADR-0111
+4. **Demo routes revert.** Bootstrap re-deploys them as anonymous-owned on start (ADR-0111
    residual risk 10), and an offline move of one is undone at the next start.
-6. **A dry run beside a live filesystem server is a moving snapshot**, and the real run, under the
+5. **A dry run beside a live filesystem server is a moving snapshot**, and the real run, under the
    lock, may move a different set.
-7. **The lock is held while the prompt waits.** A server started meanwhile exits, and its restart
+6. **The lock is held while the prompt waits.** A server started meanwhile exits, and its restart
    policy retries until the operator answers.
-8. **The provenance label can be borrowed.** A host that admits colon subjects lets its identity
+7. **The provenance label can be borrowed.** A host that admits colon subjects lets its identity
    provider issue `restactd:reown`, whose own writes would then read as an offline move. Such an
    operator can reserve the prefix with `RESTACT_RESERVED_SUBJECT_PREFIXES=restactd:`. Provenance
    decides nothing, so the cost is a misleading display.
@@ -394,4 +370,4 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
   D4, ADR-0129.
 - `host/src/admin_reown.rs`, `host/src/wasm_exec/manage.rs` (`reown`), `host/src/management.rs`
   (`verb_section`), `host/src/datadir_lock.rs`, `host/src/cli/checkpoint.rs`,
-  `host/src/secrets.rs` (`decide`, `mount_matches`), `host/src/pg/mod.rs` (`connect_worker`).
+  `host/src/pg/mod.rs` (`connect_worker`).

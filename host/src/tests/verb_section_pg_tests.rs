@@ -356,7 +356,6 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
             store: b_store.as_ref(),
             coordinator: b_co.as_ref(),
             verbs: &mover,
-            secrets_mount: None,
             updated_by: "op",
             lock_anchors: true,
             mark: crate::replay_floor::MarkSource::None,

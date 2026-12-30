@@ -80,10 +80,11 @@ fn sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots() {
     let stub = OpenBaoStub::start(&format!("{ip}:0"));
     let port = stub.port;
     let (_dir, token_file) = make_token_file();
+    // Sign-in is configured, so the warning about secrets without it is not a second line.
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("http://{ip}:{port}/secret")),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
     ]);
     let stderr = host.stderr_text();
     let warnings = warning_lines(&stderr);
@@ -124,7 +125,6 @@ fn sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", "http://evil.invalid#@127.0.0.1/secret"),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -160,7 +160,6 @@ fn sec_url_query_token_is_refused_at_boot_never_silently_accepted() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret?tok=QSENTINEL")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -193,7 +192,6 @@ fn sec_url_fragment_is_refused_at_boot_never_silently_accepted() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret#QSENTINEL")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -227,7 +225,6 @@ fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{closed}/secret")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -251,7 +248,6 @@ fn sec_url_plaintext_http_localhost_literal_is_silent() {
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://localhost:{closed}/secret")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -272,7 +268,6 @@ fn sec_url_plaintext_http_loopback_ipv6_is_silent() {
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://[::1]:{closed}/secret")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -295,7 +290,6 @@ fn sec_url_https_to_nonloopback_host_is_silent() {
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("https://{ip}:{closed}/secret")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -339,7 +333,6 @@ fn sec_url_query_and_mount_never_leak_when_a_query_string_is_present() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://{ip}:{port}/OPENBAOMOUNTSENTINEL?tok=OPENBAOQSENTINEL")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -379,7 +372,6 @@ fn sec_url_userinfo_is_refused_at_boot_never_silently_accepted() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://HARDENUSER:HARDENPASS@127.0.0.1:{port}/secret")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -411,7 +403,6 @@ fn sec_url_unknown_scheme_fatal_never_leaks_a_query_token() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", "ftp://vault.internal/secret?tok=OPENBAOQSENTINEL"),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,
@@ -432,7 +423,6 @@ fn sec_url_missing_mount_fatal_never_leaks_a_query_token() {
     let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", "http://vault.internal:8200?tok=OPENBAOQSENTINEL"),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
         BOUNDED_WAIT,

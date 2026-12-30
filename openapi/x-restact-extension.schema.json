@@ -53,6 +53,7 @@
         "data-plane",
         "code-management",
         "composition",
+        "composition-limits",
         "active-properties",
         "events",
         "lifecycle-hooks",
@@ -74,9 +75,11 @@
         "object-query",
         "object-listing-prefix",
         "verb-object-query",
+        "verb-object-query-select",
         "object-self-path",
         "object-remove",
         "object-delete",
+        "object-update",
         "object-set-subject",
         "put-null-removes",
         "typed-values",
@@ -176,7 +179,7 @@
           "enum": ["none", "same-origin", "listed-origins"]
         },
         "verify": {
-          "description": "Present when the verb is a verified webhook receiver (feature `webhook-verification`). The host checks the request's signature before the verb runs and answers 403 `signature-invalid` otherwise. A descriptor names the scheme only, never the secret reference.",
+          "description": "Present when the verb is a verified webhook receiver (feature `webhook-verification`). The host checks the request's signature before the verb runs and answers 403 `signature-invalid` otherwise. A descriptor names the scheme only, never the name of the secret.",
           "type": "object",
           "additionalProperties": false,
           "required": ["scheme"],

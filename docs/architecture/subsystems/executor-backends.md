@@ -108,8 +108,8 @@ implementations must give clients the same observable behavior.
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
   itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
   parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
-  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
-  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  resolved connector prefix, which the worker installs on its engine before it runs the
+  verb, so the born-governed rule decides the same way in both backends. The worker re-runs
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
@@ -199,7 +199,8 @@ with each verb's owner and read policy, through `Store::visit_declarations`: one
 on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
-runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
+runs the conformance suite twice (in-process + process isolation; its `postgres` leg does the same against a PostgreSQL
+store, only when named), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
 
 ## Blob reads are bounded

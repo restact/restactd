@@ -22,18 +22,24 @@
 //! to the host for, resolved by name in `run`'s dispatch loop:
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
+//!   * `compose_limited(verb, input="", fuel=None, wall_ms=None)` → compose.invoke-limited
 //!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.update_at(path, name, value)` /
+//!     `obj.update_at_if(path, name, value, expected=None, compare=None)` → the same writes,
+//!     never creating the object;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
 //!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
 //!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
-//!     back as `cursor=`).
+//!     back as `cursor=`);
+//!     `obj.query_select(prefix, properties, order_by=None, ...)` → the same page with only the
+//!     named properties of each row.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
@@ -751,13 +757,26 @@ fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
     ExtFunctionResult::Error(host_exc("invalid-input", detail.as_ref()))
 }
 
-/// The argument `name`, given positionally at `index` or by keyword. A Python `None`
-/// reads as absent. Both forms at once is an error, as in Python.
-fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
+/// The argument `name` as given, positionally at `index` or by keyword. Both forms at once is an
+/// error, as in Python.
+fn raw_arg<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
     match (args.arg(index), args.kwarg(name)) {
         (Some(_), Some(_)) => Err(format!("`{name}` was given twice")),
-        (a, k) => Ok(a.or(k).filter(|v| !is_none(*v))),
+        (a, k) => Ok(a.or(k)),
     }
+}
+
+/// `raw_arg` with a Python `None` read as absent.
+fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
+    Ok(raw_arg(args, index, name)?.filter(|v| !is_none(*v)))
+}
+
+/// Refuse an extra positional or a keyword outside `names`.
+fn check_names(method: &str, args: &CallArgs, names: &[&str]) -> Result<(), String> {
+    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(format!("`{method}` takes {}", names.join(", ")));
+    }
+    Ok(())
 }
 
 /// The value of the string-keyed attribute or dict entry `name` of a dataclass or dict.
@@ -777,41 +796,46 @@ fn str_member(o: ObjectRef<'_>, name: &str, what: &str) -> Result<String, String
 /// error (`script-error`). Both reach the caller as 422.
 type QueryArgs = (String, Option<String>, bool, Option<(String, String)>, u32, Option<object::QueryCursor>);
 
-fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
-    const NAMES: [&str; 6] = ["prefix", "order_by", "descending", "predicate", "limit", "cursor"];
-    if args.args().len() > NAMES.len() {
-        return Err("query takes at most 6 arguments".to_string());
+const QUERY_NAMES: [&str; 6] = ["prefix", "order_by", "descending", "predicate", "limit", "cursor"];
+const QUERY_SELECT_NAMES: [&str; 7] =
+    ["prefix", "properties", "order_by", "descending", "predicate", "limit", "cursor"];
+
+fn read_query_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<QueryArgs, String> {
+    if args.args().len() > names.len() {
+        return Err(format!("{method} takes at most {} arguments", names.len()));
     }
     for (k, _) in args.kwargs() {
-        if !k.as_str().is_some_and(|n| NAMES.contains(&n)) {
-            return Err("query got an unexpected keyword argument".to_string());
+        if !k.as_str().is_some_and(|n| names.contains(&n)) {
+            return Err(format!("{method} got an unexpected keyword argument"));
         }
     }
-    let text = |i: usize| -> Result<Option<String>, String> {
-        match arg_or_kw(args, i, NAMES[i])? {
+    let arg = |name: &str| match names.iter().position(|n| *n == name) {
+        Some(i) => arg_or_kw(args, i, name),
+        None => Ok(None),
+    };
+    let text = |name: &str| -> Result<Option<String>, String> {
+        match arg(name)? {
             None => Ok(None),
-            Some(v) => {
-                v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{}` must be a string", NAMES[i]))
-            }
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{name}` must be a string")),
         }
     };
-    let prefix = text(0)?.unwrap_or_default();
-    let order_by = text(1)?;
-    let descending = match arg_or_kw(args, 2, "descending")? {
+    let prefix = text("prefix")?.unwrap_or_default();
+    let order_by = text("order_by")?;
+    let descending = match arg("descending")? {
         None => false,
         Some(v) => v.as_bool().ok_or("`descending` must be a bool")?,
     };
-    let predicate = match arg_or_kw(args, 3, "predicate")? {
+    let predicate = match arg("predicate")? {
         None => None,
         Some(p) => Some((str_member(p, "key", "`predicate`")?, str_member(p, "value", "`predicate`")?)),
     };
-    let limit = match arg_or_kw(args, 4, "limit")? {
+    let limit = match arg("limit")? {
         None => 0,
         Some(v) => v.as_int().and_then(|n| u32::try_from(n).ok()).ok_or("`limit` must be a non-negative integer")?,
     };
     // The cursor is OPAQUE by contract: a verb threads back what it was handed. The host seals
     // it; one it did not issue for this exact query and caller fails with `invalid-input`.
-    let cursor = match arg_or_kw(args, 5, "cursor")? {
+    let cursor = match arg("cursor")? {
         None => None,
         Some(c) => Some(object::QueryCursor {
             order_value: str_member(c, "order_value", "`cursor`")?,
@@ -822,7 +846,7 @@ fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
 }
 
 fn query_call(args: &CallArgs) -> ExtFunctionResult {
-    match read_query_args(args) {
+    match read_query_args("query", args, &QUERY_NAMES) {
         Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
@@ -832,24 +856,88 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
-/// The arguments of `obj.set(name, value)` / `set_at(path, name, value)` /
-/// `set_at_if(path, name, value, expected=None)`, each given positionally or by keyword. The
-/// string parameters are strict; `value` is any non-None Python value; `expected` None or left
-/// out means "iff absent". A bad one is `invalid-input` (the host is never called).
+/// One past the host's limit on `query_select`'s names: it refuses that list, and the runner holds no more of a longer one.
+const PROPERTY_NAMES_READ_MAX: usize = 1025;
+
+/// `query_select`'s `properties`: a list or tuple of str, which may be empty.
+fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
+    let bad = || "`properties` must be a list or tuple of str".to_string();
+    if !matches!(unstable::node(v), MontyNode::List(_) | MontyNode::Tuple(_)) {
+        return Err(bad());
+    }
+    let items = v.items().ok_or_else(bad)?;
+    items.into_iter().take(PROPERTY_NAMES_READ_MAX).map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
+}
+
+/// `query`'s arguments with `prefix` and `properties` required. A `prefix` of `None` is the whole store, as in `query`.
+fn read_query_select_args(args: &CallArgs) -> Result<(QueryArgs, Vec<String>), String> {
+    let query = read_query_args("query_select", args, &QUERY_SELECT_NAMES)?;
+    raw_arg(args, 0, "prefix")?.ok_or("`prefix` is required")?;
+    let properties = arg_or_kw(args, 1, "properties")?.ok_or("`properties` is required")?;
+    Ok((query, property_names(properties)?))
+}
+
+fn query_select_call(args: &CallArgs) -> ExtFunctionResult {
+    match read_query_select_args(args) {
+        Ok(((prefix, order_by, descending, predicate, limit, cursor), properties)) => {
+            let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+            let order_by = order_by.as_deref();
+            let page =
+                object::query_select(&prefix, order_by, descending, predicate, limit, cursor.as_ref(), &properties);
+            conv_result(query_page_to_monty(page))
+        }
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// An optional limit of `compose_limited`: a non-negative int no larger than `max`. A bool or a
+/// float is not one.
+fn limit_arg(args: &CallArgs, index: usize, name: &str, max: u64) -> Result<Option<u64>, String> {
+    let Some(v) = arg_or_kw(args, index, name)? else {
+        return Ok(None);
+    };
+    let n = match unstable::node(v) {
+        MontyNode::Int(i) => u64::try_from(*i).ok(),
+        // Bounded first: the decimal conversion is quadratic in the digit count.
+        MontyNode::BigInt(i) if i.bits() <= 64 => i.to_string().parse().ok(),
+        _ => None,
+    };
+    n.filter(|n| *n <= max).map(Some).ok_or_else(|| format!("`{name}` must be an integer from 0 to {max}"))
+}
+
+/// `compose_limited(verb, input="", fuel=None, wall_ms=None)`. No limit, or a zero, is the host's
+/// to refuse.
+fn read_compose_limited(args: &CallArgs) -> Result<(String, String, compose::CallLimits), String> {
+    check_names("compose_limited", args, &["verb", "input", "fuel", "wall_ms"])?;
+    let verb = arg_or_kw(args, 0, "verb")?.ok_or("`verb` is required")?;
+    let verb = verb.as_str().ok_or("`verb` must be a string")?.to_string();
+    let input = match raw_arg(args, 1, "input")? {
+        None => String::new(),
+        Some(v) => v.as_str().ok_or("`input` must be a string")?.to_string(),
+    };
+    let fuel = limit_arg(args, 2, "fuel", u64::MAX)?;
+    let wall_ms = limit_arg(args, 3, "wall_ms", u64::from(u32::MAX))?.map(|n| n as u32);
+    Ok((verb, input, compose::CallLimits { fuel, wall_ms }))
+}
+
+fn compose_limited_call(args: &CallArgs) -> ExtFunctionResult {
+    match read_compose_limited(args) {
+        Ok((verb, input, limits)) => compose_result(compose::invoke_limited(&verb, input.as_bytes(), limits)),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// The arguments of `obj.set`, `set_at`, `set_at_if`, `update_at` and `update_at_if`, each given
+/// positionally or by keyword. The string parameters are strict; `value` is any non-None Python
+/// value; `expected` None or left out means the property is absent. A bad one is `invalid-input`
+/// (the host is never called).
 fn write_args(
     method: &str,
     args: &CallArgs,
     names: &[&str],
 ) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
-    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
-        return Err(format!("`{method}` takes {}", names.join(", ")));
-    }
-    let get = |i: usize| -> Result<Option<ObjectRef<'_>>, String> {
-        match (args.arg(i), args.kwarg(names[i])) {
-            (Some(_), Some(_)) => Err(format!("`{}` was given twice", names[i])),
-            (a, k) => Ok(a.or(k)),
-        }
-    };
+    check_names(method, args, names)?;
+    let get = |i: usize| raw_arg(args, i, names[i]);
     let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
     let mut strs = Vec::with_capacity(n_str);
     for (i, n) in names.iter().enumerate().take(n_str) {
@@ -864,17 +952,27 @@ fn write_args(
     Ok((strs, value, expected))
 }
 
+/// `update_at_if`'s `compare`: a str, or None or left out for `name` itself.
+fn compare_arg(args: &CallArgs) -> Result<Option<String>, String> {
+    let v = arg_or_kw(args, 4, "compare")?;
+    v.map(|v| v.as_str().map(str::to_string).ok_or_else(|| "`compare` must be a string".to_string())).transpose()
+}
+
 fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
     let names: &[&str] = match method {
         "set" => &["name", "value"],
-        "set_at" => &["path", "name", "value"],
-        _ => &["path", "name", "value", "expected"],
+        "set_at" | "update_at" => &["path", "name", "value"],
+        "set_at_if" => &["path", "name", "value", "expected"],
+        _ => &["path", "name", "value", "expected", "compare"],
     };
-    match write_args(method, args, names) {
-        Ok((s, v, e)) => unit_result(match method {
+    // `compare` is refused above for every method that does not name it.
+    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args)?))) {
+        Ok(((s, v, e), compare)) => unit_result(match method {
             "set" => object::set(&s[0], &v),
             "set_at" => object::set_at(&s[0], &s[1], &v),
-            _ => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+            "set_at_if" => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+            "update_at" => object::update_at(&s[0], &s[1], &v),
+            _ => object::update_at_if(&s[0], &s[1], &v, e.as_ref(), compare.as_deref()),
         }),
         Err(m) => invalid_input(m),
     }
@@ -972,7 +1070,7 @@ fn ret(v: MontyObject) -> ExtFunctionResult {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "api_root", "compose", "publish"];
+const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
 /// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
@@ -994,6 +1092,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| {
             compose_result(compose::invoke(&v, i.as_bytes()))
         }),
+        // compose_limited(verb, input?, fuel?, wall_ms?) → compose.invoke-limited (feature composition-limits).
+        "compose_limited" if bare => compose_limited_call(args),
         // publish(topic, name, data?) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
@@ -1041,6 +1141,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
         "query" if on(OBJ_INSTANCE) => query_call(args),
         "set_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        // obj.update_at / obj.update_at_if: writes that never create (feature object-update).
+        "update_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        "update_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        "query_select" if on(OBJ_INSTANCE) => query_select_call(args),
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
         "shape_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p))))
@@ -1670,7 +1774,7 @@ mod tests {
         // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         let mut externals = EXTERNALS.to_vec();
         externals.sort_unstable();
-        assert_eq!(externals, ["api_root", "compose", "log", "publish"]);
+        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish"]);
         // restact#558: `llm` resolves as a global, like `obj` and `caller`.
         assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
@@ -1842,6 +1946,7 @@ mod tests {
             "zip",
             "llm",
             "compose",
+            "compose_limited",
             "publish",
             "log",
             "api_root",
@@ -1942,6 +2047,7 @@ mod tests {
             "query",
             "query",
             "query_all",
+            "query_select",
             "remove",
             "remove_at",
             "remove_bytes",
@@ -1960,6 +2066,8 @@ mod tests {
             "shape_at",
             "subject",
             "subject_kind",
+            "update_at",
+            "update_at_if",
         ]
         .iter()
         .chain(EXTERNALS.iter())
@@ -1986,6 +2094,7 @@ mod tests {
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
+            ("compose_limited", "bare"),
             ("delete", "on(OBJ_INSTANCE)"),
             ("delete_at", "on(OBJ_INSTANCE)"),
             ("get", "on(OBJ_INSTANCE)"),
@@ -2003,6 +2112,7 @@ mod tests {
             ("query", "on(OBJ_INSTANCE)"),
             ("query", "on(REQUEST_INSTANCE)"),
             ("query_all", "on(REQUEST_INSTANCE)"),
+            ("query_select", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),
@@ -2021,6 +2131,8 @@ mod tests {
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
             ("subject_kind", "on(CALLER_INSTANCE)"),
+            ("update_at", "on(OBJ_INSTANCE)"),
+            ("update_at_if", "on(OBJ_INSTANCE)"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -2042,10 +2154,14 @@ mod tests {
             "def method",
             "\ndef api_root",
             "def header",
+            "def compose_limited",
+            "def update_at(",
+            "def update_at_if",
+            "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
         }
-        for g in ["import api_root", "request", "response"] {
+        for g in ["import api_root", "compose_limited", "request", "response"] {
             assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
         }
     }
@@ -2155,6 +2271,7 @@ mod tests {
         "log",
         "api_root",
         "compose",
+        "compose_limited",
         "publish",
         "request",
         "response",
@@ -2412,6 +2529,221 @@ mod tests {
         }
     }
 
+    /// `compose_limited`, `obj.update_at`, `obj.update_at_if` and `obj.query_select` hand each argument,
+    /// positional, by keyword or mixed, to its own import parameter.
+    #[test]
+    fn limited_compose_update_and_select_calls_map_their_arguments() {
+        let limited = |args: [&str; 4]| call("compose::invoke_limited", &args);
+        let update = |args: [&str; 3]| call("object::update_at", &args);
+        let update_if = |args: [&str; 5]| call("object::update_at_if", &args);
+        let select = |args: [&str; 7]| call("object::query_select", &args);
+        let cases: Vec<(&str, &str, Call)> = vec![
+            ("limited_verb_only", "compose_limited('v')", limited(["v", "", "<none>", "<none>"])),
+            ("limited_positional", "compose_limited('v', 'i', 5, 7)", limited(["v", "i", "5", "7"])),
+            ("limited_kwargs", "compose_limited(wall_ms=7, fuel=5, input='i', verb='v')", limited(["v", "i", "5", "7"])),
+            ("limited_mixed", "compose_limited('v', 'i', wall_ms=7)", limited(["v", "i", "<none>", "7"])),
+            ("limited_fuel_only", "compose_limited('v', fuel=5)", limited(["v", "", "5", "<none>"])),
+            ("limited_none_limits", "compose_limited('v', 'i', None, None)", limited(["v", "i", "<none>", "<none>"])),
+            ("limited_zero", "compose_limited('v', fuel=0, wall_ms=0)", limited(["v", "", "0", "0"])),
+            (
+                "limited_maxima",
+                "compose_limited('v', fuel=2**64-1, wall_ms=2**32-1)",
+                limited(["v", "", "18446744073709551615", "4294967295"]),
+            ),
+            ("update_positional", "obj.update_at('p', 'n', 'v')", update(["p", "n", "v"])),
+            ("update_kwargs", "obj.update_at(value={'a': 1}, name='n', path='p')", update(["p", "n", "json:{\"a\":1}"])),
+            ("update_mixed", "obj.update_at('p', 'n', value=5)", update(["p", "n", "json:5"])),
+            ("if_defaults", "obj.update_at_if('p', 'n', 'v')", update_if(["p", "n", "v", "<none>", "<none>"])),
+            ("if_positional", "obj.update_at_if('p', 'n', 'v', 'old', 'k')", update_if(["p", "n", "v", "old", "k"])),
+            (
+                "if_kwargs",
+                "obj.update_at_if(compare='k', expected=5, value='v', name='n', path='p')",
+                update_if(["p", "n", "v", "json:5", "k"]),
+            ),
+            ("if_mixed", "obj.update_at_if('p', 'n', 'v', compare='k')", update_if(["p", "n", "v", "<none>", "k"])),
+            ("if_none", "obj.update_at_if('p', 'n', 'v', None, None)", update_if(["p", "n", "v", "<none>", "<none>"])),
+            (
+                "select_defaults",
+                "obj.query_select('a/', ['x', 'y'])",
+                select(["a/", "<none>", "false", "<none>", "0", "<none>", r#"["x", "y"]"#]),
+            ),
+            ("select_empty", "obj.query_select('', [])", select(["", "<none>", "false", "<none>", "0", "<none>", "[]"])),
+            (
+                "select_tuple",
+                "obj.query_select('a/', ('x', 'y'))",
+                select(["a/", "<none>", "false", "<none>", "0", "<none>", r#"["x", "y"]"#]),
+            ),
+            (
+                "select_prefix_none",
+                "obj.query_select(None, ['x'])",
+                select(["", "<none>", "false", "<none>", "0", "<none>", r#"["x"]"#]),
+            ),
+            (
+                "select_prefix_none_kwarg",
+                "obj.query_select(prefix=None, properties=['x'])",
+                select(["", "<none>", "false", "<none>", "0", "<none>", r#"["x"]"#]),
+            ),
+            (
+                "select_positional",
+                "obj.query_select('a/', ['x'], 'n', True, {'key': 'k', 'value': 'v'}, 3, {'order_value': 'o', 'path': 'a/b'})",
+                select(["a/", "n", "true", "k=v", "3", "o|a/b", r#"["x"]"#]),
+            ),
+            (
+                "select_kwargs",
+                "obj.query_select(cursor={'order_value': 'o', 'path': 'a/b'}, limit=3, predicate={'key': 'k', 'value': 'v'}, descending=True, order_by='n', properties=['x'], prefix='a/')",
+                select(["a/", "n", "true", "k=v", "3", "o|a/b", r#"["x"]"#]),
+            ),
+            (
+                "select_mixed",
+                "obj.query_select('a/', ['x'], limit=2)",
+                select(["a/", "<none>", "false", "<none>", "2", "<none>", r#"["x"]"#]),
+            ),
+        ];
+        for (label, src, want) in cases {
+            assert_eq!(recorded(label, src), vec![want], "{label}");
+        }
+    }
+
+    /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a str.
+    #[test]
+    fn query_select_reads_at_most_one_name_past_the_host_limit() {
+        let passed = |names: &str| {
+            take_calls();
+            let src = format!("def invoke(i):\n    obj.query_select('', {names})\n    return 'ok'\n");
+            let result = run(src.as_bytes(), b"").map(|_| ());
+            (result, take_calls())
+        };
+        let want = |names: Vec<String>| {
+            let names = format!("{names:?}");
+            vec![call("object::query_select", &["", "<none>", "false", "<none>", "0", "<none>", &names])]
+        };
+        for (n, read) in [(1024, 1024), (1025, 1025), (5000, 1025)] {
+            let (result, calls) = passed(&format!("['p' + str(j) for j in range({n})]"));
+            result.unwrap_or_else(|e| panic!("{n} names: {e:?}"));
+            assert_eq!(calls, want((0..read).map(|j| format!("p{j}")).collect()), "{n} names");
+        }
+        let (result, calls) = passed("['x'] * 1024 + [1]");
+        assert_eq!(result.expect_err("the 1025th name is checked").code, "invalid-input");
+        assert_eq!(calls, vec![]);
+        let (result, calls) = passed("['x'] * 1025 + [1]");
+        result.unwrap_or_else(|e| panic!("a name past the bound is not read: {e:?}"));
+        assert_eq!(calls, want(vec!["x".to_string(); 1025]));
+    }
+
+    /// A bad argument of the same four calls is a catchable `invalid-input` raised before any import.
+    #[test]
+    fn limited_compose_update_and_select_calls_refuse_bad_arguments() {
+        let cases: &[(&str, &str)] = &[
+            ("limited_no_args", "compose_limited()"),
+            ("limited_verb_none", "compose_limited(None)"),
+            ("limited_verb_int", "compose_limited(1)"),
+            ("limited_input_int", "compose_limited('v', 1)"),
+            ("limited_input_none", "compose_limited('v', None)"),
+            ("limited_fuel_negative", "compose_limited('v', fuel=-1)"),
+            ("limited_fuel_fraction", "compose_limited('v', fuel=1.5)"),
+            ("limited_fuel_bool", "compose_limited('v', fuel=True)"),
+            ("limited_fuel_whole_float", "compose_limited('v', fuel=5.0)"),
+            ("limited_wall_bool", "compose_limited('v', wall_ms=True)"),
+            ("limited_fuel_nan", "compose_limited('v', fuel=float('nan'))"),
+            ("limited_fuel_str", "compose_limited('v', fuel='5')"),
+            ("limited_fuel_list", "compose_limited('v', fuel=[5])"),
+            ("limited_fuel_past_u64", "compose_limited('v', fuel=2**64)"),
+            ("limited_wall_negative", "compose_limited('v', wall_ms=-1)"),
+            ("limited_wall_fraction", "compose_limited('v', wall_ms=1.5)"),
+            ("limited_wall_str", "compose_limited('v', wall_ms='5')"),
+            ("limited_wall_past_u32", "compose_limited('v', wall_ms=2**32)"),
+            ("limited_wall_bad_beside_good_fuel", "compose_limited('v', 'i', 5, -1)"),
+            ("limited_five_positionals", "compose_limited('v', 'i', 1, 1, 1)"),
+            ("limited_unknown_kwarg", "compose_limited('v', wallMs=1)"),
+            ("limited_twice", "compose_limited('v', 'i', 5, fuel=5)"),
+            ("update_no_value", "obj.update_at('p', 'n')"),
+            ("update_value_none", "obj.update_at('p', 'n', None)"),
+            ("update_path_int", "obj.update_at(1, 'n', 'v')"),
+            ("update_name_none", "obj.update_at('p', None, 'v')"),
+            ("update_four", "obj.update_at('p', 'n', 'v', 'x')"),
+            ("update_unknown_kwarg", "obj.update_at('p', 'n', 'v', expected='x')"),
+            ("update_twice", "obj.update_at('p', 'n', 'v', path='q')"),
+            ("if_no_value", "obj.update_at_if('p', 'n')"),
+            ("if_value_none", "obj.update_at_if('p', 'n', None)"),
+            ("if_value_none_kwarg", "obj.update_at_if('p', 'n', value=None, expected='e')"),
+            ("if_expected_tuple", "obj.update_at_if('p', 'n', 'v', (1,))"),
+            ("if_path_int", "obj.update_at_if(1, 'n', 'v')"),
+            ("if_compare_int", "obj.update_at_if('p', 'n', 'v', 'e', 1)"),
+            ("if_six", "obj.update_at_if('p', 'n', 'v', 'e', 'k', 'x')"),
+            ("if_unknown_kwarg", "obj.update_at_if('p', 'n', 'v', bogus=1)"),
+            ("select_no_args", "obj.query_select()"),
+            ("select_no_properties", "obj.query_select('a/')"),
+            ("select_no_prefix", "obj.query_select(properties=['x'])"),
+            ("select_properties_none", "obj.query_select('a/', None)"),
+            ("select_properties_str", "obj.query_select('a/', 'x')"),
+            ("select_properties_int", "obj.query_select('a/', 1)"),
+            ("select_properties_dict", "obj.query_select('a/', {'x': 'y'})"),
+            ("select_properties_int_item", "obj.query_select('a/', ['x', 1])"),
+            ("select_properties_none_item", "obj.query_select('a/', [None])"),
+            ("select_prefix_int", "obj.query_select(5, ['x'])"),
+            ("select_order_by_int", "obj.query_select('a/', ['x'], order_by=7)"),
+            ("select_descending_int", "obj.query_select('a/', ['x'], descending=1)"),
+            ("select_predicate_str", "obj.query_select('a/', ['x'], predicate='k=v')"),
+            ("select_limit_negative", "obj.query_select('a/', ['x'], limit=-1)"),
+            ("select_cursor_int", "obj.query_select('a/', ['x'], cursor=5)"),
+            ("select_unknown_kwarg", "obj.query_select('a/', ['x'], orderBy='n')"),
+            ("select_eight", "obj.query_select('a/', ['x'], None, False, None, 1, None, 7)"),
+            ("select_twice", "obj.query_select('a/', ['x'], properties=['y'])"),
+        ];
+        for (label, src) in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label}: {out}");
+            let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+    }
+
+    /// The host's error code reaches the script unchanged.
+    #[test]
+    fn limited_compose_and_update_calls_pass_the_host_error_code_through() {
+        use super::test_host::set_error;
+        let calls = [
+            ("compose::invoke_limited", "compose_limited('v', fuel=1)"),
+            ("object::update_at", "obj.update_at('p', 'n', 'v')"),
+            ("object::update_at_if", "obj.update_at_if('p', 'n', 'v', 'e')"),
+        ];
+        for code in ["not-found", "precondition-failed", "call-limit", "unsupported-feature"] {
+            set_error(code, "double says no");
+            for (func, src) in calls {
+                take_calls();
+                let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+                let e = run(uncaught.as_bytes(), b"").expect_err(src);
+                assert_eq!(e.code, code, "{src}: {e:?}");
+                let reached: Vec<&str> = take_calls().iter().map(|c| c.func).collect();
+                assert_eq!(reached, [func], "{src}");
+                let caught = format!(
+                    "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+                );
+                let out = String::from_utf8(run(caught.as_bytes(), b"").unwrap()).unwrap();
+                assert!(out.starts_with("caught:") && out.contains(code), "{src}: {out}");
+            }
+        }
+    }
+
+    /// `obj.query_select` returns the page shape of `obj.query`.
+    #[test]
+    fn query_select_returns_the_page_shape_of_query() {
+        super::test_host::set_row("a/1", "x", "val");
+        let out = run(
+            b"def invoke(i):\n    p = obj.query_select('a/', ['x'])\n    r = p.objects[0]\n    return [r.path, r.properties['x'], r.order_value, p.cursor.path, p.cursor.order_value]\n",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"["a/1","val","a/1","a/1","a/1"]"#);
+    }
+
     /// Host double canned values/errors and typed `json` property-value parsing/round-trip (#859).
     #[test]
     fn host_double_and_json_property_values() {
@@ -2527,6 +2859,10 @@ mod tests {
             ("caller_set", "caller.set('k', 'v')"),
             ("caller_set_at", "caller.set_at('p', 'n', 'v')"),
             ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
+            ("caller_update_at", "caller.update_at('p', 'n', 'v')"),
+            ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
+            ("llm_query_select", "llm.query_select('p', [])"),
+            ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),
             ("caller_shape", "caller.shape()"),
             ("caller_path", "caller.path()"),

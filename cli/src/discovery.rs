@@ -140,7 +140,7 @@ pub struct HttpVerbDescriptor {
     pub request_query: Vec<String>,
     pub redirects: Option<String>,
     /// The signature scheme gating the verb (ADR-0161 D22). Present means only a signed delivery
-    /// reaches it; the secret reference is never in discovery.
+    /// reaches it; the name of the secret is never in discovery.
     pub verify: Option<VerifyDescriptor>,
 }
 

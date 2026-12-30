@@ -546,51 +546,6 @@ else
   say "skip: verb-level set-bytes legs need obj-probe (cargo-component) and openssl"
 fi
 
-# A binary value stored at a slot path BEFORE a secrets mount covers it is never served afterwards
-# and the next mediated write drops its reference. Same data dir, restarted with the mount; both
-# backends; the HTTP GET and (when obj-probe is built) the verb tier's get-bytes / get-bytes-at.
-mount_matrix() {  # mount_matrix <label> [extra env...]
-  local label="$1"; shift
-  say "Pre-mount binary value on a secrets mount path — $label"
-  local sdir sfile tok slot=ws/w1/secrets/k other=ws/w1/pages/logo
-  sdir="$(mktemp -d "$TMP/secrets.XXXXXX")"; chmod 700 "$sdir"; sfile="$sdir/secrets.json"
-  printf '{}' > "$sfile"; chmod 600 "$sfile"
-  tok="$(mint alice)"
-  start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
-  printf 'PRE-MOUNT-PNG-BYTES' > "$TMP/pre.png"
-  code "[$label] (no mount yet) PUT binary at the future slot" 201 -X PUT -H "Authorization: Bearer $tok" \
-       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/act/$slot"
-  code "[$label] (no mount yet) PUT binary at a non-mount path" 201 -X PUT -H "Authorization: Bearer $tok" \
-       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/act/$other"
-  body "[$label] (no mount yet) the slot serves its bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_SECRETS_URL="file:$sfile" \
-       RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' "$@" || return
-  nbody "[$label] GET of the slot never serves the pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  nbody "[$label] GET (Accept: image/png) never serves them" 'PRE-MOUNT-PNG-BYTES' -H 'Accept: image/png' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  local h; h="$(curl -gs -o /dev/null -D - -H "Authorization: Bearer $tok" "$B/act/$slot" | tr -d '\r')"
-  case "$h" in *'content-type: image/png'*) bad "[$label] the slot is still answered as image/png";; *) ok "[$label] the slot is not answered as image/png";; esac
-  # A slot answers as a mount object with no blob: its metadata representation carries the usual
-  # weak representation ETag, never the blob's content hash.
-  local bsha; bsha="$(sha256sum "$TMP/pre.png" | cut -d' ' -f1)"
-  case "$h" in *"$bsha"*) bad "[$label] the slot GET carries a content-hash ETag";; *) ok "[$label] the slot GET carries no blob ETag";; esac
-  # ADR-0148: the slot ETag is an opaque keyed tag now, so only its presence and not-the-hash are pinned.
-  case "$h" in *'etag: "'*) ok "[$label] the slot GET carries an ETag";; *) bad "[$label] the slot GET carries no ETag ($h)";; esac
-  body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$other"
-  if [ -n "$OP" ]; then
-    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$slot:probe&kind=action&$WALL"
-    body "[$label] VERB get-bytes on the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary 'bytes' "$B/act/$slot:probe"
-    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/wasm' --data-binary @"$OP" "$B/act/modules?verb=$other:probe&kind=action&$WALL"
-    body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/act/$other:probe"
-    body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/act/$other:probe"
-  fi
-  code "[$label] a seal of the slot" 200 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"sk-test-rotated"}' "$B/act/$slot:seal"
-  nbody "[$label] after the seal: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  nbody "[$label] after the seal: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  stop_host; rm -rf "$DATA"; DATA=
-}
-mount_matrix "in-process"
-mount_matrix "process-isolation" RESTACT_ISOLATION=process
-
 # restact#999: a store error reading a binary value is NOT "no such object". On the filesystem store,
 # damage the blob file behind a stored `$blob` reference and read it three ways (HTTP GET, and when obj-probe
 # is built a verb's get-bytes / get-bytes-at), on both backends:

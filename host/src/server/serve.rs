@@ -151,14 +151,8 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
-    // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
-    // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
-    // unreachable/unusable backend, or an OpenBao URL this binary can't yet
-    // serve) is fatal here rather than discovered on first use — same posture
-    // as `open_backends`'s bad RESTACT_DATABASE_URL below. Captured (not
-    // discarded, unlike tranche (a)): wired into `wexec` below via
-    // `set_secrets_backend`, once the executor exists, so the mediated mount
-    // (D4, tranche c) can reach it.
+    // Secrets backend selection + boot interlock (ADR-0087 D3): a backend that cannot be used is fatal here rather than
+    // discovered on first use. Wired into `wexec` below, once the executor exists.
     // An embedder's own lookup replaces it, so the two together are refused before the backend is opened.
     let secret_lookup = match builder.checked_secret_lookup(crate::secrets::built_in_configured()) {
         Ok(l) => l,
@@ -170,7 +164,7 @@ pub(crate) async fn serve(
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
     // What webhooks and connectors need: a value can be looked up, wherever it is kept.
     let secrets_in_service = secrets_backend.is_some() || secret_lookup.is_some();
-    // One wrapped backend for the mount's writers and every reader, so a write on this node drops
+    // One wrapped backend for the writes at /secrets and every reader, so a write on this node drops
     // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
     let (secrets_backend, webhook_keys) = match secrets_backend {
         Some(b) => {
@@ -419,12 +413,14 @@ pub(crate) async fn serve(
     wexec.set_verb_cap(verb_cap);
     wexec.install_publish_default(publish_default);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
-    // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
-    // mediated mount (D4) can reach it — a worker's own executor never gets
-    // this (`build_worker_executor` never calls it; a worker never serves the
-    // HTTP data plane, so `secret_seal`/`secret_mount_delete` are
-    // unreachable there in the first place).
+    // ADR-0087: only this process holds the backend, never a worker.
     if let Some(backend) = secrets_backend.clone() {
+        if !auth_configured {
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_SECRETS_URL is set and no authentication is configured: every caller is the same anonymous owner, so any of them can replace, delete and use every secret"
+            );
+        }
         wexec.set_secrets_backend(backend);
     }
     if let Some(lookup) = secret_lookup.clone() {
@@ -437,7 +433,7 @@ pub(crate) async fn serve(
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
     // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
     // host is byte-identical to one built before the ADR; set WITHOUT
-    // secrets in service, the ADR-0087 mount or an embedder's lookup (or without a
+    // secrets in service, `RESTACT_SECRETS_URL` or an embedder's lookup (or without a
     // declared connector prefix) → refuses to start; set with both → the surface
     // exists and discovery advertises `mediated-egress`. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
@@ -501,22 +497,6 @@ pub(crate) async fn serve(
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
     builder.apply(&wexec);
-    // The secrets mount's `seal` (ADR-0087), pinned over what the store already indexed.
-    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS)
-        .map_err(|e| {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            BootError::refused(e)
-        })?;
-    wexec.set_request_deadline_ms(request_timeout_ms);
-    crate::secrets::warn_shadowed_seal(&wexec.pin_configured_secret_seal());
-    // An embedder's own verb of the reserved name would never run, so the start is refused.
-    if let Some(route) = wexec.registry().reserved_natives().first() {
-        let line = format!(
-            "fatal: the native verb {route} uses the name seal, which is reserved while RESTACT_SECRETS_MOUNT is set"
-        );
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
-        return Err(BootError::refused(line));
-    }
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
@@ -861,6 +841,8 @@ pub(crate) async fn serve(
     let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
     // 0 = unbounded; a cap of 0 or above u32::MAX makes `POST /admin/reset` refuse, since it cannot hold the budget.
     let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
+    let request_timeout_ms =
+        env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS).map_err(boot_fatal)?;
     let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
     let body_budget = body_budget::from_env().map_err(boot_fatal)?;
     match &body_budget {
@@ -964,12 +946,6 @@ pub(crate) async fn serve(
         // source the engine's gate reads, so they can't disagree.
         governed_creation: crate::wasm_exec::governed_creation_from_env(),
         ancestry_guard: ancestry_guard.is_on(),
-        // ADR-0087 D3/D7: the secrets mount pattern, from the SAME env source
-        // the engine's `ExecCtx::secrets_mount_pattern` reads (and, transitively,
-        // whether the boot-verified backend was actually opened above) — so
-        // discovery's `secrets-management` token and the data plane's own mount
-        // check can't drift from the engine or from each other.
-        secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
@@ -990,6 +966,7 @@ pub(crate) async fn serve(
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,
@@ -1103,6 +1080,7 @@ pub(crate) async fn serve(
     let state_host_configured = state.host_allowlist.is_configured();
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
+    let accepted_ops = state.accepted_ops.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     // Both read before `state` moves: the slot step classifies under the router's own delegation
     // answer, and the shares take the budget the state holds.
@@ -1306,6 +1284,9 @@ pub(crate) async fn serve(
     // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
     // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     let (first_signal, second_signal) = shutdown_signals();
+    let hurry = listen::when_set(second_signal.clone());
+    let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+    let (serving, served) = tokio::sync::oneshot::channel::<()>();
     let main_loop = listen::serve_with_limits(
         listener,
         app,
@@ -1325,13 +1306,44 @@ pub(crate) async fn serve(
         )),
         _ => None,
     };
-    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
-        let _ = checkpoint_stop_tx.send(true);
-        if let Some(lock) = &stopping_lock {
-            lock.mark_stopping();
+    let listeners =
+        listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
+            let _ = stopped_tx.send(tokio::time::Instant::now());
+            let _ = checkpoint_stop_tx.send(true);
+            if let Some(lock) = &stopping_lock {
+                lock.mark_stopping();
+            }
+        });
+    // Beside the connections' drain, not after it: a slow client must not extend the time in which operations start.
+    let window =
+        start_window(request_timeout_ms, env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS));
+    let wait_secs = drain_deadline(request_timeout_ms).as_millis().div_ceil(1000);
+    let operations = async {
+        let signalled = stopped.await.unwrap_or_else(|_| tokio::time::Instant::now());
+        // A supervisor with a short grace period kills the host before the line below, so the first signal says it too.
+        let waiting = accepted_ops.waiting();
+        if waiting > 0 {
+            tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them");
         }
-    })
-    .await;
+        let quiet = async {
+            let _ = served.await;
+        };
+        // Logged when the door closes, not at the end: the process may be killed while a running operation is waited for.
+        let closed_out = |unstarted: usize| {
+            if unstarted > 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key");
+            }
+        };
+        accepted_ops.drain(signalled + window, hurry, quiet, closed_out).await
+    };
+    let (ended, ()) = tokio::join!(
+        async {
+            let ended = listeners.await;
+            drop(serving);
+            ended
+        },
+        operations
+    );
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
@@ -1465,6 +1477,12 @@ fn install_compile_ceiling(
 pub(crate) fn drain_deadline(request_timeout_ms: u64) -> std::time::Duration {
     let ms = if request_timeout_ms == 0 { wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
     std::time::Duration::from_millis(ms).saturating_add(std::time::Duration::from_secs(5))
+}
+
+/// How long after the first signal the host still starts accepted operations: one that starts by then can use the whole
+/// wall-clock ceiling and still end within the drain deadline (ADR-0166).
+pub(crate) fn start_window(request_timeout_ms: u64, max_verb_wall_ms: u64) -> std::time::Duration {
+    drain_deadline(request_timeout_ms).saturating_sub(std::time::Duration::from_millis(max_verb_wall_ms))
 }
 
 /// Two watches, set on the first and on the second SIGINT (Ctrl-C) or SIGTERM (container stop, k8s rollout): the first
