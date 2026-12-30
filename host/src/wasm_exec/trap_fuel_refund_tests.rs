@@ -29,6 +29,7 @@ use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::webhook::account_tests::lookup;
 use crate::quota::Quotas;
 use crate::tests::link_at_deploy_tests::opts;
+use crate::Executor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -397,6 +398,26 @@ fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
             l.fuel
         );
     }
+}
+
+/// A verb that starts while the ticker is behind gets its whole wall: the ticks still owed come from before its start.
+/// Every guest call, composed call, hook and deploy-time check arms its deadline in the one place this goes through.
+#[test]
+fn a_verb_that_starts_while_the_ticker_is_behind_is_not_stopped_early() {
+    let store: Arc<dyn VerbStore> = Arc::new(crate::store::MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("executor");
+    let r = route("behind");
+    let spin = guest(false, "(loop $l (br $l))");
+    let mut o = opts(VerbKind::Action, false, false);
+    o.limits = Limits { fuel: 100_000_000_000, wall_clock_ms: 50, ..Limits::default() };
+    Executor::deploy(&exec, &r, &spin, o).expect("deploys");
+    exec.ctx.epoch = Arc::new(super::lifecycle::EpochClock::overdue(Duration::from_millis(400)));
+    let started = Instant::now();
+    let result = Executor::invoke(&exec, &r, None, &who("alice"), Vec::new());
+    let ran = started.elapsed();
+    assert!(matches!(result, Err(InvokeError::Timeout)), "stopped by its wall: {result:?}");
+    // Far over its own 50 ms, and with room for what the engine's real ticker owes at the start.
+    assert!(ran >= Duration::from_millis(300), "the 40 ticks owed at its start are not its own: it ran {ran:?}");
 }
 
 // ---- a composition tree ---------------------------------------------------------------------------------

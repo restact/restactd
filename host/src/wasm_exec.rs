@@ -401,6 +401,8 @@ pub(crate) struct ExecCtx {
     /// ADR-0173 D4: the pairwise key and the disclosure settings, handed in like the page-token key.
     identity: Arc<crate::identity::IdentityConfig>,
     linker: Arc<Linker<HostState>>,
+    /// How far the engine's epoch lags behind the time, for the deadline of a call that starts now.
+    epoch: Arc<lifecycle::EpochClock>,
     /// The loaded-component cache (ADR-0168): byte-bounded, fair-share evicting; runner shas are pinned.
     pre_cache: Arc<Mutex<pre_cache::PreCache<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
@@ -7227,7 +7229,9 @@ fn instantiate_and_call(
     let mut store = Store::new(engine, state);
     store.set_max_component_handles(max_handles);
     store.limiter(|s| s);
-    store.set_epoch_deadline(deadline);
+    // The ticks the epoch still lacks were spent before this call.
+    let owed = store.data().ctx.epoch.owed();
+    store.set_epoch_deadline(deadline.saturating_add(owed));
     if let Err(e) = store.set_fuel(fuel) {
         return (Err(InvokeError::Internal(format!("the fuel budget could not be set: {e}"))), store, None);
     }

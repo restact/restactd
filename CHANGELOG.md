@@ -315,6 +315,8 @@ Other new limits and refusals are marked **Breaking**, above and below. Two entr
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - Some refused writes no longer search under the object's lock.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
+- A verb that computes without a pause ends close to its wall-clock limit where the system wakes the host's timer thread late, as macOS does and a starved machine can. The limit used to stretch with every late wake, so such a verb could run until its compute limit ended it.
+- The conformance runner no longer reports `OPT/COMPLIMIT-INVALID` as failed on a machine whose clock moves in coarse steps. Two of its generated names could be equal.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A script verb that throws the host-error tag without the `U+0001` that ends the code is answered `422` `script-error`. The text after the tag used to be read as the code.
 - In a JavaScript HTTP verb, a global `handle` that is not a function counts as not defined, and the host calls `invoke`. The call used to be refused `invalid-input`.
