@@ -376,6 +376,14 @@ Both lists are read at startup, and each node reads its own environment, so set 
 
 The list is read at startup, and each node reads its own environment, so set the same value on every node.
 
+### `403` when an operator writes to an object with an accessor
+
+```text
+<route> is an accessor you do not own or did not write, so nothing ran. Repeat the request with X-Restact-Operator-Exempt: run-accessor to run it, or, on PUT and DELETE, skip-accessor to act on the stored object without it
+```
+
+This answers a `PUT`, `PATCH`, `POST` or `DELETE` on an object by one of the `RESTACT_ADMIN_REOWN` subjects. Send `X-Restact-Operator-Exempt: run-accessor` to run the accessor, or `skip-accessor` on a `PUT` or `DELETE` to act on the stored object. With the client that is `--run-accessor` or `--skip-accessor` on `restact put` and `restact rm`. See [An operator's object write and accessor verbs](../http-api.md#an-operators-object-write-and-accessor-verbs).
+
 ### `409 object-binding` when deleting an object
 
 Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. With no object at the path, create it again first. If that create is refused, clear the reason: for `ancestor-claim` the owners of what lies below remove it, under governed creation send a `$policy`, and for `quota` delete another object of yours. The list may be incomplete when it holds 16, so repeat until the object goes.
