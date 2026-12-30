@@ -328,7 +328,7 @@ Keep the snapshot intact. Let `restactd restore` verify the files and move the o
 In the image the server is the main process, so restore runs in a one-off container on the same volume while the server's container is stopped. The same goes for an offline checkpoint:
 
 ```sh
-docker stop restactd
+docker stop -t 75 restactd
 docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/checkpoint-1792512000-0
 docker start restactd
 ```

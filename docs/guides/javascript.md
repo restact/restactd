@@ -243,8 +243,6 @@ form you have (`"pairwise"` or `"real"`).
 
 To record the real subject, call `obj.setSubject(name)`. On a pairwise host,
 callers outside the verb owner’s chain need the `identity:disclose` scope.
-If your runner lacks `subjectKind`, `setSubject` or `setSubjectAt`, rebuild
-it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -259,12 +257,19 @@ function invoke(input) {
 }
 ```
 
-Deploy the function above as util:whoami before calling it. Without
-authentication, every caller is anonymous. Look for these fields in the result,
+Save the function above as whoami.js and deploy it.
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @whoami.js \
+  'localhost:8080/act/modules?verb=util:whoami&kind=function&lang=text/javascript'
+```
+
+Call it with `curl localhost:8080/act/util:whoami`. Without authentication, every caller is anonymous. Look for these fields in the result,
 `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`, along with the
 host’s identity mode in the kind field. The missing subject is
 `undefined`, so `JSON.stringify` leaves it out. On an authenticated host,
-try a bearer token for `alice` with `roles: ["editor"]`.
+use a bearer token for `alice` with `roles: ["editor"]`. Create the `util`
+object with a `PUT` and deploy the verb with that token first, then call it.
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
@@ -304,8 +309,11 @@ An undeclared call is refused with `403` and `restact_code: not-declared`. [Comp
 
 An error your script does not catch becomes a `422` with `restact_code: script-error`. `detail` is the same sentence for every caller. The error text and the line and column in your script are in `restact_failure`, which you get because you may replace the verb's code:
 
-```js
-function invoke(i) { throw new Error("nope: " + i); }
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i) { throw new Error("nope: " + i); }' \
+  'localhost:8080/act/modules?verb=js:boom&kind=function&lang=text/javascript'
+curl 'localhost:8080/act/js:boom?input=x'
 ```
 
 ```json
@@ -348,6 +356,16 @@ function invoke(input) {
 }
 ```
 
+Save both functions as inc.js, deploy the action and call it three times.
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @inc.js \
+  'localhost:8080/act/modules?verb=counters/%7Bid%7D:inc&kind=action&lang=text/javascript'
+curl -X POST localhost:8080/act/counters/home:inc
+curl -X POST localhost:8080/act/counters/home:inc
+curl -X POST localhost:8080/act/counters/home:inc
+```
+
 ```json
 {"count":1,"attempts":1}
 {"count":2,"attempts":1}
@@ -365,7 +383,7 @@ function invoke(input) {
 
 ### Web platform globals
 
-These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with, so a verb deployed before an upgrade sees the new names only after you deploy it again.
+These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: a missing name is a `ReferenceError`, answered `422` `script-error`. A verb keeps the runner it was deployed with, so deploy it again after a runner upgrade to get new names.
 
 | Global | What it does, and where it differs from a browser |
 |---|---|
@@ -411,7 +429,7 @@ Every invocation runs under per-request limits, which discovery reports under `d
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
 - A script that allocates past the heap cap fails with `507` and `restact_code: memory-limit`, whether or not the heap was lowered for the call. The engine ends the call at the first refused allocation and it cannot be caught, so a script that catches or absorbs the failure and returns normally gets `507` too, and a call whose heap sits within a few allocations of the cap can get it without having failed in the script. An `InternalError` (`string too long`, or one a script constructs) is uncatchable too: no `catch` runs, and the call ends `422` wherever it is raised, inside a `Promise` executor included; only a refused heap allocation turns a returned value into `507`. Raising `mem_mb` does not raise the 24 MiB heap.
-- A script that recurses past the runner's 192 KiB stack also ends with `507` and `restact_code: memory-limit`, with the detail `script stack limit exceeded`. That is about 680 plain frames, about 600 through a getter and about 200 through `Array.prototype.map`. The overflow cannot be caught: no `catch` or `finally` runs, and a builtin that would swallow an error, such as a `Promise` executor, does not let the call return, so the call still ends with `memory-limit`. A script's own `throw new RangeError(...)` with the same message is an ordinary error. The depth a script can count on went down: plain recursion used to reach about 1,200 frames before the host's own stack trapped, and now stops at about 680; through `[1].map` it went from about 340 to about 200. A verb that recursed 1,000 deep before now ends with `memory-limit`; make it iterate or shallower. A source nested deeply enough to overflow the parser is refused at deploy with `422` (`restact_code: invalid-source`); the detail depends on whether the engine's check or the host's stack stopped the parse. Very deep nesting inside a native parser, such as `JSON.parse` of thousands of levels, can exhaust the host's stack first; the answer is still `507` `memory-limit`.
+- A script that recurses past the runner's 192 KiB stack also ends with `507` and `restact_code: memory-limit`, with the detail `script stack limit exceeded`. That is about 680 plain frames, about 600 through a getter and about 200 through `Array.prototype.map`. The overflow cannot be caught: no `catch` or `finally` runs, and a builtin that would swallow an error, such as a `Promise` executor, does not let the call return, so the call still ends with `memory-limit`. A script's own `throw new RangeError(...)` with the same message is an ordinary error. If a verb needs more depth, make it iterate. A source nested deeply enough to overflow the parser is refused at deploy with `422` (`restact_code: invalid-source`); the detail depends on whether the engine's check or the host's stack stopped the parse. Very deep nesting inside a native parser, such as `JSON.parse` of thousands of levels, can exhaust the host's stack first; the answer is still `507` `memory-limit`.
 - Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (a deploy over 163,840 bytes without one warns; see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.

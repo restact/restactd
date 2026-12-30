@@ -132,8 +132,8 @@ Deploy with `runs_as=owner`, or without `object`, `compose`, `event` and `llm`.
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant (deploy with `llm=allow`), not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}`; examines at most the first 10,000 children in path order, readable or not; use query to see all; reads committed state, not writes this call still holds |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | Anonymous callers have no subject (`undefined` in JavaScript, `None` in Python). By default the server returns an opaque, pairwise ID. It stays the same across verbs owned by one account and differs across owners (ADR-0173). |
-| `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
-| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; on a pairwise host the caller's token needs scope `identity:disclose` (never a delegated one; a frame on a chain rooted in its verb's owner, such as `runs_as=owner`, a hook, or the owner's own verb called by the owner, is exempt, delegated or not; on OIDC the IdP must issue the scope); an older runner lacks it |
+| `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`) |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; on a pairwise host the caller's token needs scope `identity:disclose` (never a delegated one; a frame on a chain rooted in its verb's owner, such as `runs_as=owner`, a hook, or the owner's own verb called by the owner, is exempt, delegated or not; on OIDC the IdP must issue the scope) |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
@@ -166,7 +166,7 @@ scales to dozens of verbs sharing one helper file).
   channel). Never put secrets in error messages: the host log keeps those of failed hooks and firings.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
-  uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's
+  uncatchable too and answers `422`, inside a `Promise` executor too). Recursing past the runner's
   192 KiB stack (about 680 plain frames) is also `507` `memory-limit`, but uncatchable: no `catch` runs.
   Python's heap limit raises `MemoryError`, a `422` `script-error`.
 - A write that a **declared property's** `acl` (`403 forbidden`) or `final` (`409 property-final`) refuses ends the
