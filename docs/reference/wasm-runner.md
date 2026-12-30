@@ -360,7 +360,7 @@ c52746bcc666e7fa0598f172c2fb167a0fcd8909647d572a0be3a334edadc942  wasm_compiler.
 Every figure was measured on that pair.
 <!-- calibration:end builds -->
 
-Seven anchor points were re-measured on the local and the release pair (`anchors`) and compared with the full run. On the release pair all seven peaks agree to the 64 KiB page, and on the local pair six do: code-heavy 10 MiB's is one page lower. Every time on both pairs is within the rule below. They bridge builds at those seven points, not elsewhere.
+Seven anchor points were re-measured on the local and the release pair (`anchors`) and compared with the full run. On the release pair all seven peaks agree to the 64 KiB page, and on the local pair six do: js_runner's is one page higher. Every time on both pairs is within the rule below. They bridge builds at those seven points, not elsewhere.
 
 <!-- calibration:begin versions -->
 |  | Version |
