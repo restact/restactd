@@ -275,6 +275,11 @@ impl HttpEntry {
         self.kind == EntryKind::Accessor && self.method == "GET"
     }
 
+    /// An operator's own write that accessor dispatch handed over with no choice made.
+    pub(crate) fn is_operator_unchosen(&self) -> bool {
+        self.operator_unchosen
+    }
+
     /// The entry's account, if the edge set one.
     pub(crate) fn account(&self) -> Option<&CostAccount> {
         self.cost_account.as_ref()

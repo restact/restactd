@@ -269,6 +269,11 @@ fn bare_read(http: Option<&HttpRun>) -> bool {
     http.is_some_and(|r| r.bare_read) || crate::request::current().is_some_and(|r| r.bare_read)
 }
 
+/// Whether the request on this thread is an operator's own write with no choice made (ADR-0031).
+fn operator_unchosen(http: Option<&HttpRun>) -> bool {
+    http.is_some_and(|r| r.operator_unchosen) || crate::request::current().is_some_and(|r| r.operator_unchosen)
+}
+
 /// What the parent holds for an HTTP entry across the worker run: the hand-over it sent, the rules of the
 /// record it pinned, and, once the reply is checked, the response it will serve.
 pub(crate) struct HttpRun {
@@ -279,6 +284,8 @@ pub(crate) struct HttpRun {
     /// Who sent the webhook delivery the entry serves, and whether it is an accessor's bare-object `GET`.
     sender: Option<std::sync::Arc<Principal>>,
     bare_read: bool,
+    /// The entry is an operator's own write that needs a choice where the verb's code is not vouched for.
+    operator_unchosen: bool,
     /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
     /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
@@ -325,6 +332,7 @@ impl HttpRun {
         Ok(Self {
             sender: entry.sender().cloned(),
             bare_read: entry.is_bare_read(),
+            operator_unchosen: entry.is_operator_unchosen(),
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
                 kind: entry.wire_kind().to_string(),
@@ -1336,7 +1344,7 @@ impl ProcessExecutor {
             firing: crate::delegation::in_firing(),
             firing_target_owner: crate::delegation::firing_target_owner(),
             bare_read: self.inner.site_checks().is_some() && bare_read(http),
-            operator_unchosen: crate::request::current().is_some_and(|r| r.operator_unchosen),
+            operator_unchosen: operator_unchosen(http),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2982,6 +2990,7 @@ mod tests {
             answer: None,
             sender: None,
             bare_read: false,
+            operator_unchosen: false,
         }
     }
 
@@ -7881,6 +7890,7 @@ mod tests {
                 answer: None,
                 sender: None,
                 bare_read: false,
+                operator_unchosen: false,
             };
             // The stub answers with no HTTP response, which the parent's rules refuse as a worker-integrity breach.
             let (dv, _) = pe.inner.resolve_call("any:thing").unwrap();

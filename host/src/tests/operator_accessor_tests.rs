@@ -936,6 +936,18 @@ async fn frame(st: &Arc<AppState>, route: &str, http: bool, unchosen: bool) -> R
     .expect("join")
 }
 
+/// An HTTP verb run with no request context entered.
+async fn bare_frame(st: &Arc<AppState>, route: &str, unchosen: bool) -> Result<Vec<u8>, InvokeError> {
+    let (exec, route) = (st.exec.clone(), route.to_string());
+    tokio::task::spawn_blocking(move || {
+        let entry = HttpEntry::accessor("PUT").with_operator_unchosen(unchosen);
+        let body = br#"{"k":"new"}"#.to_vec();
+        exec.invoke_http(&route, Some(VerbKind::Action), &operator(), body, entry).map(|o| o.body)
+    })
+    .await
+    .expect("join")
+}
+
 /// Compared as the caller sees it: a worker's refusal reaches the parent as another variant.
 fn frame_asked(r: Result<Vec<u8>, InvokeError>, route: &str, ctx: &str) {
     let want = (StatusCode::FORBIDDEN, "forbidden".to_string(), crate::policy::accessor_choice_detail(route));
@@ -964,6 +976,15 @@ async fn frame_cases(st: &Arc<AppState>, n: &str) {
         frame_ran(frame(st, &route, http, false).await, st, &theirs, &ctx);
         frame_ran(frame(st, &format!("{own}:update"), http, true).await, st, &own, &ctx);
     }
+
+    // An HTTP verb's entry carries the mark by itself where no request context was entered.
+    let o = format!("{t}/bare");
+    object(st, &o, "alice", WRITERS);
+    deploy(st, Some(&token("alice")), &format!("{o}:update"), MARK, "&http=true").await;
+    let (route, ctx) = (format!("{o}:update"), format!("[{n}] no context"));
+    frame_asked(bare_frame(st, &route, true).await, &route, &ctx);
+    untouched(st, &o, &ctx);
+    frame_ran(bare_frame(st, &route, false).await, st, &o, &ctx);
 
     // An HTTP verb composes functions only, so the composing root is an action.
     let (root, child) = (format!("{t}/root"), format!("{t}/child"));
