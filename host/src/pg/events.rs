@@ -1183,7 +1183,7 @@ mod tests {
     /// restact#681: a publish whose commit lands after a later seq was allocated is never skipped by the
     /// listener. Here one publisher holds its transaction open while another publishes; the second must wait
     /// (seqs are allocated in commit order) and both reach the node's bus.
-    /// Kills: allocating the seq before taking the lock; a `seq > last_seen` drain over out-of-order commits.
+    /// Kills: a publish that does not wait for the ledger lock; a `seq > last_seen` drain over out-of-order commits.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_late_commit_is_never_skipped_by_deliver_since_681() {
         scratch_nodes(2, |url| async move {
@@ -1203,12 +1203,16 @@ mod tests {
             .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows, pre_delete_read)");
             let t = b.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(!h.is_finished(), "the second publish must wait for the first transaction, or seq order is not commit order");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(
+                waited,
+                Some(true),
+                "the second publish must wait for the first transaction, or seq order is not commit order"
+            );
             tx.commit().await.expect("commit");
             let s2 = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(s2 as i64 > s1, "the later commit has the later seq ({s1} then {s2})");
-            let end = std::time::Instant::now() + Duration::from_secs(15);
+            let end = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 let have: Vec<u64> = bus.subscribe(topic, 0).0.iter().map(|e| e.seq).collect();
                 if have == vec![s1 as u64, s2] {
@@ -1572,8 +1576,8 @@ mod tests {
                 .expect("lock the ledger");
             let t = pg.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(waited, Some(true), "the publish must wait for the ledger lock (the intercept)");
             assert_eq!(
                 seq_state(&mut probe).await,
                 before,
@@ -3208,13 +3212,7 @@ mod tests {
                 }
                 deliver_since(&pool, &bus, &mut last_seen).await;
                 let mut stream = resp.into_body().into_data_stream();
-                let mut text = String::new();
-                while !text.contains("event: onDelete") {
-                    match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
-                        Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                        _ => break,
-                    }
-                }
+                let mut text = crate::tests::http_tests::read_until(&mut stream, "event: onDelete").await;
                 while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
                     text.push_str(&String::from_utf8_lossy(&c));
                 }
@@ -3252,7 +3250,6 @@ mod tests {
     /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
             assert!(
@@ -3297,13 +3294,7 @@ mod tests {
             assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
             deliver_since(&pool, &bus, &mut last_seen).await;
             let mut stream = resp.into_body().into_data_stream();
-            let mut text = String::new();
-            while !text.contains("event: gap") {
-                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
-                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                    _ => break,
-                }
-            }
+            let text = crate::tests::http_tests::read_until(&mut stream, "event: gap").await;
             assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
         })
         .await;
@@ -4156,13 +4147,9 @@ mod tests {
             assert_eq!(got.len(), 2, "fixture: the rows are held");
             let mut pc = conn(&url).await;
             let now = crate::store::now_unix() as i64;
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
-            let waited = tokio::time::timeout(Duration::from_secs(2), &mut prune).await;
-            held.rollback().await.expect("release");
-            if waited.is_err() {
-                prune.await.expect("prune task");
-            }
-            assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
+            let prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
+            let (waited, _) = crate::pg::test_support::waited_on_held_rows(held, prune).await;
+            assert!(!waited, "prune_tick waited on rows another transaction holds");
             let cleared: Vec<i64> = sqlx::query_scalar(
                 "SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq",
             )

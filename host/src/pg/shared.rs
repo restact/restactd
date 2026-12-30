@@ -374,6 +374,28 @@ impl SharedState for PgSharedState {
         }
     }
 
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        let pool = self.backend.pool();
+        let ck_s = ck_key(ck);
+        let (q, result) = (ck_s.clone(), result.to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM idempotency WHERE ck = $1 AND state = 'done' AND result = $2")
+                .bind(&q)
+                .bind(&result)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "{} forget_failed ck={ck_s} err={e}",
+                crate::telemetry::facade::LOG_PG_IDEMPOTENCY
+            );
+        }
+    }
+
     fn op_create(&self, owner: &str) -> OpCreate {
         let id = format!("op-{}-{}", self.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
         let pool = self.backend.pool();
@@ -1023,6 +1045,23 @@ mod tests {
         }
     }
 
+    /// An operation that never ran takes back exactly the `202` its start stored (ADR-0166).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_forget_takes_back_only_the_outcome_it_names() {
+        let Some(url) = op_url("pg_idem_forget_takes_back_only_the_outcome_it_names") else { return };
+        let s = PgSharedState::new(op_backend(&url));
+        let ck = format!("forget-{}\0r\0k", random_op_suffix());
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Claimed));
+        s.idem_forget(&ck, b"one");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::InProgress), "a pending claim is left");
+        s.idem_commit(&ck, b"one".to_vec());
+        s.idem_forget(&ck, b"two");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Replay(_)), "another outcome is left");
+        s.idem_forget(&ck, b"one");
+        assert!(matches!(s.idem_claim(&ck), IdemOutcome::Claimed), "the key is new again");
+        s.idem_release(&ck);
+    }
+
     /// #1097: a store failure while listing is an `Err` (the handler answers 503), not an
     /// empty list that reads as "the caller has no operations".
     #[tokio::test(flavor = "multi_thread")]
@@ -1315,19 +1354,12 @@ mod tests {
             .expect("lock the rows");
         assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
-        let mut creator = {
+        let creator = {
             let (s, owner) = (s.clone(), owner.clone());
             tokio::task::spawn_blocking(move || s.op_create(&owner))
         };
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut creator).await;
-        // Release the held transaction before any assertion, so a failure cannot hang the suite.
-        held.rollback().await.expect("release the held rows");
-        let timed_out = waited.is_err();
-        let created = match waited {
-            Ok(r) => r.expect("creator thread"),
-            Err(_) => creator.await.expect("creator thread"),
-        };
-        assert!(!timed_out, "op_create waited more than 2s on rows another transaction holds");
+        let (waited, created) = crate::pg::test_support::waited_on_held_rows(held, creator).await;
+        assert!(!waited, "op_create waited on rows another transaction holds");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
         let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
@@ -1362,18 +1394,12 @@ mod tests {
             .expect("lock the newest row");
         assert_eq!(got.len(), 1, "the fixture must hold the newest row");
 
-        let mut creator = {
+        let creator = {
             let (s, owner) = (s.clone(), owner.clone());
             tokio::task::spawn_blocking(move || s.op_create(&owner))
         };
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut creator).await;
-        held.rollback().await.expect("release the held row");
-        let timed_out = waited.is_err();
-        let created = match waited {
-            Ok(r) => r.expect("creator thread"),
-            Err(_) => creator.await.expect("creator thread"),
-        };
-        assert!(!timed_out, "op_create waited on a row it does not delete");
+        let (waited, created) = crate::pg::test_support::waited_on_held_rows(held, creator).await;
+        assert!(!waited, "op_create waited on a row it does not delete");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed");
         let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let targets: Vec<String> = (1..=EXTRA).map(|i| format!("{prefix}{i}")).collect();
@@ -1417,14 +1443,9 @@ mod tests {
             assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
             let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
-            let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
-            held.rollback().await.expect("release the held rows");
-            let timed_out = waited.is_err();
-            if timed_out {
-                prune.await.expect("prune task");
-            }
-            assert!(!timed_out, "prune_tick waited more than 2s on rows another transaction holds");
+            let prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
+            let (waited, _) = crate::pg::test_support::waited_on_held_rows(held, prune).await;
+            assert!(!waited, "prune_tick waited on rows another transaction holds");
             let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
             assert_eq!(count_ids(&mut c, &free).await, 0, "the old settled rows that were free are deleted");
             assert_eq!(count_ids(&mut c, &keep).await, 2, "an in-flight row and a recent row survive");

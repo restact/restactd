@@ -519,6 +519,28 @@ pub(crate) enum GateDecision {
     Hidden { status: StatusCode, code: &'static str, detail: String },
 }
 
+impl GateDecision {
+    /// Whether this refusal is given before what the verb's own rules say: always, but for the `403`. The gate gives that
+    /// only to the object's owner and to a caller who may read it, and the verb's refusal would tell anyone else that the
+    /// object is there.
+    fn precedes_verb_rules(&self) -> bool {
+        match self {
+            GateDecision::Proceed => false,
+            GateDecision::Hidden { .. } => true,
+            GateDecision::Reject { status, .. } => *status != StatusCode::FORBIDDEN,
+        }
+    }
+
+    fn refusal(self) -> Option<(StatusCode, &'static str, String)> {
+        match self {
+            GateDecision::Proceed => None,
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
+                Some((status, code, detail))
+            }
+        }
+    }
+}
+
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
 /// service root, or a leading-wildcard route such as `{id}:get`) is operator-only;
 /// the reserved names below are the sharpest case. A reserved representation
@@ -737,6 +759,18 @@ fn binding_gate_governs(binding: crate::policy::ObjectBinding, route: &str) -> b
     binding.is_coupled() && !crate::wasm_exec::split_route(route).0.is_empty()
 }
 
+/// Whether the binding gate would let a verb write at `route` through, for a place that does not answer with it: it
+/// records no `restact.policy` span.
+fn binding_gate_admits(
+    binding: crate::policy::ObjectBinding,
+    exec: &dyn crate::executors::Executor,
+    principal: &Principal,
+    route: &str,
+) -> bool {
+    !binding_gate_governs(binding, route)
+        || matches!(object_binding_gate_decide(exec, principal, route, true), GateDecision::Proceed)
+}
+
 /// What `strict` answers for a verb on an absent object.
 fn absent_object_refusal(obj: &str) -> (StatusCode, &'static str, String) {
     (
@@ -841,14 +875,23 @@ fn gate_refusal(
     route: &str,
     enforce_ancestor_ownership: bool,
 ) -> Option<Response> {
-    let gate =
-        object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership);
-    match gate {
-        GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-            Some(refusal(status, code, detail, route))
-        }
-        GateDecision::Proceed => None,
+    object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, enforce_ancestor_ownership)
+        .refusal()
+        .map(|(status, code, detail)| refusal(status, code, detail, route))
+}
+
+/// `refused`, the verb's own refusal of a rollback, or the gate's where the object is absent, the caller may not read
+/// it, or that could not be decided: a rollback's gate asks for no ownership (ADR-0089 D4), so it has not asked who may
+/// read. A `503` stays, since it decided nothing.
+fn rollback_refusal(state: &AppState, principal: &Principal, route: &str, refused: Response) -> Response {
+    if !matches!(refused.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return refused;
     }
+    let gate = object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route, true);
+    if !gate.precedes_verb_rules() {
+        return refused;
+    }
+    gate.refusal().map_or(refused, |(status, code, detail)| refusal(status, code, detail, route))
 }
 
 /// On an auth-on host the operator may remove ANY verb at root scope (a planted accessor, hook or other): removal
@@ -874,22 +917,10 @@ fn removal_refusal(
 }
 
 /// Whether the `PUT …/props` of `body` only opens closed declarations of a verb the caller can remove: as the
-/// root-scope operator, under a reserved name, or by deleting the absent object it is bound to. A write gate that
+/// root-scope operator, or by deleting the absent object it is bound to. A write gate that
 /// refuses such a write would leave the closed declarations no way on.
-fn may_open(
-    state: &AppState,
-    route: &str,
-    principal: &Principal,
-    delegated: bool,
-    policy: &Policy,
-    body: &[u8],
-) -> bool {
-    let (_, verb) = crate::wasm_exec::split_route(route);
-    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb)
-        && removal_refusal(state, route, principal, delegated, policy).is_none();
-    (operator_root_removal(state, route, principal, delegated)
-        || reserved
-        || removed_with_absent_object(state, route, principal))
+fn may_open(state: &AppState, route: &str, principal: &Principal, delegated: bool, body: &[u8]) -> bool {
+    (operator_root_removal(state, route, principal, delegated) || removed_with_absent_object(state, route, principal))
         && opens_only(state, route, body)
 }
 
@@ -903,8 +934,7 @@ fn removed_with_absent_object(state: &AppState, route: &str, principal: &Princip
 
 /// Whether an object `DELETE` of `object` is served by something that removes no verb.
 fn delete_skips_cascade(state: &AppState, object: &str) -> bool {
-    crate::secrets::is_mount_path(state, object)
-        || (state.accessor_dispatch && state.exec.resolve_kind(&format!("{object}:delete")).is_some())
+    state.accessor_dispatch && state.exec.resolve_kind(&format!("{object}:delete")).is_some()
 }
 
 /// Judged on the stored record; a record that cannot be read admits nothing.
@@ -930,11 +960,10 @@ fn opening_write(
     route: &str,
     principal: &Principal,
     delegated: bool,
-    policy: &Policy,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Opening {
-    if !may_open(state, route, principal, delegated, policy, body) {
+    if !may_open(state, route, principal, delegated, body) {
         return Opening::Refused;
     }
     let Ok(Some(im)) = parse_if_match(headers) else { return Opening::Refused };
@@ -949,21 +978,19 @@ fn opening_write(
 }
 
 /// Whether `principal` reads the declarations of the verb at `route` as the one who may remove it and so may open
-/// them: the root-scope operator, anyone who may remove a verb whose name is reserved, or, where a declaration is
+/// them: the root-scope operator, or, where a declaration is
 /// closed, who may delete the missing object it is bound to.
 fn reads_to_remove(
     state: &AppState,
     route: &str,
     principal: &Principal,
     deleg: &Option<crate::delegation::Delegation>,
-    reserved: bool,
 ) -> bool {
     let delegated = deleg.is_some();
     let by_code_delete = || {
-        (reserved
-            // No caller removes the verb at a native's key.
-            || (state.exec.native_write_conflict(route, NativeWrite::Remove).is_none()
-                && operator_root_removal(state, route, principal, delegated)))
+        // No caller removes the verb at a native's key.
+        state.exec.native_write_conflict(route, NativeWrite::Remove).is_none()
+            && operator_root_removal(state, route, principal, delegated)
             && state
                 .exec
                 .verb_registration_at(route)
@@ -971,7 +998,7 @@ fn reads_to_remove(
     };
     let by_object_delete = || {
         // A native answers at its key, so the stored record there takes no write.
-        (reserved || state.exec.native_write_conflict(route, NativeWrite::Edit).is_none())
+        state.exec.native_write_conflict(route, NativeWrite::Edit).is_none()
             && removed_with_absent_object(state, route, principal)
             && stored_props(state, route).is_some_and(|props| props.iter().any(|p| p.to_def().closed()))
     };
@@ -987,27 +1014,6 @@ fn stored_props(state: &AppState, route: &str) -> Option<Vec<store::PropertyDefR
     let rec = state.store.deployment(&crate::registry::canonical_route(route)).ok().flatten()?;
     let defs = rec.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name));
     Some(defs.map(|p| store::PropertyDefRecord::as_stored(&p.to_def())).collect())
-}
-
-/// Whether [`opens_reserved_verb`] reads the store for `route`: the registry alone says so.
-pub(crate) fn may_open_under_reserved_name(state: &AppState, route: &str) -> bool {
-    state.exec.native_write_conflict(route, NativeWrite::Edit) == Some(NativeConflict::Reserved)
-        && !non_canonical_object_path(route)
-}
-
-/// Whether a `PUT …/props` at a route whose name is reserved may go on to the property handler.
-pub(crate) fn opens_reserved_verb(
-    state: &AppState,
-    principal: &Principal,
-    delegated: bool,
-    route: &str,
-    body: &[u8],
-) -> bool {
-    may_open_under_reserved_name(state, route)
-        && state
-            .exec
-            .verb_registration_at(route)
-            .is_some_and(|r| may_open(state, route, principal, delegated, &r.policy, body))
 }
 
 /// A gate's refusal; its `503` is a store or lock fault.
@@ -1660,8 +1666,7 @@ async fn upload_module_inner(
         return r.into_upload_response();
     }
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = rules.secrets_mount.clone();
-    let secrets_backend = state.secrets_backend.clone();
+    let secrets = state.secret_parts();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
@@ -1850,6 +1855,18 @@ async fn upload_module_inner(
                 Some(r) => prepared_from(&*exec, &verb, &bytes, opts, r),
             }
         };
+        // As slow as the service an embedder asks, so it too runs before any lock.
+        // Not for a caller one of the two gates below refuses: how long the lookup takes would tell them whether a verb
+        // is there.
+        let refused = || {
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb).is_some()
+                || !binding_gate_admits(binding, &*exec, &who, &verb)
+        };
+        let asked = if skip || secrets.embedder.is_none() || refused() {
+            None
+        } else {
+            ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets)
+        };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -1862,6 +1879,14 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
+        // The gate is asked once, before the stored verb's rules. Only its 403 waits for them, so a caller who may read
+        // the object keeps their answer and any other learns nothing from it.
+        let gate = object_binding_gate(binding, exec.as_ref(), &who, &verb, true);
+        let gate_first = gate.precedes_verb_rules();
+        let gate_refusal = match gate.refusal() {
+            Some((status, code, detail)) if gate_first => return Err(GateOrDeploy::Gate { status, code, detail }),
+            other => other,
+        };
         // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
         // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
@@ -1978,12 +2003,8 @@ async fn upload_module_inner(
                 }
             }
         }
-        match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
-            // A hidden object answers as an absent one: the refusal the same request gets for it.
-            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-                return Err(GateOrDeploy::Gate { status, code, detail })
-            }
-            GateDecision::Proceed => {}
+        if let Some((status, code, detail)) = gate_refusal {
+            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -2015,8 +2036,8 @@ async fn upload_module_inner(
             prior.as_ref(),
             &verify_param,
             runs_as_stated,
-            secrets_mount.as_deref(),
-            secrets_backend.as_ref(),
+            &secrets,
+            asked,
         )?;
         let effective_http = opts.http.clone();
         // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
@@ -2275,6 +2296,36 @@ fn kept_declaration(prior: Option<&crate::executors::ExactRegistration>) -> Opti
     prior.and_then(|r| r.http.clone()).filter(|h| h.verify.is_some())
 }
 
+/// Ask an embedder's lookup about the `verify` this deployment is expected to leave, judged without a lock:
+/// [`resolve_verify`] decides under it and uses the answer only for the same question. `None` where there is nothing to
+/// ask, or where the deployer is not the owner and is refused there.
+fn ask_embedder(
+    exec: &dyn crate::executors::Executor,
+    who: &Principal,
+    verb: &str,
+    opts: &DeployOptions,
+    param: &crate::http_verb::VerifyParam,
+    secrets: &crate::secret_lookup::SecretParts,
+) -> Option<crate::http_verb::verify_deploy::Asked> {
+    use crate::http_verb::{VerifyDecl, VerifyParam};
+    secrets.embedder.as_ref()?;
+    let prior = exec.verb_registration_at(verb);
+    let owner = prior.as_ref().map_or(&opts.policy.owner, |r| &r.policy.owner);
+    if !Subject::Owner.matches(who, owner) {
+        return None;
+    }
+    let verify = match param {
+        VerifyParam::Set { scheme, secret } if opts.http.is_some() => {
+            VerifyDecl { scheme: scheme.clone(), secret: secret.clone(), accepted_by: who.label().to_string() }
+        }
+        VerifyParam::Absent => prior.as_ref()?.http.as_ref()?.verify.clone()?,
+        _ => return None,
+    };
+    let (route, owner) = (crate::registry::canonical_route(verb), owner.clone());
+    let read = |_: &str, _: &Principal| Ok(None);
+    Some(crate::http_verb::verify_deploy::Asked::ask(&secrets.source(&read), verify, route, owner, who))
+}
+
 /// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
 /// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
 /// invariants hold, and the secret reference passes its checks. Returns the warnings.
@@ -2287,11 +2338,10 @@ fn resolve_verify(
     prior: Option<&crate::executors::ExactRegistration>,
     param: &crate::http_verb::VerifyParam,
     runs_as_stated: bool,
-    mount: Option<&str>,
-    backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+    secrets: &crate::secret_lookup::SecretParts,
+    asked: Option<crate::http_verb::verify_deploy::Asked>,
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
-    let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
     let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
@@ -2349,32 +2399,17 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
-        let mut fault = None;
-        let checked = crate::http_verb::verify_deploy::check_secret(
-            mount,
-            v,
-            &route,
-            &opts.policy.owner,
-            |r| {
-                let read = exec.object_get_for_use(r, who).unwrap_or_else(|e| {
-                    fault = Some(e);
-                    None
-                });
-                read.map(|(record, _)| record)
-            },
-            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        );
-        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
-        if let Some(e) = fault {
-            return Err(match e {
-                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
-                e => GateOrDeploy::Invoke(e),
-            });
-        }
-        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
-            status: StatusCode::FORBIDDEN,
-            code: r.code,
-            refusal: InputRefusal::new(r.cause, r.detail),
+        let read = |name: &str, who: &Principal| exec.secrets().secret_for_use(name, who);
+        let owner = &opts.policy.owner;
+        let checked = if secrets.embedder.is_some() {
+            crate::http_verb::verify_deploy::Asked::answer(asked, v, &route, owner)
+        } else {
+            crate::http_verb::verify_deploy::check_secret(&secrets.source(&read), v, &route, owner, who)
+        };
+        warnings.extend(checked.map_err(|r| match r.status {
+            // No parameter is at fault, and a gate's `503` invites the retry.
+            StatusCode::SERVICE_UNAVAILABLE => GateOrDeploy::Gate { status: r.status, code: r.code, detail: r.detail },
+            status => GateOrDeploy::Param { status, code: r.code, refusal: InputRefusal::new(r.cause, r.detail) },
         })?);
     }
     Ok(warnings)
@@ -2388,7 +2423,6 @@ pub(crate) fn native_conflict_detail(conflict: NativeConflict) -> &'static str {
     match conflict {
         NativeConflict::Key => NATIVE_KEY_DETAIL,
         NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
-        NativeConflict::Reserved => "the name seal is reserved while a secrets mount is set",
     }
 }
 
@@ -2504,11 +2538,7 @@ pub(crate) fn may_replace_code_in(
         }
         state.exec.verb_info(route).is_some()
             && code_write_refusal(state, &policy, principal, route, "replace its code").is_none()
-            && (!binding_gate_governs(state.object_binding, route)
-                || matches!(
-                    object_binding_gate_decide(state.exec.as_ref(), principal, route, true),
-                    GateDecision::Proceed
-                ))
+            && binding_gate_admits(state.object_binding, state.exec.as_ref(), principal, route)
     };
     if !admitted() {
         return false;
@@ -3158,11 +3188,7 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    // The verb must exist; its policy governs property access. Under a reserved name only `?meta` reads the server's
-    // verb, and a stored definition serves nothing yet is removed under its own policy (ADR-0087).
-    let (_, verb) = crate::wasm_exec::split_route(route);
-    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
-    let removes_reserved = reserved && matches!((prop, method), ("code", &Method::DELETE));
+    // The verb must exist; its policy governs property access.
     // Taken before the first look-up: a verb one of them does not find is not said to be absent during a reset or
     // a rebuild. The writes that look again hold a permit or a share a reset waits for.
     let note = crate::invoke::lookup_note(state);
@@ -3170,8 +3196,6 @@ fn property_op_locked(
         crate::invoke::miss_response(state, note, route)
             .unwrap_or_else(|| problem(StatusCode::NOT_FOUND, "not-found", detail.into(), route))
     };
-    // So both the policy and the ETag come from the exact registration.
-    let mut stored_etag = None;
     let code_write = match (prop, method) {
         ("code", &Method::PUT) => match code_write_target(state, route) {
             Ok(kind) => Some(kind),
@@ -3179,18 +3203,7 @@ fn property_op_locked(
         },
         _ => None,
     };
-    let opens_reserved = reserved && matches!((prop, method), ("props", &Method::PUT));
-    let reads_reserved = reserved
-        && matches!((prop, method), ("props", &Method::GET))
-        && reads_to_remove(state, route, principal, deleg, reserved);
-    let found = if removes_reserved || opens_reserved || reads_reserved {
-        state.exec.verb_registration_at(route).map(|r| {
-            stored_etag = Some(format!("\"{}\"", r.code_sha));
-            r.policy
-        })
-    } else if reserved && prop != "meta" {
-        None
-    } else {
+    let found = {
         match &code_write {
             Some(CodeTarget::Override(from)) => Some(from.policy().clone()),
             Some(CodeTarget::Nothing) => None,
@@ -3199,7 +3212,6 @@ fn property_op_locked(
     };
     let policy = match found {
         Some(p) => p,
-        None if opens_reserved => return native_write_refusal(NativeConflict::Reserved, route),
         None => {
             let detail = if code_write.is_some() {
                 format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
@@ -3210,18 +3222,13 @@ fn property_op_locked(
         }
     };
     // A props write that only opens closed declarations is admitted where removing the verb is.
-    let opening = || opening_write(state, route, principal, deleg.is_some(), &policy, headers, &body);
+    let opening = || opening_write(state, route, principal, deleg.is_some(), headers, &body);
     // What a gate that refuses the write answers instead.
     let gated = |refused: Response| match opening() {
         Opening::Admitted => None,
         Opening::Stale => Some(precondition_failed(route)),
         Opening::Refused => Some(refused),
     };
-    if opens_reserved {
-        if let Some(r) = gated(native_write_refusal(NativeConflict::Reserved, route)) {
-            return r;
-        }
-    }
     // A verb-MUTATING property write (PUT :code/:policy/:props, DELETE :code)
     // defines, replaces, or removes a verb on the specific object in the path — so
     // in a coupled object-binding mode it must clear the same object-ownership gate
@@ -3415,8 +3422,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let current = stored_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
-                match current {
+                match current_code_etag(state, route) {
                     Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
@@ -3519,12 +3525,12 @@ fn property_op_locked(
         ("props", &Method::GET) => {
             let refused = deny(state, &policy, policy::Action::Read, principal, route);
             // Who may remove the verb also reads what an opening write repeats.
-            let remover = refused.is_some() && reads_to_remove(state, route, principal, deleg, reserved);
+            let remover = refused.is_some() && reads_to_remove(state, route, principal, deleg);
             if let Some(r) = refused.filter(|_| !remover) {
                 return r;
             }
             // From the record where the opening write compares its tag with the record.
-            let props = if reserved || remover { stored_props(state, route) } else { state.exec.verb_props(route) };
+            let props = if remover { stored_props(state, route) } else { state.exec.verb_props(route) };
             match props {
                 Some(props) => {
                     let v = props_json(&props);
@@ -3538,8 +3544,7 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route).and_then(gated) {
                 return r;
             }
-            // A reserved name resolves to no verb, so its declarations are read from the record.
-            let current = || if reserved { stored_props(state, route) } else { state.exec.verb_props(route) };
+            let current = || state.exec.verb_props(route);
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
@@ -3621,7 +3626,7 @@ fn property_op_locked(
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
             if let Some(r) = code_write_refusal(state, &policy, principal, route, "roll back its code") {
-                return r;
+                return rollback_refusal(state, principal, route, r);
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.
@@ -4204,14 +4209,10 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
 }
 
 /// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
-/// the route named to them (ADR-0220). A route under a reserved name is named only to who may remove it
-/// (ADR-0087). A delegation never narrows a `GET`.
+/// the route named to them (ADR-0220). A delegation never narrows a `GET`.
 fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route: &str) -> bool {
-    let (_, verb) = crate::wasm_exec::split_route(route);
-    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
-    let action = if reserved { policy::Action::Manage } else { policy::Action::Read };
     crate::sub_tokens::deny_unscoped(principal, route)
-        .or_else(|| deny(state, policy, action, principal, route))
+        .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
         .is_none()
 }
 

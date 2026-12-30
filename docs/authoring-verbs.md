@@ -68,7 +68,7 @@ granted only with `event=allow`, `llm=allow` or `webhook=allow`
 withheld because its flag was left out. On later deployments, omitting a flag keeps
 the previous decision. A newly declared capability gets the first-deployment default.
 
-Inspect the contract with `wasm-tools`.
+Inspect the contract with `wasm-tools`, which [`scripts/bootstrap.sh`](start/install.md#optional-pieces) installs.
 
 ```sh
 wasm-tools component wit wit/
@@ -276,7 +276,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
   actions only, a `function` gets `forbidden-side-effect`). A delete is authorized and refused exactly as a data-plane `DELETE` of that
   object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
-  without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
+  without the `delete` list's authority, over an `@` segment, and `409` `governing-anchor` where a marked
   anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
   definition is anchored to is refused `object-binding` (`409`), whatever the caller's authority over that verb, and nothing is deleted.
   Where it is not refused, it also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it.
@@ -603,7 +603,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `composeLimited(verb, input, {fuel?, wallMs?})` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Throws `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wallMs` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
@@ -791,7 +791,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `compose_limited(verb, input="", fuel=None, wall_ms=None)` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Raises `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wall_ms` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
@@ -1032,7 +1032,14 @@ def handle(input):
     return {"headers": {"content-type": "text/plain"}, "body": value}
 ```
 
-Deploy lookup.py on its own route with `lang=text/x-python` and `kind=function`. Enable HTTP handling and declare plain text as an allowed response type, as in the JavaScript example.
+Deploy lookup.py on its own route and call it.
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @lookup.py \
+  'localhost:8080/act/modules?verb=demo:lookup&kind=function&exec=public&lang=text/x-python&http=true&http_produces=text/plain'
+curl -si localhost:8080/act/demo:lookup
+# HTTP/1.1 404 Not Found, body "no note yet"
+```
 
 ### Rust: the SDK `http` feature
 
@@ -1122,7 +1129,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 - `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
   name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
   `Authorization`, which OpenAPI ignores), the declared query names as query parameters, and a `Location` response header on `302` and `303`.
-- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<reference>`; the host checks the
+- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<secret name>`; the host checks the
   signature and the replay guard before the verb runs. See [Receive signed webhooks](guides/webhooks.md).
 - Discovery gives the verb an `httpVerb` member (`requestHeaders`, `requestQuery` with `*` last, `produces` with its own type first,
   `redirects`) and lists `request` and `response` in its `interfaces`.
@@ -1168,7 +1175,7 @@ To document a verb in an OpenAPI 3.1 spec, use the [`x-restact`](../openapi/) ex
 `kind`, `binding`, `capabilities`, `callGraph`, `consistency`, and async support, aligned
 field-for-field with the WIT contract. The schema is strict and enforces spec rules as cross-field
 constraints (a function can't invoke an action, composition requires `plugin-compose`, accessor
-names are the reserved data-method names, etc.). Validate with:
+names are the reserved data-method names, etc.). Validate with the script below, which needs the Python packages PyYAML and jsonschema:
 
 ```sh
 python3 openapi/scripts/validate.py

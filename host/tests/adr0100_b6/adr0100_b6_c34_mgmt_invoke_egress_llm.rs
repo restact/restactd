@@ -33,8 +33,8 @@
 //!   override) distinct tracked reads inside ONE invocation.
 //! - `invoke.rs:629`/egress-audit/llm-audit: reachable only through
 //!   crate-internal test seams (`ctx.get_at`/native-verb registration for
-//!   `:629`; a full mediated-egress or mediated-llm round trip — secrets
-//!   mount, governed connector, reachable destination — for the two audit
+//!   `:629`; a full mediated-egress or mediated-llm round trip — a secret,
+//!   a governed connector, reachable destination — for the two audit
 //!   lines) that this EXTERNAL process-level file has no access to; adding
 //!   that harness is out of this task's scope (test-engineer, pins only).
 //!
@@ -320,11 +320,11 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     (status.code(), text)
 }
 
-/// A minimal, boot-verifiable `file:` secrets mount (ADR-0087 D3) — the same
+/// A minimal, boot-verifiable `file:` secrets backend (ADR-0087 D3) — the same
 /// recipe `scripts/egress-test.sh`'s `start_host` uses — needed only so
-/// `egress_from_env`'s `mount_in_service` gate passes and the WARNING path
+/// `egress_from_env`'s `secrets_in_service` gate passes and the WARNING path
 /// (`EgressBoot::On`, not `Fatal`) is what fires for the `:1201` tests.
-fn make_secrets_mount() -> (tempfile::TempDir, String) {
+fn make_secrets_url() -> (tempfile::TempDir, String) {
     let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, "{}").expect("write secrets.json");
@@ -343,18 +343,18 @@ fn make_secrets_mount() -> (tempfile::TempDir, String) {
 // converted to a `tracing` event).
 // ═════════════════════════════════════════════════════════════════════════
 
-/// `egress.rs:1196` — `RESTACT_EGRESS_ALLOW` set with no secrets mount in
+/// `egress.rs:1196` — `RESTACT_EGRESS_ALLOW` set with no secrets in
 /// service is the FIRST check `decide_egress_boot` makes (before even
 /// looking at `RESTACT_EGRESS_CONNECTOR_PREFIX`), so this needs only one env
 /// var. The message is a fixed `.to_string()` (no interpolation), so the
 /// byte pin has no runtime-dependent suffix to account for.
-fn b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1() {
+fn b6c34_egress_fatal_no_secrets_stderr_byte_identical_and_exits_1() {
     let (code, stderr) = run_to_exit(&[("RESTACT_EGRESS_ALLOW", "api.example.com:443")], Duration::from_secs(15));
     assert_eq!(code, Some(1), "a fatal egress boot config must exit(1); stderr so far:\n{stderr}");
-    let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
+    let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — a \
                      destination allowlist with nothing to splice is a misconfiguration. \
-                         Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
-                    or unset RESTACT_EGRESS_ALLOW.";
+                         Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that \
+                         embeds the server, or unset RESTACT_EGRESS_ALLOW.";
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -362,14 +362,14 @@ fn b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1() {
 }
 
 /// `egress.rs:1201` — the `RESTACT_EGRESS_ALLOW_LOOPBACK` acknowledgement
-/// warning, driven with a working (if inert) secrets mount so the host
+/// warning, driven with a working (if inert) secrets backend so the host
 /// reaches `EgressBoot::On` instead of an earlier `Fatal`. `127.0.0.1` is
 /// classified loopback by `std::net::IpAddr::is_loopback`, and
 /// `AllowEntry.host` stores the BARE host (no port), so `loopbacks.join(",
 /// ")` renders as exactly `127.0.0.1`.
 fn b6c34_egress_loopback_warning_stderr_byte_identical() {
     let runner = require_js_runner!();
-    let (_secrets_dir, secrets_url) = make_secrets_mount();
+    let (_secrets_dir, secrets_url) = make_secrets_url();
     let host = HostProc::start(
         &runner,
         &[
@@ -377,7 +377,6 @@ fn b6c34_egress_loopback_warning_stderr_byte_identical() {
             ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/1/connectors"),
             ("RESTACT_EGRESS_ALLOW_LOOPBACK", "1"),
             ("RESTACT_SECRETS_URL", secrets_url.as_str()),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ],
     );
     let expected = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
@@ -424,10 +423,10 @@ fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str,
     assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
 }
 
-const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — \
+const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets are in service — \
                           a destination allowlist with nothing to splice is a misconfiguration. \
-                         Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
-                         or unset RESTACT_EGRESS_ALLOW.";
+                         Set RESTACT_SECRETS_URL, register HostBuilder::secret_lookup in a program that \
+                         embeds the server, or unset RESTACT_EGRESS_ALLOW.";
 const WARN_MSG: &str = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
                          loopback destination(s) [127.0.0.1] in plain http, with the \
                          blocked-range exemption covering exactly those addresses. \
@@ -444,7 +443,7 @@ fn b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress() {
 
 fn b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress() {
     let runner = require_js_runner!();
-    let (_secrets_dir, secrets_url) = make_secrets_mount();
+    let (_secrets_dir, secrets_url) = make_secrets_url();
     let host = HostProc::start(
         &runner,
         &[
@@ -452,7 +451,6 @@ fn b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress()
             ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/1/connectors"),
             ("RESTACT_EGRESS_ALLOW_LOOPBACK", "1"),
             ("RESTACT_SECRETS_URL", secrets_url.as_str()),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_LOG_FORMAT", "json"),
         ],
     );
@@ -468,7 +466,7 @@ fn b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress()
 
 fn b6c34_restact_log_error_hides_the_warn_level_loopback_warning() {
     let runner = require_js_runner!();
-    let (_secrets_dir, secrets_url) = make_secrets_mount();
+    let (_secrets_dir, secrets_url) = make_secrets_url();
     let host = HostProc::start(
         &runner,
         &[
@@ -476,7 +474,6 @@ fn b6c34_restact_log_error_hides_the_warn_level_loopback_warning() {
             ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/1/connectors"),
             ("RESTACT_EGRESS_ALLOW_LOOPBACK", "1"),
             ("RESTACT_SECRETS_URL", secrets_url.as_str()),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_LOG", "error"),
         ],
     );
@@ -702,7 +699,7 @@ fn b6c34_facade_mints_the_five_new_target_constants() {
 #[test]
 fn adr0100_b6_c34_mgmt_invoke_egress_llm_batch_01() {
     batch!(
-        b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1,
+        b6c34_egress_fatal_no_secrets_stderr_byte_identical_and_exits_1,
         b6c34_egress_loopback_warning_stderr_byte_identical,
         b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress,
         b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress,

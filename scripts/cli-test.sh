@@ -568,7 +568,7 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(ctrl + ".eviladmin") and u.path == "/admin/reown" and self.command == "POST":
                 plan = {"from": "EVILfrom" + ev, "to": "EVILto" + ev, "path": "EVILpath" + ev, "subtree": False, "dryRun": True,
                         "verbs": [{"route": "EVILroute" + ev, "runsAsCleared": False, "invokerCleared": False, "paused": True}],
-                        "objects": 12, "skipped": {"secretSlots": "PWNED" + ev, "other": ["PWNED2" + ev]}}
+                        "objects": 12, "skipped": {"secrets": "PWNED" + ev, "other": ["PWNED2" + ev]}}
                 return self.reply(200, json.dumps(plan, ensure_ascii=False).encode())
             if u.path == "/admin/checkpoint" and self.command == "POST":
                 return self.reply(200, b'{"checkpoint":true,"snapshot":"checkpoint-1700-1","durationMs":3}')
@@ -580,7 +580,7 @@ class H(BaseHTTPRequestHandler):
                 plan = {"from": rb.get("from"), "to": rb.get("to"), "path": rb.get("path"), "subtree": rb.get("subtree", False),
                         "dryRun": rb.get("dryRun", False),
                         "verbs": [{"route": "ws/acme/{id}:onCreate", "runsAsCleared": False, "invokerCleared": False, "paused": True}],
-                        "objects": 12, "skipped": {"secretSlots": 1}}
+                        "objects": 12, "skipped": {"secrets": 1}}
                 return self.reply(200, json.dumps(plan).encode())
             q = parse_qs(u.query)
             if u.path == "/act" and self.command == "GET":

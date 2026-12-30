@@ -35,9 +35,10 @@ process, delete the durable state, start the process"** — without restarting:
   ring **and** the durable event log (both the in-memory ring and the persisted key — `append`
   re-persists the whole ring per publish, so wiping only one side would resurrect old events),
   the idempotency cache, the async-operations table, per-tenant quota tallies, and the script
-  runtime/source caches. Then the **same idempotent startup bootstrap re-runs** (factored into
-  `bootstrap_all`, called by `run()` and the reset handler alike — reseed drift between startup
-  and reset is impossible by construction).
+  runtime/source caches. Then the **same idempotent startup bootstrap re-runs**: a boot and
+  a reset call the same two steps, `start_runners` and `apply_seeds`, so both register the runners and
+  seed alike. Only a boot refuses when a required script tier did not register
+  ([ADR-0135](0135-install-layout-runner-lookup.md) D7).
 - **Deliberately survives**: the event `seq` counter (replay filters on `seq > after`; resetting
   it would make every client holding an old `Last-Event-ID` silently skip all post-reset events —
   the same reason `EventBus::with_store` resumes it past the persisted max), the async-op counter
@@ -89,7 +90,7 @@ process, delete the durable state, start the process"** — without restarting:
 - Blobs are wiped for full fresh-data-dir equivalence; bootstrap re-puts the demo/runner blobs
   from their on-disk artifacts, re-checking the `RESTACT_*_RUNNER_SHA` TCB pins — the same
   integrity guarantee as a restart. A deployment whose artifacts are absent simply comes back
-  without those tiers, exactly as a restart would.
+  without those tiers, as a restart would that requires none of them (ADR-0135 D7).
 - Coverage: in-crate unit + HTTP tests (gating matrix, wipe semantics on MemStore and FsStore,
   seq preservation, durable-log clearing, registration clearing, idempotency forgetting),
   `scripts/checkpoint-test.sh` black-box on both executor backends (wired into `make suites` + CI),

@@ -307,9 +307,7 @@ operator lists.
 
 To record the real subject, call `obj.set_subject(name)` or
 `obj.set_subject_at(path, name)`. On a pairwise host, callers outside the
-verb owner’s chain need the `identity:disclose` scope. If your runner lacks
-`subject_kind`, `set_subject` or `set_subject_at`, rebuild it with
-`scripts/build-py-runner.sh`.
+verb owner’s chain need the `identity:disclose` scope.
 
 [Add authentication](authentication.md) covers token setup.
 [Identity and authority](../concepts/identity-and-authority.md) explains when

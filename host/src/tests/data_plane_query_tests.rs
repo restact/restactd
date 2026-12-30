@@ -7,7 +7,6 @@
 //! One filter selects the file: `cargo test -p restactd --lib data_plane_query`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -18,9 +17,10 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::Store;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::secrets_rig::Vault;
+use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::WasmtimeExecutor;
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const APP_ORIGIN: &str = "http://app.example";
 
@@ -40,36 +40,6 @@ fn runner() -> Option<String> {
     );
     eprintln!("  (skip) js-runner unavailable");
     None
-}
-
-/// Counts the calls that would change the backend.
-#[derive(Default)]
-struct CountingBackend {
-    puts: AtomicUsize,
-    deletes: AtomicUsize,
-}
-
-impl crate::secrets::SecretsBackend for CountingBackend {
-    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1, updated_at_unix: 1 })
-    }
-    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-        Ok(None)
-    }
-    fn delete(&self, _key: &str) -> std::io::Result<()> {
-        self.deletes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        Ok(None)
-    }
-    fn ping(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting(data_plane_query_tests)"
-    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -120,7 +90,7 @@ fn assert_names(r: &Resp, name: &str, what: &str) {
 struct Fx {
     st: Arc<AppState>,
     exec: Arc<WasmtimeExecutor>,
-    secrets: Arc<CountingBackend>,
+    secrets: Arc<Vault>,
     root: String,
     alice: String,
     bob: String,
@@ -134,8 +104,7 @@ impl Fx {
         if cfg.max_calls.is_some() {
             exec.set_quotas(None, cfg.max_calls);
         }
-        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        let secrets = Arc::new(CountingBackend::default());
+        let secrets = Arc::new(Vault::default());
         exec.set_secrets_backend(secrets.clone());
         let exec = Arc::new(exec);
         let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
@@ -144,7 +113,6 @@ impl Fx {
         st.policy_inheritance = cfg.inherit;
         st.governed_creation = cfg.governed;
         st.events_enabled = !cfg.events_off;
-        st.secrets_mount = Some(MOUNT.to_string());
         st.secrets_backend = Some(secrets.clone());
         // Shared so a test reads what the data plane publishes.
         st.event_bus = exec.event_bus();
@@ -527,36 +495,44 @@ async fn a_refused_write_fires_no_hook() {
 }
 
 #[tokio::test]
-async fn the_secrets_mount_refuses_a_parameter_without_calling_the_backend() {
+async fn a_secret_refuses_a_parameter_without_calling_the_backend() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
-        let slot = format!("ws/{}/secrets/key", fx.root);
-        let _s = be.scratch_also(&fx.root, &[&slot]);
+        let name = fx.p("key");
+        let uri = format!("/secrets/{name}");
+        let _s = be.scratch_also(&fx.root, &[&record_key(&name)]);
         // Keeps one row under the scratch tag, which its cleanup requires.
         fx.make(&fx.p("keep"), r#"{"v":"1"}"#).await;
-        fx.make(&slot, r#"{"note":"x"}"#).await;
-        let before = fx.snapshot(&slot).await;
-        assert_eq!(before.0, 200, "[{}] control: {}", be.name, before.2);
+        let json = Some("application/json");
+        let r = fx.send("PUT", &uri, Some(&fx.alice), json, r#"{"value":"v1"}"#, &[]).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] control: {}", be.name, r.body);
+        assert_eq!(fx.secrets.calls("put"), 1, "[{}] control: the put counter is live", be.name);
+        let before = fx.st.store.get_attrs(&record_key(&name)).expect("record");
+        assert!(!before.is_empty(), "[{}] control: the record is stored", be.name);
 
         for method in ["GET", "PUT", "DELETE"] {
-            let body = if method == "PUT" { r#"{"note":"y"}"# } else { "" };
+            let body = if method == "PUT" { r#"{"value":"v2"}"# } else { "" };
             let ct = (method == "PUT").then_some("application/json");
-            let r = fx.send(method, &format!("/act/{slot}?zz=1"), Some(&fx.alice), ct, body, &[]).await;
-            assert_names(&r, "zz", &format!("[{}] mount {method}", be.name));
+            let r = fx.send(method, &format!("{uri}?zz=1"), Some(&fx.alice), ct, body, &[]).await;
+            assert_names(&r, "zz", &format!("[{}] secret {method}", be.name));
         }
-        let r = fx.req("DELETE", &format!("{slot}?access_token=tok"), Some(&fx.alice)).await;
-        assert_names(&r, "access_token", &format!("[{}] mount DELETE", be.name));
-        assert_eq!(fx.secrets.deletes.load(Ordering::SeqCst), 0, "[{}] the backend was asked to delete", be.name);
-        assert_eq!(fx.secrets.puts.load(Ordering::SeqCst), 0, "[{}]", be.name);
-        assert_eq!(fx.snapshot(&slot).await, before, "[{}] the reference changed", be.name);
+        let r = fx.send("DELETE", &format!("{uri}?access_token=tok"), Some(&fx.alice), None, "", &[]).await;
+        assert_names(&r, "access_token", &format!("[{}] secret DELETE", be.name));
+        assert_eq!(fx.secrets.calls("delete"), 0, "[{}] the backend was asked to delete", be.name);
+        assert_eq!(fx.secrets.calls("put"), 1, "[{}] the backend was sent a value", be.name);
+        let after = fx.st.store.get_attrs(&record_key(&name)).expect("record");
+        assert_eq!(after, before, "[{}] the record changed", be.name);
 
-        let stranger = fx.req("GET", &format!("{slot}?zz=1"), Some(&fx.bob)).await;
-        assert_eq!(stranger.status, StatusCode::NOT_FOUND, "[{}] {}", be.name, stranger.body);
+        // A stranger learns nothing of the name from the refusal.
+        let absent = fx.p("abs");
+        let hidden = fx.send("GET", &format!("{uri}?zz=1"), Some(&fx.bob), None, "", &[]).await;
+        let free = fx.send("GET", &format!("/secrets/{absent}?zz=1"), Some(&fx.bob), None, "", &[]).await;
+        assert_eq!(hidden.shape(&name), free.shape(&absent), "[{}]", be.name);
 
         // Control: the plain delete does reach the backend, so the counter above is live.
-        let r = fx.req("DELETE", &slot, Some(&fx.alice)).await;
+        let r = fx.send("DELETE", &uri, Some(&fx.alice), None, "", &[]).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.body);
-        assert!(fx.secrets.deletes.load(Ordering::SeqCst) > 0, "[{}] the counter never moves", be.name);
+        assert!(fx.secrets.calls("delete") > 0, "[{}] the counter never moves", be.name);
     }
 }
 

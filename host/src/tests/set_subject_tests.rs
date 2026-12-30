@@ -8,7 +8,7 @@
 //!
 //! One filter selects the file: `cargo test -p restactd --lib set_subject_`.
 //!
-//! Not driven: the connector birth rule, the secrets mount and the governed-creation gate are executor
+//! Not driven: the connector birth rule and the governed-creation gate are executor
 //! settings that a worker takes from its own environment, so those differential rows run in process only.
 //! `MAX_FOREIGN_PATHS` is driven (33 distinct foreign objects under atomic invocation).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -99,15 +99,13 @@ pub(crate) struct Cfg {
     pub(crate) governed: bool,
     /// ADR-0094 connector prefix `ws/{ws}/connectors`.
     pub(crate) connector: bool,
-    /// ADR-0087 secrets mount pattern `ws/{ws}/secrets/{name}`.
-    pub(crate) mount: bool,
     /// `RESTACT_IDENTITY_DISCLOSE_REAL=1`: verbs read and write real subjects.
     pub(crate) disclose: bool,
 }
 
 impl Cfg {
     fn gated(self) -> bool {
-        self.governed || self.connector || self.mount
+        self.governed || self.connector
     }
 }
 
@@ -196,9 +194,6 @@ impl Fx {
         inner.set_governed_creation(cfg.governed);
         if cfg.connector {
             inner.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
-        }
-        if cfg.mount {
-            inner.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
         }
         let bus = inner.event_bus();
         let st = match process_exe {
@@ -684,7 +679,6 @@ enum Need {
     Default,
     Governed,
     Connector,
-    Mount,
     /// Only meaningful under atomic invocation.
     Atomic,
 }
@@ -712,13 +706,12 @@ enum Case {
     ReservedPath,
     NulPath,
     LongPath,
-    Mount,
     Governed,
     Connector,
     Foreign33,
 }
 
-const CASES: [(Case, Need, Expect); 18] = [
+const CASES: [(Case, Need, Expect); 17] = [
     (Case::BoundOk, Need::Default, Expect::Ok),
     (Case::AtOk, Need::Default, Expect::Ok),
     (Case::AtCreate, Need::Default, Expect::Ok),
@@ -733,7 +726,6 @@ const CASES: [(Case, Need, Expect); 18] = [
     (Case::ReservedPath, Need::Default, Expect::Err("forbidden")),
     (Case::NulPath, Need::Default, Expect::Err("invalid-input")),
     (Case::LongPath, Need::Default, Expect::Err("invalid-input")),
-    (Case::Mount, Need::Mount, Expect::Err("forbidden")),
     (Case::Governed, Need::Governed, Expect::Err("forbidden")),
     (Case::Connector, Need::Connector, Expect::Err("connector-birth-ungoverned")),
     (Case::Foreign33, Need::Atomic, Expect::Err("object-too-large")),
@@ -755,7 +747,7 @@ fn seed(path: &str, pol: &str) -> (String, String) {
     (path.to_string(), format!(r#"{{"a":"1","$policy":{pol}}}"#))
 }
 
-/// `p` is this variant's path prefix; `ws` its workspace segment for the mount and connector patterns.
+/// `p` is this variant's path prefix; `ws` its workspace segment for the connector pattern.
 fn plan(c: Case, p: &str, ws: &str) -> Plan {
     let home = format!("{p}home");
     let other = format!("{p}other");
@@ -810,11 +802,6 @@ fn plan(c: Case, p: &str, ws: &str) -> Plan {
         Case::ReservedPath => base("run", Some("@shared/x".into()), false),
         Case::NulPath => base("run", Some("a\u{0}b".into()), false),
         Case::LongPath => base("run", Some("a".repeat(1025)), false),
-        Case::Mount => {
-            let mut pl = base("run", Some(format!("ws/{ws}/secrets/k")), false);
-            pl.name = "value".into();
-            pl
-        }
         Case::Governed => base("run", Some(format!("{p}gnew")), false),
         Case::Connector => base("run", Some(format!("ws/{ws}/connectors/c")), false),
         Case::Foreign33 => {
@@ -846,7 +833,7 @@ fn norm(s: &str, p: &str, ws: &str) -> String {
 }
 
 async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
-    eprintln!("differential lane {n} governed={} connector={} mount={}", cfg.governed, cfg.connector, cfg.mount);
+    eprintln!("differential lane {n} governed={} connector={}", cfg.governed, cfg.connector);
     let mut ran = 0;
     for (case, need, expect) in CASES {
         let wanted = match need {
@@ -854,7 +841,6 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
             Need::Atomic => !cfg.gated() && cfg.atomic,
             Need::Governed => cfg.governed,
             Need::Connector => cfg.connector,
-            Need::Mount => cfg.mount,
         };
         if !wanted {
             continue;
@@ -944,11 +930,9 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
 async fn set_subject_anonymous_differential_in_process() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
-        for gated in [
-            Cfg::default(),
-            Cfg { governed: true, ..Cfg::default() },
-            Cfg { connector: true, mount: true, ..Cfg::default() },
-        ] {
+        for gated in
+            [Cfg::default(), Cfg { governed: true, ..Cfg::default() }, Cfg { connector: true, ..Cfg::default() }]
+        {
             let cfg = Cfg { atomic, ..gated };
             for (n, fx) in lanes(&probe, &runner, false, cfg).await {
                 core_differential(&fx, cfg, &n, false).await;
@@ -1026,11 +1010,9 @@ async fn set_subject_anonymous_object_count_cap() {
 async fn set_subject_differential_baseline_rows_hold() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
-        for gated in [
-            Cfg::default(),
-            Cfg { governed: true, ..Cfg::default() },
-            Cfg { connector: true, mount: true, ..Cfg::default() },
-        ] {
+        for gated in
+            [Cfg::default(), Cfg { governed: true, ..Cfg::default() }, Cfg { connector: true, ..Cfg::default() }]
+        {
             let cfg = Cfg { atomic, ..gated };
             for (n, fx) in lanes(&probe, &runner, false, cfg).await {
                 core_differential(&fx, cfg, &n, true).await;

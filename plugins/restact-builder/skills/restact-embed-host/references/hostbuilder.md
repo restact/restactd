@@ -24,7 +24,7 @@ the `Result` from `main`, which prints a second `Error:` line.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
-`VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
+`ScriptTier`, `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
 `RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)
@@ -36,7 +36,9 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
+  .require_script_tier(tier: ScriptTier) -> Self   // JavaScript | Python: refuse to start without that runner
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
+  .secret_lookup(lookup: impl SecretLookup + 'static) -> Self // ADR-0087: your own source of secrets
 ```
 
 - `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`). Its verb name is camelCase
@@ -57,7 +59,8 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
   one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
   holds a script verb keeps its stored runner when the runner file is missing from its default place. Check
-  `service.acceptedSourceLanguages`.
+  `service.acceptedSourceLanguages`, or call `require_script_tier` (or set `RESTACT_REQUIRE_SCRIPT_TIERS=js,python`) so the
+  server refuses to start when the runner does not load; a stored runner does not count.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
   hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on
@@ -67,6 +70,15 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
+- `secret_lookup`: connectors and verified webhooks ask `fn lookup(&self, &SecretRequest) -> Result<SecretValue, SecretRefusal>`
+  instead of the server's own secrets. `SecretRequest` has `name` (untrusted), `principal` and `usage`
+  (`SecretUse::Connector { path, .. }` or `Webhook { route, owner, .. }`). Your code decides permission **and** binding; the server
+  checks neither again, asks at every use and caches nothing. Refuse with `Denied` (also for an unknown name), `NotBound`,
+  `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped (the log gets one fixed `secret-lookup:` line). Set your own time
+  limit: a waiting connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots, and an unsigned delivery can cause a lookup.
+  Test yours with `SecretRequest::new(name, &principal, SecretUse::connector(path))` or `SecretUse::webhook(route, owner)`. Two lookups, or one
+  beside `RESTACT_SECRETS_URL`, refuse the boot. `secrets-management` is then not advertised and `/secrets` is `404`. Only the server process
+  asks, never an isolation worker.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.

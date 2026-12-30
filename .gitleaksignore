@@ -10,3 +10,10 @@ c69947a63ad24372fa5803fa48c098edb5f8d143:host/src/delegation_client_subject_test
 34cf8c474c3490ad4a59db35364cd6302ddeff70:host/tests/adr0100_guestlog_accesslog.rs:generic-api-key:635
 9c5ba5529e1cbb9bf1d624fa1085d4c3f9052d1b:host/src/oidc.rs:jwt:473
 9c5ba5529e1cbb9bf1d624fa1085d4c3f9052d1b:host/src/oidc.rs:jwt:475
+# restactd#2780, reviewed 2026-12-28: a test names a reference that does not exist. The match is that made-up name.
+e8273752c78163ea6af98634cf328bd29c07de05:host/tests/secret_lookup_2776.rs:generic-api-key:483
+e8273752c78163ea6af98634cf328bd29c07de05:host/tests/secret_lookup_2776.rs:generic-api-key:489
+# restactd#2781, reviewed 2026-12-28: a secrets file of an earlier version, whose value is the test word "old-sekrit".
+5acc112e36e431642a93285a2607def88f8f7f6e:host/tests/adr0100_b6/adr0100_b6_c7a_secrets_bootstrap.rs:generic-api-key:871
+# The same line, as the hook reports it when a merge of main stages it.
+host/tests/adr0100_b6/adr0100_b6_c7a_secrets_bootstrap.rs:generic-api-key:871

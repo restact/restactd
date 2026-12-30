@@ -444,14 +444,11 @@ SIGNED_ONLY='signed deliveries only'
 D22_RULE='clearing verify on a verb that runs as its owner also needs runs_as'
 HOOK_SRC='function handle(i){ return {status: 200}; }'
 
-# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the
-# route; the value goes in through seal.
+# secret_ref <name> <value> <route>: a secret of alice's, listed for the route.
 secret_ref() {
   local code
-  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg r "$3" '{verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/act/ws/1/secrets/$1")
-  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret reference $1 (HTTP $code)"
-  code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" '{value:$v}')" "$BASE/act/ws/1/secrets/$1:seal")
-  [ "$code" = 200 ] || bad "seal secret $1 (HTTP $code)"
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers:[{route:$r, owner:"alice"}]}')" "$BASE/secrets/ws/1/$1")
+  [ "$code" = 201 ] || bad "seed secret $1 (HTTP $code)"
 }
 
 run_webhook_round() {
@@ -460,7 +457,7 @@ run_webhook_round() {
   sec=$(mktemp -d "${TMPDIR:-/tmp}/m14-secrets.XXXXXX"); chmod 700 "$sec"
   printf '{}' > "$sec/secrets.json"; chmod 600 "$sec/secrets.json"
   start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" RESTACT_WEBHOOK_VERIFICATION=on \
-    RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || { rm -rf "$sec"; exit 1; }
+    RESTACT_SECRETS_URL="file:$sec/secrets.json" || { rm -rf "$sec"; exit 1; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/act/hv")
   [ "$RC" = 201 ] || bad "seed object hv (RC=$RC)"
   secret_ref hook-key 0123456789abcdef0123456789abcdef hv:hook
@@ -473,19 +470,20 @@ run_webhook_round() {
   printf '%s' "$BODY" | jq -e --arg r "$D22_RULE" '.result.tools[] | select(.name=="deploy_verb") | .description | contains($r)' >/dev/null 2>&1 \
     && ok "deploy_verb's description names the D22 rule" || bad "deploy_verb's description lacks: $D22_RULE"
 
-  # The host lists seal to alice, so a missing tool is the bridge's doing.
-  if curl -fsS -H "authorization: Bearer $ALICE" "$BASE/.well-known/restact" | jq -e '[.verbs[] | select(.route | endswith(":seal"))] | length == 1' >/dev/null 2>&1 \
-     && printf '%s' "$BODY" | jq -e '[.result.tools[].name | select(contains("seal"))] == []' >/dev/null 2>&1; then
-    ok "tools/list has no seal"
+  # The host keeps secrets and alice can list hers, so what the bridge does not show is the bridge's doing.
+  if curl -fsS "$BASE/.well-known/restact" | jq -e '.service.features | index("secrets-management") != null' >/dev/null 2>&1 \
+     && curl -fsS -H "authorization: Bearer $ALICE" "$BASE/secrets" | jq -e '[.secrets[].name] == ["ws/1/hook-key","ws/1/short-key"]' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | jq -e '(.result.tools | length) > 0 and [.result.tools[].name | select(test("secret|seal"))] == []' >/dev/null 2>&1; then
+    ok "tools/list has no tool for a secret"
   else
-    bad "a seal tool is listed, or the host lists no seal: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+    bad "a secret tool is listed, or the host has no secrets: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
-  call call_action '{"route":"ws/1/secrets/hook-key:seal","input":{"value":"m14-canary-value-never-sent"}}'
+  call get_object '{"path":"@secrets/ws/1/hook-key"}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true or .error != null' >/dev/null 2>&1 \
-     && printf '%s' "$BODY" | grep -q 'restact call' && ! printf '%s' "$BODY" | grep -q 'm14-canary'; then
-    ok "call_action on a mount seal is refused, naming restact call and not the input"
+     && ! printf '%s' "$BODY" | grep -q -e 'version' -e 'hv:hook'; then
+    ok "get_object cannot read a secret's record"
   else
-    bad "call_action on a mount seal: $BODY"
+    bad "get_object on a secret's record: $BODY"
   fi
 
   # A gated verb's `requires` names webhook-verification, so a host that stops advertising it hides the
@@ -493,7 +491,7 @@ run_webhook_round() {
   curl -fsS "$BASE/.well-known/restact" | jq -e '.service.features | index("webhook-verification") != null' >/dev/null 2>&1 \
     || bad "setup: the host does not advertise webhook-verification"
 
-  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/hook-key"}')"
   if is_ok && sc_created_with_reachable; then
     ok "deploy_verb with verify and verify_secret creates the receiver; the result says reachable: \"$SIGNED_ONLY\""
   else
@@ -540,7 +538,7 @@ run_webhook_round() {
   fi
 
   # a host D22 refusal comes back as a tool error with the host's detail (the key is too short)
-  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"short",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/short-key"}')"
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"short",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/short-key"}')"
   if is_err && texts | grep -q 'shorter than the 16 bytes'; then
     ok "a host refusal (secret under 16 bytes) is a tool error carrying the host's detail"
   else

@@ -683,7 +683,7 @@ fn dispatch(
     // call `egress::send` — see below.
     //
     // D4: resolve the ONE declared secret reference — the SAME resolution
-    // logic (two-sided binding, mount residency, read gate, resolve, the
+    // logic (two-sided binding, read gate, resolve, the
     // D7.1 min-length/UTF-8 gates, scrub-learn) the untyped connector's
     // template splice uses — THEN build and send, all
     // inside ONE closure the scrub tail below wraps. Fix round 1 (I-1):
@@ -696,10 +696,9 @@ fn dispatch(
     // than only claiming to.
     let mut scrubber = Scrubber::default();
     let outcome: Result<MediatedResponse, LlmError> = (|| {
+        let read = |name: &str, who: &Principal| ctx.secret_for_use(name, who);
         let values = match egress::resolve_secret_refs(
-            ctx.secrets_mount_pattern(),
-            ctx.secrets_backend(),
-            |path, princ| Ok(ctx.read_object_for_use(path, princ)?.map(|(record, _)| record)),
+            &ctx.secret_source(&read),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -759,6 +758,11 @@ fn dispatch(
             ],
             body: zeroize::Zeroizing::new(body),
         };
+        if let Err(e) = egress::still_wanted(deadline) {
+            let _ =
+                budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms(), fold_after_ms);
+            return Err(e);
+        }
         // I5: `plane_out` is set HERE, immediately before the send —
         // everything above this line (reserve, secret resolution, request
         // build) that could still fail released the reservation itself
@@ -1385,11 +1389,12 @@ mod tests {
     use super::*;
     use crate::egress::{AllowEntry, EgressCeilings, EgressConfig};
     use crate::store::{MemStore, Store};
+    use crate::tests::secrets_rig::{planted, Vault};
+    use crate::wasm_exec::secret_records::record_key;
     use crate::wasm_exec::WasmtimeExecutor;
 
     const CONN: &str = "ws/1/connectors/anthropic";
     const SECRET: &str = "ws/1/secrets/key";
-    const MOUNT: &str = "ws/{ws}/secrets/{name}";
     const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
     /// ADR-0095 D6: every `llm` connector requires a
     /// `budget` (D2), so every test fixture seeds one — `executor_with` seeds
@@ -1526,36 +1531,6 @@ mod tests {
         .into_bytes()
     }
 
-    /// A `CountingBackend`-equivalent: resolves ONE key to a fixed credential.
-    struct FakeSecretsBackend {
-        key: String,
-        value: Vec<u8>,
-    }
-    impl crate::secrets::SecretsBackend for FakeSecretsBackend {
-        fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
-            unreachable!("the splice never writes")
-        }
-        fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
-            Ok(None)
-        }
-        fn delete(&self, _key: &str) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            if key == self.key {
-                Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
-            } else {
-                Ok(None)
-            }
-        }
-        fn ping(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn label(&self) -> &'static str {
-            "fake(llm-test)"
-        }
-    }
-
     /// The credential value used across this module's tests — long enough to
     /// clear D7.1's `MIN_SECRET_LEN` scrub floor, and distinctive enough that
     /// finding it anywhere it must not be is unambiguous.
@@ -1597,11 +1572,7 @@ mod tests {
     }
 
     fn secret_obj() -> crate::store::Attrs {
-        let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
-        m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
-        m
+        planted("alice", &[CONN])
     }
 
     /// A validly-governed, freshly-seeded `<BUDGET>/state` — `alice`-owned
@@ -1631,10 +1602,10 @@ mod tests {
         }
     }
 
-    /// A fully-wired executor: the connector + secret objects seeded, the
-    /// egress config + secrets mount/backend set via the SAME test seams
+    /// A fully-wired executor: the connector and the secret's record seeded, the
+    /// egress config + secrets backend set via the SAME test seams
     /// `egress.rs`'s own suite uses (`set_egress_config`,
-    /// `set_secrets_mount_pattern`, `set_secrets_backend`).
+    /// `set_secrets_backend`).
     fn executor_with(port: u16, connector_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
         executor_with_budget(port, connector_extra, &[])
     }
@@ -1673,7 +1644,7 @@ mod tests {
         if let Some(owner) = connector.get("$owner") {
             secret.insert("$owner".to_string(), owner.clone());
         }
-        store.put_attrs(SECRET, &secret).expect("seed secret");
+        store.put_attrs(&record_key(SECRET), &secret).expect("seed secret");
         let mut budget = budget_state();
         for (k, v) in budget_extra {
             if v.is_empty() {
@@ -1736,11 +1707,7 @@ mod tests {
 
     fn wire(mut exec: WasmtimeExecutor) -> Arc<WasmtimeExecutor> {
         exec.set_egress_config(Arc::new(egress_config()));
-        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-            key: SECRET.to_string(),
-            value: CREDENTIAL.as_bytes().to_vec(),
-        }));
+        exec.set_secrets_backend(Vault::holding(&[(SECRET, CREDENTIAL)]));
         Arc::new(exec)
     }
 
@@ -1822,7 +1789,7 @@ mod tests {
             let store = FaultStore::new(Arc::new(MemStore::new()));
             let connector = llm_connector(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "500")]);
             let exec = executor_on(store.clone(), connector, &[]);
-            store.fail_get_attrs_nth(SECRET, 1);
+            store.fail_get_attrs_nth(&record_key(SECRET), 1);
             let err =
                 complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
             assert!(store.injected() >= 1, "the fault fired");
@@ -1919,7 +1886,7 @@ mod tests {
             let mut connector = llm_connector(listener.port(), &[]);
             connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{secret_path}"]"#)));
             store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(&secret_path, &secret_obj()).expect("seed secret");
+            store.put_attrs(&record_key(&secret_path), &secret_obj()).expect("seed secret");
             // This test builds its own store rather
             // than going through `executor_with`, so it must seed budget state
             // itself too, exactly like `executor_with_budget` does — the
@@ -1927,8 +1894,9 @@ mod tests {
             store.put_attrs(&format!("{BUDGET}/state"), &budget_state()).expect("seed budget state");
             let mut exec = WasmtimeExecutor::new(store).expect("build executor");
             exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend { key: secret_path, value: non_utf8 }));
+            let vault = Vault::default();
+            vault.hold(&secret_path, "1", &non_utf8);
+            exec.set_secrets_backend(Arc::new(vault));
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                 .expect_err("a non-UTF-8 resolved credential refuses");
             assert_eq!(err.code, egress::SECRET_NOT_UTF8, "{err}");
@@ -2335,14 +2303,10 @@ mod tests {
             let mut connector = llm_connector(listener.port(), &[]);
             connector.insert("budget".to_string(), serde_json::Value::from(String::new()));
             store.put_attrs(CONN, &connector).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+            store.put_attrs(&record_key(SECRET), &secret_obj()).expect("seed secret");
             let mut exec = WasmtimeExecutor::new(store).expect("build executor");
             exec.set_egress_config(Arc::new(egress_config()));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
+            exec.set_secrets_backend(Vault::holding(&[(SECRET, CREDENTIAL)]));
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, budget::BUDGET_UNCONFIGURED);
             assert!(listener.requests().is_empty(), "an empty-string budget value must never reach the network");
@@ -2692,14 +2656,66 @@ mod tests {
             store.put_attrs("ws/1", &folder).expect("seed folder");
             let mut secret = secret_obj();
             secret.insert("$policy".to_string(), reference.into());
-            store.put_attrs(SECRET, &secret).expect("seed secret");
-            for path in [CONN, SECRET] {
-                let read = exec.ctx().read_object_checked(path, &bob()).expect("read");
-                assert!(read.is_some(), "{what}: control: bob reads {path}");
-            }
+            store.put_attrs(&record_key(SECRET), &secret).expect("seed secret");
+            let read = exec.ctx().read_object_checked(CONN, &bob()).expect("read");
+            assert!(read.is_some(), "{what}: control: bob reads the connector");
+            let read = exec.secrets().secret_get(SECRET, &bob()).expect("read");
+            assert!(read.is_some(), "{what}: control: bob reads the secret's metadata");
             let r = complete(exec.ctx(), &bob(), &bob(), TEST_VERB, req(one_message()));
             assert_eq!(r.as_ref().err().map(|e| e.code), refusal, "{what}: {r:?}");
             assert_eq!(listener.requests().len(), usize::from(refusal.is_none()), "{what}");
+        }
+    }
+
+    /// The calling frame's time ran out while its secret was looked up: nothing is sent, and the reservation is given back.
+    #[test]
+    fn a_model_call_past_its_deadline_is_not_sent() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "500")]);
+        let who = alice();
+        let account = CostAccount::principal("alice");
+        let over = Some(std::time::Instant::now());
+        let err = complete_for(exec.ctx(), &who, &who, &account, TEST_VERB, req(one_message()), over, None)
+            .expect_err("the frame's time is over");
+        assert_eq!(err.code, "unavailable");
+        assert!(err.detail.contains("rule deadline"), "another rule refused the call");
+        assert!(listener.requests().is_empty(), "nothing was sent");
+        let totals = budget_totals(&exec);
+        assert_eq!(totals.get("spentUsdMicros").and_then(Value::as_str).unwrap_or("0"), "0", "{totals:?}");
+    }
+
+    /// An embedder's lookup stands in for the server's own secrets (ADR-0087): it gets the connector as the use, and each
+    /// refusal stops the call before the network.
+    #[test]
+    fn a_model_call_takes_its_credential_from_an_embedders_lookup() {
+        use crate::secret_lookup::{SecretLookup, SecretRefusal, SecretRequest, SecretUse};
+        struct Fixed(Option<SecretRefusal>);
+        impl SecretLookup for Fixed {
+            fn lookup(&self, request: &SecretRequest<'_>) -> Result<crate::secrets::SecretValue, SecretRefusal> {
+                assert_eq!((request.name, request.principal.subject.as_deref()), (SECRET, Some("alice")));
+                assert_eq!(request.usage, SecretUse::Connector { path: CONN });
+                self.0.map_or(Ok(CREDENTIAL.to_string().into()), Err)
+            }
+        }
+        for (answer, code) in [
+            (None, None),
+            (Some(SecretRefusal::Denied), Some(egress::SECRET_DENIED)),
+            (Some(SecretRefusal::NotBound), Some(egress::SECRET_NOT_BOUND)),
+            (Some(SecretRefusal::NoValue), Some(egress::SECRET_UNRESOLVABLE)),
+            (Some(SecretRefusal::Failed), Some(egress::SECRET_UNRESOLVABLE)),
+        ] {
+            let listener = Listener::start(ok_reply(OK_BODY));
+            let store: Arc<dyn Store> = Arc::new(MemStore::new());
+            seed(store.as_ref(), &llm_connector(listener.port(), &[]), &[]);
+            store.delete_attrs(&record_key(SECRET)).expect("this host stores no secret");
+            let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+            exec.set_egress_config(Arc::new(egress_config()));
+            exec.set_secret_lookup(Arc::new(Fixed(answer)));
+            let r = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()));
+            assert_eq!(r.as_ref().err().map(|e| e.code), code, "{answer:?}: {r:?}");
+            let sent = listener.requests();
+            assert_eq!(sent.len(), usize::from(code.is_none()), "{answer:?}");
+            assert!(sent.iter().all(|s| s.contains(CREDENTIAL)), "{answer:?}");
         }
     }
 
@@ -2783,7 +2799,7 @@ mod tests {
             let listener = Listener::start(ok_reply(&body));
             let store = Arc::new(MemStore::new());
             store.put_attrs(CONN, &llm_connector(listener.port(), &[])).expect("seed connector");
-            store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+            store.put_attrs(&record_key(SECRET), &secret_obj()).expect("seed secret");
             store.put_attrs(&format!("{BUDGET}/state"), &budget_state()).expect("seed budget state");
             let mut exec = WasmtimeExecutor::new(store).expect("build executor");
             let mut cfg = egress_config();
@@ -2791,11 +2807,7 @@ mod tests {
             // truncates it — never the request's own D3 cap.
             cfg.ceilings.max_response_bytes = 32;
             exec.set_egress_config(Arc::new(cfg));
-            exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: SECRET.to_string(),
-                value: CREDENTIAL.as_bytes().to_vec(),
-            }));
+            exec.set_secrets_backend(Vault::holding(&[(SECRET, CREDENTIAL)]));
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                 .expect_err("a truncated body refuses");
             assert_eq!(err.code, LLM_UPSTREAM_ERROR);
@@ -3775,7 +3787,7 @@ mod tests {
             );
             let mut secret = secret_obj();
             secret.insert("$policy".to_string(), serde_json::Value::from(public_read.to_string()));
-            store.put_attrs(SECRET, &secret).expect("open the secret to readers");
+            store.put_attrs(&record_key(SECRET), &secret).expect("open the secret to readers");
             let carol = Principal { subject: Some("carol".into()), ..Default::default() };
             let for_owner = exec_pw(&exec, "alice", "carol");
             let for_herself = exec_pw(&exec, "carol", "carol");
@@ -4011,7 +4023,7 @@ mod tests {
         let exec = executor_on(store.clone(), llm_connector(listener.port(), extra), &[]);
         let mut secret = secret_obj();
         secret.insert("$policy".to_string(), serde_json::Value::from(READ_BY_BOB));
-        store.put_attrs(SECRET, &secret).expect("bob may use the secret");
+        store.put_attrs(&record_key(SECRET), &secret).expect("bob may use the secret");
         let route = "ws/{ws}/connectors/{c}:edit";
         crate::tests::test_support::declare_members(&exec, route, members, vec![crate::policy::Subject::Owner]);
         let state = || store.get_attrs(&format!("{BUDGET}/state")).expect("budget state");
@@ -4112,7 +4124,7 @@ mod tests {
                 attrs.insert("$policy".to_string(), policy.into());
                 store.put_attrs(path, &attrs).expect("seed");
             };
-            put(SECRET, READ_BY_BOB, secret_obj());
+            put(&record_key(SECRET), READ_BY_BOB, secret_obj());
             if let Some((policy, value)) = above {
                 put(ABOVE, policy, BTreeMap::from([(member.to_string(), value.into())]));
             }

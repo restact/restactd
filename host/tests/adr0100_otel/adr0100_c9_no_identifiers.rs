@@ -74,7 +74,6 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
         ("RESTACT_EGRESS_ALLOW", "localhost:9"),
         ("RESTACT_EGRESS_ALLOW_LOOPBACK", "1"),
         ("RESTACT_SECRETS_URL", &secrets_url),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/1/connectors"),
         ("RESTACT_DEMO_NATIVE", "1"),
     ]);

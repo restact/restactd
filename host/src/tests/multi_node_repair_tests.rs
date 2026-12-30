@@ -106,7 +106,9 @@ fn healthy_status(op: Op) -> StatusCode {
 
 /// What node B's registry holds for `route`.
 fn held(n: &Node, route: &str) -> Option<String> {
-    n.exec.verb_registration_at(route).map(|r| format!("{} {:?}", r.code_sha, r.policy))
+    let (path, verb) = crate::wasm_exec::split_route(route);
+    let found = n.exec.registry().resolve_exact(path, verb)?;
+    Some(format!("{} {:?}", found.source_sha256.as_ref().unwrap_or(&found.sha256), found.policy))
 }
 
 /// alice deploys `route` on A (carol may write it), B loads that version if `stale`, A deploys a second

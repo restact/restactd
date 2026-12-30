@@ -587,6 +587,54 @@ async fn a_management_write_whose_readers_read_failed_is_503() {
     }
 }
 
+/// Under strict binding the absent-object answer takes the place of a refusal only, never of a `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_under_strict_binding_is_not_answered_as_an_absent_object() {
+    for be in BOTH {
+        let mut fx = Fx::new(be);
+        Arc::get_mut(&mut fx.st).expect("unshared state").object_binding = crate::policy::ObjectBinding::Strict;
+        let (acl, v) = (acl_name(), uniq("t2352v"));
+        fx.acl(&acl, &["public"]).await;
+        fx.acl(&v, &["owner"]).await;
+        let route = format!("{v}:a");
+        fx.deploy(&route, "action", managed_by(&acl)).await;
+        let target = json!({"sha256": "0".repeat(64)}).to_string().into_bytes();
+        let rollback = format!("/act/{route}/rollback");
+
+        let broken = fx.break_record(&acl);
+        let r = fx.send(Some("bob"), "POST", &rollback, "application/json", target.clone(), &[]).await;
+        fx.heal(broken);
+        assert_undecided(&r, &format!("[{be:?}] rollback, the verb's rule unread"));
+
+        fx.acl(&acl, &["owner"]).await;
+        let deploy = format!("/act/modules?verb={route}&kind=action");
+        let code = crate::tests::link_at_deploy_tests::verb_component("");
+        let writes = [(rollback, "application/json", target), (deploy, "application/wasm", code)];
+        for (uri, ct, body) in &writes {
+            let r = fx.send(Some("bob"), "POST", uri, ct, body.clone(), &[]).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "[{be:?}] control: {uri}: {}", r.text);
+            let broken = fx.break_record(&v);
+            let r = fx.send(Some("bob"), "POST", uri, ct, body.clone(), &[]).await;
+            fx.heal(broken);
+            assert_unavailable(&r, &format!("[{be:?}] {uri}, the object unread"));
+        }
+
+        // The verb refuses bob, and whether bob may read the object cannot be decided.
+        let child = format!("{v}/c");
+        fx.object(&child, None).await;
+        fx.deploy(&format!("{child}:a"), "action", managed_by(&acl)).await;
+        for (uri, ct, body) in writes {
+            let uri = uri.replace(&v, &child);
+            let r = fx.send(Some("bob"), "POST", &uri, ct, body.clone(), &[]).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "[{be:?}] control: {uri}: {}", r.text);
+            let broken = fx.break_record(&v);
+            let r = fx.send(Some("bob"), "POST", &uri, ct, body, &[]).await;
+            fx.heal(broken);
+            assert_unavailable(&r, &format!("[{be:?}] {uri}, the policy above the object unread"));
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_registration_create_whose_readers_read_failed_is_503() {
     for be in BOTH {

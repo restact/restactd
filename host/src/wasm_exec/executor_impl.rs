@@ -532,23 +532,7 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
     }
-    fn secret_seal(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> std::result::Result<Sealed, InvokeError> {
-        WasmtimeExecutor::secret_seal(self, object_path, principal, value, if_version, origin)
-    }
-    fn secret_mount_delete(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::secret_mount_delete(self, object_path, principal, pre, cascade)
+    fn secrets(&self) -> &ExecCtx {
+        WasmtimeExecutor::secrets(self)
     }
 }

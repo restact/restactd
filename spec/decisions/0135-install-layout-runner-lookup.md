@@ -114,6 +114,17 @@ reads those two values, and the `js-runner=` / `py-runner=` tokens of the `--ver
 the same values, so the pin the lookup enforces and the hash the version line prints cannot differ. A
 test pins that equality. Source builds, `cargo install` and the dev image carry no baked pin.
 
+### D7. A required tier refuses the boot
+
+`RESTACT_REQUIRE_SCRIPT_TIERS` (`js`, `python`) and `HostBuilder::require_script_tier` name tiers the server must
+not start without, and the server requires what either names. When the runner of such a tier is not registered from a
+file at this boot, the server exits with status 1 and the reason, after both runners were tried and before any seed is
+written. A runner kept from the store does not count: whoever requires a tier wants the runner this installation
+names, not one an earlier boot left. A tier nobody requires starts off with a warning or a boot line, as D4 and D5 say.
+
+The check runs only at boot. `POST /admin/reset` runs on a server that is already serving, so there a runner that
+fails stays a warning.
+
 ## Alternatives considered
 
 - **A `RESTACT_SHARE_DIR` variable instead of detection.** Explicit, but every installed user would set

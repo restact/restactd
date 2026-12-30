@@ -107,7 +107,7 @@ the `read` list of an object's `$policy` adds the readers from above:
   `inherited` as an entry, and writing that `$policy` needs the anchor's owner like any other below an
   anchor.
 - It is no use-grant for a connector or a secret ([ADR-0094](0094-mediated-outbound-call.md)), a
-  mount reference is not born with it ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), it keeps
+  secret is not born with it ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)), it keeps
   the anchor from being deleted ([ADR-0199](0199-deleting-a-governing-anchor.md)), and a change to an anchor
   it reads moves the replay floor of the object ([ADR-0158](0158-sse-replay-authorization-floor.md)).
 - The token is always advertised. With `RESTACT_POLICY_INHERITANCE` off there is no marked anchor, and the

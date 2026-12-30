@@ -52,19 +52,12 @@ pub(crate) mod work {
         pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
         pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
         pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
-        pub(super) static MOUNT_JOIN: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         SEG_EQ.with(|c| c.set(0));
         PATTERN_MATCH.with(|c| c.set(0));
         ENTRY_VISIT.with(|c| c.set(0));
-        MOUNT_JOIN.with(|c| c.set(0));
-    }
-
-    /// Concrete paths joined to ask whether they are on the secrets mount.
-    pub(crate) fn mount_join() -> u64 {
-        MOUNT_JOIN.with(Cell::get)
     }
 
     /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
@@ -425,8 +418,6 @@ pub enum NativeConflict {
     Key,
     /// The write would define a route that wins over a `Shadow::Deny` native on some path.
     Shadow,
-    /// The write names the verb `seal` while a secrets mount is set (ADR-0087).
-    Reserved,
 }
 
 /// The kind of write whose conflict with a native verb is asked for.
@@ -438,7 +429,7 @@ pub enum NativeWrite {
     Policy,
     /// Changes a definition that exists: `PUT :verb/props`.
     Edit,
-    /// `DELETE :verb/code`: the one write a reserved name admits.
+    /// `DELETE :verb/code`.
     Remove,
 }
 
@@ -568,36 +559,6 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
-    /// The server-provided `seal` of the secrets mount, kept outside the trie. While it is set the name is
-    /// the server's alone: no other definition of it resolves or is listed, at any path (ADR-0087).
-    pin: Option<Pin>,
-}
-
-/// The pinned entry and the mount pattern it answers, as configured.
-struct Pin {
-    pattern: String,
-    entry: Entry,
-}
-
-/// The one verb name the server pins.
-const PINNED_VERB: &str = "seal";
-
-/// Whether `verb` is the server's alone: the name `seal` while a secrets mount is set (ADR-0087).
-pub(crate) fn is_reserved_name(mount_set: bool, verb: &str) -> bool {
-    mount_set && verb == PINNED_VERB
-}
-
-impl Pin {
-    /// Whether `concrete` is a path on the mount.
-    fn on_mount(&self, concrete: &[&str]) -> bool {
-        // Length first, so a walk up a deep path joins one ancestor only.
-        if concrete.len() != self.entry.path.len() {
-            return false;
-        }
-        #[cfg(test)]
-        work::MOUNT_JOIN.with(|c| c.set(c.get() + 1));
-        crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
-    }
 }
 
 impl Entries {
@@ -664,10 +625,6 @@ impl Entries {
         walk(self, root, q, None)
     }
 
-    fn reserved(&self, verb: &str) -> bool {
-        is_reserved_name(self.pin.is_some(), verb)
-    }
-
     /// The entry of the given kind at exactly `(path, verb)`.
     fn get(&self, path: &[Seg], verb: &str, native: bool) -> Option<&Entry> {
         let stamp = self.roots.get(verb)?.at(path)?.slots[usize::from(native)]?;
@@ -690,8 +647,8 @@ impl Entries {
         let e = self.by_stamp.remove(&stamp)?;
         self.dormant.remove(&stamp);
         if e.is_native {
-            // The upload under a removed native is live again, unless the name is reserved.
-            if let Some(s) = sibling.filter(|_| !self.reserved(verb)) {
+            // The upload under a removed native is live again.
+            if let Some(s) = sibling {
                 self.dormant.remove(&s);
             }
             if e.shadow_deny {
@@ -714,12 +671,8 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`, walking up the ancestry. A reserved name is answered
-    /// by the server on the mount's own paths and by nothing anywhere else.
+    /// The definition that answers `verb` on `concrete`, walking up the ancestry.
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        if self.reserved(verb) {
-            return self.pin.as_ref().filter(|p| p.on_mount(concrete)).map(|p| &p.entry);
-        }
         (0..=concrete.len()).rev().find_map(|anc_len| self.best(&concrete[..anc_len], verb))
     }
 
@@ -734,9 +687,6 @@ impl Entries {
         if let Some(s) = sibling {
             self.dormant.insert(if e.is_native { s } else { e.stamp });
         }
-        if self.reserved(&e.verb) {
-            self.dormant.insert(e.stamp);
-        }
         if e.is_native && e.shadow_deny {
             *self.deny_natives.entry(e.verb.clone()).or_default() += 1;
         }
@@ -750,7 +700,6 @@ impl Entries {
     /// a reset must not leave their keys open to a deployment.
     fn clear(&mut self) {
         let old = std::mem::take(self);
-        self.pin = old.pin;
         let natives: Vec<Entry> = old.by_stamp.into_values().filter(|e| e.is_native).collect();
         for e in natives {
             self.put(e);
@@ -1116,9 +1065,6 @@ impl Registry {
     pub fn native_conflict(&self, object_path: &str, verb: &str, write: NativeWrite) -> Option<NativeConflict> {
         let q = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        if r.reserved(verb) {
-            return (write != NativeWrite::Remove).then_some(NativeConflict::Reserved);
-        }
         if r.get(&q, verb, true).is_some() {
             return Some(NativeConflict::Key);
         }
@@ -1172,59 +1118,6 @@ impl Registry {
         // An upload dormant under a native still declares its properties, so both slots count.
         let declared = self.inner.read_safe().shares_at(&parse_pattern(def_path), &[0, 1]);
         declared.then(|| self.effective_properties(object_path))
-    }
-
-    /// Pin the server-provided `seal` (`dv`) on the mount `pattern`, reserving the name, and return the routes
-    /// of the stored definitions that stop being served, sorted.
-    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<String> {
-        // Read as `mount_matches` reads it, so the pin and every mount check agree.
-        let path = split_segments(pattern)
-            .into_iter()
-            .map(|s| if crate::secrets::is_wild_segment(s) { Seg::Wild } else { Seg::Lit(s.to_string()) })
-            .collect();
-        let entry = Entry {
-            path,
-            verb: PINNED_VERB.to_string(),
-            dv: Arc::new(dv),
-            is_native: true,
-            shadow_deny: true,
-            stamp: 0,
-        };
-        let pin = Pin { pattern: pattern.to_string(), entry };
-        let mut w = self.inner.write_safe();
-        w.pin = Some(pin);
-        let mut routes = Vec::new();
-        let mut hidden = Vec::new();
-        for (stamp, e) in &w.by_stamp {
-            if w.reserved(&e.verb) {
-                hidden.push(*stamp);
-                if !e.is_native {
-                    routes.push(render_route(&e.path, &e.verb));
-                }
-            }
-        }
-        w.dormant.extend(hidden);
-        routes.sort();
-        routes
-    }
-
-    /// Whether `verb` is reserved for the server (see `Entries::reserved`).
-    pub(crate) fn is_reserved(&self, verb: &str) -> bool {
-        self.inner.read_safe().reserved(verb)
-    }
-
-    /// The routes of the native verbs a reserved name hides, sorted; the server refuses to start with any.
-    pub(crate) fn reserved_natives(&self) -> Vec<String> {
-        let r = self.inner.read_safe();
-        let hidden = r.iter_all().filter(|e| e.is_native && r.reserved(&e.verb));
-        let mut routes: Vec<String> = hidden.map(|e| render_route(&e.path, &e.verb)).collect();
-        routes.sort();
-        routes
-    }
-
-    /// Whether `dv` is the pinned entry itself.
-    pub(crate) fn is_pin(&self, dv: &Arc<DeployedVerb>) -> bool {
-        self.inner.read_safe().pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.entry.dv, dv))
     }
 
     /// The canonical route of every uploaded entry, a dormant one included.
@@ -1392,8 +1285,7 @@ impl Registry {
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        // Under a reserved name only the stored upload is at a key, and it is what a removal names.
-        let native = r.get(&pattern, verb, true).filter(|_| !r.reserved(verb));
+        let native = r.get(&pattern, verb, true);
         native.or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
@@ -1553,10 +1445,6 @@ impl Registry {
         failed: impl Iterator<Item = &'a str>,
     ) -> bool {
         let key = |p: &[Seg]| (p.len(), rank(p));
-        // No stored definition can resolve under a reserved name.
-        if self.is_reserved(verb) {
-            return false;
-        }
         let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
         let resolved = key(&parse_pattern(&resolved));
         let mut failed = failed;

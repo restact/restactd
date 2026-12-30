@@ -4,19 +4,22 @@
 //! The fixture is the one of `object_remove_tests`, with its native verbs replaced by an interpreter
 //! that also knows the two writes. Script lines, one result line each:
 //! `upd path name value`, `updif path name value expected compare` (`-` is none), `big|setbig path name`,
-//! `set name value`, `setat path name value`, `get name`, `getat path name`, `del`, `delat path`, `fail`.
+//! `set name value`, `setat path name value`, `get name`, `getat path name`, `rm name`, `rmat path name`, `del`,
+//! `delat path`, `fail`.
+//! The `vrw_` tests deploy `examples/obj-remove-probe` for the WIT imports.
 //! Every behaviour test loops `backends`. Process isolation is covered black-box.
 
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::object_remove_tests::{
-    code, declared, have_runner, line_of, pdef, principal, Fx, OPEN, OWNER_ONLY, PUBLIC_READ,
+    code, declared, have_probe, have_runner, line_of, pdef, principal, Fx, OPEN, OWNER_ONLY, PUBLIC_READ,
 };
 use crate::policy::{PropScope, PropertyDef, Subject};
 use crate::store::Store;
@@ -42,6 +45,8 @@ fn interpreter() -> NativeHandler {
                 "setat" => line_of(ctx.set_at(a(1), a(2), a(3))),
                 "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "getat" => ctx.get_at(a(1), a(2)).unwrap().unwrap_or_else(|| "<none>".into()),
+                "rm" => line_of(ctx.remove(a(1))),
+                "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "del" => line_of(ctx.delete()),
                 "delat" => line_of(ctx.delete_at(a(1))),
                 "fail" => return Err(crate::InvocationError { code: "probe-failed".into(), message: "asked".into() }),
@@ -53,12 +58,17 @@ fn interpreter() -> NativeHandler {
     })
 }
 
-/// `secret` is writable by anyone and readable by alice alone.
+/// `secret` and `sealed` are writable by anyone and readable by alice alone; `sealed` is `final`.
 fn props(child: bool) -> Vec<PropertyDef> {
     let mut v = declared(child);
-    let mut secret = pdef("secret", PropScope::Instance, false, false, None, Subject::Public);
-    secret.acl.read = vec![Subject::Sub("alice".into())];
-    v.push(secret);
+    for (name, final_) in [("secret", false), ("sealed", true)] {
+        let mut p = pdef(name, PropScope::Instance, final_, false, None, Subject::Public);
+        p.acl.read = vec![Subject::Sub("alice".into())];
+        v.push(p);
+    }
+    let mut shut = pdef("shut", PropScope::Instance, true, false, None, Subject::Sub("nobody".into()));
+    shut.acl.read = vec![Subject::Sub("alice".into())];
+    v.push(shut);
     v
 }
 
@@ -262,13 +272,13 @@ async fn a_compared_property_the_caller_may_not_read_is_never_compared() {
             "run",
             &home,
             &format!(
-                "updif {o} name x s secret\nupdif {o} name x wrong secret\nupdif {o} secret x s -\n\
-                 updif {o} secret t n name\nupd {o} secret u"
+                "updif {o} name x s secret\nupdif {o} name x wrong secret\nupdif {o} name x - secret\n\
+                 updif {o} secret x s -\nupdif {o} secret t n name\nupd {o} secret u"
             ),
         );
         assert_eq!(
             codes(&out),
-            ["precondition-failed", "precondition-failed", "precondition-failed", "ok", "ok"],
+            ["precondition-failed", "precondition-failed", "precondition-failed", "precondition-failed", "ok", "ok"],
             "[{n}] {out:?}"
         );
         assert_eq!(fx.members(&o).await, json!({"secret":"u","name":"n"}), "[{n}]");
@@ -378,13 +388,38 @@ async fn reserved_and_shared_names_and_bad_paths_are_refused() {
             assert_eq!(codes(&out), ["forbidden"; 2], "[{n}] {target}: a shared name is never compared: {out:?}");
         }
         assert_eq!(codes(&fx.run("alice", "run", &o, &format!("upd {far} cnt 1"))), ["forbidden"], "[{n}]");
-        for bad in ["../x", "//", "a/../b", &format!("{}/{}", fx.root, "a".repeat(1100))] {
+        for bad in ["../x", "//", "a/../b", "@secrets/x", &format!("{}/{}", fx.root, "a".repeat(1100))] {
             let out = fx.run("alice", "run", &o, &format!("setat {bad} a v\nupd {bad} a v\nupdif {bad} a v - -"));
             assert!(out[0].starts_with("ERR:"), "[{n}] control: set-at refuses {bad:?}: {out:?}");
             assert_eq!(codes(&out[1..]), [code(&out[0]); 2], "[{n}] {bad:?} is refused as set-at refuses it: {out:?}");
         }
         assert_eq!(fx.members(&far).await, json!({"a":"1"}), "[{n}]");
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}]");
+    }
+}
+
+/// Kills: an update, held or stored at the call, that reaches a record of `/secrets` (ADR-0087).
+async fn a_secrets_record_is_not_reached_by_an_update() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (o, name) = (fx.p("se-own"), fx.p("se-key"));
+            let record = format!("@secrets/{name}");
+            fx.seed(&o, json!({"a":"1"})).await;
+            // Open to everybody, so that only its path refuses the write.
+            fx.seed_raw_policy(&record, json!({"a":"1"}), OPEN);
+            fx.seed_raw_policy(&name, json!({"a":"1"}), OPEN);
+            let before = fx.stored(&record).expect("the record");
+            let ops = |p: &str| format!("upd {p} a 2\nupdif {p} a 3 {} -", if atomic { "1" } else { "2" });
+            let compared = if atomic { "unsupported-consistency" } else { "forbidden" };
+            let out = fx.run("alice", "run", &o, &ops(&record));
+            assert_eq!(codes(&out), ["forbidden", compared], "[{n}] {out:?}");
+            assert_eq!(fx.stored(&record).expect("the record"), before, "[{n}] the record is unchanged");
+            let out = fx.run("alice", "run", &o, &ops(&name));
+            assert_eq!(out[0], "ok", "[{n}] control: the same name without the prefix: {out:?}");
+            fx.st.store.delete_attrs(&record).expect("remove the record");
+        }
     }
 }
 
@@ -472,16 +507,154 @@ async fn runs_as_owner_writes_with_the_owners_authority() {
     }
 }
 
+/// Authority first, then `final`: a writer who may not read the object is told a final property is set, on the
+/// own and another path, at the call and where the write is held. One who may neither write nor read is not.
+async fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (own, other, unset, closed) = (fx.p("fw-own"), fx.p("fw-other"), fx.p("fw-unset"), fx.p("fw-closed"));
+            fx.seed_with_policy(&own, json!({"once":"v","a":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&other, json!({"once":"v"}), DROP_BOX).await;
+            fx.seed_with_policy(&unset, json!({"a":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&closed, json!({"once":"v"}), OWNER_ONLY).await;
+            for p in [&own, &other] {
+                for op in ["upd {p} once w", "setat {p} once w"] {
+                    fx.refused(&own, &op.replace("{p}", p), StatusCode::CONFLICT, "property-final").await;
+                }
+            }
+            fx.refused(&own, "set once w", StatusCode::CONFLICT, "property-final").await;
+            assert_eq!(fx.members(&own).await, json!({"once":"v","a":"1"}), "[{n}] nothing written");
+            assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}] nothing written");
+            for (at, op) in [
+                (&closed, "upd {p} once w"),
+                (&own, "upd {p} once w"),
+                (&closed, "setat {p} once w"),
+                (&own, "setat {p} once w"),
+                (&closed, "set once w"),
+            ] {
+                let out = fx.run("bob", "run", at, &op.replace("{p}", &closed));
+                assert_eq!(codes(&out), ["not-found"], "[{n}] neither write nor read, {op}: {out:?}");
+            }
+            assert_eq!(fx.members(&closed).await, json!({"once":"v"}), "[{n}] nothing written");
+            assert_eq!(fx.run("bob", "run", &own, &format!("upd {unset} once first")), ["ok"], "[{n}]");
+            assert_eq!(fx.members(&unset).await, json!({"once":"first","a":"1"}), "[{n}] never written: written");
+        }
+    }
+}
+
+/// The property's ACL is part of the authority: a set `final` property it closes is not named to a non-reader.
+async fn a_property_acl_refuses_before_final_for_a_caller_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (own, other) = (fx.p("ac-own"), fx.p("ac-other"));
+            fx.seed_raw_policy(&own, json!({"shut":"v"}), DROP_BOX);
+            fx.seed_raw_policy(&other, json!({"shut":"v"}), DROP_BOX);
+            for op in ["upd {p} shut w", "rmat {p} shut"] {
+                for p in [&own, &other] {
+                    let out = fx.run("bob", "run", &own, &op.replace("{p}", p));
+                    assert_eq!(codes(&out), ["not-found"], "[{n}] {op} on {p}: {out:?}");
+                }
+            }
+            let out = fx.run("bob", "run", &own, "rm shut");
+            assert_eq!(codes(&out), ["not-found"], "[{n}] rm: {out:?}");
+            for p in [&own, &other] {
+                assert_eq!(fx.members(p).await, json!({"shut":"v"}), "[{n}] {p}: nothing written");
+            }
+        }
+    }
+}
+
+/// A `final` property somebody else set while the write was held is named at the commit to a writer who may
+/// not read.
+async fn a_final_property_set_before_the_commit_is_named_to_a_writer_who_may_not_read() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for (atomic, own) in HELD {
+        for b in backends() {
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (bound, far) = (fx.p("lf-bound"), fx.p("lf-far"));
+            let target = if own { &bound } else { &far };
+            let ops = if own {
+                ["upd {p} once w", "set once w", "rm once"].as_slice()
+            } else {
+                ["upd {p} once w", "setat {p} once w", "rmat {p} once"].as_slice()
+            };
+            for (i, op) in ops.iter().enumerate() {
+                let n = format!("{} atomic={atomic} own={own} {op}", b.name);
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                    fx.seed_with_policy(p, json!({"a":"1"}), DROP_BOX).await;
+                }
+                let res = parked(&fx, &bound, &op.replace("{p}", target), || {
+                    fx.must_put(&fx.alice, target, r#"{"once":"x"}"#)
+                })
+                .await;
+                let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] case {i} must fail")));
+                assert_eq!(e.code, "property-final", "[{n}] {}", e.message);
+                assert_eq!(fx.members(target).await, json!({"a":"1","once":"x"}), "[{n}] nothing written");
+            }
+        }
+    }
+}
+
+/// The withheld comparison comes between authority and `final`: unreadable, the compared property is never
+/// compared; readable, a set `final` property is named although the written one may not be read.
+async fn update_at_if_withholds_the_comparison_before_final() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let (home, hidden, seen) = (fx.p("uf-home"), fx.p("uf-hidn"), fx.p("uf-seen"));
+        let members = json!({"once":"v","sealed":"v","k":"1"});
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed_with_policy(&hidden, members.clone(), DROP_BOX).await;
+        fx.seed_with_policy(&seen, members.clone(), OPEN).await;
+        let unmet = [
+            (&hidden, "updif {p} once w v -"),
+            (&hidden, "updif {p} once w - -"),
+            (&hidden, "updif {p} once w 1 k"),
+            (&seen, "updif {p} sealed w v -"),
+        ];
+        let named =
+            [(&seen, "updif {p} once w v -"), (&seen, "updif {p} once w 1 k"), (&seen, "updif {p} sealed w 1 k")];
+        for (p, op) in unmet {
+            for at in [p, &home] {
+                let out = fx.run("bob", "run", at, &op.replace("{p}", p));
+                assert_eq!(codes(&out), ["precondition-failed"], "[{n}] at {at}, {op}: {out:?}");
+            }
+        }
+        for (p, op) in named {
+            for at in [p, &home] {
+                fx.refused(at, &op.replace("{p}", p), StatusCode::CONFLICT, "property-final").await;
+            }
+        }
+        for p in [&hidden, &seen] {
+            assert_eq!(fx.members(p).await, members, "[{n}] {p}: nothing written");
+        }
+    }
+}
+
 #[test]
 fn set_at_refusal_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         a_function_and_a_verb_without_the_grant_are_refused,
         reserved_and_shared_names_and_bad_paths_are_refused,
+        a_secrets_record_is_not_reached_by_an_update,
         a_shared_name_of_the_own_path_is_written_without_an_object,
         a_declared_write_acl_final_and_the_size_cap_hold,
         a_write_scope_refuses_both_outside_it,
         runs_as_owner_writes_with_the_owners_authority,
+        a_set_final_property_is_named_to_a_writer_who_may_not_read,
+        update_at_if_withholds_the_comparison_before_final,
+        a_property_acl_refuses_before_final_for_a_caller_who_may_not_read,
     );
 }
 
@@ -641,6 +814,109 @@ async fn an_object_gone_before_the_commit_is_a_conflict_and_nothing_held_is_stor
     }
 }
 
+/// The swap commits at the call and takes the held value of the same name with it; the update still relied on the
+/// object.
+async fn a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_is_gone() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let o = fx.p("sw-own");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let ops = format!("upd {o} a 2\nupdif {o} a 3 1 -");
+        let ok = parked(&fx, &o, &ops, || async {}).await.expect("control: nothing is deleted");
+        assert_eq!(&ok[..2], ["ok", "ok"], "[{n}] control");
+        assert_eq!(fx.members(&o).await["a"], "3", "[{n}] control: the swapped value");
+        delete(&fx, &o).await;
+        fx.seed(&o, json!({"a":"1"})).await;
+
+        let res = parked(&fx, &o, &ops, || delete(&fx, &o)).await;
+        let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] the call must fail")));
+        assert_eq!(e.code, "conflict", "[{n}] {}", e.message);
+        assert_no_object(&fx, &o, n).await;
+    }
+}
+
+/// A later removal or delete of the frame's own does not take back what a held update relied on.
+async fn a_held_update_then_the_frames_own_removal_still_conflicts_when_the_object_is_gone() {
+    const BOB_DELETES: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+    for (atomic, own) in HELD {
+        for b in backends() {
+            let fx = fixture(b.store.clone(), atomic, None).await;
+            let (bound, far) = (fx.p("or-bound"), fx.p("or-far"));
+            let target = if own { &bound } else { &far };
+            let (rm, del) = if own {
+                ("rm a".to_string(), "del".to_string())
+            } else {
+                (format!("rmat {target} a"), format!("delat {target}"))
+            };
+            let upd = format!("upd {target} a 2");
+            for ops in [format!("{upd}\n{rm}"), format!("{rm}\n{upd}"), format!("{upd}\n{del}")] {
+                let n = format!("{} atomic={atomic} own={own} {ops:?}", b.name);
+                for p in [&bound, &far] {
+                    fx.seed_with_policy(p, json!({"a":"1"}), BOB_DELETES).await;
+                }
+                let ok = parked(&fx, &bound, &ops, || async {}).await.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+                assert_eq!(&ok[..2], ["ok", "ok"], "[{n}] control");
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                    fx.seed_with_policy(p, json!({"a":"1"}), BOB_DELETES).await;
+                }
+
+                let res = parked(&fx, &bound, &ops, || delete(&fx, target)).await;
+                let e = invoke_error_to_ie(res.expect_err(&format!("[{n}] the call must fail")));
+                assert_eq!(e.code, "conflict", "[{n}] {}", e.message);
+                assert_no_object(&fx, target, &n).await;
+                for p in [&bound, &far] {
+                    if fx.stored(p).is_some() {
+                        delete(&fx, p).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Over HTTP the conflict of a held update at the default level is `409`.
+async fn a_gone_object_answers_409_over_http() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let o = fx.p("st-own");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let park = fx.fault.park_next_get_attrs(&fx.gate());
+        let (st, uri) = (fx.st.clone(), format!("/act/{o}:run"));
+        let (bearer, ops) = (format!("Bearer {}", fx.bob), format!("upd {o} a 2\n{}", fx.gate_line()));
+        let call = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, bearer)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(ops))
+                    .expect("request");
+                let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            })
+        });
+        assert!(park.wait_reached(Duration::from_secs(60)), "[{n}] the hold did not fire");
+        delete(&fx, &o).await;
+        park.release();
+        let (status, problem) = call.join().expect("call thread");
+        assert_eq!(
+            (status, problem["restact_code"].as_str()),
+            (StatusCode::CONFLICT, Some("conflict")),
+            "[{n}] {problem}"
+        );
+        assert_no_object(&fx, &o, n).await;
+    }
+}
+
 async fn an_object_deleted_and_created_again_takes_the_held_write() {
     for (atomic, own) in HELD {
         for b in backends() {
@@ -690,42 +966,104 @@ async fn the_conflict_after_the_read_right_was_taken_away_names_nothing() {
 // A delete racing the write
 // ---------------------------------------------------------------------------------------------
 
+/// What bob's `op` on another object answers, on its own thread.
+fn update_on_a_thread(fx: &Fx, home: &str, op: &str) -> std::thread::JoinHandle<String> {
+    let (exec, route, ops) = (fx.exec.clone(), format!("{home}:run"), op.as_bytes().to_vec());
+    std::thread::spawn(move || {
+        let out = exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), ops).expect("invoke");
+        String::from_utf8_lossy(&out).into_owned()
+    })
+}
+
+const RACED: [&str; 2] = ["upd {p} only 2", "updif {p} only 2 - -"];
+
+/// How long the second of two calls gets to run into the lock the first one holds. No verdict needs it: a call that
+/// starts later still comes second.
+const OVERLAP: Duration = Duration::from_millis(50);
+
+/// The update is held at its store write, so the delete comes second.
+async fn a_delete_during_the_updates_write_waits_and_removes_the_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let home = fx.p("wf-home");
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (i, op) in RACED.into_iter().enumerate() {
+            let o = fx.p(&format!("wf-{i}"));
+            fx.seed(&o, json!({"keep":"1"})).await;
+            let park = fx.fault.park_next_put_attrs(&o);
+            let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
+            assert!(park.wait_reached(Duration::from_secs(60)), "[{n}] {op}: the update never reached its write");
+            let deleted = Arc::new(AtomicBool::new(false));
+            let seen = deleted.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(OVERLAP);
+                let early = seen.load(SeqCst);
+                park.release();
+                early
+            });
+            delete(&fx, &o).await;
+            deleted.store(true, SeqCst);
+            assert!(!release.join().expect("release thread"), "[{n}] {op}: the delete ended during the write");
+            assert_eq!(update.join().expect("update thread"), "ok", "[{n}] {op}");
+            assert_no_object(&fx, &o, n).await;
+        }
+    }
+}
+
+/// The delete is held before it removes the row, so the update comes second.
+async fn an_update_during_a_delete_waits_and_finds_no_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = fixture(b.store.clone(), false, None).await;
+        let home = fx.p("df-home");
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (i, op) in RACED.into_iter().enumerate() {
+            let o = fx.p(&format!("df-{i}"));
+            fx.seed(&o, json!({"keep":"1"})).await;
+            let park = fx.fault.park_next_delete_attrs(&o);
+            let out = std::thread::scope(|s| {
+                let second = s.spawn(|| {
+                    let reached = park.wait_reached(Duration::from_secs(60));
+                    let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
+                    std::thread::sleep(OVERLAP);
+                    let early = update.is_finished();
+                    park.release();
+                    (reached, early, update.join().expect("update thread"))
+                });
+                // The scope blocks this thread, so the delete runs on a runtime of its own.
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+                    rt.block_on(delete(&fx, &o));
+                });
+                second.join().expect("second call")
+            });
+            let (reached, early, answer) = out;
+            assert!(reached, "[{n}] {op}: the delete never reached the store");
+            assert!(!early, "[{n}] {op}: the update ended during the delete: {answer}");
+            assert_eq!(code(&answer), "not-found", "[{n}] {op}: {answer}");
+            assert_no_object(&fx, &o, n).await;
+        }
+    }
+}
+
+/// Both at once, in whichever order they come: the two orders are certain in the cases above.
 async fn a_racing_delete_never_leaves_an_object_made_by_the_update() {
-    const ROUNDS: usize = 40;
     for b in backends() {
         let n = b.name;
         let fx = fixture(b.store.clone(), false, None).await;
         let home = fx.p("race-home");
         fx.seed(&home, json!({"a":"1"})).await;
-        for op in ["upd {p} only 2", "updif {p} only 2 - -"] {
-            // The write starts later after it won and sooner after the delete won, so both orders happen.
-            let (mut delay, mut won, mut lost) = (Duration::ZERO, 0, 0);
-            for i in 0..ROUNDS {
-                let o = fx.p(&format!("race-{}-{i}", op.len()));
+        for (k, op) in RACED.into_iter().enumerate() {
+            for i in 0..40 {
+                let o = fx.p(&format!("race-{k}-{i}"));
                 fx.seed(&o, json!({"keep":"1"})).await;
-                let start = Arc::new(Barrier::new(2));
-                let (go, exec, route) = (start.clone(), fx.exec.clone(), format!("{home}:run"));
-                let ops = op.replace("{p}", &o).into_bytes();
-                let th = std::thread::spawn(move || {
-                    go.wait();
-                    std::thread::sleep(delay);
-                    exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), ops)
-                });
-                start.wait();
+                let update = update_on_a_thread(&fx, &home, &op.replace("{p}", &o));
                 delete(&fx, &o).await;
-                let out = th.join().expect("invocation thread").expect("invoke");
-                let out = String::from_utf8_lossy(&out);
+                let out = update.join().expect("update thread");
                 assert!(out == "ok" || code(&out) == "not-found", "[{n}] {op} round {i}: {out}");
                 assert!(fx.stored(&o).is_none(), "[{n}] {op} round {i}: the update left an object behind");
-                if out == "ok" {
-                    won += 1;
-                    delay = (delay * 2 + Duration::from_micros(20)).min(Duration::from_millis(50));
-                } else {
-                    lost += 1;
-                    delay /= 2;
-                }
             }
-            assert!(won > 0 && lost > 0, "[{n}] {op}: only one order ran (write first {won}, delete first {lost})");
         }
     }
 }
@@ -745,8 +1083,78 @@ fn gone_before_the_commit_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         an_object_gone_before_the_commit_is_a_conflict_and_nothing_held_is_stored,
+        a_held_update_the_calls_swap_took_over_still_conflicts_when_the_object_is_gone,
+        a_held_update_then_the_frames_own_removal_still_conflicts_when_the_object_is_gone,
+        a_gone_object_answers_409_over_http,
+        a_final_property_set_before_the_commit_is_named_to_a_writer_who_may_not_read,
         an_object_deleted_and_created_again_takes_the_held_write,
         the_conflict_after_the_read_right_was_taken_away_names_nothing,
+        a_delete_during_the_updates_write_waits_and_removes_the_object,
+        an_update_during_a_delete_waits_and_finds_no_object,
         a_racing_delete_never_leaves_an_object_made_by_the_update,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The WIT surface: a wasm component importing `update-at` and `update-at-if`
+// ---------------------------------------------------------------------------------------------
+
+/// `deploy_probe` asserts the upload is admitted by `POST /act/modules`.
+async fn vrw_a_wasm_verb_updates_through_the_wit_imports() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
+        fx.deploy_probe(&wasm, "wrun", "action", None).await;
+        let (home, o, free) = (fx.p("wu-home"), fx.p("wu-obj"), fx.p("wu-free"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&o, json!({"a":"1","state":"open","title":"t"})).await;
+        let ops = format!(
+            "updat {o} a 2\nupdat {home} a 3\nupdat {free} a 1\nupdatif {free} a 1 -\nupdatif {o} a 9 nope\n\
+             updatif {o} a 4 2\nupdatif {o} b 5 -\nupdatif {o} title x closed state\nupdatif {o} title t2 open state"
+        );
+        let out = fx.probe("bob", "wrun", VerbKind::Action, &home, &ops).expect("invoke");
+        assert_eq!(
+            codes(&out),
+            ["ok", "ok", "not-found", "not-found", "precondition-failed", "ok", "ok", "precondition-failed", "ok"],
+            "[{n}] {out:?}"
+        );
+        assert_eq!(fx.members(&o).await, json!({"a":"4","b":"5","state":"open","title":"t2"}), "[{n}]");
+        assert_eq!(fx.members(&home).await, json!({"a":"3"}), "[{n}]");
+        assert_no_object(&fx, &free, n).await;
+    }
+}
+
+async fn vrw_a_wasm_verb_commits_updates_per_level() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::for_probe(b.store.clone(), atomic).await;
+            fx.deploy_probe(&wasm, "wrun", "action", None).await;
+            let (home, far) = (fx.p("wl-home"), fx.p("wl-far"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"a":"1"})).await;
+            let err =
+                fx.probe("bob", "wrun", VerbKind::Action, &home, &format!("updat {home} a 2\nupdat {far} a 2\nfail"));
+            assert!(err.is_err(), "[{n}] the component ends in an error");
+            assert_eq!(fx.members(&home).await, json!({"a":"1"}), "[{n}] the bound update is discarded");
+            let want = if atomic { "1" } else { "2" };
+            assert_eq!(fx.members(&far).await, json!({"a": want}), "[{n}] the foreign update");
+            if atomic {
+                let out =
+                    fx.probe("bob", "wrun", VerbKind::Action, &home, &format!("updatif {far} a 3 1")).expect("invoke");
+                assert_eq!(codes(&out), ["unsupported-consistency"], "[{n}] {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vrw_wit_update_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vrw_a_wasm_verb_updates_through_the_wit_imports,
+        vrw_a_wasm_verb_commits_updates_per_level,
     );
 }

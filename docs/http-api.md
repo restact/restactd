@@ -7,13 +7,15 @@ For your first request, follow the [Quickstart](start/quickstart.md). Use this r
 | Find available verbs and features | [Discovery](#discovery) and [feature flags](reference/features.md) |
 | Call a verb | [Run a function with GET](#run-a-function) or [run an action with POST](#run-an-action) |
 | Store or find data | [Read and write objects](#data-plane-the-noun), [store binary values](#binary-object-values) or [query a collection](#object-collection-get-act-and-queries) |
+| Keep a credential for webhooks and outbound calls | [Secrets](#secrets) |
 | Publish a verb and control access | [Deploy a verb](#deploy-a-verb) and [edit its policy or code](#verb-properties) |
 | Limit writes or retry safely | [Write scope](#write-scope-invocation-write-scope), [conditional requests](#conditional-requests) and [idempotency](#idempotency) |
 | Follow work over time | [Event streams](#event-streams-sse), [async operations](#async-operations) and [schedules and subscriptions](#schedules-subscriptions-and-tokens) |
 | Diagnose a failed request | [Problem details](#errors--rfc-9457-problem-details) and [troubleshooting](operate/troubleshooting.md) |
 
 The data and verb API is under `/act`. The host also serves `/healthz`, `/readyz`, the discovery
-document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
+document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, `/secrets` when
+`RESTACT_SECRETS_URL` is set, and the
 operator routes under `/admin` when their variables are set. It serves no website. Unrouted paths return `404`.
 
 > **Base URL.** Append each path in this reference to the server's base URL as text. This preserves any path prefix (restactd's prefix is empty). Resolve `Location` (including on a `202` response) and `service.openapi` against the URL of the request that returned them.
@@ -282,7 +284,7 @@ Objects below the deleted one stay.
 verb, it is refused `409` `object-binding` and removes nothing, and `restact_blocking_verbs` lists every such verb,
 sorted, at most 16. A verb deployed while the request runs counts. With no verb to remove, the delete is the usual
 `204`. Under `implicit` binding a `DELETE` removes no verb, and a `:delete` accessor cannot remove one either, so the
-parameter has no effect on them. On a secrets mount the refusal comes before the backend is called.
+parameter has no effect on them.
 
 The only value is `refuse`. Any other, or two different ones, is `400` `invalid-input` naming `_cascade`. The
 parameter changes no answer decided before this refusal: a caller refused for lack of authority, or by a failed
@@ -318,8 +320,7 @@ Boundaries:
     `$owner`, `readFrom`, the folder's path, when a folder above supplies the `read` list, and `listFrom` when one supplies the `list`; answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
     `404`), or `?meta=policy&raw=1` for only the lists the object's own `$policy` sets (an unset list is left out, and the answer is `{}` for an object without a `$policy`). The effective view shows the `publish` list that governs, the server's default included, and leaves it out while eventing is disabled; `raw=1` shows only a stored list. The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, a folder's `read` or `list`, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     A `prop:<name>` matcher (feature `prop-matchers`) admits each subject the object's `<name>` property names: one name, or a list whose text elements are compared exactly. On a governing anchor the list covers everything below that has no policy of its own. Whoever may write the property decides who gets in. A verb cannot change such a list (`403` `forbidden`); a client does with a `PUT`.
-    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy, or to the defaults with the readers a folder hands down. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
-    A creating `PUT` at a secrets-mount path may carry its own `$policy` only if `read`, `write`, `delete` and any `list` each admit just `owner` (`read` must be named; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write. The value itself is written by [`seal`](#the-secrets-mounts-seal-verb).
+    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy, or to the defaults with the readers a folder hands down. It needs the authority a `$policy` rewrite needs, and is refused under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
   - `GET /act/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
@@ -339,10 +340,10 @@ Boundaries:
     gives (a `503` when the store or the governing policy cannot be read). A caller who may list the object but not read it gets `403` `forbidden`. A client ignores members it does not know.
     `write`, `delete` and `manage` are also `false` for an anonymous caller once authentication is configured, for a
     read-only delegated grant, and for a request whose `Restact-Write-Scope` does not hold the object's path (the
-    response carries the field back as on any `/act` request). `write` and `manage` are `false` below a secrets-mount slot. A path-scoped sub-token is refused `403`, as for every
+    response carries the field back as on any `/act` request). A path-scoped sub-token is refused `403`, as for every
     `?meta=` facet. The answer is advisory: it covers the object-level policy only, so a request can still be refused
     by a declared property's `acl` or `final`, a precondition, a quota, the `strict`-mode delete cascade, the
-    ancestor-creation guard, a secrets-mount or connector-prefix rule, or an accessor verb serving that method, and it
+    ancestor-creation guard, a connector-prefix rule, or an accessor verb serving that method, and it
     can change the moment it is sent. It carries no `ETag` and `Cache-Control: no-store`, and a precondition header
     (`If-None-Match`, `If-Match`) is ignored, so a reader gets the `200` and any other caller the `GET`'s refusal.
     A host that does not advertise the feature answers `400` `invalid-input` (unknown meta facet), so check
@@ -365,7 +366,7 @@ Boundaries:
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
   read or written through the data plane or `get-at`, and no verb can be deployed or invoked under
   an `@` segment. A property name beginning `@` is reserved like one beginning `$`: a `PUT` member,
-  a secrets-mount `PUT` member, a verb write and a declaration with such a name are refused, and
+  a verb write and a declaration with such a name are refused, and
   reads never return one.
 - **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
   percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
@@ -384,7 +385,7 @@ Boundaries:
   object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
   cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
   longer be read or deleted over HTTP.
-- **A new object's path has at most 32 segments.** A `PUT`, a verb's write, a `seal` or a seed that
+- **A new object's path has at most 32 segments.** A `PUT`, a verb's write or a seed that
   would create a deeper object is refused `400 invalid-input` (a seed refuses startup), and nothing is
   stored or published. The detail names the limit, never the path, and a caller who may neither read
   nor write an object stored there is refused a write as at an absent path. A verb's write is refused at the call;
@@ -481,94 +482,9 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   - A value over `RESTACT_MAX_BLOB_BYTES`, or a write that would take the object over a per-object cap, is refused `object-too-large`, and one that would take the
     row's `$owner` (not the principal the verb runs as) past `RESTACT_QUOTA_STORAGE_BYTES` is refused `quota`.
   - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
-  - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
+  - A path containing U+0000 is `invalid-input`. A write that creates
     the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
   - A `function` verb that calls either gets `forbidden-side-effect`.
-
-### The secrets mount's `seal` verb
-
-A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-management`) keeps one value per reference in a
-separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
-request reads it back.
-
-Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `invalid-input`. The
-data plane answers `400`; a verb that does not handle the error answers `422`. What is there can be read and deleted,
-and a slot's own other members are written with `PUT`.
-
-**Take the route from discovery before you send a secret.** On a host with a secrets mount the name `seal` is the
-server's at every path: off the mount a call is `404` `not-found`, and no deployed verb gets the input. A host without a
-mount does not reserve the name, so there a `seal` belongs to whoever deployed it. Find the route that discovery lists
-for the mount (for the mount `ws/{ws}/secrets/{name}` it is `ws/{id}/secrets/{id}:seal`), check that its
-`verb.sourceMediaType` is `application/x-native`, and check that your path matches it. `restact call` does not make this
-check for you. A proxy that logs request bodies sees the value.
-
-```sh
-restact discover --raw |
-  jq '.verbs[] | select(.route | endswith(":seal")) | {route, type: .verb.sourceMediaType}'
-# {"route":"ws/{id}/secrets/{id}:seal","type":"application/x-native"}
-
-# the secret is in secret.txt; it reaches the request on stdin, never as an argument
-jq -Rs '{value: rtrimstr("\n")}' < secret.txt | restact call ws/1/secrets/key:seal -
-# {"version":"1"}
-```
-
-The request is `POST /act/<path>:seal` with the body `{"value": "<string>", "ifVersion": "<version>"}`. `ifVersion` is
-optional and no other member is allowed. The answer is `200` with `{"version":"<version>"}`, when the reference is
-created too, with no `ETag` and no `Location`.
-
-**Who may call it.** Whoever may write the reference with a `PUT`, with their own full credential; the `execute` policy
-is never consulted. A new reference is born owner-only, with the creation rules a `PUT` meets. A reference that has no
-`$policy` of its own can be sealed only by its `$owner`, and that `seal` gives it the owner-only policy. A delegated
-token and a path-scoped sub-token are refused, and `Restact-Write-Scope` applies as it does to a `PUT`. A write fires
-`onCreate` or `onChange` and publishes the object's event, neither of which carries the value. Discovery and
-`/openapi.json` list `seal` to an authenticated caller whose token is neither delegated nor path-scoped, whether or not
-that caller may write any particular reference. A host without authentication
-[lists it to nobody](configuration.md#secrets-mount) although it answers.
-
-**A `write` grant on a reference.** A caller whom the reference's own `$policy` admits in `write` may `seal` it and
-set its members with a `PUT`, whether or not that caller may read it. This holds under a policy anchor that does not
-admit the caller too, so **a grant on a reference reaches past the anchor**. Such a caller can tell an existing
-reference from an absent one, and a refusal by the size or property-count limit, or by a `final` member, tells them
-that much about what is stored. Under a policy anchor, creating a reference and setting its `$policy` stay the anchor
-owner's act. For a caller who may not read a reference, only the reference's own `$policy` grants `write`; a caller
-who may read it can also set its members under a `write` inherited from an anchor.
-
-**`ifVersion`.** The value is compared as an exact string with the reference's `version`; `"0"` means there is no value
-yet, so it creates a reference or fills one that has none. A mismatch is `412`, and so is any `ifVersion` from a caller
-who may write the reference but not read it. The comparison, the backend write and the new `version` happen under one
-lock, so of two calls with the same `ifVersion` at most one gets `200`.
-
-**After an error.** The backend and the object store are written one after the other. After a `5xx`, or no answer, on a
-rotation the new value may already be in use: retry, with `ifVersion` if the retry must not overwrite a later rotation.
-A retry that answers `412` means the reference has moved on, so read its `version` first.
-
-| Status, `restact_code` | When |
-|---|---|
-| `400` `invalid-input` | a query parameter; `If-Match` or `If-None-Match` (use `ifVersion`); `Idempotency-Key`; `Prefer: respond-async`; a path that is not printable ASCII, holds a space or any of `:?#%\`, or has an empty, `.` or `..` segment, or one the backend refuses; a body that is not the object above |
-| `401` `unauthorized` | a bad credential, or an anonymous caller on a host with authentication |
-| `403` `delegation-bound` | a delegated token |
-| `403` `forbidden` | a path-scoped sub-token, a `Restact-Write-Scope` that does not hold the path, a write the policy refuses, or a reference without a `$policy` that another subject owns |
-| `404` `not-found` | the path is not on the mount (decided from the path alone, before anything of the request is stored), or the write is refused and the caller may not read the reference |
-| `405` `method-not-allowed` | any method but `POST` and `OPTIONS` |
-| `409` `ancestor-claim`, `429` `quota` | the creation rules, or a tenant or per-principal quota |
-| `412` `precondition-failed` | `ifVersion` does not match, or was sent by a caller who may not read the reference |
-| `413` | the body or the reference is over its size limit |
-| `503` `unavailable` | the backend or the store is unreachable, or the reference's policy cannot be resolved |
-| `504` `timeout` | the request deadline passed; the value may or may not have been stored, as above |
-
-A `PUT` with a `value` member on a mount path is `400` `invalid-input` naming `seal`. The
-reference's other members (`connectors`, `verifiers`, `$policy`, labels) are written with an ordinary `PUT`, and
-`version` is never writable. `connectors` and `verifiers` are never inherited and take no declared default: a `GET` shows
-only the lists stored on the reference, and only those count.
-
-**Nothing else reaches it.** A composed call, a lifecycle hook, a schedule, a subscription and an HTTP or webhook verb
-cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment of a
-verb named `seal` at any path is refused `403`, as at any [verb the server provides](#deploy-a-verb), and a composed
-call of one off the mount is `not-found`. A verb stored under the name before the mount was set is not served, and
-`DELETE /act/<route>/code` removes it. A `GET` of `:seal/code`, `:seal/policy`, `:seal/props` or `:seal/history` is
-`404`, at a mount path too, where `:seal/meta` still describes the server's verb. The `/mcp` facet
-neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool for it and
-[refuses every `seal` call](../cli/docs/mcp/README.md) to such a host before sending anything.
 
 ### Object collection (`GET /act`) and queries
 
@@ -692,7 +608,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
   `widget/{id}:notify`, never the concrete route. A client treats a frame whose `$publisher` `kind` it does not recognize as unattested, like one with no `$publisher`.
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `429` `quota` past one account's or the anonymous callers' share of it, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
-  stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`. A browser `EventSource`
+  stream ends after `RESTACT_SSE_MAX_SECS`, or when the host begins to stop, so the client reconnects with `Last-Event-ID`. A browser `EventSource`
   does not retry after a refusal such as `429` or `503`, and it cannot see the status: watch for
   `readyState` `EventSource.CLOSED` in its `error` handler and open a new one later, or read the stream with `fetch`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
@@ -775,6 +691,95 @@ an isolated verb still holds when the list changes is withheld. With `RESTACT_DI
 advertised, and the list is stored but not judged.
 
 [Schedules and subscriptions](guides/schedules.md#who-can-publish-to-a-topic) has a worked chat room.
+
+## Secrets
+
+A server with `RESTACT_SECRETS_URL` set (feature `secrets-management`) keeps credentials for
+[outbound calls](guides/egress.md) and [webhook keys](guides/webhooks.md) at `/secrets/<name>`. The value goes to a separate
+backend and no request reads it back. Without the variable every request to `/secrets` is `404` `not-found`.
+
+A secret is not an object. The object at `/act/ws/1/key` and the secret `ws/1/key` have nothing to do with each other.
+No verb, hook, schedule, event stream or `/mcp` tool can read a secret or name one, and a change of a secret publishes no
+event and fires no hook.
+
+```sh
+# The value is in secret.txt. It reaches the request on stdin, never as an argument.
+jq -Rs '{value: rtrimstr("\n"), connectors: ["ws/1/connectors/pay"]}' < secret.txt |
+  curl -X PUT "$BASE/secrets/ws/1/key" -H "authorization: Bearer $TOKEN" \
+    -H 'content-type: application/json' --data-binary @-
+# 201 {"connectors":["ws/1/connectors/pay"],"verifiers":[],"version":"5f0c…"}
+```
+
+| Request | Answer |
+|---|---|
+| `PUT /secrets/<name>` | Creates the secret (`201`) or changes the members it names (`200`). |
+| `GET`, `HEAD /secrets/<name>` | The members except `value`, with an `ETag`. |
+| `GET /secrets/<name>?meta=policy` (with `raw=1`), `?meta=access` | As on an object. `?meta=policy` answers the secret's own owner only. |
+| `DELETE /secrets/<name>` | Removes every value the secret had, then the secret (`204`). |
+| `GET`, `HEAD /secrets` | Lists the secrets the caller may read. |
+| `OPTIONS` on both | The allowed methods. Any other method is `405`. |
+
+**Names.** A name is an object path, so it may have several segments. It is printable ASCII without a space or any of
+`:?#%\{}`, and no segment is empty, `.` or `..`, or starts with `@`. Any other name is `400`.
+
+**Members of a `PUT`.** A member that the body leaves out keeps what it has.
+
+| Member | Content |
+|---|---|
+| `value` | A string. Its UTF-8 bytes are the secret, at most 32,768 of them. A longer one is `413` `payload-too-large`. |
+| `connectors` | An array of connector paths that may use the secret. `[]` clears it. |
+| `verifiers` | An array of `{"route": …, "owner": …}`: the verbs whose [deliveries](guides/webhooks.md) it checks. `[]` clears it. |
+| `$policy` | `read`, `write`, `delete` and `"inherit": false`. `list`, `publish`, another `inherit` and a `prop:` matcher are `400`. |
+| `$owner` | Only the current owner's own name, sent by that owner. It changes nothing. |
+
+A secret without a `value` is allowed and cannot be used until it gets one. The arrays are JSON arrays, not strings that hold
+JSON. `null`, `version`, an unknown or repeated member and a body that is not one JSON object are `400`, and no refusal
+quotes the body. The body needs `Content-Type: application/json` (`415` without it).
+
+**The version.** Every new value gets a new, random `version` that no earlier value of that name had. Compare it for equality only.
+
+**Who may do what.** The rules are those of an object at the same path that carries the secret's `$policy`.
+
+- A new secret is its creator's alone. The creating `PUT` may carry an owner-only `$policy`, and a broader one is `400`. Share it with a later `PUT`.
+- `read` lets a principal see the secret and use it through a connector it lists. `write` lets them change the value and both lists,
+  and does not include `read`. `delete` lets them delete it.
+- Only the secret's own owner may change its `$policy`. An owner of a [governing anchor](concepts/identity-and-authority.md)
+  made above it later gets no authority over the secret.
+- Where somebody else owns an object below the name, a create is `409` `ancestor-claim`, as for an object.
+- A caller who may not read a secret gets the answers of a name nobody uses: `404`.
+- With authentication configured, an anonymous `PUT` or `DELETE` is `401`. A path-scoped sub-token is `403` on every method, and
+  a delegated token may not send a `value` (`403` `delegation-bound`).
+
+**Conditional requests.** `If-Match` and `If-None-Match` work on every `PUT` and `DELETE` as on an object, and
+`If-None-Match: *` only creates. A caller who may write but not read gets `412` for any `If-Match`, no `ETag`, and an answer that holds
+at most the `version` it made. `Idempotency-Key` and `Prefer: respond-async` have no effect here, and `Restact-Write-Scope` is `400`.
+
+**When the backend or the store fails** the answer is `503` `unavailable`. After a `503` to a `PUT` with a `value` you cannot tell whether
+the new value is in service. The `version` shows only the state at that moment, because the earlier write can still land. Send the `PUT`
+again: once it succeeds, its value is the one in service. A `PUT` or `DELETE` that the earlier write overtakes is `503` too: send it
+again. After a failed `DELETE` the secret is still listed and may have lost its
+value, so a use of it can be refused. Repeat the `DELETE` to complete it, or `PUT` a new `value` to put the secret back in service.
+Changes of one secret run one after the other.
+
+**Listing.** `GET /secrets?prefix=ws/1/&pageSize=50` answers `{"secrets": [{"name": …, "version": …, "connectors": …, "verifiers": …}], "nextPageToken": …}`
+in order of name. `prefix`, `pageToken` and the largest page (1000) are those of [the object collection](#object-collection-get-act-and-queries). A page can
+hold fewer entries than asked for and still have a `nextPageToken`, so go on until there is none.
+
+**Limits and bookkeeping.** A secret counts as one object towards its owner's object quota, and a `PUT` or
+`DELETE` as one call towards the caller's call quota (`429` `quota` past either). An [operator reset](#operator-clean-reset-post-adminreset)
+discards secrets, and a [reown](#operator-ownership-recovery-post-adminreown) never moves one. So when the owner is gone, only somebody whom the
+secret's policy names in `delete` can remove it. A secret made before authentication was configured belongs to `anonymous`, and after that
+only a reset removes it. Every request that reaches `/secrets`, except `OPTIONS`, writes one log line, also when the client
+disconnects, and it never holds the value or its length:
+
+```text
+secrets-audit: op=rotate path=ws/1/key principal=alice outcome=ok ts=1798409282
+```
+
+`op` is `get`, `policy`, `access`, `list`, `create`, `rotate` (a new value), `update` (other members), `put` (a `PUT` that did not succeed),
+`delete` or `other`. `outcome` is `ok`, `denied` (`401`, `403`), `not-found`, `refused` (another `4xx`), `unavailable` (`503`), `error` (another `5xx`, a
+request over its deadline included), or `cancelled`: the request ended before its work began, or was a read. A `PUT` or `DELETE` that had begun is finished, and the line has its
+real outcome. A name that is not valid, or a caller that is not known, is `-`.
 
 ## Management plane
 
@@ -991,7 +996,8 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`).
 only if the route is free: when a registration already exists at that exact route (the reference
 host refuses an object path with an empty segment, `400`, and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
+you could not have replaced that verb (under `strict` object binding `409` `object-binding`, as for an absent object, if you may
+not read the object either). Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
 across all nodes; see the paragraph on conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
@@ -1047,8 +1053,8 @@ one in the `detail` to which the request gave a conflicting value; a refused cal
 `exec` that `verify` needs is named even when the request left it out. The name is the parameter as decoded from the
 query, never its value; an unknown name is escaped and cut to 64 characters.
 
-A `401`, a `409`, a `412`, a quota refusal and a refusal of the body have no `errors`, and the only `403` that has one
-is `secret-not-mount`. There are also none on a refusal about what a secret reference holds, or on one where the value
+A `401`, a `409`, a `412`, a quota refusal and a refusal of the body have no `errors`, and neither has a `403`.
+There are also none on a refusal about what a secret holds, or on one where the value
 at fault was kept from the stored verb and the request sent no parameter of that conflict.
 
 `PUT …/code` names an unknown parameter the same way.
@@ -1113,7 +1119,7 @@ ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreow
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
 code bytes); it needs `write` on the verb. It also lists [overlapping data-property declarations](#overlapping-declarations) in `propertyOverlaps`, when there are any. The current code, and each entry whose code was written through a delegated credential, carries `deployedVia`, the delegation's actor, beside `deployedBy`. `POST …:verb/rollback`, naming a history entry by its full
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
-kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
+kept). It is gated like `PUT …/code`. Under `strict` object binding a caller whom the verb's rules refuse and who may not read the object gets `409` `object-binding`, as for an absent object. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
 A policy write also checks the stored code. Where that check fails, the write answers as a deploy of the code does, for example `400` `invalid-call-graph` (a function whose callee has since become an action) or `403` `disallowed-import` (an import the host no longer offers), with no `Retry-After`, and changes nothing. Deploy the verb again with code and calls the host accepts.
 
@@ -1194,7 +1200,7 @@ binding, a `DELETE` of an object is held by the same rules while objects are sto
 another verb's ([Overlapping declarations](#overlapping-declarations)), the `detail` says so and what to do instead,
 without naming the other verb. Where the stored declarations hold a matcher the server does not accept, that write
 would repeat it and be refused, so the `detail` says that whoever may write the declarations has to correct it first.
-For a reserved verb name, or a path that begins with `{…}` under `strict` binding, the server
+For a path that begins with `{…}` under `strict` binding, the server
 takes no such correction, and the `detail` says what is left. The refusal of a delete names the matcher. The refusal of a `PUT …/props` names none; `GET …/props` shows it to
 whoever may read the declarations. A higher owner has to remove its rule, or give it the same `read` list where both are
 `instance` rules and that rule covers every object of yours; opening theirs is not enough. Where an object `DELETE` is
@@ -1205,10 +1211,10 @@ native verb, a changed owner above, or a record stored without that check.
 
 A `PUT …/props` that only opens closed declarations (the same names, every other field unchanged) is also accepted
 where the write would otherwise be refused and the caller can remove the verb: under strict binding, when the object
-the verb is bound to is missing and a `DELETE` of that path would remove the verb but for its closed properties; for a
-verb whose name is reserved; and for the root-scope operator on a verb at root scope. A write accepted only for this reason needs `If-Match` with the
+the verb is bound to is missing and a `DELETE` of that path would remove the verb but for its closed
+properties; and for the root-scope operator on a verb at root scope. A write accepted only for this reason needs `If-Match` with the
 current tag of the declarations: without it the refusal is the ordinary one, and a stale tag is `412`. The root-scope
-operator on a verb at root scope, whoever may remove a verb whose name is reserved and, for a verb with a closed
+operator on a verb at root scope and, for a verb with a closed
 declaration, whoever may delete its missing bound object in the case above may also `GET …/props` of it.
 
 #### Query parameters on a verb property
@@ -1319,8 +1325,8 @@ the anonymous caller, even on an open host. For a delegated token it is the gran
 entry, not inside `verb`, so `:verb/meta` (whose `route` and `verb` equal the entry's), `/openapi.json` and `$verbs` do not carry it. It names no principal
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
 for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
-dormant upload is not listed. A host with a secrets mount also lists its [`seal`](#the-secrets-mounts-seal-verb), to an authenticated caller whose token is neither delegated nor path-scoped. The `/mcp` facet's `list_verbs` returns
-the same entries, except that it leaves out a `seal` verb on the secrets mount.
+dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
+the same entries.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
@@ -1372,9 +1378,7 @@ a response carries no `Restact-Read-Set` where the application replaced a functi
 A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
 the fixed detail `no verb deployed`, for every method and every caller. Resolution reads only the
 deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
-so the answer says nothing about which objects exist. The exception is the name `seal` on a host with a
-[secrets mount](#the-secrets-mounts-seal-verb): off the mount it is `404` `not-found`, over HTTP, in composition and at
-`/mcp`, whatever is stored there. Other checks keep their place: a `.` or `..`
+so the answer says nothing about which objects exist. Other checks keep their place: a `.` or `..`
 segment is `400`, a bad credential is `401`/`403`, and a wrong method on a deployed verb is `405`.
 A route with an empty segment, and a bare path that names no verb, are plain `404 not-found`. A route
 with an `@` segment is refused `400 invalid-input` at the edge, before resolution (the `@` namespace is
@@ -1486,7 +1490,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a `readers:` matcher in a verb's policy could not be checked and no other matcher admits the caller (`Retry-After: 1`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`), or a `runs_as=owner` verb the call reaches belongs to a subject the operator [refuses](operate/storage.md#refuse-a-subject) (`unavailable`, no `Retry-After`) |
+| `503` | the backing store or the secrets backend is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a `readers:` matcher in a verb's policy could not be checked and no other matcher admits the caller (`Retry-After: 1`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`), or a `runs_as=owner` verb the call reaches belongs to a subject the operator [refuses](operate/storage.md#refuse-a-subject) (`unavailable`, no `Retry-After`) |
 | `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a result or an error that a verb returns after the deadline is a `504` too, except that a script stopped by its memory or compute limit keeps that limit's answer; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency, or in an HTTP verb (`http=true`), a write to another object is buffered and dropped too, and so is an event that an HTTP verb published. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack), or the values an object [inherits](guides/object-data.md#inherited-values) are over the bound for one read |
 | `508` | composition cycle / depth / fan-out exceeded |
@@ -1567,7 +1571,7 @@ is `412`, and a matching `If-None-Match` (including `*` on an existing object) i
 absent or not readable by the caller is the plain `404` whatever the headers say, and a malformed header
 is `400` only for a caller who may read the object. `If-Match` is evaluated first.
 
-On a `PUT` the same rule applies to JSON values (a secrets-mount reference's members included) and binary values, evaluated inside the
+On a `PUT` the same rule applies to JSON values and binary values, evaluated inside the
 write lock after the write-authority check (RFC 9110 section 13.2.1). A caller who may read an object but
 not write it gets `403`, never a `412` that shows whether its state matched, and never a `400` for a malformed
 header. A caller who may not read an existing object
@@ -1593,10 +1597,7 @@ value compares against the tag `GET` serves, repeated `If-Match` lines combine, 
 verbs left at its path, but not under `If-Match`), and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
-verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant, for verbs with a closed data property, or for any verb under `_cascade=refuse`, comes after the precondition, so a stale `If-Match` is `412`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a
-malformed header, `If-Match` or any other `If-None-Match` is `400 invalid-input`. The precondition is checked after
-the authority gates and before the backend is purged, and the purge and the reference removal run in the same
-critical section, so a refused request leaves the secret in place.
+verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant, for verbs with a closed data property, or for any verb under `_cascade=refuse`, comes after the precondition, so a stale `If-Match` is `412`.
 
 Where a verb makes the write, the host has no stored tag to compare. A `PUT`, `PATCH`, `POST` or `DELETE`
 that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a verb-route action
@@ -1615,9 +1616,7 @@ one representation does not match another. `GET /act/<obj>?meta=<facet>` evaluat
 after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
 `If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
 once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
-plane described above. On a secrets-mount path no method dispatches to an accessor, whether it is
-deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PUT` and `DELETE`, and
-`PATCH` and `POST` answer `405`.
+plane described above.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
@@ -1659,7 +1658,7 @@ first request recorded no outcome and may still be running, and the action is no
 the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and that limit. The key is then new again. If the store cannot be asked about a key (PostgreSQL), the answer is `503` `unavailable` with `Retry-After: 1` and nothing runs. The key is scoped to the caller and the route, so the same key on another route
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
-a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
+a failed operation. The exception is an operation the host accepted and could not start before it [stopped](operate/docker.md#stop-a-host): it ends as failed with `unavailable` and releases the key, so a repeat runs the action. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
 write refused by a declared property's `acl` or `final`, which
 [ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored
@@ -1728,6 +1727,7 @@ On a host with authentication configured an anonymous caller has no operations: 
 |---|---|
 | `GET /healthz` | Liveness probe (`ok`). |
 | `GET /readyz` | Readiness probe: `200` when the backing store answers, `503` when it does not. |
+| `/secrets`, `/secrets/<name>` | Credentials for outbound calls and webhooks, see [Secrets](#secrets). |
 | `POST /admin/reset` | Operator clean-reset (opt-in) — see below. |
 | `POST /admin/checkpoint` | Durable checkpoint (opt-in) — see below. |
 | `POST /admin/reown` | Operator ownership recovery (opt-in) — see below. |
@@ -1742,7 +1742,7 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
-| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. A request that sends `Mcp-Session-Id` or `MCP-Protocol-Version` more than once is an HTTP `400`. A body that cannot be read holds no JSON-RPC message to answer, so its refusal is an HTTP problem document: `400` `invalid-input` when it breaks off or has invalid chunked framing, `413` `payload-too-large` when it is over the size limit. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. For a failed verb that object carries [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) under the same test as over HTTP, and `get_operation` reads a failed operation as the poll does. Once the credential is accepted, the endpoint's answer to a `POST` is `Cache-Control: no-store`. A `408`, `429` or `503` made before the endpoint has the whole body and the request-deadline `504` come without that header and with nothing of a verb's failure. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. The two call tools check a route's path as HTTP does: a `.`, `..` or `@` segment before the verb, or an object path over 1024 bytes, is `400` `invalid-input`, and a second verb `501` `unsupported-feature`. A call with an argument that the tool's input schema does not list is a `400` `invalid-input` tool error that names one such argument, and nothing runs; what goes inside `input` is the verb's to judge. A tool that takes no arguments ignores one named `random_string`, a filler parameter that a client may show a model on such a tool. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of it there is `403` `forbidden`, answered before the wrong-kind check. `seal` at any other path is `404` `not-found`. Without a mount it is an ordinary invocation. |
+| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. A request that sends `Mcp-Session-Id` or `MCP-Protocol-Version` more than once is an HTTP `400`. A body that cannot be read holds no JSON-RPC message to answer, so its refusal is an HTTP problem document: `400` `invalid-input` when it breaks off or has invalid chunked framing, `413` `payload-too-large` when it is over the size limit. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. For a failed verb that object carries [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) under the same test as over HTTP, and `get_operation` reads a failed operation as the poll does. Once the credential is accepted, the endpoint's answer to a `POST` is `Cache-Control: no-store`. A `408`, `429` or `503` made before the endpoint has the whole body and the request-deadline `504` come without that header and with nothing of a verb's failure. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token, and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. The two call tools check a route's path as HTTP does: a `.`, `..` or `@` segment before the verb, or an object path over 1024 bytes, is `400` `invalid-input`, and a second verb `501` `unsupported-feature`. A call with an argument that the tool's input schema does not list is a `400` `invalid-input` tool error that names one such argument, and nothing runs; what goes inside `input` is the verb's to judge. A tool that takes no arguments ignores one named `random_string`, a filler parameter that a client may show a model on such a tool. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. |
 
 ### What the actor's refusal names
 
@@ -1841,9 +1841,9 @@ alongside `verb-subscriptions`; it cannot be turned off.
 
 Returns a running host to its **post-boot state** — equivalent to stopping the process,
 deleting the data dir, and starting again, without restarting. Wipes all tenant state:
-deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
+deployed verbs + blobs, object data + listing, [secrets](#secrets) (their values in the backend too, as far as it answers; one left behind can never be used), schedules/subscriptions, event replay rings + the
 durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
-same idempotent startup wiring (it registers the script runners and applies `RESTACT_SEED_DIRS`; see [Seed content at startup](seeding.md)). The SSE event-id counter deliberately survives, so a client
+same idempotent startup wiring (it registers the script runners and applies `RESTACT_SEED_DIRS`; see [Seed content at startup](seeding.md)). A script tier that `RESTACT_REQUIRE_SCRIPT_TIERS` names stops a start when its runner does not register, but not a reset. The SSE event-id counter deliberately survives, so a client
 reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
 end and `EventSource` clients auto-reconnect.
 
@@ -1925,7 +1925,7 @@ POST /admin/reown   Content-Type: application/json
 { "from": "bob", "to": "carol", "path": "ws/acme", "subtree": true, "dryRun": false }
 # → 200 {"from":"bob","to":"carol","path":"ws/acme","subtree":true,"dryRun":false,
 #        "verbs":[{"route":"ws/acme/{id}:onCreate","runsAsCleared":false,"invokerCleared":false,"paused":true}],
-#        "objects":12,"skipped":{"secretSlots":1}}
+#        "objects":12,"skipped":{"secrets":1}}
 ```
 
 A body is `400` when it has an unknown member; when `from` or `to` is missing, not a string, empty
@@ -1956,8 +1956,9 @@ What moves, and what does not:
   starts after the move, so a subscriber who could read the topic as the old owner's reader does not
   replay what was published before it.
 - **Not moved:** schedules and subscriptions (they keep firing as their registrant), grants and
-  sub-tokens (the subject's own credentials), and secret-mount slots (skipped and counted in
-  `skipped.secretSlots`).
+  sub-tokens (the subject's own credentials), and [secrets](#secrets), whose values the old owner
+  supplied (skipped and counted in `skipped.secrets`). Nobody can take over a secret: its new keeper stores the value again under another name, or under
+  the same one after a `DELETE` by somebody its policy admits.
 - `dryRun: true` validates, selects and reports, and writes nothing.
 - Each item is atomic; the call as a whole is not. A part-way store error is `503` `unavailable`
   carrying the `verbs`, `objects` and `skipped` counts already done, and a retry finishes the move.

@@ -62,7 +62,7 @@ async fn an_anonymous_subject_write_is_answered_alike() {
         for (foreign, atomic) in [(false, false), (false, true), (true, false), (true, true)] {
             let (root, home) = (name("ns"), name("hm"));
             let _scratch = [scratch(&c.b, &root), scratch(&c.b, &home)];
-            let r = rig_with(c.store.clone(), atomic, None, None, |_| {});
+            let r = rig_with(c.store.clone(), atomic, None, |_| {});
             r.exec.register_native_verb(&format!("{root}/{{id}}:nat"), spec(&r.owner), subject_writer());
             r.exec.register_native_verb(&format!("{home}/{{id}}:nat"), spec(&r.owner), subject_writer());
             for catch in [false, true] {

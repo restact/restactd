@@ -4,9 +4,8 @@
 //!
 //! The ADR's rules covered (data plane only; the verb tier is in `object_remove_tests.rs`):
 //! D2 authority exactly as for setting, one write for mixed bodies, a missing property and a
-//! missing object, `$owner` and other `$` names; D4 `$policy` removal and its refusals on the
-//! secrets mount and the connector prefix (those two live in `http_tests.rs`, which owns their
-//! fixtures); D5/D6 one stamp, one event, one `onChange`, an unchanged `ETag` rule, and
+//! missing object, `$owner` and other `$` names; D4 `$policy` removal and its refusal on the
+//! connector prefix (that one lives in `http_tests.rs`, which owns its fixture); D5/D6 one stamp, one event, one `onChange`, an unchanged `ETag` rule, and
 //! persistence on every store.
 //!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
