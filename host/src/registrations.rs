@@ -273,6 +273,19 @@ impl RegState {
         !self.pool.is_idle()
     }
 
+    /// Firings claimed, or being claimed, that have not started.
+    pub(crate) fn firings_waiting(&self) -> usize {
+        let g = self.pool.inner.lock_safe();
+        g.waiting_total + g.starting
+    }
+
+    /// The host is about to exit: start and claim no more firings. Returns how many that were claimed will not run.
+    pub(crate) fn close_firings(&self) -> usize {
+        let mut g = self.pool.inner.lock_safe();
+        g.closed = true;
+        g.waiting_total + g.starting
+    }
+
     fn next_id(&self, kind: &str) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         // Monotonic counter for uniqueness + an unguessable suffix so ids can't
@@ -1135,8 +1148,8 @@ pub(crate) async fn subscription_item(
 /// shared row -- none of those is a schedule/subscription metric point. The registration outcome
 /// (restact#1002) is a skip for the grant and quota refusals, an `unavailable` error for a refused
 /// registrant, an `internal` error for the unreadable row or a failed pre-check hop, and nothing at
-/// all for a registration removed while the firing waited.
-async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
+/// all for a registration removed while the firing waited or a host that is exiting.
+async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>, unstarted: Unstarted) -> Fired {
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
     // follows a grant fires only while that grant is live, and -- a target is
     // always an action -- only while it is not read-only. The skip is final
@@ -1235,6 +1248,9 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             return Ran::Refused;
         }
         let _held = crate::refused_subjects::hold(list);
+        if !unstarted.start() {
+            return Ran::Gone;
+        }
         Ran::Done(crate::delegation::with_invoke_actor(actor, || {
             crate::delegation::with_firing(true, || {
                 crate::delegation::with_firing_target_owner(target_owner, || {
@@ -1265,7 +1281,7 @@ fn refused_registrant(kind: &str, id: &str) -> Fired {
 
 /// How a firing's blocking step ended.
 enum Ran {
-    /// The registration was deleted while the firing waited: not an outcome.
+    /// The registration was deleted while the firing waited, or the host is exiting: not an outcome.
     Gone,
     /// The shared row could not be read, so the target did not run: recorded as `internal`.
     ReadFailed,
@@ -1393,7 +1409,33 @@ const OWNER_QUEUE_CAP: usize = 64;
 /// Pending firings host-wide, over all owners.
 const TOTAL_QUEUE_CAP: usize = 1024;
 
-type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type FiringJob = Box<dyn FnOnce(Unstarted) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+/// A firing that has left the queue and whose target has not started: it still makes its pre-checks and waits for a
+/// wasm permit. Counted until it starts or is dropped.
+struct Unstarted {
+    pool: Arc<FiringPool>,
+    live: bool,
+}
+
+impl Unstarted {
+    /// Called on the thread that runs the target, right before it. `false` once the pool is closed: the firing was
+    /// counted as lost and must not run.
+    fn start(mut self) -> bool {
+        self.live = false;
+        let mut g = self.pool.inner.lock_safe();
+        g.starting -= usize::from(!g.closed);
+        !g.closed
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if self.live {
+            self.pool.inner.lock_safe().starting -= 1;
+        }
+    }
+}
 
 /// The shared, bounded, per-owner-fair firing pool. The loops reserve room, claim a firing
 /// and submit it here; they never await it. Per owner (the registrant's principal
@@ -1425,13 +1467,19 @@ struct PoolInner {
     /// Reserved or queued (not running) firings per owner, and in all.
     waiting: HashMap<String, usize>,
     waiting_total: usize,
+    /// Firings that have left the queue and whose target has not started ([`Unstarted`]).
+    starting: usize,
     /// Schedule ids with a firing reserved, queued or in flight.
     sched_active: HashSet<String>,
+    /// Set once by the stop: no firing is reserved or started after it.
+    closed: bool,
 }
 
 enum ReserveRefusal {
     /// The schedule already has a firing reserved, queued or in flight.
     Active,
+    /// The host is about to exit.
+    Closed,
     /// The owner's queue or the host-wide queue is full.
     Full,
 }
@@ -1494,6 +1542,9 @@ impl FiringPool {
     /// Reserve room for one firing of `owner` (and of schedule `sched`, if it is one).
     fn reserve(self: &Arc<Self>, owner: &str, sched: Option<&str>) -> Result<Reservation, ReserveRefusal> {
         let mut g = self.inner.lock_safe();
+        if g.closed {
+            return Err(ReserveRefusal::Closed);
+        }
         if sched.is_some_and(|id| g.sched_active.contains(id)) {
             return Err(ReserveRefusal::Active);
         }
@@ -1513,7 +1564,7 @@ impl FiringPool {
         loop {
             let (owner, firing) = {
                 let mut g = self.inner.lock_safe();
-                if g.running.len() >= self.slots {
+                if g.closed || g.running.len() >= self.slots {
                     return;
                 }
                 let Some(owner) = g.ready.pop_front() else { return };
@@ -1524,12 +1575,14 @@ impl FiringPool {
                 let Some(firing) = firing else { continue };
                 g.unwait(&owner);
                 g.running.insert(owner.clone());
+                g.starting += 1;
                 (owner, firing)
             };
             let pool = self.clone();
+            let unstarted = Unstarted { pool: self.clone(), live: true };
             tokio::spawn(async move {
                 // The job runs in its own task so a panic in it still frees the slot.
-                let _ = tokio::spawn(firing.job).await;
+                let _ = tokio::spawn((firing.job)(unstarted)).await;
                 {
                     let mut g = pool.inner.lock_safe();
                     g.running.remove(&owner);
@@ -1554,11 +1607,11 @@ impl FiringPool {
 
 /// Reserve room for a firing of `rec` under the registrant's fairness key, BEFORE its claim is
 /// taken. `None` when the registration is not to fire now: a schedule that already has a firing
-/// pending stays due (silently), and a full queue is logged.
+/// pending, or any at the host's exit, stays due (silently), and a full queue is logged.
 fn reserve_firing(state: &Arc<AppState>, rec: &RegistrationRecord) -> Option<Reservation> {
     match reserve_room(state, rec) {
         Ok(r) => Some(r),
-        Err(ReserveRefusal::Active) => None,
+        Err(ReserveRefusal::Active | ReserveRefusal::Closed) => None,
         Err(ReserveRefusal::Full) => {
             warn_queue_full(rec);
             None
@@ -1659,19 +1712,23 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                 // The job runs under the dispatcher current where it was claimed, as the
                 // inline firing it replaced did.
                 let (st, job_rec) = (state.clone(), rec.clone());
-                let job: FiringJob = Box::pin(
-                    async move {
-                        use tracing::Instrument as _;
-                        let span = crate::telemetry::facade::schedule_fire_span();
-                        let fired = fire(&st, &job_rec, payload.to_string().into_bytes()).instrument(span).await;
-                        if let Some(outcome) = fired.metric {
-                            crate::telemetry::facade::record_schedule_fired(outcome);
+                let claimed_under = tracing::dispatcher::get_default(Clone::clone);
+                let job: FiringJob = Box::new(move |unstarted| {
+                    Box::pin(
+                        async move {
+                            use tracing::Instrument as _;
+                            let span = crate::telemetry::facade::schedule_fire_span();
+                            let fired =
+                                fire(&st, &job_rec, payload.to_string().into_bytes(), unstarted).instrument(span).await;
+                            if let Some(outcome) = fired.metric {
+                                crate::telemetry::facade::record_schedule_fired(outcome);
+                            }
+                            // The firing's start is the sweep's claim time, not when it finished.
+                            fired.record_on(&st, &job_rec.id, now).await;
                         }
-                        // The firing's start is the sweep's claim time, not when it finished.
-                        fired.record_on(&st, &job_rec.id, now).await;
-                    }
-                    .with_current_subscriber(),
-                );
+                        .with_subscriber(claimed_under),
+                    )
+                });
                 slot.submit(job);
                 fired += 1;
             }
@@ -1869,7 +1926,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             match reserve_room(state, &rec) {
                 Ok(slot) => pending.push((rec, Ok(slot))),
                 Err(ReserveRefusal::Full) => full.push(rec),
-                Err(ReserveRefusal::Active) => {}
+                Err(ReserveRefusal::Active | ReserveRefusal::Closed) => {}
             }
         }
         let reserved_any = pending.iter().any(|(_, d)| d.is_ok());
@@ -1976,15 +2033,18 @@ async fn claim_and_submit(
         // review B5), so `fire()`'s metric outcome is discarded; its registration outcome is recorded.
         let (st, job_rec) = (state.clone(), rec.clone());
         let started_at = now_unix();
-        let job: FiringJob = Box::pin(
-            async move {
-                use tracing::Instrument as _;
-                let span = crate::telemetry::facade::subscription_deliver_span();
-                let fired = fire(&st, &job_rec, payload.to_string().into_bytes()).instrument(span).await;
-                fired.record_on(&st, &job_rec.id, started_at).await;
-            }
-            .with_current_subscriber(),
-        );
+        let claimed_under = tracing::dispatcher::get_default(Clone::clone);
+        let job: FiringJob = Box::new(move |unstarted| {
+            Box::pin(
+                async move {
+                    use tracing::Instrument as _;
+                    let span = crate::telemetry::facade::subscription_deliver_span();
+                    let fired = fire(&st, &job_rec, payload.to_string().into_bytes(), unstarted).instrument(span).await;
+                    fired.record_on(&st, &job_rec.id, started_at).await;
+                }
+                .with_subscriber(claimed_under),
+            )
+        });
         slot.submit(job);
         fired += 1;
     }
