@@ -354,11 +354,16 @@ impl Executor for WasmtimeExecutor {
         self.refuse_unknown_registry()?;
         self.ctx.read_object_checked(object_path, principal)
     }
-    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
+    fn object_get_repr(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
         if self.ctx.registry.list_unread() {
             return crate::executors::ObjectRepr::Fault;
         }
-        WasmtimeExecutor::object_get_repr(self, object_path, principal)
+        WasmtimeExecutor::object_get_repr(self, object_path, principal, pre)
     }
     fn object_put(
         &self,

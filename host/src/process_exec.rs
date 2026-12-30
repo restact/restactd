@@ -2596,10 +2596,15 @@ impl Executor for ProcessExecutor {
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.inner.object_get_checked(object_path, principal)
     }
-    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
+    fn object_get_repr(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process
         // executor for the single-read representation.
-        self.inner.object_get_repr(object_path, principal)
+        self.inner.object_get_repr(object_path, principal, pre)
     }
     fn object_put(
         &self,
