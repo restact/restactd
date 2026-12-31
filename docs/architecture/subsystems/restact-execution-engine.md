@@ -16,6 +16,9 @@ sources:
   - path: host/src/wasm_exec/pre_cache.rs
   - path: host/src/registry.rs
   - path: host/src/registry/property_rule.rs
+  - path: host/src/registry/change_marks.rs
+  - path: host/src/registry/removal_trail.rs
+  - path: host/src/wasm_exec/data/settle.rs
   - path: host/src/site_checks.rs
   - path: host/src/site_checks/registry.rs
   - path: host/src/site_checks/judge.rs
@@ -80,15 +83,23 @@ A root request or lifecycle hook enters `run_tree` with a definition it has alre
 and checked. `run_tree` passes that definition directly to `invoke_core_resolved`. Only
 composed calls resolve through `invoke_core`.
 
-**Fuel and deadlines.** `build_linker` wraps `compose.invoke` by hand, outside bindgen, so the host
+**Fuel and deadlines.** `build_linker` wraps `compose.invoke` and `compose.invoke-limited` by hand, outside bindgen, so the host
 can read the calling frame's live fuel and debit the shared pool at each call boundary (C3, ADR-0022).
 It also overrides both `monotonic-clock` subscribe functions to stop a WASI clock wait at
 the frame's deadline. Sleeping and waiting count toward the wall-clock limit.
 
-The whole tree shares one deadline. `run_tree` sets it from the root verb's limit when the
+The tree has one deadline. `run_tree` sets it from the root verb's limit when the
 root frame is armed. A tree started inside another, such as a lifecycle hook fired by a write,
 also inherits the outer deadline as a cap. `DeadlineScope` makes the deadline current on the
 thread, just as `TreeScope` does for the error record.
+
+A limited call (`compose.invoke-limited`, `NativeCtx::compose_limited`) runs under a budget of its own inside the tree's.
+`compose_within` is the single entry for every composed call. For a compute limit, `CallBudget` carves a pool of at most
+that size out of the pool the calling frame draws on, the callee and everything below it draw on that pool, and dropping the `CallBudget` returns what is left.
+For a time limit it sets an earlier `TreeDeadline`, never later than the one around it, which `DeadlineScope` makes current for
+the call. When the callee fails, `CallBudget::met` decides whether a limit of the call ended it, and only then is the answer
+`call-limit`. The calling frame records which limit it was in `ChildFailures`. If that frame returns `call-limit` itself,
+`frame_outcome` answers `cpu-budget` or `timeout` in its place, so the code never travels further than the verb that set the limit.
 
 Compilation and snapshot loading for a Wasm root happen before the deadline starts. Under
 process isolation, the root frame is armed inside the worker, so worker startup is excluded
@@ -103,8 +114,8 @@ A trap or limit keeps its own code, including a script runner's trap or limit.
 
 Native frames use the same deadline helper (`frame_deadline_ticks`). The return check in
 `invoke_native` also runs before commit. A call to the store, bus, another verb or outside work
-(`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `delete`, `delete_at`, `publish`, `compose`,
-`block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
+(`set_at`/`set_value_at`/`set_subject_at`, `update_at`/`update_value_at`/`update_at_if`/`update_value_at_if`, `remove_at`, `remove_bytes`, `remove_bytes_at`, `delete`, `delete_at`,
+`publish`, `compose`, `compose_limited`, `block_on`) that starts past the deadline gets `timeout`. Bound writes only fill the buffer.
 Any return past the deadline or after a refusal becomes a timeout, even if the handler
 returned an error. The host cannot stop native code, so the reply waits for the handler
 to return.
@@ -130,6 +141,8 @@ the parent parses them once into `ExecCtx` and passes them to each isolation wor
 **The record names who wrote what.** Three principals, `code_written_by`, `declarations_written_by` and `props_written_by`, record who last wrote a verb's code, its deployed declarations and its data-property declarations. Each is refreshed by every such write (`DeploymentRecord::apply_writers`; `set_properties` sets the last), carried by policy and reown writes, and read at index time as `DeployedVerb.owner_authored` (ADR-0191 D7). A write whose read of the existing record fails is refused `503` and records nothing.
 
 **Declarations of one property add up** (ADR-0220). `resolve_property` and `effective_properties` make one pass over the entries under one read lock and return a `PropertyRule` (`registry/property_rule.rs`): all declarations at the nearest level that declares the name. The rule answers whether a principal is admitted, whether the value is write-once and where it lives, so no call site can judge only one of them. A frame loads its pattern's shared state at its start, or when it first meets a rule that stores its value there, whichever verb of the pattern declares it. No rule crosses to an isolation worker, which resolves from its own registry.
+
+**A changed declaration reaches a call that already runs.** The registry counts declaration changes by property name and first path segment (`registry/change_marks.rs`). The table may report a change that did not happen, never miss one. A frame notes the count when it loads an object, judges its copy first and asks the table afterwards, and it reads the property again only where a change is reported, so a call during which nothing changes makes no extra store read. A read that goes to the store, in a frame or outside one, repeats through `wasm_exec/data/settle.rs`, three attempts at most, then answers `Busy`. An isolation worker keeps the registry it loaded at its start, so it sees no change. A removal is also recorded exactly (`registry/removal_trail.rs`), because a write must be refused only when the declaration it was made under is gone and none applies.
 
 **The registry indexes its entries.** `registry.rs` keeps the entries in write order and, beside them, a path trie per verb name (a literal child map plus a wildcard child; each node holds the uploaded and the native entry at that path), a count of the uploaded entries running each sha, the stamps of the uploads dormant at a native's key (skipped by listings, kept by property resolution) and a per-verb-name count of the natives that deny shadowing (so a write of another name skips the shadow walk). An insert, `uploaded_sha`, `is_fenced_at`, `resolve_exact` and a removal walk one path, and `resolve` walks the trie literal-first from the root once per ancestor level (each level costs at most one lookup per segment of the deployed paths it meets, never a pass over the entries), so none of them scans the entries and a restore of N records is O(N). `rules_if_shared_at` and `native_shares_at`, which ask whether a definition at one path declares a `shared` property, walk that path once per verb name. `resolve_property`, `effective_properties`, `declarations_named_under` (the declarations of one property name whose pattern can cover a row under a query prefix, which decide whether an ordered query places each row), `resolvable_verbs`, `matching_routes` and `overlapping_declarations` scan, because they select by something other than `(verb, path)`. `set_properties` compares a verb's declarations with every other declaration whose pattern can match the same paths (ADR-0220); on PostgreSQL it reads the uploaded ones from the store, since the registry may lag a peer.
 

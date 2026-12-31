@@ -29,9 +29,11 @@
 //!   — a compile-time literal, no interpolation. DEBUG: silent at the
 //!   default `restact.=info`, so its body is exported only under an explicit
 //!   `RESTACT_LOG` that enables it.
-//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): TWO sites, both in
-//!   `host/src/server/serve.rs`, one per shutdown signal, each a
-//!   compile-time literal with no interpolation.
+//! - `TARGET_LIFECYCLE` (`restact.lifecycle`): FOUR sites, all in
+//!   `host/src/server/serve.rs`: one per shutdown signal, each a
+//!   compile-time literal with no interpolation, and two that count the
+//!   accepted operations waiting at a stop and those it did not start (a
+//!   literal plus that number, and the configured wait in seconds).
 //!
 //! - **Pin 5 hardening (review C.7b m-3, widened by Round 2 R2-2).** Every
 //!   `const`/`static` item in `facade.rs`, of type `&str` or `&'static str`,
@@ -92,6 +94,35 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
                 file: "src/server/serve.rs",
                 fragment: "second shutdown signal received; closing the connections still open",
                 level: "info",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            // Counts the host keeps and the configured wait in seconds; no line names an operation, registration, route or key.
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them",
+                level: "warn",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key",
+                level: "warn",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{queued} schedule or subscription firing(s) claimed and waiting for their turn at the stop; a stop does not wait for them, and one that has not started when the host exits is lost",
+                level: "warn",
+                target: "TARGET_LIFECYCLE",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/serve.rs",
+                fragment: "{lost} claimed schedule or subscription firing(s) had not started at the exit and will not run",
+                level: "warn",
                 target: "TARGET_LIFECYCLE",
                 args: "",
             },

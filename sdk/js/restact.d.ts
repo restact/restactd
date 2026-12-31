@@ -67,6 +67,20 @@ declare function apiRoot(): string;
 declare function compose(verb: string): string;
 declare function compose(verb: string, input: string): string;
 
+/** The most one composeLimited call may use. Give at least one limit, above zero; null and undefined count as left out. */
+interface RestactCallLimits {
+  /** Compute of the called verb and everything it calls, in the host's compute unit. An integer. */
+  fuel?: number | null;
+  /** Time in milliseconds from the moment the called verb starts to run. An integer. */
+  wallMs?: number | null;
+}
+
+/**
+ * `compose` with limits for this one call, over the called verb and everything it calls. A call that passes one throws
+ * call-limit, and the script goes on. A limit only tightens what the request has left. Needs the composition-limits feature.
+ */
+declare function composeLimited(verb: string, input: string | undefined, limits: RestactCallLimits): string;
+
 /**
  * Publish an event on a topic, an object path. The verb needs the event grant, and the object's publish list (without
  * one, the server's default) must admit it. `data` is sent as text.
@@ -101,6 +115,12 @@ interface RestactQueryOptions {
   limit?: number | null;
   /** The cursor from the previous page. Pass back exactly what you were given. */
   cursor?: RestactQueryCursor | null;
+}
+
+/** Options for obj.querySelect. */
+interface RestactQuerySelectOptions extends RestactQueryOptions {
+  /** The properties to return, at most 1024. An empty array selects none. */
+  properties: string[];
 }
 
 /** An opaque position in a query. Pass it back unchanged to get the next page. */
@@ -162,12 +182,18 @@ interface RestactObj {
   setAt(path: string, name: string, value: RestactValue): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
   setAtIf(path: string, name: string, value: RestactValue, expected: RestactValue | null | undefined): void;
+  /** `setAt` that never creates: throws not-found when no object is stored at `path`. Needs the object-update feature. */
+  updateAt(path: string, name: string, value: RestactValue): void;
+  /** `setAtIf` on a stored object only: throws not-found when there is none, precondition-failed when the value differs. `compare` names the property `expected` is compared with, by default `name`. Needs the object-update feature. */
+  updateAtIf(path: string, name: string, value: RestactValue, expected: RestactValue | null | undefined, compare?: string | null): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it. */
   setSubject(name: string): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it. */
   setSubjectAt(path: string, name: string): void;
   /** Read one page of objects under a path prefix, with the properties the caller can read. */
   query(...args: [] | [options: RestactQueryOptions]): RestactQueryPage;
+  /** `query`, returning only the named properties of each row. A name that is not set or not readable is left out. Needs the verb-object-query-select feature. */
+  querySelect(options: RestactQuerySelectOptions): RestactQueryPage;
   /** List the property, child and verb names of the bound object. */
   shape(): RestactShape;
   /** List the property, child and verb names of another object. */

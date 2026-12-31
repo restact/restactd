@@ -156,7 +156,7 @@ The runner stores each property as text or JSON.
 | a number, boolean, array or object | `json` (via `JSON.stringify`) | the `JSON.parse`d value |
 | `undefined` or `null` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
 
-For `obj.setAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
+For `obj.setAtIf` and `obj.updateAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
 
 The `obj` object has these methods:
 
@@ -168,11 +168,13 @@ The `obj` object has these methods:
 | `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
+| `obj.updateAt(path, name, value)`, `obj.updateAtIf(path, name, value, expected, compare)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Throws `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
+| `obj.querySelect(options)` | `obj.query` whose rows carry only `options.properties`, an array of names that is required and may be empty (feature `verb-object-query-select`). |
 
 A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise defaults to `application/json`):
 
@@ -186,13 +188,13 @@ function invoke(input) {
 ### What a read sees after a write
 
 `obj.get` and `obj.getAt` see writes from the current call. `obj.query`,
-`obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
+`obj.querySelect`, `obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
 
 On the bound object, the host holds `set`, `remove`, `delete` and `removeBytes`
-until the call succeeds. On another object, `setAt`, `removeAt`, `deleteAt` and
+until the call succeeds. On another object, `setAt`, `updateAt`, `removeAt`, `deleteAt` and
 `removeBytesAt` normally commit immediately, so a later `query` can see them.
 With `atomic-invocation` or an HTTP verb, the host holds those writes too.
 
@@ -243,8 +245,6 @@ form you have (`"pairwise"` or `"real"`).
 
 To record the real subject, call `obj.setSubject(name)`. On a pairwise host,
 callers outside the verb owner’s chain need the `identity:disclose` scope.
-If your runner lacks `subjectKind`, `setSubject` or `setSubjectAt`, rebuild
-it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -259,12 +259,19 @@ function invoke(input) {
 }
 ```
 
-Deploy the function above as util:whoami before calling it. Without
-authentication, every caller is anonymous. Look for these fields in the result,
+Save the function above as whoami.js and deploy it.
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @whoami.js \
+  'localhost:8080/act/modules?verb=util:whoami&kind=function&lang=text/javascript'
+```
+
+Call it with `curl localhost:8080/act/util:whoami`. Without authentication, every caller is anonymous. Look for these fields in the result,
 `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`, along with the
 host’s identity mode in the kind field. The missing subject is
 `undefined`, so `JSON.stringify` leaves it out. On an authenticated host,
-try a bearer token for `alice` with `roles: ["editor"]`.
+use a bearer token for `alice` with `roles: ["editor"]`. Create the `util`
+object with a `PUT` and deploy the verb with that token first, then call it.
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/act/util:whoami
@@ -280,7 +287,7 @@ a verb runs as the caller and when it runs as the owner.
 
 ## Call another verb
 
-`compose(verb, input)` runs another verb and returns its output as a string. Declare every verb you intend to call with `calls=` at deploy time:
+`compose(verb, input)` runs another verb and returns its output as a string. `composeLimited` does the same [within a limit you set for that call](composition.md#limit-one-call). Declare every verb you intend to call with `calls=` at deploy time:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
@@ -304,8 +311,11 @@ An undeclared call is refused with `403` and `restact_code: not-declared`. [Comp
 
 An error your script does not catch becomes a `422` with `restact_code: script-error`. `detail` is the same sentence for every caller. The error text and the line and column in your script are in `restact_failure`, which you get because you may replace the verb's code:
 
-```js
-function invoke(i) { throw new Error("nope: " + i); }
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i) { throw new Error("nope: " + i); }' \
+  'localhost:8080/act/modules?verb=js:boom&kind=function&lang=text/javascript'
+curl 'localhost:8080/act/js:boom?input=x'
 ```
 
 ```json
@@ -348,6 +358,16 @@ function invoke(input) {
 }
 ```
 
+Save both functions as inc.js, deploy the action and call it three times.
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @inc.js \
+  'localhost:8080/act/modules?verb=counters/%7Bid%7D:inc&kind=action&lang=text/javascript'
+curl -X POST localhost:8080/act/counters/home:inc
+curl -X POST localhost:8080/act/counters/home:inc
+curl -X POST localhost:8080/act/counters/home:inc
+```
+
 ```json
 {"count":1,"attempts":1}
 {"count":2,"attempts":1}
@@ -360,12 +380,12 @@ function invoke(input) {
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Atomics` (`Atomics.wait` throws `TypeError`, since a call cannot block, and there is no `Atomics.waitAsync`), `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
 | `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
-| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `apiRoot`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow` and the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) admits it), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
+| `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `apiRoot`, `compose`, `composeLimited`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow` and the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) admits it), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |
 
 ### Web platform globals
 
-These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: an older runner lacks them and a missing name is a `ReferenceError`, answered `422` `script-error`. A verb runs on the runner it was deployed with, so a verb deployed before an upgrade sees the new names only after you deploy it again.
+These are plain computation inside the call. None of them reaches the host, the network or storage, and none needs a grant. Detect them the way you would in a browser, with `typeof URL === "function"`: a missing name is a `ReferenceError`, answered `422` `script-error`. A verb keeps the runner it was deployed with, so deploy it again after a runner upgrade to get new names.
 
 | Global | What it does, and where it differs from a browser |
 |---|---|
@@ -411,14 +431,14 @@ Every invocation runs under per-request limits, which discovery reports under `d
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
 - A script that allocates past the heap cap fails with `507` and `restact_code: memory-limit`, whether or not the heap was lowered for the call. The engine ends the call at the first refused allocation and it cannot be caught, so a script that catches or absorbs the failure and returns normally gets `507` too, and a call whose heap sits within a few allocations of the cap can get it without having failed in the script. An `InternalError` (`string too long`, or one a script constructs) is uncatchable too: no `catch` runs, and the call ends `422` wherever it is raised, inside a `Promise` executor included; only a refused heap allocation turns a returned value into `507`. Raising `mem_mb` does not raise the 24 MiB heap.
-- A script that recurses past the runner's 192 KiB stack also ends with `507` and `restact_code: memory-limit`, with the detail `script stack limit exceeded`. That is about 680 plain frames, about 600 through a getter and about 200 through `Array.prototype.map`. The overflow cannot be caught: no `catch` or `finally` runs, and a builtin that would swallow an error, such as a `Promise` executor, does not let the call return, so the call still ends with `memory-limit`. A script's own `throw new RangeError(...)` with the same message is an ordinary error. The depth a script can count on went down: plain recursion used to reach about 1,200 frames before the host's own stack trapped, and now stops at about 680; through `[1].map` it went from about 340 to about 200. A verb that recursed 1,000 deep before now ends with `memory-limit`; make it iterate or shallower. A source nested deeply enough to overflow the parser is refused at deploy with `422` (`restact_code: invalid-source`); the detail depends on whether the engine's check or the host's stack stopped the parse. Very deep nesting inside a native parser, such as `JSON.parse` of thousands of levels, can exhaust the host's stack first; the answer is still `507` `memory-limit`.
+- A script that recurses past the runner's 192 KiB stack also ends with `507` and `restact_code: memory-limit`, with the detail `script stack limit exceeded`. That is about 680 plain frames, about 600 through a getter and about 200 through `Array.prototype.map`. The overflow cannot be caught: no `catch` or `finally` runs, and a builtin that would swallow an error, such as a `Promise` executor, does not let the call return, so the call still ends with `memory-limit`. A script's own `throw new RangeError(...)` with the same message is an ordinary error. If a verb needs more depth, make it iterate. A source nested deeply enough to overflow the parser is refused at deploy with `422` (`restact_code: invalid-source`); the detail depends on whether the engine's check or the host's stack stopped the parse. Very deep nesting inside a native parser, such as `JSON.parse` of thousands of levels, can exhaust the host's stack first; the answer is still `507` `memory-limit`.
 - Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (a deploy over 163,840 bytes without one warns; see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
 
 ## Editor completion and type checks
 
-The runner installs `obj`, `caller`, `log`, `apiRoot`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+The runner installs `obj`, `caller`, `log`, `apiRoot`, `compose`, `composeLimited`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. A release carries it too: `share/restactd/types/js/restact.d.ts` in the `restactd` archives (and at `/usr/local/share/restactd/types/js/` in the images), `share/restact/types/js/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
 The file declares what the runner exposes through the host. [`sdk/js/restact-web.d.ts`](../../sdk/js/restact-web.d.ts) declares the web globals above, plus `atob`, `btoa`, `performance` and `DOMException`, and is added the same way. `queueMicrotask` exists in the engine too and its callbacks run inside the call.
 

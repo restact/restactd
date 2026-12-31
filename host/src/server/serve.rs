@@ -966,6 +966,7 @@ pub(crate) async fn serve(
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,
@@ -1079,6 +1080,8 @@ pub(crate) async fn serve(
     let state_host_configured = state.host_allowlist.is_configured();
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
+    let accepted_ops = state.accepted_ops.clone();
+    let regs = state.regs.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     // Both read before `state` moves: the slot step classifies under the router's own delegation
     // answer, and the shares take the budget the state holds.
@@ -1282,6 +1285,9 @@ pub(crate) async fn serve(
     // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
     // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     let (first_signal, second_signal) = shutdown_signals();
+    let hurry = listen::when_set(second_signal.clone());
+    let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+    let (serving, served) = tokio::sync::oneshot::channel::<()>();
     let main_loop = listen::serve_with_limits(
         listener,
         app,
@@ -1301,16 +1307,56 @@ pub(crate) async fn serve(
         )),
         _ => None,
     };
-    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
-        let _ = checkpoint_stop_tx.send(true);
-        if let Some(lock) = &stopping_lock {
-            lock.mark_stopping();
+    let listeners =
+        listen::serve_listeners(main_loop, probe_loop, stop_tx, listen::when_set(first_signal), move || {
+            let _ = stopped_tx.send(tokio::time::Instant::now());
+            let _ = checkpoint_stop_tx.send(true);
+            if let Some(lock) = &stopping_lock {
+                lock.mark_stopping();
+            }
+        });
+    // Beside the connections' drain, not after it: a slow client must not extend the time in which operations start.
+    let window =
+        start_window(request_timeout_ms, env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS));
+    let wait_secs = drain_deadline(request_timeout_ms).as_millis().div_ceil(1000);
+    let operations = async {
+        let signalled = stopped.await.unwrap_or_else(|_| tokio::time::Instant::now());
+        // A supervisor with a short grace period kills the host before the line below, so the first signal says it too.
+        let waiting = accepted_ops.waiting();
+        if waiting > 0 {
+            tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{waiting} accepted asynchronous operation(s) waiting to start at the stop; the host can need {wait_secs} s or more to run or settle them, and a host killed sooner can lose them");
         }
-    })
-    .await;
+        let queued = regs.firings_waiting();
+        if queued > 0 {
+            tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{queued} schedule or subscription firing(s) claimed and waiting for their turn at the stop; a stop does not wait for them, and one that has not started when the host exits is lost");
+        }
+        let quiet = async {
+            let _ = served.await;
+        };
+        // Logged when the door closes, not at the end: the process may be killed while a running operation is waited for.
+        let closed_out = |unstarted: usize| {
+            if unstarted > 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{unstarted} accepted asynchronous operation(s) had not started at the stop and will not run; the host settles each as failed and releases its Idempotency-Key");
+            }
+        };
+        accepted_ops.drain(signalled + window, hurry, quiet, closed_out).await
+    };
+    let (ended, ()) = tokio::join!(
+        async {
+            let ended = listeners.await;
+            drop(serving);
+            ended
+        },
+        operations
+    );
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
+    // The loss is accepted (ADR-0045), but not in silence.
+    let lost = regs.close_firings();
+    if lost > 0 {
+        tracing::warn!(target: telemetry::facade::TARGET_LIFECYCLE, "{lost} claimed schedule or subscription firing(s) had not started at the exit and will not run");
+    }
     println!("shutdown complete");
     match ended.faulted {
         Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
@@ -1441,6 +1487,12 @@ fn install_compile_ceiling(
 pub(crate) fn drain_deadline(request_timeout_ms: u64) -> std::time::Duration {
     let ms = if request_timeout_ms == 0 { wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
     std::time::Duration::from_millis(ms).saturating_add(std::time::Duration::from_secs(5))
+}
+
+/// How long after the first signal the host still starts accepted operations: one that starts by then can use the whole
+/// wall-clock ceiling and still end within the drain deadline (ADR-0166).
+pub(crate) fn start_window(request_timeout_ms: u64, max_verb_wall_ms: u64) -> std::time::Duration {
+    drain_deadline(request_timeout_ms).saturating_sub(std::time::Duration::from_millis(max_verb_wall_ms))
 }
 
 /// Two watches, set on the first and on the second SIGINT (Ctrl-C) or SIGTERM (container stop, k8s rollout): the first

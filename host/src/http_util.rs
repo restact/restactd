@@ -238,6 +238,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
 const REGISTERED_CODES: &[&str] = &[
     "timeout",
     "cpu-budget",
+    "call-limit",
     "quota",
     "memory-limit",
     "composition-cycle",
@@ -314,9 +315,9 @@ fn registered_code(code: &str) -> Option<&'static str> {
     REGISTERED_CODES.iter().find(|c| **c == code).copied()
 }
 
-/// Registered codes a custom route may not answer with: the first two name an outcome that is never a response's code,
-/// and the third promises a `Retry-After` and a first request that is still running.
-const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "request-in-flight"];
+/// Registered codes a custom route may not answer with: the first three name an outcome that is never a response's code,
+/// and the last promises a `Retry-After` and a first request that is still running.
+const NOT_FOR_ROUTES: &[&str] = &["application-error", "cancelled", "call-limit", "request-in-flight"];
 
 /// The registered code spelled exactly `code`, if a custom route's error may carry it.
 pub(crate) fn route_code(code: &str) -> Option<&'static str> {
@@ -360,6 +361,7 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("timeout", 504, false),
     ("cpu-budget", 429, false),
+    ("call-limit", 422, false),
     ("quota", 429, false),
     ("memory-limit", 507, false),
     ("composition-cycle", 508, false),

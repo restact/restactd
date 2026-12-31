@@ -306,11 +306,11 @@ async fn a_large_wasm_deploy_is_quiet() {
 }
 
 #[tokio::test]
-async fn an_explicit_zero_fuel_counts_as_explicit_and_is_quiet() {
+async fn the_smallest_explicit_fuel_counts_as_explicit_and_is_quiet() {
     in_process(async |w, t, ctx| {
-        let r = w.deploy("zero", "function", t.media, &t.source(t.limit + 1), "fuel=0", None).await;
+        let r = w.deploy("least", "function", t.media, &t.source(t.limit + 1), "fuel=1", None).await;
         assert_quiet(&r, ctx);
-        assert!(r.warnings().is_empty(), "[{ctx}] fuel=0 names its own fuel: {}", r.text());
+        assert!(r.warnings().is_empty(), "[{ctx}] fuel=1 names its own fuel: {}", r.text());
     })
     .await;
 }

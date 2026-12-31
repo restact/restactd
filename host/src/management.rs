@@ -759,6 +759,18 @@ fn binding_gate_governs(binding: crate::policy::ObjectBinding, route: &str) -> b
     binding.is_coupled() && !crate::wasm_exec::split_route(route).0.is_empty()
 }
 
+/// Whether the binding gate would let a verb write at `route` through, for a place that does not answer with it: it
+/// records no `restact.policy` span.
+fn binding_gate_admits(
+    binding: crate::policy::ObjectBinding,
+    exec: &dyn crate::executors::Executor,
+    principal: &Principal,
+    route: &str,
+) -> bool {
+    !binding_gate_governs(binding, route)
+        || matches!(object_binding_gate_decide(exec, principal, route, true), GateDecision::Proceed)
+}
+
 /// What `strict` answers for a verb on an absent object.
 fn absent_object_refusal(obj: &str) -> (StatusCode, &'static str, String) {
     (
@@ -1256,7 +1268,7 @@ const LARGE_JS_SOURCE_BYTES: usize = 163_840;
 const LARGE_PY_SOURCE_BYTES: usize = 65_536;
 
 /// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
-/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what the verb gets without
+/// Absent when the deploy names its own `fuel=`. `default_fuel` is what the verb gets without
 /// one: the default, or the inherited verb's for an override, after the `RESTACT_MAX_VERB_FUEL` clamp. The size
 /// line scales with it.
 fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, default_fuel: u64) -> Option<String> {
@@ -1844,7 +1856,17 @@ async fn upload_module_inner(
             }
         };
         // As slow as the service an embedder asks, so it too runs before any lock.
-        let asked = if skip { None } else { ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets) };
+        // Not for a caller one of the two gates below refuses: how long the lookup takes would tell them whether a verb
+        // is there.
+        let refused = || {
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb).is_some()
+                || !binding_gate_admits(binding, &*exec, &who, &verb)
+        };
+        let asked = if skip || secrets.embedder.is_none() || refused() {
+            None
+        } else {
+            ask_embedder(&*exec, &who, &verb, &opts, &verify_param, &secrets)
+        };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -2516,11 +2538,7 @@ pub(crate) fn may_replace_code_in(
         }
         state.exec.verb_info(route).is_some()
             && code_write_refusal(state, &policy, principal, route, "replace its code").is_none()
-            && (!binding_gate_governs(state.object_binding, route)
-                || matches!(
-                    object_binding_gate_decide(state.exec.as_ref(), principal, route, true),
-                    GateDecision::Proceed
-                ))
+            && binding_gate_admits(state.object_binding, state.exec.as_ref(), principal, route)
     };
     if !admitted() {
         return false;
@@ -4815,6 +4833,6 @@ mod large_source_scale_tests {
         assert!(large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2, None, half).is_none());
         let w = large_source_warning(JS, LARGE_JS_SOURCE_BYTES / 2 + 1, None, half).expect("warns at half");
         assert!(w.contains(&format!("over {} bytes", LARGE_JS_SOURCE_BYTES / 2)) && w.contains("100000000"), "{w}");
-        assert!(large_source_warning(JS, usize::MAX, Some(0), half).is_none(), "an explicit fuel= (zero too) is quiet");
+        assert!(large_source_warning(JS, usize::MAX, Some(1), half).is_none(), "an explicit fuel= is quiet");
     }
 }

@@ -1662,7 +1662,12 @@ async fn od_shared_write_after_a_delete_in_one_frame_is_kept() {
                 assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
             }
         }
-        // The definition goes while the frame runs: what the frame wrote with its delete still lands.
+    }
+}
+
+/// The definition goes while the frame runs: its shared write has none left, so the call is refused whole.
+async fn od_shared_write_after_a_delete_is_refused_without_its_definition() {
+    for b in backends() {
         for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
             let n = format!("{} {level}", b.name);
             let fx = Fx::new(b.store.clone(), cfg.strict()).await;
@@ -1673,12 +1678,11 @@ async fn od_shared_write_after_a_delete_in_one_frame_is_kept() {
                 .held("alice", &o, &ops, || async {
                     assert!(fx.exec.registry().remove_native(&o, "run"), "[{n}] control: the native was there");
                 })
-                .await
-                .unwrap_or_else(|e| panic!("[{n}] {e:?}"));
-            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
-            assert!(!fx.exists(&o), "[{n}] the object is gone");
+                .await;
+            assert!(matches!(out, Err(InvokeError::Busy { retry_after_secs: 1, .. })), "[{n}] {out:?}");
+            assert!(fx.exists(&o), "[{n}] the delete is not made either");
             let shared = b.store.get_attrs(&format!("@shared/{o}")).expect("read the shared state");
-            assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
+            assert!(shared.is_empty(), "[{n}] nothing is stored: {shared:?}");
         }
     }
 }
@@ -1835,6 +1839,7 @@ fn od_strict_cases() {
         od_shared_state_follows_the_binding_mode,
         od_delete_keeps_the_shared_state_of_definitions_it_leaves,
         od_shared_write_after_a_delete_in_one_frame_is_kept,
+        od_shared_write_after_a_delete_is_refused_without_its_definition,
         od_verb_propagated_object_binding_keeps_code,
         od_forged_object_binding_is_invalid_input,
     );

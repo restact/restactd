@@ -1828,6 +1828,10 @@ impl AsyncStart {
             }
             resp
         };
+        // Counted before the operation exists, so the stop knows of every one that is answered `202` (ADR-0166).
+        let Some(accepted) = state.accepted_ops.accept() else {
+            return refuse(&mut claim, crate::http_util::draining_problem());
+        };
         // Quota pre-check (mirrors the data-plane write path): refuse to register an operation a tenant has
         // no budget to run, rather than accepting it and only surfacing the refusal on poll. The actual fuel
         // is debited by the executor.
@@ -1870,29 +1874,56 @@ impl AsyncStart {
         // links to it.
         use tracing::Instrument as _;
         let root = crate::telemetry::new_async_root_linked_to_kickoff();
-        let stored_scope = write_scope.clone();
-        rt.spawn(
-            continue_operation(state, id.clone(), route, principal, actor, write_scope, input, slot, charge)
-                .instrument(root),
-        );
-
         let status_url = format!("/operations/{id}");
         // One serialization feeds the response and the stored record, so a replay is identical.
         let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
-        let mut resp = Response::new(Body::from(body.clone()));
+        let (committing, committed) = tokio::sync::oneshot::channel();
+        let stored = claim.as_ref().map(|c| StoredStart {
+            ck: c.ck.clone(),
+            result: wrap_scoped(write_scope.as_deref(), encode_async_replay(&status_url, &body)),
+            committed,
+        });
+        let result = stored.as_ref().map(|s| s.result.clone());
+        rt.spawn(
+            continue_operation(state, id, route, principal, actor, write_scope, input, slot, charge, accepted, stored)
+                .instrument(root),
+        );
+        let mut resp = Response::new(Body::from(body));
         *resp.status_mut() = StatusCode::ACCEPTED;
         resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Ok(v) = HeaderValue::from_str(&status_url) {
             resp.headers_mut().insert(LOCATION, v);
         }
-        if let Some(mut c) = claim.take() {
-            c.state
-                .shared
-                .idem_commit(&c.ck, wrap_scoped(stored_scope.as_deref(), encode_async_replay(&status_url, &body)));
+        if let Some((mut c, result)) = claim.take().zip(result) {
+            c.state.shared.idem_commit(&c.ck, result);
             c.disarm();
         }
+        drop(committing);
         resp
     }
+}
+
+/// The key and stored `202` of a keyed asynchronous start, so an operation that never runs can take them back.
+struct StoredStart {
+    ck: String,
+    result: Vec<u8>,
+    /// Closes once the start has committed the key.
+    committed: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Settle an operation the stop came before (ADR-0166): its key is new again and it ends as failed. Blocks.
+fn settle_unstarted(st: &AppState, id: &str, route: &str, stored: Option<StoredStart>) {
+    if let Some(s) = stored {
+        let _ = s.committed.blocking_recv();
+        st.shared.idem_forget(&s.ck, &s.result);
+    }
+    let problem = problem_value(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server stopped before this operation started, and nothing ran; send the request again".to_string(),
+        route,
+    );
+    st.shared.op_settle(id, Err(OpError { problem, failure: None }));
 }
 
 /// The operation's run. The outcome is mapped and settled on the run's blocking thread; where it arrives
@@ -1908,10 +1939,31 @@ async fn continue_operation(
     input: Vec<u8>,
     slot: Option<crate::principal_inflight::Slot>,
     charge: Option<Arc<crate::body_budget::Charge>>,
+    accepted: crate::accepted_ops::Accepted,
+    stored: Option<StoredStart>,
 ) {
     let _charge = charge;
+    // Held here to the end as well, so the stop also waits for the settle after a panic.
+    let accepted = Arc::new(accepted);
+    let permit = tokio::select! {
+        biased;
+        () = accepted.closed() => None,
+        p = acquire_wasm_permit(&st.wasm_limiter, None) => Some(p.unwrap_or(InflightPermit::new(None))),
+    };
+    let Some(permit) = permit else {
+        let hop = st.claim_limiter.finish().await;
+        let r = route.clone();
+        if let Err(join) = hop_holding(hop, move || settle_unstarted(&st, &id, &r, stored)).await {
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(&route), "settling an operation that did not start failed: {join}");
+        }
+        return;
+    };
+    let running = accepted.clone();
     let (st_inner, r, id2) = (st.clone(), route.clone(), id.clone());
-    let result = run_wasm_blocking(&st.wasm_limiter, move || {
+    let result = run_with_permit(permit, move || {
+        if !running.start() {
+            return settle_unstarted(&st_inner, &id2, &r, stored);
+        }
         let _lent = lend_slot(&slot);
         let _slot = slot;
         // The actor is captured at start and moves into the continuation (D6 a): the operation completes

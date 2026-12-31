@@ -37,7 +37,7 @@
 //!
 //! ## Typed property values (`json` feature)
 //!
-//! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`query` carry an `object::PropertyValue`
+//! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`update_at`/`update_at_if`/`query`/`query_select` carry an `object::PropertyValue`
 //! (`Text` or `Json`, ADR-0136). The optional `json` Cargo feature adds `TryFrom` conversions to and
 //! from `serde_json::Value` (a string is `Text`; anything else is `Json` in RFC 8785 canonical form;
 //! top-level null is `invalid-input`). `json` takes effect with `object`; the SDK does no validation of a `Json` payload, the host refuses a bad one with
@@ -50,7 +50,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! restact-sdk = "0.1.0-rc.3"                   # add features = ["compose"] etc. to widen the world
+//! restact-sdk = "0.1.0-rc.4"                   # add features = ["compose"] etc. to widen the world
 //!
 //! [lib]
 //! crate-type = ["cdylib"]
@@ -195,6 +195,20 @@ pub fn api_root() -> String {
 #[cfg(feature = "compose")]
 pub fn compose(verb: &str, input: &[u8]) -> Result<Payload, Error> {
     bindings::rest_act::plugin::compose::invoke(verb, input)
+}
+
+/// The most that one [`compose_limited`] call may use: at least one of `fuel` and `wall_ms`, and a given
+/// one above zero.
+#[cfg(feature = "compose")]
+pub use bindings::rest_act::plugin::compose::CallLimits;
+
+/// [`compose`] with limits for this one call (feature `composition-limits`). The called verb and
+/// everything it calls run within the smallest of `limits`, its own limits and what is left of the
+/// request's. A call that passes one of `limits` returns `call-limit` and the caller goes on; no member or
+/// a zero is `invalid-input` and nothing runs.
+#[cfg(feature = "compose")]
+pub fn compose_limited(verb: &str, input: &[u8], limits: CallLimits) -> Result<Payload, Error> {
+    bindings::rest_act::plugin::compose::invoke_limited(verb, input, limits)
 }
 
 /// Publish a named `event` carrying `data` (a UTF-8 string, JSON by convention) on
@@ -451,6 +465,25 @@ pub mod object {
     ) -> Result<(), Error> {
         raw::set_at_if(path, name, &value, expected.as_ref())
     }
+    /// `set_at` that never creates (feature `object-update`): `not-found` when no object is stored at
+    /// `path`, or when the caller may neither write nor read the one that is. A held write whose object is
+    /// gone at the commit fails the invocation with `conflict`.
+    pub fn update_at(path: &str, name: &str, value: PropertyValue) -> Result<(), Error> {
+        raw::update_at(path, name, &value)
+    }
+    /// `update_at` with a comparison (feature `object-update`): write `name` only if the object exists and
+    /// its property `compare` (`None` = `name`) equals `expected` (`None` = not set), else `not-found` or
+    /// `precondition-failed`. It commits at the call, so at the `atomic-invocation` level and in the call
+    /// tree of an `http=true` verb it is `unsupported-consistency`.
+    pub fn update_at_if(
+        path: &str,
+        name: &str,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), Error> {
+        raw::update_at_if(path, name, &value, expected.as_ref(), compare)
+    }
     /// The shape of the bound object `this` (readable properties + children + verbs).
     /// A call examines at most the first 10,000 direct children in path order, readable
     /// or not, so the bound counts children the caller cannot read; use [`query`] to see
@@ -525,6 +558,23 @@ pub mod object {
         cursor: Option<&QueryCursor>,
     ) -> QueryPage {
         raw::query(prefix, order_by, descending, predicate, limit, cursor)
+    }
+
+    /// [`query`] whose rows carry only the properties named in `properties` (feature
+    /// `verb-object-query-select`); the rows and their order are those of `query`. A name that is unset,
+    /// unreadable or reserved is left out, an empty list selects nothing, and more than 1024 names are
+    /// `invalid-input`.
+    pub fn query_select(
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        cursor: Option<&QueryCursor>,
+        properties: &[&str],
+    ) -> QueryPage {
+        let properties: Vec<String> = properties.iter().map(|&p| p.into()).collect();
+        raw::query_select(prefix, order_by, descending, predicate, limit, cursor, &properties)
     }
 }
 

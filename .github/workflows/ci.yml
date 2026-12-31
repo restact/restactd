@@ -3,7 +3,7 @@
 #
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites-host job's
 # tests + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
-# `make plugins-e2e` cover the rest but postgres-lib; the SDK world builds are lint-test-only):
+# `make plugins-e2e` cover the rest but postgres-lib and postgres-conformance; the SDK world builds are lint-test-only):
 #   classify                   decides `heavy`: manual and scheduled runs and pushes to other refs are always heavy, a push to main is
 #                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
 #                              of the newest successful main push run (scripts/ci/last-green-main.sh,
@@ -54,8 +54,10 @@
 #                              succeeded, or was skipped and classify said `heavy` is false. A failed part always fails it, a draft's gate
 #                              included, and so does a part skipped behind a red gate in a heavy run. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
-#   postgres-lib               nightly and manual runs only, needs gate: every library test of restactd with a PostgreSQL database, no filter. Not
-#                              a part of suites.
+#   postgres-lib               nightly and manual runs only, needs gate: every library test of restactd with a PostgreSQL database, dealt over
+#                              two jobs with a database each (scripts/ci/pg-lib-part.py). Not a part of suites.
+#   postgres-conformance       nightly and manual runs only, needs gate: the conformance suite against a host on PostgreSQL, on both executor
+#                              backends (scripts/conformance-test.sh, leg `postgres`). Not a part of suites.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel                       heavy, needs gate: only what the `otel` and `openbao` features add, i.e. the lib tests only they have and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
@@ -606,14 +608,19 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # The whole restactd library suite with a database. Without one, a test that loops over the stores leaves its PostgreSQL part out
-  # and still passes, so there is no filter here to forget a test in. It is slower than every other job, so it runs nightly and on a manual run, not on a
-  # pull request or a push, and is no part of `suites`: a red one makes the nightly run red.
+  # and still passes, so there is no filter here to forget a test in: each part takes its share of the test binary's own list. It is slow, so
+  # it runs nightly and on a manual run, not on a pull request or a push, and is no part of `suites`: a red part makes the nightly run red.
+  # Tests leave their verbs in the shared database and every boot loads them all, so a database per part also makes each boot cheaper.
   postgres-lib:
-    name: restactd library tests with PostgreSQL
+    name: restactd library tests with PostgreSQL (part ${{ matrix.part }})
     runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && github.event_name != 'pull_request' && github.event_name != 'push' }}
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
@@ -678,8 +685,11 @@ jobs:
       # REQUIRE_PG turns a missing URL into a failure; the others do the same for a missing guest.
       - name: restactd library tests (--features postgres, database required)
         # A test that hangs ends here, not at the job's limit.
-        timeout-minutes: 80
+        timeout-minutes: 50
         env:
+          # From the matrix, so a part added or taken away there needs no change here.
+          PART: ${{ strategy.job-index }}
+          PARTS: ${{ strategy.job-total }}
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
@@ -689,7 +699,101 @@ jobs:
           RESTACT_REQUIRE_SDK: "1"
           # As in host-tests.sh: a debug host needs longer to compile the Python runner on a loaded machine.
           RESTACT_COMPILE_CPU_SECONDS: "300"
-        run: cargo test -p restactd --features postgres --lib --no-fail-fast
+        run: python3 -I scripts/ci/pg-lib-part.py "$PART" "$PARTS"
+      - name: cpu probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
+  # The conformance suite against a host on PostgreSQL, in process and with process isolation. The suites jobs run it on the
+  # memory and filesystem stores only. Nightly and on a manual run, like postgres-lib, and no part of `suites`.
+  postgres-conformance:
+    name: conformance suite with PostgreSQL (JS + Python required)
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && github.event_name != 'pull_request' && github.event_name != 'push' }}
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_PASSWORD: restact
+          POSTGRES_DB: restact
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cpu probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # Restores suites-host's entry and never saves: the caches are near the repository's 10 GB cap.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'schedule'
+        with:
+          shared-key: suites-host
+          save-if: false
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-wscope-sdk -> target
+            examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
+            examples/http-sdk -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Install cargo-component
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-component@0.21.1
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      - name: Build Python runner (TCB) — required
+        run: bash scripts/build-py-runner.sh
+      # The script runs the same build with its output hidden; here a compile error is readable.
+      - name: Build host (postgres) and conformance runner
+        run: cargo build -p restactd -p restact-conformance --features restactd/postgres
+      - name: conformance suite on PostgreSQL (scripts/conformance-test.sh)
+        # A check that hangs ends here, not at the job's limit, so the host logs are still uploaded.
+        timeout-minutes: 35
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_CONFORMANCE_LEGS: postgres
+          RESTACT_REQUIRE_JS: "1"
+          RESTACT_REQUIRE_PY: "1"
+          # As in host-tests.sh: a debug host needs longer to compile the Python runner on a loaded machine.
+          RESTACT_COMPILE_CPU_SECONDS: "300"
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/conformance-test.sh
+      - name: upload host logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-conformance
+          path: ${{ runner.temp }}/restact-conformance.*
+          if-no-files-found: ignore
       - name: cpu probe (end)
         if: always()
         continue-on-error: true

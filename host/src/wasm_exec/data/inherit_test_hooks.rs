@@ -1,7 +1,39 @@
-//! Test-only seams of the ancestor pass: a byte bound that keeps fixtures small, and a gauge of the
-//! ancestor records held at once. Both are per thread, so parallel tests do not see each other.
+//! Test-only seams of the ancestor pass and of the bound `get`: a byte bound that keeps fixtures small, a gauge
+//! of the ancestor records held at once, and one-shot hooks. The bound and the gauge are per thread; a hook is
+//! keyed by the object path, which each test makes its own, so parallel tests do not see each other.
 
 use std::cell::Cell;
+use std::sync::{Mutex, PoisonError};
+
+/// Where a one-shot hook runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Point {
+    /// In the pass, before it judges the value of `name` on the ancestor at `path`.
+    HolderVerdict,
+    /// In a bound `get` of `name`, before it resolves again what stands in place of a value the call removed.
+    RemovedName,
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+static HOOKS: Mutex<Vec<(Point, String, String, Hook)>> = Mutex::new(Vec::new());
+
+/// Runs `hook` once, on the reading thread, the next time it reaches `point` for this path and name.
+pub(crate) fn once_at(point: Point, path: &str, name: &str, hook: Hook) {
+    let armed = (point, path.to_string(), name.to_string(), hook);
+    HOOKS.lock().unwrap_or_else(PoisonError::into_inner).push(armed);
+}
+
+pub(crate) fn reached(point: Point, path: &str, name: &str) {
+    let hook = {
+        let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = hooks.iter().position(|(p, at, n, _)| *p == point && at == path && n == name);
+        at.map(|i| hooks.swap_remove(i).3)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 thread_local! {
     static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };

@@ -182,6 +182,7 @@ pub(crate) fn mk_state_bound(
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -592,6 +593,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -5008,7 +5010,7 @@ const SSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Poll `stream` until its accumulated text contains `want`. Returns as soon as it does;
 /// gives up only at `SSE_WAIT` (or end of stream), never on a short idle gap.
-async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> String {
+pub(crate) async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> String {
     use tokio_stream::StreamExt;
     let deadline = tokio::time::Instant::now() + SSE_WAIT;
     let mut text = String::new();
@@ -8605,6 +8607,7 @@ async fn js_runner_verb_globals_cases() {
             "btoa",
             "caller",
             "compose",
+            "composeLimited",
             "console",
             "crypto",
             "DataView",
@@ -11623,6 +11626,7 @@ fn oidc_state() -> Arc<AppState> {
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
+        accepted_ops: crate::accepted_ops::AcceptedOps::new(),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(
@@ -14135,6 +14139,9 @@ impl crate::shared_state::SharedState for ListFailsShared {
     }
     fn idem_release(&self, ck: &str) {
         self.0.idem_release(ck)
+    }
+    fn idem_forget(&self, ck: &str, result: &[u8]) {
+        self.0.idem_forget(ck, result)
     }
     fn op_create(&self, owner: &str) -> crate::shared_state::OpCreate {
         self.0.op_create(owner)

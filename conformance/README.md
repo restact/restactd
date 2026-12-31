@@ -140,7 +140,7 @@ Both formats use the same exit codes and stderr. Only the table supports
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
-  wall-clock limit, wildcard targets, runs-as-owner); capability
+  wall-clock limit, limited calls (`OPT/COMPLIMIT-*`), wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
@@ -177,6 +177,13 @@ Both formats use the same exit codes and stderr. Only the table supports
 The script builds the host, runner and fixtures. It runs the suite against both
 the in-process executor and the process-isolation worker
 ([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md)).
+
+To run it against a host on PostgreSQL, name the `postgres` leg and give the script an admin URL on a PostgreSQL server.
+The script creates a database for each host it starts and drops it afterwards.
+
+```sh
+RESTACT_CONFORMANCE_LEGS=postgres RESTACT_DATABASE_URL=postgres://postgres:restact@127.0.0.1:5433/restact ./scripts/conformance-test.sh
+```
 
 **Test another server.** Run the conformance binary with these settings.
 

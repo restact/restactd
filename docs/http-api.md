@@ -227,7 +227,10 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - A write that a declared property's `final` or `acl` refuses at commit answers `409`
   `property-final` or `403` `forbidden`, and commits none of the frame's buffered writes. A `503`
   `unavailable` with `Retry-After: 1` there can mean that the property moved between `instance` and `shared` scope during
-  the call: none of those writes commit, and the request can be sent again.
+  the call, or that its declaration was removed and none applies any more: none of those writes commit, and the request
+  can be sent again.
+- A held `update-at` whose object was deleted before the commit answers `409` `conflict`, and none of the call's
+  held writes is stored.
 - A call that read a `shared` property and writes a `shared` one answers `409` `conflict` when a value it read from the
   same shared record has changed since. None of the writes it still held are stored. Send it again
   ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
@@ -253,6 +256,10 @@ curl localhost:8080/act/docs/page          # -> {"document":"# Hello\n\nbody"}
 per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. A JSON object read carries `Cache-Control: no-cache` (`private, no-cache` for a signed-in caller) and `Vary` over the identity headers the host reads. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. A `PUT` that creates the object answers `201 Created` and one that replaces or merges into an existing object answers `204 No Content`; neither carries a body. `DELETE` removes the object (`204`). Where the server keeps its event log past a restart (on PostgreSQL, or with `RESTACT_DURABLE_EVENTS`) and cannot write the deletion to it, the `DELETE` is refused `503` and nothing is deleted, with events switched off too. A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' refusal where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
+
+When a property's declaration changes while a `GET` of the object or a listing runs, the server reads the object again
+under the new declaration. After three such changes in a row it answers `503` `unavailable` with `Retry-After: 1`. Send
+the request again.
 
 Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
 
@@ -370,7 +377,7 @@ Boundaries:
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
   character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
-  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `update-at`, `update-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
   names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
   stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
   an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
@@ -549,7 +556,7 @@ The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filte
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
-`verb-object-query`), or by composing a native query verb the platform exposes (e.g.
+`verb-object-query`; `query-select`, feature `verb-object-query-select`, returns only named properties), or by composing a native query verb the platform exposes (e.g.
 `feed:candidates`), so a timeline/outbox/search is one indexed query rather than a scan. On the PostgreSQL backend both the
 listing and that primitive are indexed SQL. See
 [Embed restactd in a Rust app → the query primitive](building-applications.md#the-query-primitive-collections).
@@ -817,6 +824,9 @@ query parameters, so any there is refused the same way.
 `kind` is required: `function` or `action`, in lower case. An upload without it, or with any other value, an
 empty one included, is refused `400 invalid-input` naming `kind`, and nothing is deployed.
 
+`fuel`, `mem_mb` and `wall_ms` are whole numbers of at least 1. The server lowers a value above its ceiling to the
+ceiling, and refuses 0 with `400 invalid-input`. Omit the parameter for the default.
+
 A route that a native verb (one the embedding program registered in Rust) provides is not writable.
 `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
 `forbidden` with the detail `the verb at this route is provided by the server and cannot be written`, before the media
@@ -896,7 +906,7 @@ either parameter more than once is `400 invalid-input` (names compare after deco
 counts). A host that does not advertise the token refuses the parameters as unknown deploy parameters, so
 clients check `service.features` first.
 
-`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
+`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A verb that calls this one can [limit that call further](guides/composition.md#limit-one-call). A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
 of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
 deployed with a higher `fuel`. A `POST /act/modules` of a JavaScript source over 163,840 bytes or a
@@ -1434,7 +1444,7 @@ is also wrong. On every other route, including a `:verb/<property>` route, the f
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
 and the asynchronous operation the request starts, whose target lies outside the scope is `403 forbidden`. The
-writes are `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
+writes are `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
 creation, `event.publish` (its target is the topic) and the request's own data-plane write. The target of a `shared` property
 is the object it is declared on. The answer is decided from the path before any stored state at the target is read, so it is
 the same whether or not the object exists, and it carries the fixed detail "outside this request's write scope". The
@@ -1496,7 +1506,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | `request-in-flight`, with `Retry-After: 1`: a repeat of an `Idempotency-Key` request, or a signed webhook delivery, whose first execution is still running. Otherwise a conflict: an `Idempotency-Key` request whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, or on PostgreSQL a key still claimed with no outcome for longer than any request could hold it, a write to a `final` property (`property-final`, also when the property was set while the verb ran), a deploy that violates the object-binding mode, an object `DELETE` under strict binding that would remove a verb that runs as its owner or has the invoker grant, or one with a closed data property while objects are stored below (or any verb, with `_cascade=refuse`), or a verb's delete under strict binding that would cascade to a verb (all `object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy`, or one whose `read` list holds `inherited`, and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy` without `inherited`, or remove the `inherit` marker first), a `DELETE` of an object with a `$policy` that would give a stored object below it new readers, or would list it to new callers (`governing-anchor`, when the host advertises `object-read-inheritance`; the same exits), a verb's write to a path it already deleted in the same invocation, an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes (`conflict`), a write below a governing anchor that changed while the write was in progress (`conflict`, when the host advertises `object-policy-inheritance`: a write that creates an object with no `$policy` of its own, removes an object's `$policy`, starts to use `inherited` in its `read` list or un-marks a nested anchor stores nothing if the anchor above it was deleted, un-marked or replaced by a nearer one during the write; with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead; before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), because with no marked anchor above and governed creation off the object is then stored with no inherited policy), a creation that lost to a parent's change during the write (`conflict`, with policy inheritance and authentication on, for example when a parent was deleted, or one deeper than 4 segments was created with a marked policy: nothing is stored by the refused write; retry), a `PUT …/props` or `DELETE …/code` that would take away a [closed data property](#keeping-a-closed-data-property) while objects it may cover are stored (`conflict`), or a concurrent management write |
+| `409` | `request-in-flight`, with `Retry-After: 1`: a repeat of an `Idempotency-Key` request, or a signed webhook delivery, whose first execution is still running. Otherwise a conflict: an `Idempotency-Key` request whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, or on PostgreSQL a key still claimed with no outcome for longer than any request could hold it, a write to a `final` property (`property-final`, also when the property was set while the verb ran), a deploy that violates the object-binding mode, an object `DELETE` under strict binding that would remove a verb that runs as its owner or has the invoker grant, or one with a closed data property while objects are stored below (or any verb, with `_cascade=refuse`), or a verb's delete under strict binding that would cascade to a verb (all `object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy`, or one whose `read` list holds `inherited`, and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy` without `inherited`, or remove the `inherit` marker first), a `DELETE` of an object with a `$policy` that would give a stored object below it new readers, or would list it to new callers (`governing-anchor`, when the host advertises `object-read-inheritance`; the same exits), a verb's write to a path it already deleted in the same invocation, a verb's held `update-at` whose object was deleted before the commit (`conflict`), an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes (`conflict`), a write below a governing anchor that changed while the write was in progress (`conflict`, when the host advertises `object-policy-inheritance`: a write that creates an object with no `$policy` of its own, removes an object's `$policy`, starts to use `inherited` in its `read` list or un-marks a nested anchor stores nothing if the anchor above it was deleted, un-marked or replaced by a nearer one during the write; with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead; before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), because with no marked anchor above and governed creation off the object is then stored with no inherited policy), a creation that lost to a parent's change during the write (`conflict`, with policy inheritance and authentication on, for example when a parent was deleted, or one deeper than 4 segments was created with a marked policy: nothing is stored by the refused write; retry), a `PUT …/props` or `DELETE …/code` that would take away a [closed data property](#keeping-a-closed-data-property) while objects it may cover are stored (`conflict`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
@@ -1622,7 +1632,7 @@ that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a ve
 carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
 is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
 refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
-from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
+or `update-at-if` from a verb. A read that a verb serves, `GET` on an accessor-served object (`:get`, `:list`) or
 `GET /act/<obj>:<function>`, carries a weak `ETag` over its output (`W/"…"`) and evaluates both headers against
 it, after the verb's own policy has allowed the call. An `If-None-Match` that names the tag, with or without
 `W/`, alone or in a list, or `*`, answers `304`. `If-Match` compares strongly, so any list of tags is `412`,
@@ -1675,7 +1685,7 @@ first request recorded no outcome and may still be running, and the action is no
 the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and that limit. The key is then new again. If the store cannot be asked about a key (PostgreSQL), the answer is `503` `unavailable` with `Retry-After: 1` and nothing runs. The key is scoped to the caller and the route, so the same key on another route
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
-a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
+a failed operation. The exception is an operation the host accepted and could not start before it [stopped](operate/docker.md#stop-a-host): it ends as failed with `unavailable` and releases the key, so a repeat runs the action. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
 write refused by a declared property's `acl` or `final`, which
 [ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored

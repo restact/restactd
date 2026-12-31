@@ -348,12 +348,46 @@ pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
+// A running verb answers a read by the declaration in force.
+// A plain read answers by the declaration in force.
+#[cfg(test)]
+mod plain_read_rules_batch_tests;
+#[cfg(test)]
+mod plain_read_rules_page_tests;
+#[cfg(test)]
+mod plain_read_rules_places_tests;
+#[cfg(test)]
+mod plain_read_rules_reference_tests;
+#[cfg(test)]
+mod plain_read_rules_scan_tests;
+#[cfg(test)]
+mod plain_read_rules_tests;
+#[cfg(test)]
+mod plain_read_rules_trees_tests;
+#[cfg(test)]
+mod plain_read_rules_turns_tests;
+#[cfg(test)]
+mod running_read_rules_case_tests;
+#[cfg(test)]
+mod running_read_rules_change_tests;
+#[cfg(test)]
+mod running_read_rules_moment_tests;
+#[cfg(test)]
+mod running_read_rules_tests;
+#[cfg(test)]
+mod running_read_rules_turns_tests;
+// A running verb's write is judged by the declarations in force when it is stored.
+#[cfg(test)]
+pub(crate) mod running_write_rules_tests;
 // A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
 #[cfg(test)]
 pub(crate) mod elevated_delete_tests;
 // The order of the steps of an object delete under strict binding.
 #[cfg(test)]
 pub(crate) mod delete_order_tests;
+// object.update-at / update-at-if: a write only to an object that exists, never a create.
+#[cfg(test)]
+pub(crate) mod object_update_tests;
 // ADR-0127: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -774,6 +808,9 @@ pub(crate) mod leftover_state_tests;
 /// Who finds an object, apart from who reads it (`$policy.list`).
 #[cfg(test)]
 mod list_permission_tests;
+/// Whom a deployment asks an embedder's secret lookup for (ADR-0087).
+#[cfg(test)]
+mod lookup_gate_tests;
 /// A policy write refused for its stored code answers as a deploy does, not as a store fault.
 #[cfg(test)]
 mod policy_write_graph_tests;
