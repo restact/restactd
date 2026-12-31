@@ -1942,8 +1942,8 @@ impl ExecCtx {
                         ancestor_memo_new_window();
                     }
                     // restact#458: every key the store hands back spends the scan cap and
-                    // advances the resume point, addressable or not (a prefix scan over
-                    // host-reserved rows must not walk them for free).
+                    // advances the resume point, addressable or not (a scan over
+                    // rows that are no objects must not walk them for free).
                     if scanned >= max_scan {
                         capped = true;
                         reason = "scan";
@@ -12625,6 +12625,29 @@ mod tests {
             placed_walk_skips_an_object_level_denied_row,
             a_row_dependent_declaration_outside_the_prefix_leaves_a_readable_column_on_static_order,
         );
+    }
+
+    /// A placed ordering of the whole store examines its objects, not the host's own records.
+    #[test]
+    fn a_placed_ordering_of_the_whole_store_counts_no_internal_record() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        for i in 0..20 {
+            store.put_attrs(&format!("@replay-floor/gone/{i}"), &crate::store::Attrs::new()).expect("seed");
+        }
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        for (p, owner) in [("all/1", "alice"), ("all/2", "bob")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", "v"), ("body", "x")]);
+        }
+        exec.ctx.registry.insert(
+            "all",
+            "decl",
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+        );
+        let (rows, tok) = exec
+            .ctx
+            .query_objects_capped(TokenPlane::Listing, "", Some("m"), false, None, 10, None, &bob(), 2)
+            .expect("the bound fits the objects");
+        assert_eq!((rows.len(), tok), (2, None));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The two store calls a page is built from: `page_keys` gives the rows of an order without their records, and
-//! `load_rows` reads records until their estimates pass a byte limit. Together they answer what `query` answers.
+//! `load_rows` reads records until their estimates pass a byte limit. Together they answer what `query` answers,
+//! but for the host's own records, which a page of the whole store leaves out.
 
 use std::sync::Arc;
 
@@ -365,7 +366,7 @@ fn a_load_statement_is_sized_by_what_the_last_load_used() {
 }
 
 /// The host's own records, whose paths start with `@`, lie between these objects in path order.
-const AROUND: [&str; 6] = ["1/a", "?/a", "?/b", "A/a", "a/a", "z/a"];
+const AROUND: [&str; 7] = ["1/a", "?/a", "?/b", "A", "A/a", "a/a", "z/a"];
 
 fn seed_around(store: &Arc<dyn Store>, hidden: usize) {
     for (i, path) in AROUND.iter().enumerate() {
@@ -396,6 +397,8 @@ async fn a_page_of_the_whole_store_holds_no_internal_key() {
                     let got: Vec<String> = walk(&b.store, &q, n).into_iter().map(|r| r.path).collect();
                     assert_eq!(got, shows(&every), "{at}: {n} keys at a time");
                 }
+                let ones = Query { predicate: Some(("k".into(), "1".into())), ..q.clone() };
+                assert_eq!(walk(&b.store, &ones, 1).len(), 2, "{at}: filtered");
                 for (i, row) in every.iter().enumerate() {
                     let from = Query { cursor: Some(after(order, row)), ..q.clone() };
                     let got: Vec<String> = walk(&b.store, &from, 2).into_iter().map(|r| r.path).collect();

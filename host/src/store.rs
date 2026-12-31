@@ -3143,9 +3143,9 @@ pub trait Store: Send + Sync {
     }
 
     /// The first `q.limit` rows of `query` as keys, without their records, and the cursor after them when
-    /// more remain. With an empty prefix they are the keys of objects alone, at no cost for the host's own `@`
-    /// keys however many are stored. That cursor carries the whole sort value of the last key; an array or object has none. A
-    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
+    /// more remain. That cursor carries the whole sort value of the last key; an array or object has none.
+    /// An empty prefix gives the keys of objects alone, without the host's own `@` keys, and in path order no
+    /// store reads those. A property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
     /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
