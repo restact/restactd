@@ -227,6 +227,7 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
     assert_eq!(assert_each_phase_once_per_worker(&lines, &[], &err), 1);
     let pid = lines.iter().find(|l| l.side == "worker").unwrap().worker;
     let mine: Vec<&Line> = lines.iter().filter(|l| l.worker == pid).collect();
+    assert!(!err.contains("object index at its first use"), "the index was read while the verb ran:\n{err}");
     // The line names what it counted.
     let index = mine.iter().find(|l| l.phase == "store_index").unwrap();
     assert!(index.extra.contains_key("objects"), "{:?}", index.extra);

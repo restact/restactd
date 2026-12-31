@@ -9,7 +9,7 @@
 //! ## Site inventory (grep at cluster-2 dispatch HEAD, `48bc3d7` after cluster
 //! 1 landed; line numbers may drift but the message text is what's pinned)
 //!
-//! `store.rs` (the `FsStore`/fs backend — 3 tracing sites, pinned in the site
+//! `store.rs` (the `FsStore`/fs backend — 4 tracing sites, pinned in the site
 //! table; the first bullet is `lib.rs`'s fatal server-open refusal, driven for
 //! real, process-level, exactly like cluster 1):
 //! - A damaged `objects.log` is no longer a warn-and-start-empty site. A
@@ -19,9 +19,11 @@
 //!   RESTACT_DATA_DIR={dir}: refusing to open the store: …"`) and exits 1.
 //!   The process-level pins below drive that for a corrupt file and an
 //!   unreadable one.
-//! - A worker-role open (`open_for_worker`) tolerates the damage: `"warning:
+//! - A worker's load of the index (`Store::prepare_index`) tolerates the damage: `"warning:
 //!   {e}; this worker starts with an empty object hint and refuses requests
 //!   that need the index"` — WARN on `restact.store`, pinned in the site table.
+//! - A worker that reads the index at its first use, unprepared: `"warning: a worker read the object index at
+//!   its first use, …"` — WARN, pinned in the site table.
 //! - `recount_owner_objects`'s unreadable-state-file branch: `"warning: state
 //!   file {} is unreadable and is not counted"` — WARN, pinned in the site
 //!   table.
@@ -616,8 +618,8 @@ fn b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal()
 
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 4 — structural: zero `eprintln!` left in this cluster's PRODUCTION
-// code (`store.rs` + all four `pg/` files). RED today (36 sites: 3 in
-// store.rs, 33 across pg/).
+// code (`store.rs` + all four `pg/` files). The cluster has 37 sites: 4 in
+// store.rs, 33 across pg/.
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Counts `eprintln!` occurrences in `rel`'s source, skipping the body of a
@@ -903,22 +905,29 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
 // clusters use it" — `b6c2_pg_message_text_survives_conversion` above pins
 // message TEXT only, and its own doc comment says outright "level is
 // documentation … not independently verified"). `SITE_TABLE` below covers
-// every one of this cluster's 36 sites (3 in `store.rs`, 33 in `pg/`) with
+// every one of this cluster's 37 sites (4 in `store.rs`, 33 in `pg/`) with
 // the shared `site_pin` helper's level/target/args check, structurally, from
 // source — the same mechanism cluster 1 uses, so a level dropped to
 // `debug!`, an arg swapped, or a target retargeted is caught here exactly as
 // it is there.
 //
 // Rule 8's guest-text-target question, applied to this cluster: every one of
-// these 36 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
+// these 37 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
 // a local `io::Error`/`serde_json::Error` — infrastructure-layer failures,
 // never a verb's own output — so NONE of them carries guest-derived text and
-// none needs a `restact.guest.*` target. All 36 keep their pre-existing
+// none needs a `restact.guest.*` target. All 37 keep their pre-existing
 // targets.
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[
-    // ---- store.rs (3) ----
+    // ---- store.rs (4) ----
+    site_pin::SitePin {
+        file: "src/store.rs",
+        fragment: "warning: a worker read the object index at its first use, so the time counts toward the verb's wall-clock limit",
+        level: "warn",
+        target: "TARGET_STORE",
+        args: "",
+    },
     site_pin::SitePin {
         file: "src/store.rs",
         fragment: "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index",

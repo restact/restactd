@@ -3030,6 +3030,11 @@ pub trait Store: Send + Sync {
     /// internal `@shared/<def>` key when the cascade prunes one.
     fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
+    /// Read now what a call's object operations need of the path index, because its wall-clock limit counts from
+    /// when the verb starts. Only an isolation worker's store has anything left to read. A fault is answered by the
+    /// operation that needs the index. A wrapper of a worker's store has to forward it.
+    fn prepare_index(&self) {}
+
     /// The per-owner object cap this store enforces (`None`: no cap), fixed when it was opened. The
     /// host reads it to refuse a creation early and to hand a worker the same value. No trait
     /// default: every store and wrapper decides.
@@ -4495,7 +4500,7 @@ pub struct FsStore {
     index_gen: std::sync::atomic::AtomicU64,
     /// An isolation worker's handle: a torn last line may be another process's unfinished write.
     worker: bool,
-    /// The one load of the index a worker makes, at the first operation that needs it.
+    /// The one load of the index a worker makes ([`Store::prepare_index`]).
     worker_index: std::sync::Once,
     /// Whether this handle may rewrite the log ([`FsStore::with_folding`]).
     folds: bool,
@@ -4897,6 +4902,12 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How long a worker's index load on this thread takes at least.
+    pub(crate) static INDEX_LOAD_DELAY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
 fn read_regs(path: &Path) -> io::Result<HashMap<String, RegistrationRecord>> {
     let records = read_manifest_or_refuse::<RegistrationRecord>(path, "registrations")?;
     Ok(records.into_iter().map(|r| (r.id.clone(), r)).collect())
@@ -4931,8 +4942,8 @@ impl FsStore {
     }
 
     /// `open_with_object_cap` for an isolation worker, which reads `objects.log`, `registrations.json` and
-    /// `grants.json` when an operation first needs them, so that a call that needs none does not pay for their
-    /// size. The boot refusal on a damaged one belongs to the server alone ([`Self::load_index_in_worker`]).
+    /// `grants.json` only for a call that can need them ([`Store::prepare_index`]), so that no other call pays for
+    /// their size; a verb saved under a delegation needs the grants, so where one is deployed they are read here. The boot refusal on a damaged one belongs to the server alone ([`Self::load_worker_index`]).
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
         Self::open_inner(root.into(), objects, storage, true, false)
     }
@@ -5007,10 +5018,11 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.route.clone(), r))
                 .collect();
-        let (regs, grants) = match worker {
-            true => Default::default(),
-            false => (read_regs(&regs_path)?, read_grants(&grants_path)?),
-        };
+        let regs = if worker { HashMap::new() } else { read_regs(&regs_path)? };
+        // Code saved under a delegation asks for its grant when it runs, and a hook's answer comes after the write
+        // that fires it, so a file that cannot be read has to fail the call before it starts.
+        let grants_unread = worker && manifest.values().all(|r| r.delegation.stamp.is_none());
+        let grants = if grants_unread { HashMap::new() } else { read_grants(&grants_path)? };
         if let Some(p) = manifests_phase.as_mut() {
             p.note(format_args!("deployments={}", manifest.len()));
         }
@@ -5050,7 +5062,7 @@ impl FsStore {
             regs_unread: std::sync::atomic::AtomicBool::new(worker),
             grants_path,
             grants: Mutex::new(grants),
-            grants_unread: std::sync::atomic::AtomicBool::new(worker),
+            grants_unread: std::sync::atomic::AtomicBool::new(grants_unread),
             state_dir,
             rule_files: Default::default(),
             log_path,
@@ -5305,17 +5317,27 @@ impl FsStore {
         Ok(())
     }
 
-    /// In a worker, read the log once before the first operation that needs it; a server has read it at open. The
-    /// caller holds no index lock, because the first read grows with the store and would hold up every other
-    /// writer. Damage is logged here and leaves the view empty: every write then takes the slow path, which reads
-    /// the log under the lock and refuses, and a listing or a query reads it too and errors.
+    /// In a worker, load the index unless [`Store::prepare_index`] did; a server has read it at open. A call that
+    /// gets here unprepared pays for the load out of its verb's wall-clock limit, hence the warning.
     fn load_index_in_worker(&self) {
-        if !self.worker {
-            return;
+        if self.worker && !self.worker_index.is_completed() {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: a worker read the object index at its first use, so the time counts toward the verb's wall-clock limit"
+            );
+            self.load_worker_index();
         }
+    }
+
+    /// Read the log, once. The caller holds no index lock, because this read grows with the store and would hold up
+    /// every other writer. Damage is logged here and leaves the view empty: every write then takes the slow path, which reads
+    /// the log under the lock and refuses, and a listing or a query reads it too and errors.
+    fn load_worker_index(&self) {
         self.worker_index.call_once(|| {
+            #[cfg(test)]
+            std::thread::sleep(INDEX_LOAD_DELAY.get());
             let mut phase = crate::phase_timing::worker("store_index");
-            match self.catch_up_unlocked(true) {
+            match self.catch_up_unlocked(false) {
                 Ok(paths) => phase.note(format_args!("objects={}", paths.len())),
                 // A tracing event on stderr: a worker's stdout carries nothing but its response.
                 Err(e) => tracing::warn!(
@@ -7150,6 +7172,11 @@ impl Store for FsStore {
         drop(_guard);
         self.maybe_fold();
         unlisted
+    }
+    fn prepare_index(&self) {
+        if self.worker {
+            self.load_worker_index();
+        }
     }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
@@ -10431,7 +10458,7 @@ mod tests {
         }
     }
 
-    /// An isolation worker uses neither file, so it opens without them; what does ask reads the file first, and
+    /// An isolation worker uses neither file while no verb was saved under a delegation, so it opens without them; what does ask reads the file first, and
     /// a write never puts an empty list over it.
     #[test]
     fn a_worker_leaves_registrations_and_grants_unread_until_asked() {
@@ -10476,6 +10503,30 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"[{", "{file}: a damaged file was changed");
             fs::write(&path, good).unwrap();
         }
+    }
+
+    /// A verb saved under a delegation is refused, or a hook skipped, by what its grant says, so a worker that cannot
+    /// read the grants fails before the call starts.
+    #[test]
+    fn a_worker_reads_the_grants_at_open_where_a_verb_was_saved_under_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_grant(&grant_fixture("g-1")).unwrap();
+        s.put_deployment(&sample_deployment("things:poke")).unwrap();
+        let worker = || FsStore::open_for_worker(dir.path(), None, None);
+        let path = dir.path().join("grants.json");
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, b"[{").unwrap();
+        worker().expect("no verb needs a grant");
+
+        let mut stamped = sample_deployment("things:sweep");
+        let by = DelegatedWrite { grant: "g-1".into(), actor: "bob".into(), subject: "alice".into() };
+        stamped.delegation.stamp = Some(by);
+        s.put_deployment(&stamped).unwrap();
+        let e = worker().err().expect("opened over grants a verb needs");
+        assert!(e.to_string().contains("is corrupt"), "{e}");
+        fs::write(&path, good).unwrap();
+        assert!(worker().unwrap().grant("g-1").unwrap().is_some());
     }
 
     /// ADR-0047: `wipe_all` returns the store to a freshly-opened state — blobs,

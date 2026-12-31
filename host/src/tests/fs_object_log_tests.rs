@@ -1490,6 +1490,27 @@ fn a_worker_refuses_what_needs_a_damaged_index_and_answers_the_rest() {
     }
 }
 
+/// The load at first use is a safety net: it says so once, and never after `prepare_index`.
+#[test]
+fn a_worker_warns_once_when_the_index_was_not_prepared() {
+    for (what, op) in INDEX_USES {
+        for prepared in [true, false] {
+            let dir = with_a_row(10);
+            let (layer, _guard) = capture();
+            let w = worker(dir.path());
+            if prepared {
+                w.prepare_index();
+            }
+            for _ in 0..2 {
+                op(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let warned =
+                logged(&layer, "WARN").iter().filter(|m| m.contains("read the object index at its first use")).count();
+            assert_eq!(warned, usize::from(!prepared), "{what}, prepared={prepared}");
+        }
+    }
+}
+
 #[test]
 fn a_worker_sees_what_was_written_between_its_open_and_its_first_use_of_the_index() {
     let dir = with_a_row(3);
