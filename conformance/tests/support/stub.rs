@@ -104,6 +104,29 @@ impl Drop for Stub {
     }
 }
 
+/// Decode a chunked body, reading past the ending chunk and its trailer.
+fn read_chunked(reader: &mut impl BufRead) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; size + 2];
+        if reader.read_exact(&mut chunk).is_err() {
+            return body;
+        }
+        body.extend_from_slice(&chunk[..size]);
+    }
+    let mut trailer = String::new();
+    while reader.read_line(&mut trailer).unwrap_or(0) > 0 && !trailer.trim_end().is_empty() {
+        trailer.clear();
+    }
+    body
+}
+
 fn handle(mut stream: TcpStream, handler: &(dyn Fn(&Req) -> Reply + Send + Sync)) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut line = String::new();
@@ -123,20 +146,26 @@ fn handle(mut stream: TcpStream, handler: &(dyn Fn(&Req) -> Reply + Send + Sync)
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut body = vec![0u8; len];
-    let _ = reader.read_exact(&mut body);
+    // Closing with a part of the request unread resets the connection, which can discard the answer.
+    let body = if headers.get("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        read_chunked(&mut reader)
+    } else {
+        let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut body = vec![0u8; len];
+        let _ = reader.read_exact(&mut body);
+        body
+    };
     let reply = handler(&Req { method, target, body, headers });
     let location = reply.location.as_ref().map(|l| format!("location: {l}\r\n")).unwrap_or_default();
     let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-    let head = format!(
-        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{location}{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+    let answer = format!(
+        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{location}{extra}content-length: {}\r\nconnection: close\r\n\r\n{}",
         reply.status,
         reply.content_type,
-        reply.body.len()
+        reply.body.len(),
+        reply.body
     );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(reply.body.as_bytes());
+    let _ = stream.write_all(answer.as_bytes());
 }
 
 pub fn serve(handler: impl Fn(&Req) -> Reply + Send + Sync + 'static) -> Stub {

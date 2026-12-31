@@ -529,7 +529,10 @@ impl Client {
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
+        let body_bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("transport: the body of the {status} answer could not be read: {e}"))?;
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
         Ok(Resp {
             status,
@@ -572,8 +575,10 @@ impl Client {
         let mut resp = agent.run(req).map_err(|e| format!("transport: {e}"))?;
         if resp.status().as_u16() != 200 {
             let status = resp.status().as_u16();
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(format!("event stream answered {status}; body={body}"));
+            return Err(match resp.body_mut().read_to_string() {
+                Ok(body) => format!("event stream answered {status}; body={body}"),
+                Err(e) => format!("event stream answered {status}; its body could not be read: {e}"),
+            });
         }
         on_open();
         let mut reader = resp.body_mut().as_reader();
