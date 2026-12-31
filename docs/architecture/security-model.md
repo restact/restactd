@@ -89,7 +89,7 @@ A verb has no network access. When the host makes an outbound call on a verb's b
 - The credential is stored as a secret, spliced in by the host at send time, and never visible to the verb. Secret values are zeroed on drop and never printed. A value enters only with `PUT /secrets/<name>` ([Secrets](../http-api.md#secrets)), which no verb and neither MCP surface can reach.
 - Request and response sizes, time and call counts are bounded and metered per principal.
 - A server configured with an egress allowlist but no secrets, or without a connector prefix, refuses to start.
-- Connector records must be governed so that only their owner can change them, both at call time and when they are created.
+- Connector records must be governed so that only their owner can change them, both at call time and when they are created. No verb can create, change or delete a record under the connector prefix, whoever calls it.
 
 ### Secrets handling in logs
 

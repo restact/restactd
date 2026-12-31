@@ -27,7 +27,7 @@
 //!   scan of caller data.
 //! - D1 rule 1 (label OQ5): the declared connector prefix is a rule about where
 //!   connectors are BORN ([`connector_birth_refusal`], enforced on the
-//!   data-plane creating write), never a call-time allowlist — connectors
+//!   data-plane creating write) and who writes them (never a verb, [`connector_verb_write_refusal`]), never a call-time allowlist — connectors
 //!   outside it stay callable under D1 rules 1 and 3.
 //!
 //! ## What is deliberately NOT here yet — every seam is a REFUSAL
@@ -2622,6 +2622,8 @@ fn url_path_under(path: &str, prefix: &str) -> bool {
 /// `incoming_policy` is the `$policy` the creating write itself carries, already
 /// canonicalized by the data plane (so this never re-parses caller JSON in a
 /// second, divergent way).
+///
+/// This judges direct writes. A verb writes nothing under the prefix: [`connector_verb_write_refusal`].
 pub(crate) fn connector_birth_refusal(
     connector_prefix: Option<&str>,
     object_path: &str,
@@ -2654,6 +2656,18 @@ pub(crate) fn connector_birth_refusal(
         return refuse("its `$policy` must carry `write` and `delete` lists that are each exactly [\"owner\"]");
     }
     None
+}
+
+/// What a verb hears for every write under the connector prefix. It names neither the path nor the pattern: the rule
+/// answers before authorization, so an existing, an absent and an unreadable object answer alike.
+pub(crate) const CONNECTOR_VERB_WRITE_DETAIL: &str =
+    "a verb may not create, change or delete an object under this host's connector prefix";
+
+/// A verb's write of an object under the connector prefix is refused, whatever is stored there and whoever the verb runs
+/// as (ADR-0094). Pure and decided from the path alone. Off without a prefix, and then there are no outbound calls either.
+pub(crate) fn connector_verb_write_refusal(connector_prefix: Option<&str>, object_path: &str) -> Option<EgressError> {
+    path_under_prefix_pattern(connector_prefix?, object_path)
+        .then(|| EgressError::new(CONNECTOR_BIRTH_UNGOVERNED, CONNECTOR_VERB_WRITE_DETAIL))
 }
 
 /// D1 rule 3 as A3 reads it: LITERALLY the single matcher `owner`. Every other

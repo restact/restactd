@@ -80,8 +80,9 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    No credential bound needs a check here. A path-scoped sub-token invokes no verb
    ([ADR-0092](0092-path-scoped-sub-tokens.md) D4), and a read-only delegation grant admits only
    functions ([ADR-0109](0109-delegated-tokens.md) D5), whose removals step 2 refuses. A delegated token with a write grant removes what its subject may. The call's
-   `Restact-Write-Scope` ([ADR-0187](0187-caller-set-write-scope.md)) is checked here, from the target's
-   path alone, so its refusal is the same whether or not an object is stored at the path.
+   `Restact-Write-Scope` ([ADR-0187](0187-caller-set-write-scope.md)) and the connector prefix
+   ([ADR-0094](0094-mediated-outbound-call.md) D1) are checked here, from the target's path alone, so
+   each refusal is the same whether or not an object is stored at the path.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
