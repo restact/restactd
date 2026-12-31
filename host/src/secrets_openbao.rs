@@ -30,7 +30,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::secrets::{base64_decode, base64_encode, check_secure_permissions, SecretMeta, SecretsBackend};
+use crate::secrets::{base64_decode, base64_encode, check_secure_permissions, SecretsBackend};
 
 /// Cap on any single HTTP response body we read (metadata/data/lookup-self are
 /// all small) — the `oidc.rs` `MAX_JWKS_BYTES` precedent, sized down: nothing
@@ -92,7 +92,7 @@ impl OpenBaoSecretsBackend {
         // `Location` says, including a host never named in
         // `RESTACT_SECRETS_URL`. A fixed, operator-configured OpenBao
         // address has no legitimate need to redirect; every call below
-        // (put, meta, resolve, delete, ping) refuses a status outside its
+        // (put, resolve, delete, ping) refuses a status outside its
         // own allowlist via `require_status` (F1 round 4, R3-I1) —
         // fail-closed, never a silently-followed second hop that leaks the
         // token, and never a redirect response merely accepted because
@@ -175,7 +175,7 @@ impl OpenBaoSecretsBackend {
 /// logic. Without this EXPLICIT check, a redirect response whose body merely
 /// happens to parse (or a delete/put's response body, which is never even
 /// read) would be silently accepted as success. `allowed` differs per call —
-/// `resolve`/`meta`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
+/// `resolve`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
 /// OpenBao's normal write/purge-success shape, so a blanket `!= 200` would
 /// wrongly refuse a legitimate 204. Never echoes the response body, the
 /// token, or the URL's userinfo — only the numeric status and the allowlist.
@@ -192,8 +192,15 @@ fn require_status(resp: &ureq::http::Response<ureq::Body>, allowed: &[u16], acti
     )))
 }
 
+/// The KV key of one version of a secret. A version is one segment, so no two pairs share a key, and the KV engine's own
+/// version numbers, which start again after a purge, are not used.
+fn versioned(key: &str, version: &str) -> String {
+    format!("{key}/{version}")
+}
+
 impl SecretsBackend for OpenBaoSecretsBackend {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+    fn put(&self, key: &str, version: &str, value: &[u8]) -> io::Result<()> {
+        let key = &versioned(key, version);
         let mut value_b64 = Zeroizing::new(base64_encode(value));
         let mut body_json = Zeroizing::new(
             serde_json::to_vec(&serde_json::json!({"data": {"value_b64": value_b64.as_str()}}))
@@ -209,55 +216,11 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
         let resp = result?;
-        require_status(&resp, &[200, 204], "writing a secret")?;
-        // The write response echoes only {"data":{"version":N,...}} — re-read the
-        // authoritative metadata (birth + rotation timestamps, current version)
-        // rather than trust two independently-shaped success bodies to agree.
-        self.meta(key)?.ok_or_else(|| {
-            io::Error::other(
-                "openbao: put succeeded but a metadata read-back immediately after \
-                 found nothing (unexpected — possible backend inconsistency)",
-            )
-        })
+        require_status(&resp, &[200, 204], "writing a secret")
     }
 
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        // Nothing can exist at a key this adapter cannot address.
-        if !Self::key_addressable(key) {
-            return Ok(None);
-        }
-        let resp = match self.agent.get(&self.metadata_url(key)?).header("X-Vault-Token", self.token.as_str()).call() {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(404)) => return Ok(None),
-            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
-        };
-        require_status(&resp, &[200], "reading a secret's metadata")?;
-        let body = Self::read_body(resp)?;
-        let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
-        let data = parsed.data;
-        let current_key = data.current_version.to_string();
-        let current_created = data.versions.get(&current_key).map(|v| v.created_time.clone()).ok_or_else(|| {
-            io::Error::other(format!(
-                "openbao: metadata response for current_version={} has no matching \
-                     entry in its own versions map (unexpected shape)",
-                data.current_version
-            ))
-        })?;
-        // Version "1"'s created_time is the secret's birth — stable across every
-        // later rotation (the D2b `created_at is birth-only` contract). Falls back
-        // to the current version's own timestamp only in the defensive case where
-        // version 1 was individually destroyed out-of-band (this adapter's own
-        // `delete` always purges everything, so that never happens through it).
-        let birth_created =
-            data.versions.get("1").map(|v| v.created_time.clone()).unwrap_or_else(|| current_created.clone());
-        Ok(Some(SecretMeta {
-            version: data.current_version,
-            created_at_unix: parse_rfc3339_to_unix(&birth_created)?,
-            updated_at_unix: parse_rfc3339_to_unix(&current_created)?,
-        }))
-    }
-
-    fn delete(&self, key: &str) -> io::Result<()> {
+    fn delete(&self, key: &str, version: &str) -> io::Result<()> {
+        let key = &versioned(key, version);
         // Nothing can exist at a key this adapter cannot address.
         if !Self::key_addressable(key) {
             return Ok(());
@@ -275,7 +238,8 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         require_status(&resp, &[200, 204], "deleting a secret")
     }
 
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn resolve(&self, key: &str, version: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let key = &versioned(key, version);
         // Nothing can exist at a key this adapter cannot address.
         if !Self::key_addressable(key) {
             return Ok(None);
@@ -329,10 +293,6 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             )?;
         require_status(&resp, &[200], "the boot ping")
     }
-
-    fn label(&self) -> &'static str {
-        "openbao"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,9 +301,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
 
 /// Split `RESTACT_SECRETS_URL` into `(base_url, mount)`. The KV v2 mount name is
 /// everything after the host — R7: "for OpenBao, the KV v2 key under the mount
-/// named in RESTACT_SECRETS_URL". `RESTACT_SECRETS_MOUNT` (the OTHER env var) is
-/// a distinct thing entirely — the mediated object-path pattern (D4, tranche c) —
-/// and is not consulted here.
+/// named in RESTACT_SECRETS_URL".
 fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     // ADR-0100 D10: every error path below quotes the
     // operator's URL back at them; `redacted` is a display-only copy so a
@@ -489,22 +447,6 @@ fn openbao_status_class(code: u16) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct KvMetadataResponse {
-    data: KvMetadataData,
-}
-
-#[derive(Deserialize)]
-struct KvMetadataData {
-    current_version: u64,
-    versions: std::collections::BTreeMap<String, KvVersionMeta>,
-}
-
-#[derive(Deserialize)]
-struct KvVersionMeta {
-    created_time: String,
-}
-
-#[derive(Deserialize)]
 struct KvDataReadResponse {
     data: KvDataReadData,
 }
@@ -514,37 +456,6 @@ struct KvDataReadData {
     /// `null` for a soft-deleted version; the object under it holds our own
     /// `value_b64` field alongside whatever else, so parsed generically.
     data: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-// ---------------------------------------------------------------------------
-// RFC3339 (OpenBao/Vault always emits UTC `...Z` timestamps) → Unix seconds.
-// Hand-rolled rather than a new dependency: the input shape is fixed by the API we're parsing, and
-// `crate::civil` has the calendar.
-// ---------------------------------------------------------------------------
-
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fraction]Z` to Unix seconds (fraction truncated —
-/// `SecretMeta` timestamps are second-resolution, matching the file backend's
-/// `store::now_unix()`).
-fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
-    // ADR-0100 D10: `s` is a
-    // 200-body scalar a non-conformant server or proxy controls -- never
-    // echoed, matching `map_openbao_parse_err`'s shape-only sibling.
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "openbao: not a valid RFC3339 UTC timestamp");
-    let s = s.strip_suffix('Z').ok_or_else(bad)?;
-    let (date, time) = s.split_once('T').ok_or_else(bad)?;
-    let mut date_parts = date.splitn(3, '-');
-    let y: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let mo: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let d: i64 = date_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    // Strip fractional seconds, if any.
-    let time = time.split('.').next().ok_or_else(bad)?;
-    let mut time_parts = time.splitn(3, ':');
-    let hh: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let mm: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let ss: i64 = time_parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-    let days = crate::civil::days_from_date(y, mo, d);
-    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
-    u64::try_from(secs).map_err(|_| bad())
 }
 
 #[cfg(test)]
@@ -644,7 +555,7 @@ mod tests {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
-    // --- pure parsing: URL + RFC3339 -----------------------------------------
+    // --- pure parsing: the URL ---------------------------------------------------
 
     #[test]
     fn parse_openbao_url_splits_host_and_mount() {
@@ -675,25 +586,6 @@ mod tests {
     #[test]
     fn parse_openbao_url_rejects_an_unrecognized_scheme() {
         assert!(parse_openbao_url("ftp://vault.internal/secret").is_err());
-    }
-
-    #[test]
-    fn parse_rfc3339_to_unix_pins_known_values() {
-        assert_eq!(parse_rfc3339_to_unix("1970-01-01T00:00:00Z").unwrap(), 0);
-        assert_eq!(parse_rfc3339_to_unix("1970-01-02T00:00:00Z").unwrap(), 86400);
-        // 2018-03-22T02:36:43Z, cross-checked against `date -u -d @1521686203`.
-        assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43Z").unwrap(), 1_521_686_203);
-        // Fractional seconds are truncated, not rounded or rejected.
-        assert_eq!(parse_rfc3339_to_unix("2018-03-22T02:36:43.986212308Z").unwrap(), 1_521_686_203);
-        // 2000-01-01T00:00:00Z is a well-known anchor (Y2K).
-        assert_eq!(parse_rfc3339_to_unix("2000-01-01T00:00:00Z").unwrap(), 946_684_800);
-    }
-
-    #[test]
-    fn parse_rfc3339_to_unix_rejects_malformed_input() {
-        assert!(parse_rfc3339_to_unix("not-a-timestamp").is_err());
-        assert!(parse_rfc3339_to_unix("2018-03-22T02:36:43").is_err()); // missing Z
-        assert!(parse_rfc3339_to_unix("2018-03-22 02:36:43Z").is_err()); // missing T
     }
 
     // --- token file 0600 posture ----------------------------------------------
@@ -759,10 +651,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockKvState {
-        /// key -> Unix-seconds `created_time` per version, index 0 = version 1.
-        versions: HashMap<String, Vec<u64>>,
-        /// key -> current version's `value_b64`.
-        values: HashMap<String, String>,
+        /// key -> `value_b64` per version, index 0 = version 1.
+        values: HashMap<String, Vec<String>>,
     }
 
     const MOCK_TOKEN: &str = "s.test-token";
@@ -850,51 +740,29 @@ mod tests {
         let Some((kind, key)) = rest.split_once('/') else {
             return (404, r#"{"errors":[]}"#.to_string());
         };
+        // As KV v2 reads it: no `version`, or 0, is the latest.
+        let (key, query) = key.split_once('?').unwrap_or((key, ""));
+        let wanted: usize = query.strip_prefix("version=").and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut st = state.lock().unwrap();
         match (method, kind) {
             ("POST", "data") | ("PUT", "data") => {
                 let value_b64 = extract_value_b64(body).unwrap_or_default();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let entry = st.versions.entry(key.to_string()).or_default();
-                entry.push(now);
-                let version = entry.len() as u64;
-                st.values.insert(key.to_string(), value_b64);
+                let all = st.values.entry(key.to_string()).or_default();
+                all.push(value_b64);
+                let version = all.len();
                 (200, format!(r#"{{"data":{{"version":{version}}}}}"#))
             }
-            ("GET", "data") => match st.versions.get(key) {
-                None => (404, r#"{"errors":[]}"#.to_string()),
-                Some(_) => {
-                    let value_b64 = st.values.get(key).cloned().unwrap_or_default();
-                    (200, format!(r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#))
+            ("GET", "data") => {
+                match st.values.get(key).and_then(|all| if wanted == 0 { all.last() } else { all.get(wanted - 1) }) {
+                    None => (404, r#"{"errors":[]}"#.to_string()),
+                    Some(value_b64) => {
+                        (200, format!(r#"{{"data":{{"data":{{"value_b64":"{value_b64}"}},"metadata":{{}}}}}}"#))
+                    }
                 }
-            },
-            ("GET", "metadata") => match st.versions.get(key) {
-                None => (404, r#"{"errors":[]}"#.to_string()),
-                Some(created_times) => {
-                    let versions_json: Vec<String> = created_times
-                        .iter()
-                        .enumerate()
-                        .map(|(i, unix)| {
-                            format!(r#""{}":{{"created_time":"{}"}}"#, i + 1, crate::secrets::rfc3339_utc(*unix))
-                        })
-                        .collect();
-                    (
-                        200,
-                        format!(
-                            r#"{{"data":{{"current_version":{},"versions":{{{}}}}}}}"#,
-                            created_times.len(),
-                            versions_json.join(",")
-                        ),
-                    )
-                }
-            },
+            }
             ("DELETE", "metadata") => {
                 // Idempotent full purge, matching real OpenBao/Vault: succeeds
                 // whether or not the key existed.
-                st.versions.remove(key);
                 st.values.remove(key);
                 (204, String::new())
             }
@@ -905,14 +773,6 @@ mod tests {
     fn extract_value_b64(body: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
         v.get("data")?.get("value_b64")?.as_str().map(str::to_string)
-    }
-
-    #[test]
-    fn rfc3339_utc_round_trips_through_the_parser() {
-        for unix in [0u64, 86400, 1_521_686_203, 946_684_800, 1_755_000_000] {
-            let s = crate::secrets::rfc3339_utc(unix);
-            assert_eq!(parse_rfc3339_to_unix(&s).unwrap(), unix, "round trip for {unix} via {s}");
-        }
     }
 
     // --- Request-URL construction: each segment is pushed individually, so reserved
@@ -988,25 +848,24 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_is_absent_for_meta_resolve_and_delete_and_sends_no_request() {
+    fn a_refused_key_is_absent_for_resolve_and_delete_and_sends_no_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let b = open_test_backend(&base);
         let key = "ws/../x";
-        assert_eq!(b.put(key, b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(b.delete(key).is_ok());
-        assert!(b.meta(key).unwrap().is_none());
-        assert!(b.resolve(key).unwrap().is_none());
+        assert_eq!(b.put(key, "aa", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(b.delete(key, "aa").is_ok());
+        assert!(b.resolve(key, "aa").unwrap().is_none());
         assert!(listener.accept().is_err(), "the adapter dialled the backend for a refused key");
     }
 
     #[test]
     fn a_refused_key_on_the_mock_server_behaves_the_same() {
         let b = mock_backend();
-        assert_eq!(b.put("ws/../x", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(b.delete("ws/../x").is_ok());
-        assert!(b.meta("ws/../x").unwrap().is_none());
+        assert_eq!(b.put("ws/../x", "aa", b"v").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(b.delete("ws/../x", "aa").is_ok());
+        assert!(b.resolve("ws/../x", "aa").unwrap().is_none());
     }
 
     #[test]
@@ -1067,24 +926,18 @@ mod tests {
         assert!(backend.ping().is_err());
     }
 
+    /// A KV version number starts again after a purge, so a value written under one version must not be found by a number
+    /// the engine gave it, nor a later secret of the name by an earlier version.
     #[test]
-    fn openbao_put_meta_resolve_delete_round_trip_against_the_mock_server() {
+    fn openbao_finds_a_value_by_its_own_version_only() {
         let backend = mock_backend();
-        assert!(backend.meta("k1").unwrap().is_none());
-        let m1 = backend.put("k1", b"hello").unwrap();
-        assert_eq!(m1.version, 1);
-        let resolved = backend.resolve("k1").unwrap().unwrap();
-        assert_eq!(&resolved[..], b"hello");
-        let m2 = backend.put("k1", b"world").unwrap();
-        assert_eq!(m2.version, 2);
-        assert_eq!(m2.created_at_unix, m1.created_at_unix, "birth timestamp stable across rotation");
-        let resolved = backend.resolve("k1").unwrap().unwrap();
-        assert_eq!(&resolved[..], b"world", "resolve returns the LAST put's bytes");
-        backend.delete("k1").unwrap();
-        assert!(backend.meta("k1").unwrap().is_none());
-        assert!(backend.resolve("k1").unwrap().is_none());
-        // Idempotent.
-        backend.delete("k1").unwrap();
+        backend.put("k1", "aa", b"hello").unwrap();
+        backend.delete("k1", "aa").unwrap();
+        backend.put("k1", "bb", b"world").unwrap();
+        assert_eq!(&backend.resolve("k1", "bb").unwrap().unwrap()[..], b"world");
+        for version in ["aa", "1", ""] {
+            assert!(backend.resolve("k1", version).unwrap().is_none(), "version {version:?}");
+        }
     }
 
     #[test]
@@ -1177,7 +1030,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.REDIRECT-LEAK-SENTINEL\n");
         let backend = OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap();
-        let result = backend.resolve("leak");
+        let result = backend.resolve("leak", "1");
         assert!(
             result.is_err(),
             "a redirected OpenBao read must fail closed, not silently follow to an unvalidated \
@@ -1220,7 +1073,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.test-token\n");
         let backend = OpenBaoSecretsBackend::open(&format!("http://{addr}/secret"), &token_path).unwrap();
-        let result = backend.resolve("leak");
+        let result = backend.resolve("leak", "1");
         assert!(
             result.is_err(),
             "a non-200 status (here 302, with a body shaped like a valid KV read) must be \
@@ -1231,22 +1084,16 @@ mod tests {
     // --- F1 round 4 (R3-I1): the same status-allowlist discipline applies to
     // EVERY call, not just resolve() --------------------------------------
     //
-    // The review's executed probe (against a 302 stub answering every call)
-    // found `delete=Ok(()) ping=Ok(()) meta=Ok(Some(1)) put=Ok(1)` -- only
-    // resolve() checked status. That means `delete` can report a purge that
-    // never happened, and `ping` can pass the boot check against a
-    // redirecting URL without ever validating the token. The fix: resolve,
-    // meta and ping accept 200 only; delete and put accept 200 OR 204 (a
-    // blanket `!= 200` would break OpenBao's legitimate 204). A response
-    // outside that allowlist is refused as `io::Error`, same as resolve's
-    // existing behavior; the pre-existing 404 handling (resolve -> `Ok(None)`,
-    // meta -> `Ok(None)`, delete -> `Ok(())`) is untouched.
+    // Without a check `delete` could report a purge that never happened, and
+    // `ping` could pass the boot check against a redirecting URL without ever
+    // validating the token. resolve and ping accept 200 only; delete and put
+    // accept 200 OR 204 (a blanket `!= 200` would break OpenBao's legitimate
+    // 204). Anything else is an `io::Error`, apart from a 404 (resolve ->
+    // `Ok(None)`, delete -> `Ok(())`).
 
     /// A loopback stub that answers each accepted connection with the next
     /// `(status_line, body)` pair in `responses`, in order, forever repeating
-    /// the LAST one once the list is exhausted (covers `put()`'s two
-    /// sequential requests -- the POST, then `meta()`'s own GET read-back --
-    /// with a single stub server). No `Location` header is sent: `.redirects(0)`
+    /// the LAST one once the list is exhausted. No `Location` header is sent: `.redirects(0)`
     /// on the agent means it is never consulted, so its absence changes
     /// nothing about what is under test here (status-code handling, not
     /// redirect-following, which round 3 already covers).
@@ -1270,16 +1117,8 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A metadata body shaped well enough for `meta()`'s parser to succeed --
-    /// used to prove a 3xx (or any refused status) is accepted ONLY because
-    /// nothing checks the status, never because the body was unparsable.
-    const VALID_METADATA_BODY: &str =
-        r#"{"data":{"current_version":1,"versions":{"1":{"created_time":"2024-01-01T00:00:00Z"}}}}"#;
-
     fn open_test_backend(base: &str) -> OpenBaoSecretsBackend {
-        // `open()` reads the token file's contents synchronously before
-        // returning, so `dir` can be (and is) dropped at the end of this
-        // function -- the returned backend never touches the file again.
+        // `open()` reads the token file before it returns, so its directory may go.
         let dir = tempfile::tempdir().unwrap();
         let token_path = write_test_token(dir.path(), "s.test-token\n");
         OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap()
@@ -1287,40 +1126,17 @@ mod tests {
 
     #[test]
     fn openbao_put_refuses_a_non_200_status() {
-        // The POST gets the bad status (302); the SUBSEQUENT meta() read-back
-        // gets a normal 200 with a valid body. This isolates put()'s OWN
-        // status check on the POST response: a stub that answered 302 to
-        // BOTH requests would still make this test pass even with put()'s
-        // own check deleted, because meta()'s independent check would happen
-        // to catch the second (redirected) request instead -- a mutation
-        // attack on put()'s check alone must not survive that gap.
-        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
         let backend = open_test_backend(&base);
-        let result = backend.put("k", b"v");
-        assert!(
-            result.is_err(),
-            "a 302 on the write itself, even though a later read-back would succeed, must be \
-             refused, never silently accepted as success: {result:?}"
-        );
-    }
-
-    #[test]
-    fn openbao_meta_refuses_a_non_200_status() {
-        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
-        let backend = open_test_backend(&base);
-        let result = backend.meta("k");
-        assert!(
-            result.is_err(),
-            "a 302 on the metadata read, even with a well-formed body, must be refused, never \
-             silently accepted as success: {result:?}"
-        );
+        let result = backend.put("k", "aa", b"v");
+        assert!(result.is_err(), "a 302 on the write must be refused, never silently accepted as success: {result:?}");
     }
 
     #[test]
     fn openbao_delete_refuses_a_non_200_status() {
         let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
         let backend = open_test_backend(&base);
-        let result = backend.delete("k");
+        let result = backend.delete("k", "aa");
         assert!(
             result.is_err(),
             "a 302 on delete must be refused as an error, never reported as a purge that never \
@@ -1337,7 +1153,7 @@ mod tests {
         for status_line in ["HTTP/1.1 301 Moved Permanently", "HTTP/1.1 308 Permanent Redirect"] {
             let base = start_sequenced_stub(vec![(status_line, "")]);
             let backend = open_test_backend(&base);
-            let result = backend.delete("k");
+            let result = backend.delete("k", "aa");
             assert!(
                 result.is_err(),
                 "delete must refuse {status_line} with an empty body, never report a purge \
@@ -1362,19 +1178,14 @@ mod tests {
     fn openbao_delete_accepts_a_204() {
         let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
         let backend = open_test_backend(&base);
-        assert!(backend.delete("k").is_ok(), "a 204 on delete is OpenBao's normal success shape");
+        assert!(backend.delete("k", "aa").is_ok(), "a 204 on delete is OpenBao's normal success shape");
     }
 
     #[test]
     fn openbao_put_accepts_a_204() {
-        // put() issues two requests in sequence: the POST (204, no body --
-        // OpenBao's normal write-success shape), then meta()'s own GET
-        // read-back (200, with a real metadata body) to build the returned
-        // `SecretMeta`.
-        let base =
-            start_sequenced_stub(vec![("HTTP/1.1 204 No Content", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
+        let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
         let backend = open_test_backend(&base);
-        assert!(backend.put("k", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
+        assert!(backend.put("k", "aa", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
     }
 
     // --- opt-in: the real proof against a live OpenBao (docker-compose.openbao.yml) --

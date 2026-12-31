@@ -3,6 +3,7 @@
 from restact import api_root as api_root
 from restact import caller as caller
 from restact import compose as compose
+from restact import compose_limited as compose_limited
 from restact import llm as llm
 from restact import log as log
 from restact import obj as obj

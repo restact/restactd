@@ -2,6 +2,7 @@
 //! frame in, one answer out, with the doubles standing behind the imports.
 use std::sync::OnceLock;
 
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
@@ -65,6 +66,20 @@ impl Pair {
     /// The top-level import names of the runtime build's own component, as declared, versions included.
     pub fn runner_imports(&self) -> Vec<String> {
         self.runner.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
+    /// The functions the runtime build imports from the instance `name`; its types are left out.
+    pub fn runner_imported_functions(&self, name: &str) -> Vec<String> {
+        let ty = self.runner.component_type();
+        let instance = ty.imports(&self.engine).find(|(n, _)| *n == name).map(|(_, e)| e.ty);
+        let Some(ComponentItem::ComponentInstance(instance)) = instance else {
+            panic!("the runtime build imports no instance {name}");
+        };
+        instance
+            .exports(&self.engine)
+            .filter(|(_, e)| matches!(e.ty, ComponentItem::ComponentFunc(_)))
+            .map(|(n, _)| n.to_string())
+            .collect()
     }
 
     /// The top-level import names of the compiler build's own component, as declared.

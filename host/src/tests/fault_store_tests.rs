@@ -10,14 +10,15 @@
 //! `injected()` counts the errors actually returned, so a test asserts the fault
 //! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::store::{Attrs, LeftOut};
 use crate::store::{
     Cursor, DeploymentRecord, GrantPatch, GrantRecord, PageKey, Query, QueryRow, RegistrationRecord, SecretRotation,
-    Store,
+    Store, Want,
 };
 
 /// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
@@ -48,8 +49,53 @@ type ReadRecord = (&'static str, String, std::thread::ThreadId);
 /// A one-shot hook for [`FaultStore::after_next_get_attrs`].
 type AfterGet = Box<dyn FnOnce() + Send>;
 
+/// A write that has not landed yet: the row, and the row it may replace where it names one.
+type LateWrite = (crate::store::Attrs, Option<crate::store::Attrs>);
+
+/// One `load_rows` as the store underneath answered it.
+pub(crate) struct Loaded {
+    /// The names asked for; `None` is every member.
+    pub names: Option<BTreeSet<String>>,
+    pub subject: Option<String>,
+    /// Each row's path and the names it holds a value for, beside the `$` members.
+    pub built: Vec<(String, Vec<String>)>,
+}
+
+/// Which members a load that names them moves into `left_out`, as a store is free to.
+#[derive(Default)]
+struct Leaving {
+    unasked: bool,
+    asked: Option<String>,
+    moved: usize,
+}
+
+impl Leaving {
+    fn apply(&mut self, rows: &mut [QueryRow], names: &BTreeSet<String>, subject: Option<&str>) {
+        let named = subject.filter(|s| *s != "anonymous");
+        let who = crate::auth::Principal { subject: named.map(str::to_string), ..Default::default() };
+        for row in rows {
+            let mut kept = Attrs::clone(&row.attrs);
+            let mut left = row.left_out.0.clone();
+            kept.retain(|name, value| {
+                let asked = names.contains(name) || name.starts_with('$');
+                let take = (self.unasked && !asked) || (asked && self.asked.as_ref() == Some(name));
+                if take {
+                    let names_them = !crate::policy::naming(&who, std::iter::once((name, &*value))).is_empty();
+                    left.insert(name.clone(), names_them);
+                    self.moved += 1;
+                }
+                !take
+            });
+            row.attrs = kept.into();
+            row.left_out = LeftOut(left);
+        }
+    }
+}
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
+    leaving: Mutex<Leaving>,
+    loads: Mutex<Vec<Loaded>>,
     park: Mutex<Option<Arc<Park>>>,
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     park_put_attrs: Mutex<Option<(String, Arc<Park>)>>,
@@ -86,12 +132,17 @@ pub(crate) struct FaultStore {
     before_query: Mutex<Option<QueryHook>>,
     after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_load: Mutex<Option<QueryHook>>,
+    /// Runs once, after the next `load_rows` has its rows, before it returns.
+    after_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
     timeout_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
+    lose_put_attrs: Mutex<Option<String>>,
+    refuse_put_attrs: Mutex<Option<String>>,
+    late_put_attrs: Mutex<Option<(String, Option<LateWrite>)>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
     fail_put_blob: Mutex<HashSet<String>>,
@@ -110,6 +161,7 @@ pub(crate) struct FaultStore {
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     route_scans: AtomicUsize,
     deployment_reads: AtomicUsize,
+    declaration_visits: AtomicUsize,
     park_routes: Mutex<Option<Arc<Park>>>,
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// Every `get_attrs` path in call order, faulted reads included.
@@ -140,6 +192,8 @@ impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            leaving: Mutex::new(Leaving::default()),
+            loads: Mutex::new(Vec::new()),
             park: Mutex::new(None),
             park_get: Mutex::new(None),
             park_put_attrs: Mutex::new(None),
@@ -167,6 +221,7 @@ impl FaultStore {
             after_snapshot: Mutex::new(None),
             snapshots_hooked: AtomicUsize::new(0),
             after_blob: Mutex::new(None),
+            after_load: Mutex::new(None),
             before_wipe: Mutex::new(None),
             before_query: Mutex::new(None),
             after_page_keys: Mutex::new(None),
@@ -177,6 +232,9 @@ impl FaultStore {
             timeout_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
             fail_put_attrs: Mutex::new(HashSet::new()),
+            lose_put_attrs: Mutex::new(None),
+            refuse_put_attrs: Mutex::new(None),
+            late_put_attrs: Mutex::new(None),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
             fail_blob: Mutex::new(HashSet::new()),
             fail_put_blob: Mutex::new(HashSet::new()),
@@ -189,6 +247,7 @@ impl FaultStore {
             on_deployment_read: Mutex::new(None),
             route_scans: AtomicUsize::new(0),
             deployment_reads: AtomicUsize::new(0),
+            declaration_visits: AtomicUsize::new(0),
             park_routes: Mutex::new(None),
             fail_deployment_reads: Mutex::new(HashSet::new()),
             get_log: Mutex::new(Vec::new()),
@@ -225,6 +284,10 @@ impl FaultStore {
     }
     pub(crate) fn deployment_reads(&self) -> usize {
         self.deployment_reads.load(Ordering::SeqCst)
+    }
+    /// How many `visit_declarations` calls reached this store.
+    pub(crate) fn declaration_visits(&self) -> usize {
+        self.declaration_visits.load(Ordering::SeqCst)
     }
     /// Arm (restact#1197): the NEXT `deployment_routes` call parks until the handle is released (30 s backstop).
     pub(crate) fn park_next_deployment_routes(&self) -> Arc<Park> {
@@ -315,6 +378,22 @@ impl FaultStore {
     pub(crate) fn before_load(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_load.lock().unwrap() = Some((skip, f));
     }
+    /// Leave out every member a load did not ask for.
+    pub(crate) fn leave_out_unasked(&self) {
+        self.leaving.lock().unwrap().unasked = true;
+    }
+    /// Leave out `name` even from a load that asked for it.
+    pub(crate) fn leave_out_asked(&self, name: &str) {
+        self.leaving.lock().unwrap().asked = Some(name.to_string());
+    }
+    /// How many values have been left out on purpose.
+    pub(crate) fn left_out_count(&self) -> usize {
+        self.leaving.lock().unwrap().moved
+    }
+    /// What each `load_rows` since the last call asked for and built.
+    pub(crate) fn take_loads(&self) -> Vec<Loaded> {
+        std::mem::take(&mut *self.loads.lock().unwrap())
+    }
     /// How many paths each `load_rows` was asked for, in call order.
     pub(crate) fn load_log(&self) -> Vec<usize> {
         self.load_log.lock().unwrap().clone()
@@ -338,6 +417,61 @@ impl FaultStore {
     /// Arm: `put_attrs` / `put_attrs_batch` touching `path` now return `Err` (counted by `injected()`).
     pub(crate) fn fail_put_attrs(&self, path: &str) {
         self.fail_put_attrs.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm: the NEXT `put_attrs(path)` is stored and still returns `Err`, as a write whose answer was lost does.
+    pub(crate) fn lose_next_put_attrs(&self, path: &str) {
+        *self.lose_put_attrs.lock().unwrap() = Some(path.to_string());
+    }
+    /// Arm: the store refuses the NEXT `put_attrs(path)` for its owner's quota.
+    pub(crate) fn refuse_next_put_attrs(&self, path: &str) {
+        *self.refuse_put_attrs.lock().unwrap() = Some(path.to_string());
+    }
+    /// Arm: the NEXT `put_attrs(path)` returns `Err` and lands only at [`land_late_put_attrs`](Self::land_late_put_attrs), as a
+    /// statement that outlives its connection does.
+    pub(crate) fn delay_next_put_attrs(&self, path: &str) {
+        *self.late_put_attrs.lock().unwrap() = Some((path.to_string(), None));
+    }
+    /// Whether it still took effect.
+    pub(crate) fn land_late_put_attrs(&self) -> bool {
+        let late = self.late_put_attrs.lock().unwrap().take();
+        let Some((path, Some((attrs, read)))) = late else { panic!("no late write to land") };
+        self.put_inner(&path, &attrs, read.as_ref()).expect("the store works again")
+    }
+    fn put_inner(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        read: Option<&crate::store::Attrs>,
+    ) -> io::Result<bool> {
+        match read {
+            Some(read) => self.inner.put_attrs_if(path, attrs, read),
+            None => self.inner.put_attrs(path, attrs).map(|()| true),
+        }
+    }
+    fn put_faulted(&self, p: &str, a: &crate::store::Attrs, read: Option<&crate::store::Attrs>) -> io::Result<bool> {
+        self.put_log.lock().unwrap().push(p.to_string());
+        if self.fail_put_attrs.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected put_attrs failure"));
+        }
+        if self.refuse_put_attrs.lock().unwrap().take_if(|path| path == p).is_some() {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::store::object_quota_error("the injected owner"));
+        }
+        if let Some((_, late @ None)) = self.late_put_attrs.lock().unwrap().as_mut().filter(|(path, _)| path == p) {
+            *late = Some((a.clone(), read.cloned()));
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected late put_attrs"));
+        }
+        Self::park_if(&self.park_put_attrs, |path| path == p);
+        let lost = self.lose_put_attrs.lock().unwrap().take_if(|path| path == p).is_some();
+        let applied = self.put_inner(p, a, read)?;
+        if lost {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected lost put_attrs answer"));
+        }
+        Ok(applied)
     }
     /// Arm: `probe_foreign_descendant` now answers `BoundReached` (the check limit).
     pub(crate) fn force_probe_bound(&self) {
@@ -472,6 +606,9 @@ impl FaultStore {
     /// Arm a one-shot hook that runs inside the query that follows `skip` others, before it reads.
     pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_query.lock().unwrap() = Some((skip, f));
+    }
+    pub(crate) fn after_next_load(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_load.lock().unwrap() = Some(f);
     }
     pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) {
         *self.after_blob.lock().unwrap() = Some(f);
@@ -756,6 +893,45 @@ impl Store for FaultStore {
         }
         self.inner.deployment_routes(prefix, verb)
     }
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(crate::store::StoredDeclarations),
+    ) -> io::Result<()> {
+        self.declaration_visits.fetch_add(1, Ordering::SeqCst);
+        // PostgreSQL has its own override, which reads past the methods faulted here, so their faults are asked too.
+        let pg = self.inner.backend_tag() == "pg";
+        let faulted = (prefixes.is_empty() && self.fail_deployments.load(Ordering::SeqCst))
+            || (pg
+                && (self.fail_routes.load(Ordering::SeqCst)
+                    || self.fail_deployment_reads.lock().unwrap().iter().any(|r| {
+                        (prefixes.is_empty() || prefixes.iter().any(|p| r.starts_with(p.as_str()))) && keep(r)
+                    })));
+        if faulted {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected visit_declarations failure"));
+        }
+        if pg {
+            return self.inner.visit_declarations(prefixes, keep, visit);
+        }
+        // The trait default, through this store's own methods, so their counts and faults apply.
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            routes.extend(self.deployments_where(keep)?.into_iter().map(|r| r.route));
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        for route in routes {
+            if let Some(rec) = self.deployment(&route)? {
+                visit(rec.into());
+            }
+        }
+        Ok(())
+    }
     fn delete_deployment(&self, r: &str) -> io::Result<()> {
         Self::park_if(&self.park_delete_deployment, |_| true);
         let refuse = {
@@ -783,14 +959,10 @@ impl Store for FaultStore {
         self.inner.backend_tag()
     }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
-        self.put_log.lock().unwrap().push(p.to_string());
-        if self.fail_put_attrs.lock().unwrap().contains(p) {
-            self.injected.fetch_add(1, Ordering::SeqCst);
-            self.trip();
-            return Err(io::Error::other("injected put_attrs failure"));
-        }
-        Self::park_if(&self.park_put_attrs, |path| path == p);
-        self.inner.put_attrs(p, a)
+        self.put_faulted(p, a, None).map(drop)
+    }
+    fn put_attrs_if(&self, p: &str, a: &crate::store::Attrs, read: &crate::store::Attrs) -> io::Result<bool> {
+        self.put_faulted(p, a, Some(read))
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
@@ -947,6 +1119,7 @@ impl Store for FaultStore {
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
@@ -975,9 +1148,31 @@ impl Store for FaultStore {
             return Err(io::Error::other("injected load_rows failure"));
         }
         // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
-        crate::store::load_by_path(paths, max_bytes, deadline, |p| {
-            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()))
-        })
+        let through_get = |p: &str| Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()).map(Into::into));
+        let (mut rows, covered) = match want {
+            Want::All => crate::store::load_by_path(paths, max_bytes, deadline, through_get)?,
+            // The inner store says what `want` builds and how far that reaches.
+            Want::Only { .. } => {
+                // Walked as a whole load is, so faults, holds and the deadline act between the same rows.
+                let (_, readable) = crate::store::load_by_path(paths, usize::MAX, deadline, through_get)?;
+                self.inner.load_rows(&paths[..readable], want, max_bytes, deadline)?
+            }
+        };
+        let (names, subject) = match want {
+            Want::All => (None, None),
+            Want::Only { names, subject } => (Some(names.clone()), subject.map(str::to_string)),
+        };
+        let built = |r: &QueryRow| (r.path.clone(), r.attrs.keys().filter(|k| !k.starts_with('$')).cloned().collect());
+        let loaded = Loaded { names: names.clone(), subject: subject.clone(), built: rows.iter().map(built).collect() };
+        self.loads.lock().unwrap().push(loaded);
+        if let Some(names) = &names {
+            self.leaving.lock().unwrap().apply(&mut rows, names, subject.as_deref());
+        }
+        let hook = self.after_load.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok((rows, covered))
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
         self.inner.put_registration(r)

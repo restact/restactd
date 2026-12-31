@@ -8,6 +8,8 @@ The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `res
 
 `restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the seven SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-wscope-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
+Three files ship inside a crate and tell the reader which version to install: `cli/README.md` (the workspace version), `sdk/rust/README.md` and `sdk/rust/src/lib.rs` (the SDK version). A published crate can't be corrected, so the bump script updates them.
+
 A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version, unless the crate came from `cargo package` (a crates.io install), which prints the crate version.
 
 ## Bump
@@ -25,7 +27,7 @@ Pass `--sdk` whenever `sdk/rust` changed since the last release tag, its `wit/` 
 
 A version is `MAJOR.MINOR.PATCH` with an optional `-prerelease`, no leading `v` and no build metadata, and it must be greater than the current one in semver order (`rc.2` is below `rc.10`, and `rc.1` is below the final). `--sdk` follows the same rule against the SDK's current version.
 
-The script checks everything before it edits anything, so a refused bump leaves the tree as it was. It edits text only: no cargo, no network. A final version renames `## [Unreleased]` to `## [X.Y.Z] - DATE` and puts a fresh empty `## [Unreleased]` above it, and it refuses an empty Unreleased section. A release candidate leaves the changelog alone. It never commits, tags or pushes.
+The script checks everything before it edits anything, so a refused bump leaves the tree as it was. It edits text only: no cargo, no network. It refuses a bump that would leave an older version anywhere in the three crate docs. A final version renames `## [Unreleased]` to `## [X.Y.Z] - DATE` and puts a fresh empty `## [Unreleased]` above it, and it refuses an empty Unreleased section. A release candidate leaves the changelog alone. It never commits, tags or pushes.
 
 ## Check
 
@@ -36,7 +38,7 @@ scripts/release/preflight.sh --tag vX.Y.Z   # what the release workflow runs fir
 make check-notices          # the notices files agree with the scripts and pins; `make notices-verify` also regenerates them
 ```
 
-`--check` edits nothing. The bump script's own tests run in `make release-static`. It fails when a member has its own version, an `=` requirement or a lock entry differs from the workspace version, an SDK lock differs from `sdk/rust/Cargo.toml`, or a changelog has no `## [Unreleased]` heading. CI runs `make check-version` in the `static` job on every pull request.
+`--check` edits nothing. The bump script's own tests run in `make release-static`. It fails when a member has its own version, an `=` requirement or a lock entry differs from the workspace version, an SDK lock differs from `sdk/rust/Cargo.toml`, one of the three crate docs names another version or none, or a changelog has no `## [Unreleased]` heading. CI runs `make check-version` in the `static` job on every pull request.
 
 ## Third-party notices
 

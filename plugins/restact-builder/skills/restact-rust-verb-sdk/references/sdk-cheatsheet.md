@@ -1,7 +1,7 @@
 # restact-sdk cheatsheet
 
 Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-count-sdk`,
-`examples/summarize-sdk`. Crate version 0.1.0-rc.3, edition 2021, `rust-version = "1.88"`.
+`examples/summarize-sdk`. Crate version 0.1.0-rc.4, edition 2021, `rust-version = "1.88"`.
 
 ## Cargo features → worlds
 
@@ -63,6 +63,13 @@ use restact_sdk::compose;
 let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
 // An undeployed target is Err(Error { code: "verb-not-deployed", .. }); only that code means
 // absent, any other failure (not-found included) is a refusal.
+
+// With limits for this call (feature composition-limits): at least one, none zero, else invalid-input.
+// Set wall_ms as well as fuel for a verb you do not trust.
+use restact_sdk::{compose_limited, CallLimits};
+let out = compose_limited("docs:wordCount", input_bytes, CallLimits { fuel: Some(10_000_000), wall_ms: Some(50) })?;
+// Err code "call-limit": only this verb sees it; passed on it becomes cpu-budget or timeout.
+// What the callee committed stays.
 ```
 
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
@@ -102,17 +109,20 @@ object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(),
 object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final; `object-too-large` past 1,024 distinct names (1 MiB) held for one object
 object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, subject to the object policy and property ACL; `not-found` if no object at the path
 // a write refused by a DECLARED property's `acl` (`forbidden`) or `final` (`property-final`) ends the call with that refusal even if you handle the Err: held writes are dropped, later writes/compose/publish are refused; a composing verb may handle the callee's error
-// get/get_at/get_bytes* see this call's own writes; shape*/query read committed state only
+// get/get_at/get_bytes* see this call's own writes; shape*/query/query_select read committed state only
 object::shape()                    -> ObjectShape             // { properties, children, verbs }; examines at most the first 10,000 children in path order (readable or not), use query to see all; past the wall-clock limit the invocation ends with `timeout`
 object::shape_at("docs/intro")     -> ObjectShape
 object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
 object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch (always, uncompared, for a caller who may write but not read the property: bound retries)
+object::update_at(p, n, v)         -> Result<(), Error> // set_at that never creates: `not-found` for an absent object; a held write whose object is gone at the commit fails `conflict`; feature `object-update`
+object::update_at_if(p, n, v, Some(e), None) -> Result<(), Error> // update_at plus a comparison of property `compare` (last argument, None = n; expected None = not set): `not-found` or `precondition-failed` (always, uncompared, for a property the caller may not read: bound retries); commits at the call; `unsupported-consistency` under `atomic-invocation` and in an HTTP verb; feature `object-update`
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged until it is None (a short page is not the end); past the wall-clock limit the invocation ends with `timeout`
+object::query_select(prefix, Some("ord"), false, None, 200, cursor, &["title"]) -> QueryPage // query whose rows carry only the named properties (&[] = none; over 1024 names `invalid-input`); feature `verb-object-query-select`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
 object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read and remove, never write); needs host feature `object-binary-write`; capped by the blob limit, the per-object caps and quota
 object::remove_bytes() / object::remove_bytes_at(path) -> Result<(), Error>  // remove the binary value only; ok when none; needs `object-binary-write`
-object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path
+object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path (`not-found` from `update_at`/`update_at_if`)
 object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>
 ```
 

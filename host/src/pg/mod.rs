@@ -45,6 +45,8 @@ mod rt_claim_tests;
 mod shared;
 mod store;
 #[cfg(test)]
+pub(crate) use store::{read_trips, whole_rules};
+#[cfg(test)]
 pub(crate) mod test_support;
 
 pub use coordinator::PgCoordinator;
@@ -53,6 +55,8 @@ pub use shared::{PgQuotaStore, PgSharedState};
 #[cfg(test)]
 pub(crate) use store::take_statement_sizes;
 pub use store::PgStore;
+#[cfg(test)]
+pub(crate) use store::PATH_LOCK_CLASS;
 
 use std::future::Future;
 use std::io;
@@ -76,6 +80,17 @@ static MIGRATOR: Migrator = sqlx::migrate!("src/pg/migrations");
 /// Map any driver error to the `io::Error` the `Store` trait speaks.
 pub(crate) fn to_io<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
     io::Error::other(e)
+}
+
+/// Whether the server itself answered that the statement failed, which undoes it. A `FATAL` ends the connection and can
+/// follow a commit, and the connection errors (class 08) and `40003` say that the outcome is not known.
+pub(crate) fn refused_by_the_database(e: &io::Error) -> bool {
+    use sqlx::postgres::{PgDatabaseError, PgSeverity};
+    let said =
+        e.get_ref().and_then(|inner| inner.downcast_ref::<sqlx::Error>()).and_then(sqlx::Error::as_database_error);
+    said.and_then(|d| d.try_downcast_ref::<PgDatabaseError>()).is_some_and(|d| {
+        matches!(d.severity(), PgSeverity::Error) && !d.code().starts_with("08") && d.code() != "40003"
+    })
 }
 
 /// The shared connection pools + dedicated runtime that every PG backend object
@@ -786,10 +801,9 @@ where
 {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.spawn(async move {
-        // Cap the task itself (review 4A-M2): on timeout the future is DROPPED, so sqlx
-        // cancels the query and returns the connection — cooperative cancellation, rather
-        // than orphaning a task that pins a pool connection until the server statement
-        // timeout fires. The caller's `recv_timeout` below is a slightly-later backstop.
+        // Cap the task itself: on timeout the future is dropped, so no task pins a pool connection
+        // until the server's statement timeout. A statement the server already has runs on and may
+        // still commit. The caller's `recv_timeout` below is a slightly later backstop.
         let r = match tokio::time::timeout(timeout, fut).await {
             Ok(r) => r,
             Err(_) => {

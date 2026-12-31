@@ -214,13 +214,6 @@ pub(crate) struct AppState {
     /// computed once by `serve()`, mirrored on the executor and handed to isolation workers. Drives the
     /// `ancestor-creation-guard` discovery token, so the advert cannot drift from the behaviour.
     pub(crate) ancestry_guard: bool,
-    /// The configured secrets mount's route PATTERN (ADR-0087 D3), or `None`
-    /// when the feature does not exist (the default). Captured ONCE at
-    /// construction from the SAME source (`secrets::secrets_mount_pattern_from_env`)
-    /// the engine's `ExecCtx::secrets_mount_pattern` reads, so the discovery
-    /// `secrets-management` token (D7) and the data plane's own mount check
-    /// (`data_plane.rs`) can't drift from each other or from the engine.
-    pub(crate) secrets_mount: Option<String>,
     /// Registered schedules + topic subscriptions (ADR-0045): the live registry
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.
@@ -290,14 +283,16 @@ pub(crate) struct AppState {
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The engine's frozen site checks (ADR-0221); `None` when the embedder registered none.
     pub(crate) site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
-    /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
-    /// is configured. The SAME handle `serve()` wired into the engine, held here
+    /// The boot-verified secrets backend (ADR-0087 D3), or `None` when `RESTACT_SECRETS_URL`
+    /// is unset. The SAME handle `serve()` wired into the engine, held here
     /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
+    /// The embedder's own secret lookup, in place of `secrets_backend`; never both.
+    pub(crate) secret_lookup: Option<std::sync::Arc<dyn crate::secret_lookup::SecretLookup>>,
     /// The webhook verify-key cache over `secrets_backend` (ADR-0161 D17); `None` with no backend.
     pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
@@ -305,6 +300,8 @@ pub(crate) struct AppState {
     /// ADR-0183: the bound on the blocking hops that claim, release and settle idempotency keys and webhook
     /// replay identities, with each principal's share of it.
     pub(crate) claim_limiter: std::sync::Arc<crate::claim_limiter::ClaimLimiter>,
+    /// The asynchronous operations answered `202` and not finished, which a stop waits for (ADR-0166).
+    pub(crate) accepted_ops: std::sync::Arc<crate::accepted_ops::AcceptedOps>,
     /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
     /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
     pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,
@@ -312,6 +309,8 @@ pub(crate) struct AppState {
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
     /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
     pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// Holds `true` from the shutdown signal on: event streams end and no further request starts (ADR-0166).
+    pub(crate) draining: tokio::sync::watch::Receiver<bool>,
     /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
     pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
 }
@@ -325,6 +324,22 @@ pub(crate) struct ReadyPing {
 }
 
 impl AppState {
+    /// Where a use of a secret gets its value: the server's own secrets, or the embedder's lookup.
+    pub(crate) fn secret_source<'a>(
+        &'a self,
+        read: &'a crate::secret_lookup::RecordRead<'a>,
+    ) -> crate::secret_lookup::SecretSource<'a> {
+        crate::secret_lookup::SecretSource::of(self.secret_lookup.as_ref(), self.secrets_backend.as_ref(), read)
+    }
+
+    /// The same, owned, for a deployment that outlives the borrow.
+    pub(crate) fn secret_parts(&self) -> crate::secret_lookup::SecretParts {
+        crate::secret_lookup::SecretParts {
+            embedder: self.secret_lookup.clone(),
+            backend: self.secrets_backend.clone(),
+        }
+    }
+
     /// Is some authentication mechanism configured (HS256 secret or OIDC)? When it
     /// is, the deployment is multi-tenant and an unauthenticated (anonymous) caller
     /// must not be able to MUTATE — otherwise it would match the `owner` matcher of

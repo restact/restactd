@@ -18,6 +18,8 @@
 //!   setb <content-type> <text...>     -> ok            (object.set-bytes)
 //!   setbat <path> <content-type> <text...> -> ok       (object.set-bytes-at)
 //!   setatif <path> <name> <value> <expected|->  -> ok  (`-` is expected = none)
+//!   updat <path> <name> <value>       -> ok            (object.update-at)
+//!   updatif <path> <name> <value> <expected|-> [compare] -> ok (object.update-at-if; `-` is expected = none)
 //!   shape                             -> props=[..]
 //!   fail                              -> the invocation returns an error
 //!   trap                              -> the invocation traps
@@ -28,7 +30,7 @@
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
 //! and does not build against a `wit/object.wit` that lacks `remove`, `remove-at`, `delete`, `delete-at`,
-//! `remove-bytes` and `remove-bytes-at`.
+//! `remove-bytes`, `remove-bytes-at`, `update-at` and `update-at-if`.
 #[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
@@ -99,6 +101,11 @@ impl Guest for Component {
                 "setatif" => {
                     let expected = if arg(4) == "-" { None } else { Some(tx(arg(4))) };
                     unit(object::set_at_if(arg(1), arg(2), &tx(arg(3)), expected.as_ref()))
+                }
+                "updat" => unit(object::update_at(arg(1), arg(2), &tx(arg(3)))),
+                "updatif" => {
+                    let expected = if arg(4) == "-" { None } else { Some(tx(arg(4))) };
+                    unit(object::update_at_if(arg(1), arg(2), &tx(arg(3)), expected.as_ref(), w.get(5).copied()))
                 }
                 "shape" => format!("props=[{}]", object::shape().properties.join(",")),
                 "call" => {

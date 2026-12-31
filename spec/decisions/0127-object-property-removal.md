@@ -74,9 +74,7 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
 1. The verb holds the `object` grant, else `forbidden`.
 2. The verb is not a `function`, else `forbidden-side-effect`. Nothing is buffered or written.
 3. The name and path pass the checks `set` and `set-at` make, with the same `forbidden` refusals:
-   no name in the reserved `@` or `$` namespaces, no unaddressable path, and on a secrets-mount path
-   neither of the mount-reserved names `value` and `version`
-   ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
+   no name in the reserved `@` or `$` namespaces, and no unaddressable path. Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
    No credential bound needs a check here. A path-scoped sub-token invokes no verb
@@ -151,9 +149,8 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
   fixed ([ADR-0111](0111-ownership-is-fixed-admin-reown.md)).
 - **Other `$` names.** A `null` for any `$` name other than `$policy` is refused with `400`, as any
   value for those names is.
-- **Secrets mount.** On a mount path, `value` and `version` keep their rules: `"value": null` is
-  `400`, and `version` is never caller-written ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)).
-  A `null` member may not accompany `value`, as no non-string member may.
+- **Secrets.** `/secrets` has no removal by `null`: any `null` is `400`, and `[]` clears a list
+  ([ADR-0087](0087-secrets-backend-and-mediated-mount.md)).
 - **Accessor verbs.** A `PUT`, `PATCH` or `POST` dispatched to an accessor verb
   ([ADR-0031](0031-object-policy-inheritance-accessors.md) §3,
   [ADR-0037](0037-set-list-accessors.md)) passes its body to the verb unchanged, `null` members
@@ -211,8 +208,6 @@ rewriting `$policy` needs:
 The host refuses the removal where it requires an object to carry a policy of its own, because
 removal would make an object the host would not have let anyone create:
 
-- a secrets-mount path: `422` `invalid-input`. A policy-less slot is the exposed legacy state that
-  ADR-0087 D6 item 6 repairs on the owner's next value write;
 - a path under the connector prefix: the born-governed refusal of
   [ADR-0094](0094-mediated-outbound-call.md) (D1), the same answer a creating write
   without a `$policy` gets there;
@@ -230,14 +225,6 @@ At a free path there is no policy to remove. A `PUT` whose only member is `"$pol
 - On the connector prefix, and on a path no governing anchor reaches on a host with governed
   creation, that answer is the same refusal, because the creating write carries no `$policy` of its
   own.
-- On a secrets-mount path, the host stamps the owner-only birth policy into the creating write
-  before its gates run (`write_object_props_held`, `host/src/wasm_exec/data.rs`). The creation gate
-  (`check_creation_gate`) and the manage gates then judge the request as carrying that policy, as
-  they judge `PUT {}` there. If they admit it, it creates an empty slot owned by the caller, with
-  the birth policy and no value. So on the mount the answer depends on what is stored: `422` at an
-  existing slot, a create at a free one. Neither leaves a policy-less slot. A legacy slot that holds
-  attributes but neither `$owner` nor `$policy` is judged as a creating write, as `PUT {}` is there: it
-  gets the owner-only birth policy. One that holds a `$policy` of its own is governed by it.
 - Elsewhere it runs the creation gate with no `$policy` of its own and no manage gate, and it
   creates an empty object owned by the caller, with no policy of its own.
 

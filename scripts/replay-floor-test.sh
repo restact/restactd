@@ -441,7 +441,7 @@ durable_cases() {
   say "[$p] (6) an offline restactd reown on the stopped data dir withholds the earlier events"
   e1="$(pubid "$AH" "$t" D4)"; pub "$AH" "$t" D5-secret >/dev/null
   stop_host
-  if RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd reown --from alice --to carol --path "$t" --no-secrets --yes >>"$LOG" 2>&1; then ok "[$p] offline reown ran"; else bad "[$p] offline reown failed (see $LOG)"; return; fi
+  if RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd reown --from alice --to carol --path "$t" --yes >>"$LOG" 2>&1; then ok "[$p] offline reown ran"; else bad "[$p] offline reown failed (see $LOG)"; return; fi
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$CH" "$t" D6-after >/dev/null
   resume "[$p] after the offline reown" "$(sse "$BH" "$t" "$e1" hdr)" D6-after D5-secret

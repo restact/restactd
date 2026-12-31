@@ -87,6 +87,10 @@ pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: boo
         inherit_checked: HashSet::new(),
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
+        updated: std::collections::BTreeSet::new(),
+        noted: u64::MAX,
+        trail: Default::default(),
+        swapped: HashSet::new(),
     }
 }
 
@@ -417,6 +421,8 @@ fn foreign_buf(wrote: &[&str]) -> ForeignBuf {
         pending_create: true,
         ancestry_checked: None,
         deleted: false,
+        noted: u64::MAX,
+        trail: Default::default(),
     }
 }
 

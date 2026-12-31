@@ -4,7 +4,7 @@
 //! line is also cleaned of what `sanitize_line` removes.
 //!
 //! `sanitize_line` also replaces U+061C, U+180E, U+2060-U+2064, U+206A-U+206F, U+FFF9-U+FFFB and
-//! the tag block U+E0000-U+E007F (each by U+FFFD).
+//! the tag block U+E0000-U+E007F (each by U+FFFD), and every other character that Unicode says to draw as nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::output::{sanitize_line, sanitize_text};
@@ -42,7 +42,8 @@ fn sanitize_line_replaces_the_additional_invisible_characters() {
         .into_iter()
         .chain('\u{2060}'..='\u{2064}')
         .chain('\u{206a}'..='\u{206f}')
-        .chain('\u{e0000}'..='\u{e007f}');
+        .chain('\u{e0000}'..='\u{e0080}')
+        .chain(['\u{e0fff}']);
     for c in cs {
         assert_eq!(sanitize_line(&format!("x{c}y")), "x\u{fffd}y", "U+{:04X}", c as u32);
     }
@@ -50,8 +51,8 @@ fn sanitize_line_replaces_the_additional_invisible_characters() {
 
 #[test]
 fn neighbouring_ordinary_characters_are_untouched() {
-    // None of these is in the list (U+FFFC is the object replacement character).
-    for c in ['\u{fffc}', '\u{205f}', '\u{e0080}', '\u{1f600}', '\u{e9}'] {
+    // None of these is in the list (U+FFFC is the object replacement character, U+E1000 the first after the last block).
+    for c in ['\u{fffc}', '\u{205f}', '\u{e1000}', '\u{1f600}', '\u{e9}'] {
         let t = format!("x{c}y");
         assert_eq!(sanitize_line(&t), t, "U+{:04X}", c as u32);
     }

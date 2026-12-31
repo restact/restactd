@@ -6,31 +6,27 @@ An HTTP verb deployed with `verify` accepts only deliveries whose signature the 
 
 ```
 POST /act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true
-    &verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny
+    &verify=github&verify_secret=ws/1/github-acme&exec=public&runs_as=owner&llm=deny
 ```
 
 | Param | Values | Effect |
 |---|---|---|
 | `verify` | `github` \| `stripe` \| `slack` \| `standard-webhooks` \| `none` | the scheme the host checks before the verb runs; `none` clears it |
-| `verify_secret` | a reference under the host's secrets mount | the key; the reference's `verifiers` member must list this route and owner |
+| `verify_secret` | the name of a secret | the key; the secret's `verifiers` member must list this route and owner |
 
-Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it, and without `http=true` it keeps the `http` settings too, which then bind `produces` and the code's imports as if stated; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`: never deploy one with `llm=allow`, and pass `llm=deny` when a redeploy turns a verb that holds `llm` into a receiver, since omitting the flag keeps the stored grant. Its call tree cannot call `set-at-if`. The result's `http.verify` names the scheme and reference.
+Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it, and without `http=true` it keeps the `http` settings too, which then bind `produces` and the code's imports as if stated; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`: never deploy one with `llm=allow`, and pass `llm=deny` when a redeploy turns a verb that holds `llm` into a receiver, since omitting the flag keeps the stored grant. Its call tree cannot call `set-at-if` or `update-at-if`. The result's `http.verify` names the scheme and secret.
 
-## The secret reference
+## The secret
 
-An object at the mount. Its binding is written with `PUT /act/ws/1/secrets/github-acme`:
-
-```json
-{"verifiers": "[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}
-```
-
-The key (at least 16 bytes) is written by the mount's `seal` verb, from stdin; a `PUT` with a `value` member is `400`. First take the route from discovery and check that its `sourceMediaType` is `application/x-native`; on a host without `secrets-management` a `seal` is an ordinary verb someone else may own. See `restact-data-plane`'s `references/objects.md`.
+One `PUT` stores the key (at least 16 bytes), from stdin, and names the receivers it checks:
 
 ```sh
-jq -Rs '{value: rtrimstr("\n")}' < key.txt | restact call ws/1/secrets/github-acme:seal -
+jq -Rs '{value: rtrimstr("\n"), verifiers: [{route: "github/acme:recv", owner: "alice"}]}' < key.txt |
+  curl -X PUT "$HOST/secrets/ws/1/github-acme" -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' --data-binary @-
 ```
 
-`verifiers` is a string holding JSON text, a list of `{route, owner}`. Only a list stored on the reference itself counts, never an inherited value or a declared default. The host re-checks the binding and the owner's `read` on every delivery, so removing an entry or the right stops deliveries at once. A key is cached 30 s per node; a write through the mount applies at once on that node, a change made directly in the secrets backend within 30 s. Share a reference across routes only on purpose: a delivery signed with it is accepted once at each.
+`verifiers` is a JSON array of `{route, owner}`, and a later `PUT` replaces the whole list. The host checks the entry and the owner's `read` again at every delivery, so removing either stops deliveries at once. A new `value` counts at the next delivery on every node; a value changed directly in the secrets backend is never used. No answer returns the value. Share a secret across routes only on purpose: a delivery signed with it is accepted once at each. All rules of `/secrets`: `restact-data-plane`'s `references/objects.md`.
 
 ## Schemes (all HMAC-SHA256)
 

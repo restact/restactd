@@ -50,7 +50,7 @@ fn declare_column(exec: &WasmtimeExecutor, root: &str, name: &str, read: Subject
     declare(exec, root, "decl", name, read, false);
 }
 
-fn declare(exec: &WasmtimeExecutor, root: &str, verb: &str, name: &str, read: Subject, inherit: bool) {
+pub(super) fn declare(exec: &WasmtimeExecutor, root: &str, verb: &str, name: &str, read: Subject, inherit: bool) {
     let prop = PropertyDef {
         name: name.to_string(),
         scope: PropScope::Instance,
@@ -133,6 +133,7 @@ fn page(
             a.max_scan,
             l,
             a.max_reads,
+            None,
             None,
         )
         .expect("page")
@@ -282,6 +283,30 @@ fn the_bytes_held_stay_within_the_limits() {
     }
 }
 
+/// A load that names its members is cut by what it asked for, so the stores cover the same rows per load and hold
+/// the same, whatever of a record each left out.
+#[test]
+fn a_load_of_named_members_covers_the_same_rows_on_every_store() {
+    let mask = std::collections::BTreeSet::from(["title".to_string()]);
+    let (asked, big) = ("t".repeat(300 * KIB), "b".repeat(1024 * KIB));
+    let mut first: Option<(Vec<usize>, usize)> = None;
+    for b in backends() {
+        let r = root('n');
+        let _scratch = b.scratch(&r);
+        let fault = FaultStore::new(b.store.clone());
+        let exec = executor(fault.clone());
+        for i in 0..30 {
+            put(&exec, &format!("{r}/r{i:02}"), "alice", &[("title", &asked), ("body", &big)]);
+        }
+        super::reset_held_bytes_peak();
+        let (rows, _) = exec.ctx.list_page(&format!("{r}/"), None, &mask, 100, None, &bob(), None).expect("a page");
+        let got = (fault.load_log(), super::held_bytes_peak());
+        assert_eq!(rows.len(), 30, "{}", b.name);
+        assert!(got.0.len() > 1, "{}: the loads were never cut: {:?}", b.name, got.0);
+        assert_eq!(&got, first.get_or_insert_with(|| got.clone()), "{}: paths per load, bytes held", b.name);
+    }
+}
+
 #[test]
 fn a_placed_window_stays_within_its_limit() {
     for b in backends() {
@@ -410,6 +435,7 @@ fn a_placed_query_counts_ancestor_reads_per_group_of_rows() {
                 10_000,
                 &ReadLimits::default(),
                 max_reads,
+                None,
                 None,
             )
         };
@@ -647,12 +673,47 @@ fn a_later_row_is_not_judged_by_a_note_taken_for_an_earlier_row() {
     assert!(noted.is_none(), "ws/g/k/c was judged by the note of the anchor as it was before: {noted:?}");
 }
 
+/// A read made again under a memo that stays open is judged by its ancestors as they are now, not as the attempt
+/// before read them.
+#[test]
+fn a_read_made_again_is_not_judged_by_an_ancestor_of_the_attempt_before() {
+    const OPEN: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    let exec = executor(Arc::new(MemStore::new()));
+    declare(&exec, "ws", "decl-p", "p", Subject::Public, true);
+    put(&exec, "ws/g", "alice", &[("$policy", OPEN)]);
+    put(&exec, "ws/g/a", "alice", &[("note", "n")]);
+
+    let scope = AncestorMemoScope::open();
+    let mut attempts = 0;
+    let found = settle(&exec.ctx.registry, |turn| {
+        attempts += 1;
+        let attrs = exec.ctx.store.get_attrs("ws/g/a").expect("attrs");
+        let read = exec.ctx.read_object_from_attrs_held("ws/g/a", &attrs, &bob()).expect("no fault");
+        if attempts == 1 {
+            assert!(read.is_some(), "control: readable while the anchor is public");
+            put(&exec, "ws/g", "alice", &[("$policy", ANCHOR)]);
+            put(&exec, "ws/g/a", "alice", &[("note", "written after the change")]);
+            declare(&exec, "ws", "decl-p", "p", Subject::Owner, true);
+            turn.check("ws/g/a", ["p"]);
+            assert!(turn.changed(), "control: the declaration changed");
+        }
+        read
+    });
+    drop(scope);
+
+    assert_eq!(attempts, 2, "the read is made again once");
+    let found = found.expect("the second attempt saw no change");
+    assert!(found.is_none(), "the anchor of the first attempt judged the row of the second: {found:?}");
+}
+
 /// The walk of one row holds no more of its ancestors than the memo limit, or one record over it, whatever the
 /// depth of the stored chain above the row.
 #[test]
 fn a_chain_of_stored_ancestors_is_held_within_the_memo_limit() {
     const DEPTH: usize = 8;
     const PAD: usize = 100 * KIB;
+    // It governs nothing below; the property it names is read with it.
+    const NAMES_PAD: &str = r#"{"read":["public","prop:pad"],"write":["owner"],"delete":["owner"]}"#;
     let (page_bytes, load, memo) = (64 * KIB, 16 * KIB, 4 * KIB);
     for b in backends() {
         let exec = executor(b.store.clone());
@@ -660,10 +721,10 @@ fn a_chain_of_stored_ancestors_is_held_within_the_memo_limit() {
         let chain = |tail: char, read: Subject| {
             let mut at = root(tail);
             for _ in 1..DEPTH {
-                put(&exec, &at, "alice", &[("pad", &pad)]);
+                put(&exec, &at, "alice", &[("$policy", NAMES_PAD), ("pad", &pad)]);
                 at.push_str("/c");
             }
-            put(&exec, &at, "alice", &[("pad", &pad)]);
+            put(&exec, &at, "alice", &[("$policy", NAMES_PAD), ("pad", &pad)]);
             declare_column(&exec, &at, "k", read);
             // Each row under a stored parent of its own, so every row adds to the counted reads.
             for i in 0..12 {
@@ -985,11 +1046,13 @@ fn the_counted_reads_are_those_of_a_memo_that_drops_nothing() {
                     };
                     let found = exec.ctx.ancestor(path, &mut floor, need).expect("read");
                     let stored = std::rc::Rc::new(exec.ctx.store.get_attrs(path).expect("stored"));
+                    let rule = crate::store::rule_of(&stored);
                     let (governs, _) = Governance::of(&stored, true);
                     assert_eq!(std::mem::discriminant(&found.governance), std::mem::discriminant(&governs), "{at}");
                     match (&found.record, need) {
                         (Some(record), _) if !matches!(governs, Governance::Anchor(_)) => {
-                            assert_eq!(*record, stored, "{at}");
+                            let cut = !need.of_whole() && **record == rule;
+                            assert!(cut || *record == stored, "{at}: {path} came with {:?}", record.keys());
                         }
                         (None, Need::Holder(names)) if !governance_only => {
                             assert!(names.iter().all(|n| !stored.contains_key(*n)), "{at}: {path} holds a name");

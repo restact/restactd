@@ -47,7 +47,7 @@ const PROBE_REL: &str = "../examples/obj-remove-probe/target/wasm32-wasip1/relea
 /// An example that exists whenever `scripts/build-examples.sh` has run at all.
 const SIBLING_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 
-fn have_runner() -> Option<String> {
+pub(super) fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
         .ok()
         .filter(|p| !p.is_empty())
@@ -66,7 +66,7 @@ fn have_runner() -> Option<String> {
 /// The probe component. When the other example verbs are built but the probe is not, the build was
 /// partial, and that must fail, not skip. A checkout with no example verbs at all skips, as every
 /// example test does.
-fn have_probe() -> Option<Vec<u8>> {
+pub(super) fn have_probe() -> Option<Vec<u8>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Ok(b) = std::fs::read(root.join(PROBE_REL)) {
         return Some(b);
@@ -82,11 +82,11 @@ fn have_probe() -> Option<Vec<u8>> {
 }
 
 /// Public read; bob (and the owner) may write.
-const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
-const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
-const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+pub(super) const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
-fn principal(sub: &str) -> Principal {
+pub(super) fn principal(sub: &str) -> Principal {
     Principal {
         subject: Some(sub.to_string()),
         scopes: vec![],
@@ -97,7 +97,7 @@ fn principal(sub: &str) -> Principal {
     }
 }
 
-fn pdef(
+pub(super) fn pdef(
     name: &str,
     scope: PropScope,
     final_: bool,
@@ -122,7 +122,7 @@ fn pdef(
 ///   inh      - (child pattern only) inherits from the nearest ancestor, default `dflt`
 ///   cnt      - shared scope, writable by anyone
 ///   lockcnt  - shared scope with a write ACL nobody satisfies
-fn declared(child_pattern: bool) -> Vec<PropertyDef> {
+pub(super) fn declared(child_pattern: bool) -> Vec<PropertyDef> {
     // A declared default shows up in every GET of an object the declaration covers, so only the
     // `{p}/{c}` pattern (used by the inheritance cells alone) declares `inh` at all.
     let mut v = vec![
@@ -137,7 +137,7 @@ fn declared(child_pattern: bool) -> Vec<PropertyDef> {
     v
 }
 
-fn line_of(r: Result<(), InvocationError>) -> String {
+pub(super) fn line_of(r: Result<(), InvocationError>) -> String {
     match r {
         Ok(()) => "ok".to_string(),
         Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -191,38 +191,38 @@ fn interpreter() -> NativeHandler {
 }
 
 /// The code of an `ERR:<code>:<message>` result line.
-fn code(line: &str) -> &str {
+pub(super) fn code(line: &str) -> &str {
     line.strip_prefix("ERR:").and_then(|r| r.split(':').next()).unwrap_or("")
 }
 
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: String,
+pub(super) struct Resp {
+    pub(super) status: StatusCode,
+    pub(super) headers: HeaderMap,
+    pub(super) body: String,
 }
 
-struct Fx {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
-    fault: Arc<FaultStore>,
-    root: String,
-    alice: String,
-    bob: String,
+pub(super) struct Fx {
+    pub(super) st: Arc<AppState>,
+    pub(super) exec: Arc<WasmtimeExecutor>,
+    pub(super) fault: Arc<FaultStore>,
+    pub(super) root: String,
+    pub(super) alice: String,
+    pub(super) bob: String,
 }
 
 /// What an observer can see of one object.
 #[derive(Debug, PartialEq, Clone)]
-struct Trace {
-    change_events: usize,
-    create_events: usize,
-    change_hooks: u64,
-    create_hooks: u64,
-    updated: Value,
-    etag: String,
+pub(super) struct Trace {
+    pub(super) change_events: usize,
+    pub(super) create_events: usize,
+    pub(super) change_hooks: u64,
+    pub(super) create_hooks: u64,
+    pub(super) updated: Value,
+    pub(super) etag: String,
 }
 
 impl Fx {
-    async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+    pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
         Fx::build(store, atomic, runner, None, true, false).await
     }
     /// A second state over the same store that serves the first fixture's routes.
@@ -231,7 +231,7 @@ impl Fx {
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
-    async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
+    pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
         Fx::build(store, atomic, None, None, false, false).await
     }
     /// A fixture with the governed-creation gate on.
@@ -288,14 +288,21 @@ impl Fx {
         fx
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(super) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
-    fn gate(&self) -> String {
+    pub(super) fn gate(&self) -> String {
         format!("{}g", self.root)
     }
 
-    async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        ctype: Option<&str>,
+        body: &str,
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -315,7 +322,7 @@ impl Fx {
     async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
         self.call("PUT", path, Some(who), Some("application/json"), body).await
     }
-    async fn must_put(&self, who: &str, path: &str, body: &str) {
+    pub(super) async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
         assert!(
             matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
@@ -325,29 +332,29 @@ impl Fx {
         );
     }
     /// An object alice owns that bob may also write, with these members.
-    async fn seed(&self, path: &str, members: Value) {
+    pub(super) async fn seed(&self, path: &str, members: Value) {
         let mut m = members;
         m["$policy"] = serde_json::from_str(OPEN).unwrap();
         self.must_put(&self.alice, path, &m.to_string()).await;
     }
-    async fn seed_with_policy(&self, path: &str, members: Value, policy: &str) {
+    pub(super) async fn seed_with_policy(&self, path: &str, members: Value, policy: &str) {
         let mut m = members;
         m["$policy"] = serde_json::from_str(policy).unwrap();
         self.must_put(&self.alice, path, &m.to_string()).await;
     }
     /// Store an object directly (owner alice, the OPEN policy), for members the data plane would refuse
     /// to write, such as one behind a write ACL nobody satisfies.
-    fn seed_raw(&self, path: &str, members: Value) {
+    pub(super) fn seed_raw(&self, path: &str, members: Value) {
         self.seed_raw_policy(path, members, OPEN)
     }
-    fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
+    pub(super) fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
         let mut m: crate::store::Attrs =
             members.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         m.insert("$owner".into(), "alice".into());
         m.insert("$policy".into(), policy.into());
         self.st.store.put_attrs(path, &m).expect("raw seed");
     }
-    async fn get(&self, who: Option<&str>, path: &str) -> Resp {
+    pub(super) async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
     }
     /// The token that reads `path`: its owner's, since an object without a rule is read by no one else.
@@ -359,12 +366,12 @@ impl Fx {
             &self.alice
         }
     }
-    async fn members(&self, path: &str) -> Value {
+    pub(super) async fn members(&self, path: &str) -> Value {
         let r = self.get(Some(self.reader(path)), path).await;
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("GET {path} is not JSON ({e}): {}", r.body))
     }
-    async fn prov(&self, path: &str) -> Value {
+    pub(super) async fn prov(&self, path: &str) -> Value {
         let r = self.get(Some(self.reader(path)), &format!("{path}?meta=provenance")).await;
         assert_eq!(r.status, StatusCode::OK, "provenance {path}: {}", r.body);
         serde_json::from_str(&r.body).expect("provenance json")
@@ -374,12 +381,12 @@ impl Fx {
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         r.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("an ETag")
     }
-    fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
+    pub(super) fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
         self.st.store.get_attrs(path).ok().filter(|m| !m.is_empty())
     }
 
     /// Deploy bob's `onChange` and `onCreate` hooks, each counting its runs per object on `<root>/hits`.
-    async fn hooks(&self) {
+    pub(super) async fn hooks(&self) {
         let hits = self.p("hits");
         self.must_put(
             &self.alice,
@@ -401,7 +408,7 @@ impl Fx {
     }
 
     /// Change and create events, hook runs, the stamp and the ETag of `path`, whether or not it exists.
-    async fn trace(&self, path: &str) -> Trace {
+    pub(super) async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
             replay
@@ -426,7 +433,7 @@ impl Fx {
     }
 
     /// `bob` calls `path:run` with one refused write: the call itself answers the refusal.
-    async fn refused(&self, path: &str, ops: &str, status: StatusCode, code: &str) {
+    pub(super) async fn refused(&self, path: &str, ops: &str, status: StatusCode, code: &str) {
         let r = self.call("POST", &format!("{path}:run"), Some(&self.bob), Some("text/plain"), ops).await;
         let problem: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
         assert_eq!((r.status, problem["restact_code"].as_str()), (status, Some(code)), "{ops}: {}", r.body);
@@ -441,10 +448,10 @@ impl Fx {
     }
 
     /// Invoke `verb` on `path` as `who` with the script `ops`; the invocation itself must succeed.
-    fn run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Vec<String> {
+    pub(super) fn run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Vec<String> {
         self.try_run(who, verb, path, ops).unwrap_or_else(|e| panic!("invoke {path}:{verb} failed: {e:?}\nops:\n{ops}"))
     }
-    fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+    pub(super) fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
         let out = self.exec.invoke(
             &format!("{path}:{verb}"),
             Some(Self::kind_of(verb)),
@@ -457,7 +464,7 @@ impl Fx {
     /// Invoke `ops` as `who` on `path`, parked inside the invocation at its `gate` line while `during`
     /// runs. The caller's script must contain `getat <gate> x`. Returns the invocation's result and the
     /// WARN events its commit logged.
-    async fn held<F, Fut>(
+    pub(super) async fn held<F, Fut>(
         &self,
         who: &str,
         path: &str,
@@ -472,7 +479,7 @@ impl Fx {
     }
 
     /// [`Self::held`] for the action `verb`.
-    async fn held_verb<F, Fut>(
+    pub(super) async fn held_verb<F, Fut>(
         &self,
         who: &str,
         verb: &str,
@@ -509,7 +516,7 @@ impl Fx {
         (res.map(|o| String::from_utf8_lossy(&o).lines().map(String::from).collect()), warns)
     }
 
-    fn gate_line(&self) -> String {
+    pub(super) fn gate_line(&self) -> String {
         format!("getat {} x", self.gate())
     }
 }
@@ -1068,9 +1075,9 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
     }
 }
 
-/// A bound removal by a non-reader never reveals that the object exists: every refusal at an
+/// A non-reader refused a bound removal is not told that the object exists: the refusal of authority at an
 /// existing hidden object is the free path's `not-found`, whatever the declared write ACL says.
-async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal() {
+async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_authority_refusal() {
     for atomic in [false, true] {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
@@ -1104,6 +1111,42 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
     }
 }
 
+/// An object stored without an owner is hidden like an owned one: a non-reader's bound removal and bound
+/// write get the answer they get where nothing is stored, or `not-found` where that write would succeed.
+async fn vr_a_bound_write_by_a_non_reader_is_the_free_path_answer_without_an_owner() {
+    const ALICE_ONLY: &str = r#"{"read":["sub:alice"],"write":["sub:alice"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (hidden, free) = (fx.p("bno-hidden"), fx.p("bno-free"));
+            let row = crate::store::Attrs::from([
+                ("locked".to_string(), "x".into()),
+                ("a".to_string(), "1".into()),
+                ("$policy".to_string(), ALICE_ONLY.into()),
+            ]);
+            fx.st.store.put_attrs(&hidden, &row).expect("ownerless seed");
+            let answer = |p: &str, op: &str| format!("{:?}", fx.try_run("bob", "run", p, op)).replace(p, "<P>");
+            for op in ["rm locked", "rm a", "set locked z"] {
+                let at_free = answer(&free, op);
+                assert!(
+                    at_free.contains(if op == "set locked z" { "Forbidden" } else { "not-found" }),
+                    "[{n}] {op}: {at_free}"
+                );
+                assert_eq!(answer(&hidden, op), at_free, "[{n}] {op}: the answer of a free path");
+            }
+            // A free path admits this write, so a hidden object answers `not-found`.
+            assert_eq!(fx.run("bob", "run", &free, "set a 9"), ["ok"], "[{n}] an undeclared name at a free path");
+            let refused = fx.run("bob", "run", &hidden, "set a 9");
+            assert_eq!(code(&refused[0]), "not-found", "[{n}] an undeclared name: {refused:?}");
+            assert_eq!(fx.st.store.get_attrs(&hidden).expect("attrs"), row, "[{n}] nothing changed");
+            // Control: the caller the policy names is not refused.
+            let alice = fx.run("alice", "run", &hidden, "set a 9\nrm a");
+            assert_eq!(alice, ["ok", "ok"], "[{n}] a permitted caller");
+        }
+    }
+}
+
 #[test]
 fn vr_bound_remove_names_reader_removal_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1111,7 +1154,8 @@ fn vr_bound_remove_names_reader_removal_cases() {
         vr_bound_remove_of_a_shared_name_clears_the_shared_state,
         vr_shared_names_follow_set,
         vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
-        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal,
+        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_authority_refusal,
+        vr_a_bound_write_by_a_non_reader_is_the_free_path_answer_without_an_owner,
     );
 }
 
@@ -1202,6 +1246,46 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
+/// D1 steps 5 and 6: authority first, then `final`. A caller who may write the property and may not read the object
+/// is told that it is set, by a removal as by a set; one who may neither write nor read gets `not-found`.
+async fn vr_a_writer_who_may_not_read_gets_property_final() {
+    const DROP_BOX: &str = r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (own, other, unset, closed) =
+                (fx.p("wnr-own"), fx.p("wnr-other"), fx.p("wnr-unset"), fx.p("wnr-closed"));
+            fx.seed_with_policy(&own, json!({"once":"v","k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&other, json!({"once":"v"}), DROP_BOX).await;
+            fx.seed_with_policy(&unset, json!({"k":"1"}), DROP_BOX).await;
+            fx.seed_with_policy(&closed, json!({"once":"v"}), OWNER_ONLY).await;
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {other} once w"),
+                format!("rmat {other} once"),
+            ] {
+                fx.refused(&own, &ops, StatusCode::CONFLICT, "property-final").await;
+            }
+            assert_eq!(fx.members(&own).await, json!({"once":"v","k":"1"}), "[{n}] nothing written");
+            assert_eq!(fx.members(&other).await, json!({"once":"v"}), "[{n}] nothing written");
+            for ops in [
+                "set once w".to_string(),
+                "rm once".to_string(),
+                format!("setat {closed} once w"),
+                format!("rmat {closed} once"),
+            ] {
+                let out = fx.run("bob", "run", &closed, &ops);
+                assert_eq!(code(&out[0]), "not-found", "[{n}] neither write nor read, {ops}: {out:?}");
+            }
+            assert_eq!(fx.members(&closed).await, json!({"once":"v"}), "[{n}] nothing written");
+            assert_eq!(fx.run("bob", "run", &unset, "rm once\nset once first"), ["ok", "ok"], "[{n}] never written");
+            assert_eq!(fx.members(&unset).await, json!({"once":"first","k":"1"}), "[{n}]");
+        }
+    }
+}
+
 #[test]
 fn vr_atomic_remove_decided_declared_final_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -1210,6 +1294,7 @@ fn vr_atomic_remove_decided_declared_final_cases() {
         vr_authority_is_decided_before_final_and_presence,
         vr_a_declared_write_acl_refuses_removal,
         vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+        vr_a_writer_who_may_not_read_gets_property_final,
     );
 }
 
@@ -1745,7 +1830,7 @@ async fn vr_a_removal_survives_a_restart_on_the_filesystem_store() {
 impl Fx {
     /// Deploy the probe component as `<root>/{id}:<verb>` (kind `action` or `function`) and declare
     /// `props` on it. Bob deploys, so the verb runs as its caller.
-    async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
+    pub(super) async fn deploy_probe(&self, wasm: &[u8], verb: &str, kind: &str, props: Option<&str>) {
         self.deploy_probe_on("{id}", wasm, verb, kind, props).await;
     }
     /// The same, on the route pattern `<root>/<pattern>` (`{id}` or `{p}/{c}`).
@@ -1773,7 +1858,14 @@ impl Fx {
         }
     }
     /// Invoke a deployed probe through the executor as `who`.
-    fn probe(&self, who: &str, verb: &str, kind: VerbKind, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
+    pub(super) fn probe(
+        &self,
+        who: &str,
+        verb: &str,
+        kind: VerbKind,
+        path: &str,
+        ops: &str,
+    ) -> Result<Vec<String>, InvokeError> {
         let out = self.exec.invoke(&format!("{path}:{verb}"), Some(kind), &principal(who), ops.as_bytes().to_vec())?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
@@ -1966,7 +2058,7 @@ fn removing(name: &str) -> std::collections::BTreeSet<String> {
     std::iter::once(name.to_string()).collect()
 }
 
-/// The write core, called as the verb tier calls it (`verb_remove = true`).
+/// The write core, called as the verb tier calls it (`never_creates = true`).
 fn core_verb_remove(fx: &Fx, who: &str, path: &str, name: &str) -> Result<bool, InvokeError> {
     fx.exec.ctx().write_object_props_as(
         path,
@@ -2044,7 +2136,7 @@ async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
     }
 }
 
-/// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
+/// The data plane's `"$policy": null` (`never_creates = false`) still removes the policy.
 async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     for b in backends() {
         let n = b.name;

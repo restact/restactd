@@ -41,8 +41,7 @@ any other method on an object path (`PATCH` and `POST` without an accessor inclu
 the name is unknown and refused the same way (ADR-0207, ADR-0216 D6). So is any value on a verb property ([below](#a-verb-property-refuses-the-parameter-restactd2562)).
 
 **D4. Where a delete removes no verb.** Under `implicit`, and where a deployed accessor serves the DELETE (ADR-0208), the
-condition always holds. The accessor never receives the parameter. A secrets mount follows the rule of D1, before the
-backend is called.
+condition always holds. The accessor never receives the parameter.
 
 **D5. The token.** `delete-refuse-cascade` is advertised in both binding modes and has no switch, since the parameter can
 only refuse.

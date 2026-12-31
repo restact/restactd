@@ -6,7 +6,7 @@
 //! 2. a delegated owner code act may resume a paused hook (not testable here: it needs the
 //!    unmerged ADR-0109 stack; the owner-act resume is pinned by tests 20 and 21);
 //! 3. there is NO feature token beyond `admin-reown` for the removal itself (D6);
-//! 4. reown SKIPS secret-mount slots and counts them (`skipped.secretSlots`).
+//! 4. reown leaves every secret and counts them (`skipped.secrets`).
 //!
 //! The review notes from Task B also ride here: reown takes the same per-verb critical section
 //! as a policy `PUT` (test 31 races it against one) and a `set_policy` conflict must never
@@ -31,7 +31,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{backends, state_on, token, uniq, SECRET};
-use crate::tests::http_tests::{with_reown_policy, with_secrets};
+use crate::tests::http_tests::with_reown_policy;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -742,7 +742,7 @@ async fn reown_never_selects_native_verbs() {
         let tag = new_tag();
         let acme = format!("ws{tag}/acme");
         let route = format!("{acme}:nat");
-        // A native (embedder-registered) verb owned by bob under the mount.
+        // A native (embedder-registered) verb owned by bob under the path.
         let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
         exec.register_native_verb(
             &route,
@@ -795,41 +795,36 @@ fn reown_exact_path_moves_other_selects_cases() {
 }
 
 // 16
-async fn reown_skips_and_counts_secret_slots() {
-    let tag = new_tag();
-    let ws = format!("ws/s{tag}");
-    let slot = format!("{ws}/secrets/key");
-    let dir = crate::secrets::test_dirs::private_tempdir();
-    let backend = crate::secrets::FileSecretsBackend::open(dir.path().join("secrets.json")).expect("secrets backend");
-    let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
-    exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.store = store.clone();
-    let st = with_secrets(Arc::new(st), "ws/{ws}/secrets/{name}", Arc::new(backend));
-    let st = with_reown_policy(st, &["sub:op"]);
-
+async fn reown_leaves_and_counts_secrets() {
+    use crate::tests::secrets_rig::{record, rig, store_secret};
+    let mut r = rig();
+    let ws = format!("ws/s{}", new_tag());
+    // Bob's secrets at the path and below it; one of his elsewhere and one of carol's do not count.
+    for (owner, name) in
+        [("bob", ws.clone()), ("bob", format!("{ws}/key")), ("bob", format!("{ws}x")), ("carol", format!("{ws}/hers"))]
+    {
+        store_secret(&r.exec, owner, &name, "sk-reown-0123456789", &[]).expect("a secret");
+    }
+    let st = std::sync::Arc::get_mut(&mut r.st).expect("the rig holds the one state");
+    st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
+    let st = &r.st;
     let put =
-        raw(&st, "PUT", &format!("/act/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        raw(st, "PUT", &format!("/act/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
-    // Bob's value-less slot under the mount, written as the store holds it.
-    let attrs: crate::store::Attrs =
-        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())]
-            .into_iter()
-            .map(|(k, v)| (k, serde_json::Value::from(v)))
-            .collect();
-    store.put_attrs(&slot, &attrs).expect("seed the slot");
+    let held = r.vault.calls("put");
 
-    let body = json!({"from": "bob", "to": "alice", "path": ws, "subtree": true});
-    let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.json["skipped"]["secretSlots"], json!(1), "{}", r.text);
-    assert_eq!(r.json["objects"], json!(1), "the workspace object moves, the slot does not: {}", r.text);
-    let after = store.get_attrs(&slot).expect("read the slot");
-    assert_eq!(after.str_of("$owner"), Some("bob"), "the slot is still bob's: {after:?}");
-    let ws_after = store.get_attrs(&ws).expect("read the workspace object");
-    assert_eq!(ws_after.str_of("$owner"), Some("alice"));
+    for (dry, subtree, secrets) in [(true, true, 2), (false, false, 1), (false, true, 2)] {
+        let body = json!({"from": "bob", "to": "alice", "path": ws, "subtree": subtree, "dryRun": dry}).to_string();
+        let moved = raw(st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await;
+        assert_eq!(moved.status, StatusCode::OK, "{}", moved.text);
+        assert_eq!(moved.json["skipped"], json!({ "secrets": secrets }), "dry={dry} subtree={subtree}: {}", moved.text);
+    }
+    assert_eq!(r.store.get_attrs(&ws).expect("the object").str_of("$owner"), Some("alice"), "the object moved");
+    for name in [ws.clone(), format!("{ws}/key"), format!("{ws}x")] {
+        assert_eq!(record(&r, &name).str_of("$owner"), Some("bob"), "{name} is still bob's");
+        assert_eq!(r.vault.versions(&name).len(), 1, "{name} keeps its value");
+    }
+    assert_eq!(r.vault.calls("put"), held, "no value was written");
 }
 
 // ---- per-verb effects -------------------------------------------------------------------
@@ -957,7 +952,7 @@ async fn reown_keeps_actions_deployed_by_and_history() {
 fn reown_skips_counts_runs_moved_actions_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        reown_skips_and_counts_secret_slots,
+        reown_leaves_and_counts_secrets,
         reown_clears_runs_as_and_invoker_grant,
         reown_pauses_a_moved_hook,
         reown_keeps_actions_deployed_by_and_history,
@@ -2345,24 +2340,8 @@ impl Executor for ConflictExec {
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
     }
-    fn secret_seal(
-        &self,
-        p: &str,
-        who: &crate::auth::Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        if_version: Option<&str>,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
-        self.inner.secret_seal(p, who, value, if_version, origin)
-    }
-    fn secret_mount_delete(
-        &self,
-        p: &str,
-        who: &crate::auth::Principal,
-        pre: &crate::Preconditions,
-        cascade: bool,
-    ) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(p, who, pre, cascade)
+    fn secrets(&self) -> &crate::wasm_exec::ExecCtx {
+        self.inner.secrets()
     }
 }
 

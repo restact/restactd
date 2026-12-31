@@ -130,8 +130,8 @@ Both formats use the same exit codes and stderr. Only the table supports
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
   server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
   without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
-  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
-  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
+  the anonymous caller's key. The webhook check also needs `secrets-management`, to store
+  its key, and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
@@ -140,7 +140,7 @@ Both formats use the same exit codes and stderr. Only the table supports
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
   cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
-  wall-clock limit, wildcard targets, runs-as-owner); capability
+  wall-clock limit, limited calls (`OPT/COMPLIMIT-*`), wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
@@ -150,8 +150,8 @@ Both formats use the same exit codes and stderr. Only the table supports
   discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
   Four rules of their own: `PUT`, `PATCH` and `DELETE` at a verb's address are refused and run nothing
   (`CORE/METH-09`); a prefix longer than a server's path limit lists and queries nothing without a refusal
-  (`OPT/OBJLIST-PREFIX-02`, `OPT/OBJQUERY-PREFIX-02`); a secret reference's `connectors` and `verifiers` come
-  only from what it stores (`OPT/SECRETS-LISTS-*`, with `RESTACT_CONFORMANCE_SECRETS_PATH`); and an MCP result of
+  (`OPT/OBJLIST-PREFIX-02`, `OPT/OBJQUERY-PREFIX-02`); a secret's `connectors` and `verifiers` come
+  only from what it stores (`OPT/SECRETS-LISTS-*`); and an MCP result of
   a verb that declares no media type is text, not structured content (`OPT/MCP-RESULT-UNDECLARED`).
   Also covered: delegated tokens and client actors (`AUTHZ/DELEG-*`); verb subscriptions
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
@@ -177,6 +177,13 @@ Both formats use the same exit codes and stderr. Only the table supports
 The script builds the host, runner and fixtures. It runs the suite against both
 the in-process executor and the process-isolation worker
 ([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md)).
+
+To run it against a host on PostgreSQL, name the `postgres` leg and give the script an admin URL on a PostgreSQL server.
+The script creates a database for each host it starts and drops it afterwards.
+
+```sh
+RESTACT_CONFORMANCE_LEGS=postgres RESTACT_DATABASE_URL=postgres://postgres:restact@127.0.0.1:5433/restact ./scripts/conformance-test.sh
+```
 
 **Test another server.** Run the conformance binary with these settings.
 
@@ -245,14 +252,14 @@ shows 0 ms. The output is unchanged when the variable is unset or has any other 
 
 **Schedules.** The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
-**Object binding.** Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `OPT/DELETE-REFUSE-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. Under `strict`, `AUTHZ/REDEPLOY-GRANTEE`, `AUTHZ/REDEPLOY-MANAGE-403` and `OPT/VERB-OWNED-04` run a coupled variant, because a non-owner cannot deploy onto another principal's object: alice shares the object with bob through its `$policy`, and bob's write to her verb is a rollback. All three need `RESTACT_TOKEN_ALICE`, `RESTACT_TOKEN_BOB`, `code-management` and `object-policy`; `AUTHZ/REDEPLOY-GRANTEE` and `OPT/VERB-OWNED-04` also need `verb-history` (and the latter `verb-owned-by-caller`), and a missing token skips the check. The runner asks the verb's properties by `OPTIONS` first: a server whose `history`, `rollback` or `code` (`PUT`) property is missing also skips those two, a missing `policy` (`GET`, `PUT`) skips all three, and a missing `code` `DELETE` skips `AUTHZ/REDEPLOY-MANAGE-403`. Without `verb-history` or one of those properties, `AUTHZ/REDEPLOY-MANAGE-403` still runs and notes that its control did not. Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`204`), and skips where the server has no rollback (under either binding it also skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
+**Object binding.** Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `OPT/DELETE-REFUSE-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/REDEPLOY-NONREADER-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. `AUTHZ/REDEPLOY-NONREADER-409` (needs `object-policy`) deploys as bob over alice's verb on an object bob may not read, rolls it back where the server serves a rollback, and compares each answer with that of a path that holds no object; `AUTHZ/REDEPLOY-NONGRANTEE-403` does the same deploy on an object bob may read. Under `strict`, `AUTHZ/REDEPLOY-GRANTEE`, `AUTHZ/REDEPLOY-MANAGE-403` and `OPT/VERB-OWNED-04` run a coupled variant, because a non-owner cannot deploy onto another principal's object: alice shares the object with bob through its `$policy`, and bob's write to her verb is a rollback. All three need `RESTACT_TOKEN_ALICE`, `RESTACT_TOKEN_BOB`, `code-management` and `object-policy`; `AUTHZ/REDEPLOY-GRANTEE` and `OPT/VERB-OWNED-04` also need `verb-history` (and the latter `verb-owned-by-caller`), and a missing token skips the check. The runner asks the verb's properties by `OPTIONS` first: a server whose `history`, `rollback` or `code` (`PUT`) property is missing also skips those two, a missing `policy` (`GET`, `PUT`) skips all three, and a missing `code` `DELETE` skips `AUTHZ/REDEPLOY-MANAGE-403`. Without `verb-history` or one of those properties, `AUTHZ/REDEPLOY-MANAGE-403` still runs and notes that its control did not. Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`200` or `204`), and skips where the server has no rollback (under either binding it also skips where `OPTIONS` shows no `PUT` on the hook's `policy` or `code`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
 
 **Select checks.** `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `OPT/DELETE-REFUSE-CASCADE`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/CASCADE-REFUSE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
-description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
-secrets mount for the delegated `seal` checks (`AUTHZ/DELEG-SECRET-*`) and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal and the owner-only birth policy).
+description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. The secrets items are `OPT/SECRETS-*` and
+`AUTHZ/DELEG-SECRET-VALUE`, gated on `secrets-management`; `OPT/SECRETS-ABSENT` runs on a server without it. `OPT/SECRETS-BIND-CONNECTOR` also needs `llm-connector` and `RESTACT_CONFORMANCE_LLM_PORT`.
 
 ## Status
 

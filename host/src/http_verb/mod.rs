@@ -139,8 +139,8 @@ pub(crate) struct EnvValues<'a> {
     /// Every header authentication reads, with the variable that names it, as [`identity_headers`]
     /// resolved them; it joins the deny and labels the boot line for a dropped default.
     pub(crate) identity: Vec<IdentityHeader>,
-    /// A secrets mount is configured.
-    pub(crate) secrets_mount: bool,
+    /// A secret can be looked up: the server's own secrets are configured, or the embedder registered a lookup.
+    pub(crate) secrets_in_service: bool,
     pub(crate) webhook_max_body: Option<&'a str>,
 }
 
@@ -164,6 +164,8 @@ pub(crate) struct WebhookConfig {
     pub(crate) max_body_bytes: usize,
     /// Step 6's blocking-thread bound, shared by every delivery on this node.
     pub(crate) mac: webhook::verify::MacGate,
+    /// Step 5's bound on the calls of an embedder's lookup.
+    pub(crate) lookups: webhook::verify::MacGate,
     /// Limits the audit lines a sender can trigger for free (steps 1 to 4).
     pub(crate) audit: webhook::verify::AuditLimiter,
 }
@@ -180,6 +182,7 @@ impl WebhookConfig {
         Self {
             max_body_bytes,
             mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)),
+            lookups: webhook::verify::MacGate::new(webhook::verify::LOOKUP_PERMITS),
             audit: webhook::verify::default_audit_limiter(),
         }
     }
@@ -384,17 +387,18 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     }
     tracing::info!(target: crate::telemetry::facade::TARGET_BOOT, "HTTP verbs: request-header ceiling is {}", ceiling.join(", "));
     // Only an operator's explicit setting warrants these; a default is not one.
-    if webhook && v.webhook.is_some() && !v.secrets_mount {
+    if webhook && v.webhook.is_some() && !v.secrets_in_service {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
+            "warning: {ENV_WEBHOOK} is on but there is neither a RESTACT_SECRETS_URL nor an embedder's HostBuilder::secret_lookup, so webhook verification is not offered"
         );
     }
     Ok(Some(HttpVerbsConfig {
         ceiling: std::sync::Arc::new(ceiling),
         redirect_origins,
         deny: std::sync::Arc::new(deny),
-        webhooks: (webhook && v.secrets_mount).then(|| WebhookConfig::new(max_body.unwrap_or(WEBHOOK_BODY_CEILING))),
+        webhooks: (webhook && v.secrets_in_service)
+            .then(|| WebhookConfig::new(max_body.unwrap_or(WEBHOOK_BODY_CEILING))),
     }))
 }
 
@@ -452,10 +456,10 @@ pub(crate) fn identity_headers(
 }
 
 /// Read the switches and lists from the environment. A bad value is a boot refusal naming the
-/// variable. `secrets_mount` is whether the boot-verified secrets backend is open, and
+/// variable. `secrets_in_service` is whether a secret can be looked up at all, and
 /// `identity_headers` the names [`identity_headers`] resolved.
 pub(crate) fn config_from_env(
-    secrets_mount: bool,
+    secrets_in_service: bool,
     identity_headers: Vec<IdentityHeader>,
 ) -> Result<Option<HttpVerbsConfig>, String> {
     let get = |k: &str| crate::env_set(k);
@@ -468,7 +472,7 @@ pub(crate) fn config_from_env(
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
         identity: identity_headers,
-        secrets_mount,
+        secrets_in_service,
         webhook_max_body: webhook_max_body.as_deref(),
     };
     config_from_values(&values)
@@ -668,8 +672,11 @@ pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result
                 return at("verify", "verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'");
             }
             match secret {
-                Some(s) if !s.is_empty() => Ok(VerifyParam::Set { scheme: scheme.to_string(), secret: s.to_string() }),
-                _ => at("verify", "verify needs verify_secret, the path of the secret reference holding the key"),
+                Some(s) if !s.is_empty() => Ok(VerifyParam::Set {
+                    scheme: scheme.to_string(),
+                    secret: crate::wasm_exec::without_leading_slash(s).to_string(),
+                }),
+                _ => at("verify", "verify needs verify_secret, the name of the secret holding the key"),
             }
         }
     }

@@ -66,7 +66,7 @@ fn env<'a>(handlers: &'a str, webhook: &'a str, max_body: Option<&'a str>) -> En
     EnvValues {
         handlers: Some(handlers),
         webhook: Some(webhook),
-        secrets_mount: true,
+        secrets_in_service: true,
         webhook_max_body: max_body,
         ..Default::default()
     }
@@ -117,7 +117,7 @@ fn a_valid_body_cap_nothing_reads_is_named_by_the_resolved_state() {
 
 #[cfg(feature = "otel")]
 mod otel {
-    use super::super::verify::{delivery_labels, AuditLimiter, DELIVERIES_COUNTER};
+    use super::super::verify::{delivery_labels, AuditLimiter, AuditReason, DeliveryOutcome, DELIVERIES_COUNTER};
     use crate::quota::{ManualClock, QuotaClock};
     use std::sync::Arc;
     use std::time::Duration;
@@ -128,7 +128,7 @@ mod otel {
     fn the_deliveries_counter_has_three_labels_and_none_names_a_route() {
         // Two pieces: the facade pin forbids a `restact.` literal outside the facade file.
         assert_eq!(DELIVERIES_COUNTER, concat!("restact", ".webhook.deliveries"));
-        let labels = delivery_labels("github", "refused", "mismatch");
+        let labels = delivery_labels("github", DeliveryOutcome::Refused, AuditReason::Mismatch);
         let keys: Vec<&str> = labels.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["scheme", "outcome", "reason"]);
         assert_eq!(labels[0].1, "github");
@@ -142,12 +142,12 @@ mod otel {
     fn steps_1_to_4_audit_lines_are_limited_per_reason_and_the_surplus_is_counted() {
         let clock = ManualClock::new();
         let lim = AuditLimiter::new(3, Duration::from_secs(60), clock.clone() as Arc<dyn QuotaClock>);
-        let admitted = (0..10).filter(|_| lim.admit("mismatch")).count();
+        let admitted = (0..10).filter(|_| lim.admit(AuditReason::TooLarge)).count();
         assert_eq!(admitted, 3, "three lines in the window");
         assert_eq!(lim.dropped(), 7, "the rest are counted");
-        assert!(lim.admit("missing-header"), "another reason has its own window");
+        assert!(lim.admit(AuditReason::MissingHeader), "another reason has its own window");
         clock.advance(Duration::from_secs(61));
-        assert!(lim.admit("mismatch"), "the window reopened");
+        assert!(lim.admit(AuditReason::TooLarge), "the window reopened");
         assert_eq!(lim.dropped(), 7);
     }
 }

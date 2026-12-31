@@ -9,15 +9,12 @@
 //!
 //! Deliveries are signed here with `ring::hmac`, never with the code under test. Verbs are JavaScript
 //! sources. A slow verb waits on a latch object the cell releases, so no cell sleeps for a verb.
-//! The end-to-end socket cases (413, 408, key rotation through the mount) belong to
+//! The end-to-end socket cases (413, 408, key rotation by a new value) belong to
 //! `scripts/webhook-test.sh`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,20 +22,18 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use zeroize::Zeroizing;
 
 use crate::app_state::AppState;
 use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::{config_from_values, EnvValues};
-use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{FsStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, token_with, uniq, SECRET};
-use crate::tests::test_support::seal;
+use crate::tests::secrets_rig::Vault;
+use crate::wasm_exec::secret_records::{record_key, SecretWrite};
 use crate::wasm_exec::WasmtimeExecutor;
 use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
 
-const MOUNT: &str = "ws/{ws}/secrets/{name}";
 pub(crate) const KEY: &str = "0123456789abcdef0123456789abcdef";
 // Spelled in two pieces: the facade pin forbids a `restact.` literal outside the facade file.
 const AUDIT_TARGET: &str = concat!("restact", ".webhook.audit");
@@ -90,39 +85,6 @@ fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
         ("x-slack-request-timestamp".into(), ts.to_string()),
         ("x-slack-signature".into(), format!("v0={}", mac(key.as_bytes(), &signed))),
     ]
-}
-
-// ---- a counting secrets backend -------------------------------------------------------------------
-
-#[derive(Default)]
-pub(crate) struct Counting {
-    map: Mutex<HashMap<String, Vec<u8>>>,
-    resolves: AtomicUsize,
-}
-
-impl SecretsBackend for Counting {
-    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
-        self.map.lock().unwrap().insert(key.to_string(), value.to_vec());
-        Ok(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
-    }
-    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
-        let has = self.map.lock().unwrap().contains_key(key);
-        Ok(has.then_some(SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 }))
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.map.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.resolves.fetch_add(1, Ordering::SeqCst);
-        Ok(self.map.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone())))
-    }
-    fn ping(&self) -> io::Result<()> {
-        Ok(())
-    }
-    fn label(&self) -> &'static str {
-        "counting (webhook verify tests)"
-    }
 }
 
 // ---- the host -----------------------------------------------------------------------------------------
@@ -182,7 +144,7 @@ impl Opts {
 
 pub(crate) struct Rig {
     pub(crate) st: Arc<AppState>,
-    backend: Arc<Counting>,
+    backend: Arc<Vault>,
     quotas: Arc<crate::quota::Quotas>,
     dir: tempfile::TempDir,
     /// The injected-fault wrapper around the store, when the cell asked for one.
@@ -225,7 +187,7 @@ impl Rig {
         keep: Vec<Box<dyn std::any::Any>>,
     ) -> Rig {
         store.page_token_key(&[7u8; 32]).expect("page-token key");
-        let backend = Arc::new(Counting::default());
+        let backend = Arc::new(Vault::default());
         let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(backend.clone());
         let egress = match crate::egress::decide_egress_boot(
             Some("api.example.com:443"),
@@ -268,8 +230,6 @@ impl Rig {
         }
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
-        inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-        inner.pin_secret_seal(MOUNT);
         inner.set_secrets_backend(wrapped.clone());
         let checks = o.checks.and_then(|b| {
             let served = crate::site_checks::registry::Served { process_isolation: false };
@@ -303,7 +263,6 @@ impl Rig {
         st.store = store;
         st.shared = shared;
         st.egress = Some(egress);
-        st.secrets_mount = Some(MOUNT.to_string());
         st.secrets_backend = Some(wrapped);
         st.webhook_keys = Some(cache);
         st.mcp_enabled = o.mcp;
@@ -314,7 +273,7 @@ impl Rig {
         st.http_verbs = config_from_values(&EnvValues {
             handlers: Some("1"),
             webhook: Some("1"),
-            secrets_mount: true,
+            secrets_in_service: true,
             ..Default::default()
         })
         .expect("the switches parse");
@@ -350,7 +309,7 @@ impl Rig {
     }
 
     fn resolves(&self) -> usize {
-        self.backend.resolves.load(Ordering::SeqCst)
+        self.backend.calls("resolve")
     }
 
     /// The identities the replay guard holds for `owner`, pending and accepted.
@@ -465,7 +424,7 @@ fn entry(route: &str, owner: &str) -> String {
     format!(r#"{{"route":"{route}","owner":"{owner}"}}"#)
 }
 
-/// A secret under the mount written by `who`; `verifiers` is the member's text.
+/// A secret written by `who`; `verifiers` is the member's JSON.
 async fn put_ref(st: &Arc<AppState>, who: &str, value: &str, verifiers: Option<&str>) -> String {
     let path = format!("ws/1/secrets/{}", uniq("k"));
     write_ref(st, who, &path, value, verifiers).await;
@@ -473,13 +432,13 @@ async fn put_ref(st: &Arc<AppState>, who: &str, value: &str, verifiers: Option<&
 }
 
 async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verifiers: Option<&str>) {
+    let mut body = json!({ "value": value });
     if let Some(v) = verifiers {
-        let body = json_bytes(&json!({ "verifiers": v }));
-        let r = send(st, "PUT", &format!("/act/{path}"), Some(&token(who)), "application/json", body, &[]).await;
-        assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+        body["verifiers"] = serde_json::from_str(v).expect("a JSON list");
     }
-    let (status, text) = seal(st, Some(&token(who)), path, value).await;
-    assert!(status.is_success(), "setup: the value is written: {status} {text}");
+    let uri = format!("/secrets/{path}");
+    let r = send(st, "PUT", &uri, Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
+    assert!(r.status.is_success(), "setup: the secret is written: {}", r.status);
 }
 
 /// Deploy `src` at a fresh `<ns>:recv` as a verify-gated action of `who`, with a bound, long-enough key.
@@ -806,14 +765,14 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
         let d = send(
             &rig.st,
             "DELETE",
-            &format!("/act/{}", g.reference),
+            &format!("/secrets/{}", g.reference),
             Some(&token("alice")),
             "application/json",
             Vec::new(),
             &[],
         )
         .await;
-        assert!(d.status.is_success(), "[{be:?}] setup: {} {}", d.status, d.text);
+        assert!(d.status.is_success(), "[{be:?}] setup: {}", d.status);
         answers.push(("reference deleted", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
 
         // A key shorter than 16 bytes.
@@ -830,9 +789,9 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
             rig.st.store.put_attrs(path, &attrs).expect("plant");
         };
         set("ws/1", r#"{"read":["sub:alice"],"inherit":["read"]}"#);
-        set(&g.reference, r#"{"read":["owner","inherited"]}"#);
+        set(&record_key(&g.reference), r#"{"read":["owner","inherited"]}"#);
         let alice = crate::wasm_exec::registrant_principal("alice");
-        assert!(rig.st.exec.object_get_checked(&g.reference, &alice).expect("read").is_some(), "[{be:?}] control");
+        assert!(rig.st.exec.secrets().secret_get(&g.reference, &alice).expect("read").is_some(), "[{be:?}] control");
         let before = rig.resolves();
         answers.push(("read through a folder only", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
         assert_eq!(rig.resolves(), before, "[{be:?}] refused with no key lookup");
@@ -849,6 +808,79 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
             );
         }
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no step-5 refusal took a claim");
+    }
+}
+
+/// Another node changes a secret, so nothing tells this node's key cache. The version in the record does.
+async fn a_kept_key_serves_only_the_version_the_record_names() {
+    const NEW: &str = "another-key-0123456789abcdef";
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let send = |n: u8, key: &'static str| {
+            let body = format!(r#"{{"d":{n}}}"#).into_bytes();
+            let (st, route) = (rig.st.clone(), g.route.clone());
+            async move { deliver(&st, &route, &body, &github(key, &body)).await }
+        };
+        let record = |version: Option<&str>| {
+            let mut attrs = rig.st.store.get_attrs(&record_key(&g.reference)).expect("read");
+            attrs.remove("version");
+            attrs.extend(version.map(|v| ("version".to_string(), v.into())));
+            rig.st.store.put_attrs(&record_key(&g.reference), &attrs).expect("plant");
+        };
+        assert_eq!(send(1, KEY).await.status, StatusCode::OK, "[{be:?}] setup: the key is kept");
+
+        // Rotated: the new key counts at the next delivery, and the kept one no longer does.
+        rig.backend.hold(&g.reference, "next", NEW.as_bytes());
+        record(Some("next"));
+        assert_eq!(send(2, KEY).await.status, StatusCode::FORBIDDEN, "[{be:?}] the old key");
+        assert_eq!(send(3, NEW).await.status, StatusCode::OK, "[{be:?}] the new key");
+
+        // A record without a version, then one naming a version the backend lost: no key at all, kept or stored.
+        for (what, version) in [("no version", None), ("a version nothing has", Some("lost"))] {
+            record(version);
+            for (n, key) in [(4, KEY), (5, NEW)] {
+                let r = send(n, key).await;
+                assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {what}: {}", r.text);
+            }
+        }
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 2, "[{be:?}] two deliveries ran");
+    }
+}
+
+/// The secret is deleted and created again on another node, which tells this node's key cache nothing: the deleted key is
+/// refused at once.
+async fn a_key_deleted_and_created_again_on_another_node_stops_serving_here_at_once() {
+    const NEW: &str = "another-key-0123456789abcdef";
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let send = |n: u8, key: &'static str| {
+            let body = format!(r#"{{"d":{n}}}"#).into_bytes();
+            let (st, route) = (rig.st.clone(), g.route.clone());
+            async move { deliver(&st, &route, &body, &github(key, &body)).await }
+        };
+        let kept = send(1, KEY).await;
+        assert_eq!(kept.status, StatusCode::OK, "[{be:?}] setup: the key is kept: {}", kept.text);
+
+        // Its own executor on the same store and backend, without this node's cache.
+        let mut other = WasmtimeExecutor::new(rig.st.store.clone()).expect("executor");
+        other.set_secrets_backend(rig.backend.clone());
+        let (alice, always) = (crate::tests::secrets_rig::who("alice"), crate::Preconditions::default());
+        other.secrets().secret_delete(&g.reference, &alice, &always).expect("deleted there");
+        let verifiers: Value = serde_json::from_str(&format!("[{}]", entry(&g.route, "alice"))).unwrap();
+        let again = SecretWrite {
+            value: Some(zeroize::Zeroizing::new(NEW.as_bytes().to_vec())),
+            verifiers: Some(verifiers),
+            ..Default::default()
+        };
+        let origin = crate::ancestry_guard::CreateOrigin::REQUEST;
+        other.secrets().secret_put(&g.reference, &alice, &again, &always, origin).expect("created there");
+
+        let old = send(2, KEY).await;
+        assert_eq!(old.status, StatusCode::FORBIDDEN, "[{be:?}] the deleted key: {}", old.text);
+        let new = send(3, NEW).await;
+        assert_eq!(new.status, StatusCode::OK, "[{be:?}] the new key: {}", new.text);
     }
 }
 
@@ -870,18 +902,22 @@ async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
         };
         let set = put("/act/ws/1/secrets/%7Bid%7D:mark/props".into(), props).await;
         assert_eq!(set.status, StatusCode::NO_CONTENT, "[{be:?}] setup: {}", set.text);
-        let path = format!("/act/{}", g.reference);
+        let path = format!("/secrets/{}", g.reference);
         // A write merges, so the reference is made again without its list.
         let gone = send(&rig.st, "DELETE", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
         assert!(gone.status.is_success(), "[{be:?}] setup: {}", gone.text);
         write_ref(&rig.st, "alice", &g.reference, KEY, None).await;
         let shown = send(&rig.st, "GET", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
         assert_eq!(shown.status, StatusCode::OK, "[{be:?}] {}", shown.text);
-        assert!(shown.json.get("verifiers").is_none(), "[{be:?}] GET shows no list: {}", shown.text);
+        assert_eq!(shown.json["verifiers"], json!([]), "[{be:?}] GET shows no list: {}", shown.text);
 
-        for from in ["the default", "an ancestor"] {
-            if from == "an ancestor" {
-                let set = put("/act/ws/1/secrets".into(), json!({ "verifiers": listed })).await;
+        for (from, object) in [
+            ("the default", None),
+            ("an ancestor", Some("ws/1/secrets")),
+            ("an object of its name", Some(&*g.reference)),
+        ] {
+            if let Some(object) = object {
+                let set = put(format!("/act/{object}"), json!({ "verifiers": listed })).await;
                 assert!(set.status.is_success(), "[{be:?}] setup: {}", set.text);
             }
             let before = rig.resolves();
@@ -892,8 +928,8 @@ async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
             assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] {from}: nothing ran");
         }
 
-        // Control: the same list stored on the reference.
-        let set = put(path, json!({ "verifiers": listed })).await;
+        // Control: the same list stored on the secret.
+        let set = put(path, json!({ "verifiers": [{ "route": g.route, "owner": "alice" }] })).await;
         assert!(set.status.is_success(), "[{be:?}] {}", set.text);
         let ok = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
         assert_eq!(ok.status, StatusCode::OK, "[{be:?}] control: {}", ok.text);
@@ -946,6 +982,8 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         each_step_4_reason_is_a_403_and_never_reaches_the_backend,
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
+        a_kept_key_serves_only_the_version_the_record_names,
+        a_key_deleted_and_created_again_on_another_node_stops_serving_here_at_once,
         a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );
@@ -1287,7 +1325,7 @@ async fn a_store_fault_reading_the_reference_is_audited_secret_unavailable() {
         let body = br#"{"d":1}"#;
         // The deploy check resolved the key once.
         let before = rig.resolves();
-        fault.fail_get_attrs(&g.reference);
+        fault.fail_get_attrs(&record_key(&g.reference));
         let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
         assert!(fault.injected() >= 1, "[{be:?}] the fault fired");
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", r.text);
@@ -1313,7 +1351,7 @@ async fn step_5s_reference_read_does_not_hold_the_reactor() {
     let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(Be::InProc) }) else { return };
     let fault = rig.fault.clone().expect("the rig wraps its store");
     let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
-    let park = fault.park_next_get_attrs(&g.reference);
+    let park = fault.park_next_get_attrs(&record_key(&g.reference));
     let forged = vec![
         ("x-hub-signature-256".to_string(), format!("sha256={}", "0".repeat(64))),
         ("x-github-event".to_string(), "push".to_string()),
@@ -1945,10 +1983,10 @@ async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fi
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
     let limiter = crate::http_verb::webhook::verify::default_audit_limiter();
-    let record = crate::http_verb::webhook::verify::record;
-    record(&limiter, "a b\nc\\d", "github", "refused", "mismatch", None);
-    record(&limiter, "r", "github", "unknown", "none", None);
-    record(&limiter, "r", "github", "released", "none", None);
+    use crate::http_verb::webhook::verify::{record, AuditReason, DeliveryOutcome};
+    record(&limiter, "a b\nc\\d", "github", DeliveryOutcome::Refused, AuditReason::Mismatch, None);
+    record(&limiter, "r", "github", DeliveryOutcome::Unknown, AuditReason::NoReason, None);
+    record(&limiter, "r", "github", DeliveryOutcome::Released, AuditReason::NoReason, None);
     let lines: Vec<String> = layer
         .events()
         .iter()
@@ -2169,13 +2207,20 @@ async fn a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads()
             t.elapsed()
         );
         assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full limiter");
-        assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full limiter");
+        assert_eq!(
+            reads_of(&rig, &record_key(&g.reference)),
+            0,
+            "[{be:?}] the secret-reference read ran under a full limiter"
+        );
 
         drop(held);
         let r = deliver(&rig.st, &g.route, body, &junk).await;
         assert_signature_invalid(&r, "does not match", &format!("[{be:?}] once the limiter frees"));
         assert!(reads_of(&rig, &acl) >= 1, "[{be:?}] the intercept did not see the execute check's read");
-        assert!(reads_of(&rig, &g.reference) >= 1, "[{be:?}] the intercept did not see the reference read");
+        assert!(
+            reads_of(&rig, &record_key(&g.reference)) >= 1,
+            "[{be:?}] the intercept did not see the reference read"
+        );
         assert_eq!(rig.st.read_limiter.available().0, 1, "[{be:?}] the permit is back");
     }
 }
@@ -2200,7 +2245,7 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
         .await;
         assert!(r.status.is_success(), "[{be:?}] setup: {}", r.text);
         let store = rig.fault.clone().expect("a fault store");
-        let park = store.park_next_get_attrs(&g.reference);
+        let park = store.park_next_get_attrs(&record_key(&g.reference));
         let body = br#"{"d":1}"#.to_vec();
         let total = rig.st.wasm_limiter.available_permits();
 
@@ -2257,7 +2302,11 @@ async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_
         assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
         assert_eq!(r.code(), "quota", "[{be:?}] {}", r.text);
         assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full share");
-        assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full share");
+        assert_eq!(
+            reads_of(&rig, &record_key(&g.reference)),
+            0,
+            "[{be:?}] the secret-reference read ran under a full share"
+        );
         assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] the refusal took nothing");
         drop(share);
         let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
@@ -2275,66 +2324,4 @@ async fn repeated_readers_entries_read_holds_anonymous_cases() {
         a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run,
         a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads,
     );
-}
-
-// ---- a stored verb of the reserved name ----------------------------------------------------------------
-
-/// Moves the stored record of `from` to `to`, as a definition stored before the name was reserved.
-fn move_record(rig: &Rig, from: &str, to: &str) {
-    let mut rec = rig.st.store.deployment(from).expect("read").expect("record");
-    rec.route = to.to_string();
-    rig.st.store.put_deployment(&rec).expect("write");
-    rig.st.store.delete_deployment(from).expect("delete");
-    rig.st.exec.reload_all();
-}
-
-/// While a mount is set the name is reserved (ADR-0087): a stored HTTP verb or webhook receiver called `seal`
-/// is `404` before any signature check.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stored_seal_that_is_a_webhook_receiver_is_404_before_any_signature_check() {
-    for be in BOTH {
-        let Some(rig) = Rig::open(Opts::new(be)) else { return };
-        let ns = uniq("t2330");
-        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
-        let entries = format!("[{},{}]", entry(&recv, "alice"), entry(&seal_route, "alice"));
-        let reference = put_ref(&rig.st, "alice", KEY, Some(&entries)).await;
-        deploy_gated(&rig.st, "alice", &recv, &reference, "github", RUN, "&runs_as=owner").await;
-        let first = br#"{"d":1}"#;
-        let res = deliver(&rig.st, &recv, first, &github(KEY, first)).await;
-        assert_eq!(res.status, StatusCode::OK, "[{be:?}] control: the receiver runs: {}", res.text);
-        move_record(&rig, &recv, &seal_route);
-
-        let before = (rig.resolves(), rig.held("alice"));
-        let body = br#"{"d":2}"#;
-        for (what, headers) in [
-            ("signed", github(KEY, body)),
-            ("redelivered", github(KEY, body)),
-            ("signed with another key", github("another-key-of-enough-length-0123456789", body)),
-            ("unsigned", Vec::new()),
-        ] {
-            let res = deliver(&rig.st, &seal_route, body, &headers).await;
-            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {what}: {}", res.text);
-            assert_eq!(res.code(), "not-found", "[{be:?}] {what}: {}", res.text);
-        }
-        assert_eq!((rig.resolves(), rig.held("alice")), before, "[{be:?}] no key was read and no delivery held");
-        assert_eq!(count(&rig.st, "alice", &ns).await, 1, "[{be:?}] only the control ran");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stored_seal_that_is_an_http_verb_is_404() {
-    for be in BOTH {
-        let Some(rig) = Rig::open(Opts::new(be)) else { return };
-        let ns = uniq("t2330");
-        let (recv, seal_route) = (format!("{ns}:recv"), format!("{ns}:seal"));
-        plain(&rig.st, "alice", &recv, "action", RUN, "&http=true").await;
-        move_record(&rig, &recv, &seal_route);
-        for method in ["POST", "GET", "OPTIONS"] {
-            let uri = path_of(&seal_route);
-            let res = send(&rig.st, method, &uri, Some(&token("alice")), "application/json", b"{}".to_vec(), &[]).await;
-            assert_eq!(res.status, StatusCode::NOT_FOUND, "[{be:?}] {method}: {}", res.text);
-            assert_eq!(res.code(), "not-found", "[{be:?}] {method}: {}", res.text);
-        }
-        assert_eq!(count(&rig.st, "alice", &ns).await, 0, "[{be:?}] it did not run");
-    }
 }

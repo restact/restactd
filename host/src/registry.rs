@@ -7,16 +7,21 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
+mod change_marks;
 mod property_rule;
+mod removal_trail;
+use change_marks::Marks;
 pub(crate) use property_rule::{rule_named, PropertyRule};
 use property_rule::{Candidate, Level};
+use removal_trail::Trail;
+pub(crate) use removal_trail::TrailMark;
 
 /// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
 /// already validated at the management plane. `None` = none declared.
@@ -47,19 +52,12 @@ pub(crate) mod work {
         pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
         pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
         pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
-        pub(super) static MOUNT_JOIN: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         SEG_EQ.with(|c| c.set(0));
         PATTERN_MATCH.with(|c| c.set(0));
         ENTRY_VISIT.with(|c| c.set(0));
-        MOUNT_JOIN.with(|c| c.set(0));
-    }
-
-    /// Concrete paths joined to ask whether they are on the secrets mount.
-    pub(crate) fn mount_join() -> u64 {
-        MOUNT_JOIN.with(Cell::get)
     }
 
     /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
@@ -420,8 +418,6 @@ pub enum NativeConflict {
     Key,
     /// The write would define a route that wins over a `Shadow::Deny` native on some path.
     Shadow,
-    /// The write names the verb `seal` while a secrets mount is set (ADR-0087).
-    Reserved,
 }
 
 /// The kind of write whose conflict with a native verb is asked for.
@@ -433,7 +429,7 @@ pub enum NativeWrite {
     Policy,
     /// Changes a definition that exists: `PUT :verb/props`.
     Edit,
-    /// `DELETE :verb/code`: the one write a reserved name admits.
+    /// `DELETE :verb/code`.
     Remove,
 }
 
@@ -563,47 +559,21 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
-    /// The server-provided `seal` of the secrets mount, kept outside the trie. While it is set the name is
-    /// the server's alone: no other definition of it resolves or is listed, at any path (ADR-0087).
-    pin: Option<Pin>,
-}
-
-/// The pinned entry and the mount pattern it answers, as configured.
-struct Pin {
-    pattern: String,
-    entry: Entry,
-}
-
-/// The one verb name the server pins.
-const PINNED_VERB: &str = "seal";
-
-/// Whether `verb` is the server's alone: the name `seal` while a secrets mount is set (ADR-0087).
-pub(crate) fn is_reserved_name(mount_set: bool, verb: &str) -> bool {
-    mount_set && verb == PINNED_VERB
-}
-
-impl Pin {
-    /// Whether `concrete` is a path on the mount.
-    fn on_mount(&self, concrete: &[&str]) -> bool {
-        // Length first, so a walk up a deep path joins one ancestor only.
-        if concrete.len() != self.entry.path.len() {
-            return false;
-        }
-        #[cfg(test)]
-        work::MOUNT_JOIN.with(|c| c.set(c.get() + 1));
-        crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
-    }
 }
 
 impl Entries {
     /// Whether a definition at exactly `path`, in one of `slots`, declares a `shared` property.
     fn shares_at(&self, path: &[Seg], slots: &[usize]) -> bool {
-        let shares = |e: &Entry| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+        self.entries_at(path, slots).any(|e| e.dv.data_properties.iter().any(|p| p.scope == PropScope::Shared))
+    }
+
+    /// The entries at exactly `path`, of any verb name, in one of `slots`.
+    fn entries_at<'a>(&'a self, path: &'a [Seg], slots: &'a [usize]) -> impl Iterator<Item = &'a Entry> {
         self.roots
             .values()
             .filter_map(|root| root.at(path))
             .flat_map(|node| slots.iter().filter_map(|s| node.slots[*s]))
-            .any(|stamp| self.by_stamp.get(&stamp).is_some_and(shares))
+            .filter_map(|stamp| self.by_stamp.get(&stamp))
     }
 
     /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
@@ -655,10 +625,6 @@ impl Entries {
         walk(self, root, q, None)
     }
 
-    fn reserved(&self, verb: &str) -> bool {
-        is_reserved_name(self.pin.is_some(), verb)
-    }
-
     /// The entry of the given kind at exactly `(path, verb)`.
     fn get(&self, path: &[Seg], verb: &str, native: bool) -> Option<&Entry> {
         let stamp = self.roots.get(verb)?.at(path)?.slots[usize::from(native)]?;
@@ -681,8 +647,8 @@ impl Entries {
         let e = self.by_stamp.remove(&stamp)?;
         self.dormant.remove(&stamp);
         if e.is_native {
-            // The upload under a removed native is live again, unless the name is reserved.
-            if let Some(s) = sibling.filter(|_| !self.reserved(verb)) {
+            // The upload under a removed native is live again.
+            if let Some(s) = sibling {
                 self.dormant.remove(&s);
             }
             if e.shadow_deny {
@@ -705,12 +671,8 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`, walking up the ancestry. A reserved name is answered
-    /// by the server on the mount's own paths and by nothing anywhere else.
+    /// The definition that answers `verb` on `concrete`, walking up the ancestry.
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        if self.reserved(verb) {
-            return self.pin.as_ref().filter(|p| p.on_mount(concrete)).map(|p| &p.entry);
-        }
         (0..=concrete.len()).rev().find_map(|anc_len| self.best(&concrete[..anc_len], verb))
     }
 
@@ -725,9 +687,6 @@ impl Entries {
         if let Some(s) = sibling {
             self.dormant.insert(if e.is_native { s } else { e.stamp });
         }
-        if self.reserved(&e.verb) {
-            self.dormant.insert(e.stamp);
-        }
         if e.is_native && e.shadow_deny {
             *self.deny_natives.entry(e.verb.clone()).or_default() += 1;
         }
@@ -741,7 +700,6 @@ impl Entries {
     /// a reset must not leave their keys open to a deployment.
     fn clear(&mut self) {
         let old = std::mem::take(self);
-        self.pin = old.pin;
         let natives: Vec<Entry> = old.by_stamp.into_values().filter(|e| e.is_native).collect();
         for e in natives {
             self.put(e);
@@ -826,6 +784,10 @@ pub struct Registry {
     warned: std::sync::Mutex<HashSet<String>>,
     /// Whether the registry may be judged against the store: see [`LIST_UNREAD`].
     state: std::sync::atomic::AtomicU64,
+    /// Which declarations changed. Set under `inner`'s write lock, so who resolves a new rule sees its mark.
+    marks: Marks,
+    /// Which declarations were removed, exactly. Pushed where `marks` is set.
+    trail: Trail,
 }
 
 impl Registry {
@@ -969,7 +931,81 @@ impl Registry {
     /// lock; every caller holds a wasm permit or a reset gate share, both held by the reset, except
     /// the seeder, which runs at boot or inside the reset's own reseed.
     pub fn clear(&self) {
-        self.inner.write_safe().clear();
+        let mut w = self.inner.write_safe();
+        for e in w.by_stamp.values().filter(|e| !e.is_native) {
+            self.mark_changed(&e.path, Some(&e.dv), None);
+        }
+        w.clear();
+    }
+
+    /// The number to hold later changes against; note it before reading a row.
+    pub(crate) fn declaration_mark(&self) -> u64 {
+        self.marks.last()
+    }
+
+    /// Whether a declaration of `name` that can apply to `object_path` may have changed since `noted`.
+    pub(crate) fn declaration_changed(&self, object_path: &str, name: &str, noted: u64) -> bool {
+        self.marks.changed_since(object_path.split('/').find(|s| !s.is_empty()), name, noted)
+    }
+
+    /// The mark to hold later removals against; note it before reading a row.
+    pub(crate) fn removal_mark(&self) -> TrailMark {
+        self.trail.mark()
+    }
+
+    /// Whether a declaration of `name` covering `object_path` was removed since `since` and none covers it now.
+    pub(crate) fn declaration_gone(&self, object_path: &str, name: &str, since: &TrailMark) -> bool {
+        since.removed(name, |p| pattern_could_resolve(p, &split_segments(object_path)))
+            && self.resolve_property(object_path, name).is_none()
+    }
+
+    /// Whether `stale` holds for `name`, or for a name the read lists of its rule at `object_path` take by
+    /// `prop:`. Nothing is asked, and no rule resolved, while the mark stands at `noted`.
+    pub(crate) fn any_read_name(
+        &self,
+        object_path: &str,
+        name: &str,
+        noted: u64,
+        mut stale: impl FnMut(&str) -> bool,
+    ) -> bool {
+        if self.declaration_mark() == noted {
+            return false;
+        }
+        // The rule first, then `name`: a rule that replaced the one the read was judged by has marked `name`.
+        let rule = self.resolve_property(object_path, name);
+        rule.is_some_and(|r| r.read_prop_names().any(&mut stale)) || stale(name)
+    }
+
+    /// [`Self::declaration_changed`] for all that judges a read of `name`.
+    pub(crate) fn read_changed(&self, object_path: &str, name: &str, noted: u64) -> bool {
+        self.any_read_name(object_path, name, noted, |n| self.declaration_changed(object_path, n, noted))
+    }
+
+    /// Marks each name whose declarations differ between the definition a key held and the one it holds now,
+    /// or all of both when the owner, which the rules name, differs.
+    fn mark_changed(&self, path: &[Seg], old: Option<&DeployedVerb>, new: Option<&DeployedVerb>) {
+        fn declared(dv: Option<&DeployedVerb>) -> &[Arc<PropertyDef>] {
+            dv.map_or(&[], |d| d.data_properties.as_slice())
+        }
+        let (before, after) = (declared(old), declared(new));
+        let same_owner = matches!((old, new), (Some(a), Some(b)) if a.policy.owner == b.policy.owner);
+        if same_owner && before == after {
+            return;
+        }
+        let first = match path.first() {
+            Some(Seg::Lit(l)) => Some(l.as_str()),
+            _ => None,
+        };
+        let differs = |p: &&Arc<PropertyDef>| {
+            let named = |d: &&Arc<PropertyDef>| d.name == p.name;
+            !(same_owner && before.iter().filter(named).eq(after.iter().filter(named)))
+        };
+        self.marks.set(first, before.iter().chain(after).filter(differs).map(|p| p.name.as_str()));
+        let removed: Vec<String> =
+            before.iter().filter(|p| !after.iter().any(|a| a.name == p.name)).map(|p| p.name.clone()).collect();
+        if !removed.is_empty() {
+            self.trail.push(path, removed);
+        }
     }
 
     /// The declaration of `name` at exactly `route`'s key, a native's before a dormant upload's. `natives_only`
@@ -1029,9 +1065,6 @@ impl Registry {
     pub fn native_conflict(&self, object_path: &str, verb: &str, write: NativeWrite) -> Option<NativeConflict> {
         let q = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        if r.reserved(verb) {
-            return (write != NativeWrite::Remove).then_some(NativeConflict::Reserved);
-        }
         if r.get(&q, verb, true).is_some() {
             return Some(NativeConflict::Key);
         }
@@ -1049,65 +1082,42 @@ impl Registry {
         self.inner.read_safe().shares_at(&parse_pattern(def_path), &[1])
     }
 
+    /// The first of the `missing` names that no definition at exactly `def_path` declares `shared`. With a `store`
+    /// (a host that spans nodes) uploads are asked of it, and only natives are read here.
+    pub(crate) fn undeclared_shared<'n>(
+        &self,
+        store: Option<&dyn crate::store::Store>,
+        def_path: &str,
+        mut missing: BTreeSet<&'n str>,
+    ) -> std::io::Result<Option<&'n str>> {
+        let at = parse_pattern(def_path);
+        // An upload dormant under a native still declares its properties, so both slots count.
+        let slots: &[usize] = if store.is_some() { &[1] } else { &[0, 1] };
+        {
+            let inner = self.inner.read_safe();
+            let declared = inner.entries_at(&at, slots).flat_map(|e| &e.dv.data_properties);
+            for p in declared.filter(|p| p.scope == PropScope::Shared) {
+                missing.remove(p.name.as_str());
+            }
+        }
+        if let Some(store) = store.filter(|_| !missing.is_empty()) {
+            let keep = |route: &str| parse_pattern(crate::wasm_exec::split_route(route).0) == at;
+            // Stored routes are canonical, so the pattern's own records share this prefix.
+            store.visit_declarations(&[format!("{}:", render_path(&at))], &keep, &mut |rec| {
+                for p in rec.declared.iter().filter(|p| PropScope::from_str(&p.scope) == PropScope::Shared) {
+                    missing.remove(p.name.as_str());
+                }
+            })?;
+        }
+        Ok(missing.first().copied())
+    }
+
     /// The rules in effect on `object_path` when a definition at exactly `def_path` declares a `shared` property,
     /// else `None`. The common `None` costs one trie walk per verb name and builds no rule.
     pub(crate) fn rules_if_shared_at(&self, object_path: &str, def_path: &str) -> Option<Vec<PropertyRule>> {
         // An upload dormant under a native still declares its properties, so both slots count.
         let declared = self.inner.read_safe().shares_at(&parse_pattern(def_path), &[0, 1]);
         declared.then(|| self.effective_properties(object_path))
-    }
-
-    /// Pin the server-provided `seal` (`dv`) on the mount `pattern`, reserving the name, and return the routes
-    /// of the stored definitions that stop being served, sorted.
-    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<String> {
-        // Read as `mount_matches` reads it, so the pin and every mount check agree.
-        let path = split_segments(pattern)
-            .into_iter()
-            .map(|s| if crate::secrets::is_wild_segment(s) { Seg::Wild } else { Seg::Lit(s.to_string()) })
-            .collect();
-        let entry = Entry {
-            path,
-            verb: PINNED_VERB.to_string(),
-            dv: Arc::new(dv),
-            is_native: true,
-            shadow_deny: true,
-            stamp: 0,
-        };
-        let pin = Pin { pattern: pattern.to_string(), entry };
-        let mut w = self.inner.write_safe();
-        w.pin = Some(pin);
-        let mut routes = Vec::new();
-        let mut hidden = Vec::new();
-        for (stamp, e) in &w.by_stamp {
-            if w.reserved(&e.verb) {
-                hidden.push(*stamp);
-                if !e.is_native {
-                    routes.push(render_route(&e.path, &e.verb));
-                }
-            }
-        }
-        w.dormant.extend(hidden);
-        routes.sort();
-        routes
-    }
-
-    /// Whether `verb` is reserved for the server (see `Entries::reserved`).
-    pub(crate) fn is_reserved(&self, verb: &str) -> bool {
-        self.inner.read_safe().reserved(verb)
-    }
-
-    /// The routes of the native verbs a reserved name hides, sorted; the server refuses to start with any.
-    pub(crate) fn reserved_natives(&self) -> Vec<String> {
-        let r = self.inner.read_safe();
-        let hidden = r.iter_all().filter(|e| e.is_native && r.reserved(&e.verb));
-        let mut routes: Vec<String> = hidden.map(|e| render_route(&e.path, &e.verb)).collect();
-        routes.sort();
-        routes
-    }
-
-    /// Whether `dv` is the pinned entry itself.
-    pub(crate) fn is_pin(&self, dv: &Arc<DeployedVerb>) -> bool {
-        self.inner.read_safe().pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.entry.dv, dv))
     }
 
     /// The canonical route of every uploaded entry, a dormant one included.
@@ -1140,8 +1150,10 @@ impl Registry {
                 tombs.remove(&(verb.to_string(), render_path(&path)));
             }
         }
+        let old = w.take(&path, verb, is_native);
+        self.mark_changed(&path, old.as_ref().map(|e| e.dv.as_ref()), Some(&dv));
         // A native default holds no stored component.
-        let replaced: Vec<String> = match w.take(&path, verb, is_native) {
+        let replaced: Vec<String> = match old {
             Some(old) if !is_native => vec![old.dv.sha256.clone()],
             _ => Vec::new(),
         };
@@ -1273,8 +1285,7 @@ impl Registry {
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        // Under a reserved name only the stored upload is at a key, and it is what a removal names.
-        let native = r.get(&pattern, verb, true).filter(|_| !r.reserved(verb));
+        let native = r.get(&pattern, verb, true);
         native.or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
@@ -1434,10 +1445,6 @@ impl Registry {
         failed: impl Iterator<Item = &'a str>,
     ) -> bool {
         let key = |p: &[Seg]| (p.len(), rank(p));
-        // No stored definition can resolve under a reserved name.
-        if self.is_reserved(verb) {
-            return false;
-        }
         let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
         let resolved = key(&parse_pattern(&resolved));
         let mut failed = failed;
@@ -1457,7 +1464,11 @@ impl Registry {
     /// Drop a native, as a host started without it would: no running host does this.
     #[cfg(test)]
     pub(crate) fn remove_native(&self, object_path: &str, verb: &str) -> bool {
-        self.inner.write_safe().take(&parse_pattern(object_path), verb, true).is_some()
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        let taken = w.take(&path, verb, true);
+        self.mark_changed(&path, taken.as_ref().map(|e| e.dv.as_ref()), None);
+        taken.is_some()
     }
 
     /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
@@ -1465,6 +1476,7 @@ impl Registry {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
         let taken = w.take(&path, verb, false);
+        self.mark_changed(&path, taken.as_ref().map(|e| e.dv.as_ref()), None);
         self.tombstone(path, verb.to_string());
         (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
     }
@@ -1477,6 +1489,7 @@ impl Registry {
             return (false, Vec::new());
         }
         let taken = w.take(&path, verb, false);
+        self.mark_changed(&path, taken.as_ref().map(|e| e.dv.as_ref()), None);
         (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
     }
 
@@ -2153,6 +2166,18 @@ mod tests {
         }
     }
 
+    /// Only a `shared` declaration at exactly the asked definition counts as one.
+    #[test]
+    fn an_instance_declaration_does_not_declare_a_shared_name() {
+        let r = Registry::new();
+        let shared = |name: &str| PropertyDef { scope: PropScope::Shared, ..pdef(name) };
+        r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title"), shared("count")]));
+        r.insert("docs", "list", dv_with_props(VerbKind::Function, vec![shared("title")]));
+        let ask = |name| r.undeclared_shared(None, "docs/{id}", BTreeSet::from([name])).expect("no store is read");
+        assert_eq!(ask("count"), None, "control: declared shared here");
+        assert_eq!(ask("title"), Some("title"), "instance here, and shared only at the parent");
+    }
+
     /// Reads and discovery share the stored declarations instead of copying them, unused defaults included
     /// (restactd#2360).
     #[test]
@@ -2251,6 +2276,141 @@ mod tests {
         let handler: crate::wasm_exec::NativeHandler =
             std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(Vec::new()));
         DeployedVerb { native: Some(handler), ..dv(kind) }
+    }
+
+    fn declaring(owner: &str, name: &str, read: crate::policy::Subject) -> DeployedVerb {
+        let mut p = pdef(name);
+        p.acl.read = vec![read];
+        let mut d = dv_with_props(VerbKind::Action, vec![p]);
+        d.policy.owner = owner.to_string();
+        d
+    }
+
+    /// `every_change_of_an_entry_marks_its_declarations`: each way the entries change, taken on its own.
+    #[test]
+    fn every_change_of_an_entry_marks_its_declarations() {
+        use crate::policy::Subject::{Owner, Public};
+        let r = Registry::new();
+        let marked = |what: &str, change: &dyn Fn()| {
+            let before = r.declaration_mark();
+            change();
+            assert!(r.declaration_changed("docs/1", "x", before), "{what}");
+        };
+        let put = |dv: DeployedVerb| {
+            r.insert("docs/{id}", "v", dv);
+        };
+        let native = || DeployedVerb { native: dv_native(VerbKind::Action).native, ..declaring("a", "x", Owner) };
+        marked("a first definition", &|| put(declaring("a", "x", Public)));
+        marked("another read list", &|| put(declaring("a", "x", Owner)));
+        marked("another owner", &|| put(declaring("b", "x", Owner)));
+        marked("a redeploy that drops it", &|| {
+            put(DeployedVerb { data_properties: Vec::new(), ..declaring("b", "x", Owner) })
+        });
+        marked("a native", &|| {
+            r.insert_native("docs/{id}", "n", native(), false);
+        });
+        marked("a native's removal", &|| {
+            r.remove_native("docs/{id}", "n");
+        });
+        put(declaring("a", "x", Public));
+        marked("a removal", &|| {
+            r.remove_exact_gone("docs/{id}", "v");
+        });
+        put(declaring("a", "x", Public));
+        marked("a reconcile's removal", &|| {
+            r.remove_exact_unless_newer_gone("docs/{id}", "v", r.mark());
+        });
+        put(declaring("a", "x", Public));
+        marked("a reset", &|| r.clear());
+    }
+
+    /// `equal_declarations_mark_nothing`: nor does a change that drops or moves no declaration.
+    #[test]
+    fn equal_declarations_mark_nothing() {
+        use crate::policy::Subject::Public;
+        let r = Registry::new();
+        let native = || DeployedVerb { native: dv_native(VerbKind::Action).native, ..declaring("a", "kept", Public) };
+        r.insert("docs/{id}", "v", declaring("a", "x", Public));
+        r.insert("docs/{id}", "w", declaring("b", "x", Public));
+        r.insert_native("docs/{id}", "n", native(), false);
+        let before = r.declaration_mark();
+        r.insert("docs/{id}", "v", declaring("a", "x", Public));
+        r.insert("docs/{id}", "w", declaring("b", "x", Public));
+        r.insert_native("docs/{id}", "n", native(), false);
+        r.remove_exact_gone("docs/{id}", "absent");
+        assert!(!r.remove_exact_unless_newer_gone("docs/{id}", "v", 0).0, "a newer entry stays");
+        r.insert("docs/{id}", "bare", dv(VerbKind::Action));
+        r.remove_exact_gone("docs/{id}", "bare");
+        assert_eq!(r.declaration_mark(), before, "nothing marked");
+        r.clear();
+        assert!(!r.declaration_changed("docs/1", "kept", before), "a reset keeps the natives");
+    }
+
+    /// `a_mark_reaches_the_name_and_the_tree_its_pattern_covers`: a wildcard first segment or the root covers all.
+    #[test]
+    fn a_mark_reaches_the_name_and_the_tree_its_pattern_covers() {
+        use crate::policy::Subject::Public;
+        let r = Registry::new();
+        let before = r.declaration_mark();
+        r.insert("docs/{id}", "v", declaring("a", "x", Public));
+        assert!(r.declaration_changed("docs/1", "x", before));
+        assert!(!r.declaration_changed("docs/1", "y", before), "another name");
+        assert!(!r.declaration_changed("notes/1", "x", before), "another tree");
+        let before = r.declaration_mark();
+        assert!(!r.declaration_changed("docs/1", "x", before), "nothing since");
+        r.insert("{kind}/{id}", "w", declaring("a", "x", Public));
+        assert!(r.declaration_changed("notes/1", "x", before), "a wildcard first segment");
+        let before = r.declaration_mark();
+        r.insert("", "z", declaring("a", "x", Public));
+        assert!(r.declaration_changed("notes/1", "x", before), "the root, from below");
+        assert!(r.declaration_changed("", "x", before), "the root itself");
+    }
+
+    /// Every way a definition goes records the names it declared; a changed or added declaration records none.
+    #[test]
+    fn the_trail_records_the_names_no_longer_declared() {
+        use crate::policy::Subject::{Owner, Public};
+        type Change = fn(&Registry);
+        let ways: [(&str, bool, Change); 5] = [
+            ("clear", false, |r| r.clear()),
+            ("insert over a definition", false, |r| {
+                r.insert("docs/{id}", "v", dv(VerbKind::Action));
+            }),
+            ("remove_native", true, |r| assert!(r.remove_native("docs/{id}", "v"))),
+            ("remove_exact_gone", false, |r| assert!(r.remove_exact_gone("docs/{id}", "v").0)),
+            ("remove_exact_unless_newer_gone", false, |r| {
+                assert!(r.remove_exact_unless_newer_gone("docs/{id}", "v", u64::MAX).0)
+            }),
+        ];
+        for (what, native, change) in ways {
+            let r = Registry::new();
+            if native {
+                let handler = dv_native(VerbKind::Action).native;
+                let declared = DeployedVerb { native: handler, ..declaring("a", "x", Public) };
+                r.insert_native("docs/{id}", "v", declared, false);
+            } else {
+                r.insert("docs/{id}", "v", declaring("a", "x", Public));
+            }
+            let since = r.removal_mark();
+            assert!(!since.removed("x", |_| true), "{what}: control: nothing removed yet");
+            change(&r);
+            assert!(since.removed("x", |_| true), "{what}");
+        }
+
+        let r = Registry::new();
+        r.insert("docs/{id}", "v", dv_with_props(VerbKind::Action, vec![pdef("x"), pdef("y")]));
+        let since = r.removal_mark();
+        let gone = |name: &str| since.removed(name, |_| true);
+        let mut changed = pdef("x");
+        changed.scope = crate::policy::PropScope::Shared;
+        changed.final_ = true;
+        changed.acl.read = vec![Owner];
+        let mut dv = dv_with_props(VerbKind::Action, vec![changed, pdef("y"), pdef("z")]);
+        dv.policy.owner = "another".to_string();
+        r.insert("docs/{id}", "v", dv);
+        assert!(!gone("x") && !gone("y") && !gone("z"), "changed or added");
+        r.insert("docs/{id}", "v", declaring("a", "x", Public));
+        assert!(gone("y") && gone("z") && !gone("x"), "no longer declared");
     }
 
     /// `native_conflict_by_kind_of_write`: A policy write creates a definition at a route with no exact upload, so it is a shadow there; an edit

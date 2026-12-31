@@ -390,7 +390,6 @@ async fn the_more_specific_refusals_still_answer() {
         ("call_function", json!({"route": "demo:fn", "query": {"a": "1"}}), "does not declare the query parameter"),
         ("get_object", json!({"path": "a/b", "if_match": "\"v1\""}), "'get_object'"),
         ("delete_verb", json!({"object": "demo", "verb": "fn", "if_none_match": "*"}), "create-only"),
-        ("call_action", json!({"route": "acme/secrets/gh:seal", "value": CANARY}), "restact call"),
         ("deploy_verb", json!({"runs_as": "owner"}), "RESTACT_MCP_ALLOW_VERB_ADMIN"),
         ("put_object", json!({"path": "a/b", "value": {}, EXTRA: 1}), "RESTACT_MCP_ALLOW_DATA_WRITES"),
     ] {

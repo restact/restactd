@@ -18,6 +18,8 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/store/rule_files.rs
+  - path: host/src/store/record_scan.rs
   - path: host/src/object_log.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -108,8 +110,8 @@ implementations must give clients the same observable behavior.
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
   itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
   parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
-  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
-  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  resolved connector prefix, which the worker installs on its engine before it runs the
+  verb, so the born-governed rule decides the same way in both backends. The worker re-runs
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
@@ -199,7 +201,8 @@ with each verb's owner and read policy, through `Store::visit_declarations`: one
 on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
-runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
+runs the conformance suite twice (in-process + process isolation; its `postgres` leg does the same against a PostgreSQL
+store, only when named), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
 
 ## Blob reads are bounded
@@ -266,8 +269,25 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
-The walk below a governing anchor loads the same way. `Store::query` returns whole rows and serves the replay
-floor's scan.
+The caller says what it wants of each record: all of it, or every name, every `$` member and the values of the names it
+gives (`Want`). For any other member the row says that it is stored and whether its value names the caller's subject,
+which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values:
+`store/record_scan.rs` checks them as JSON without building them, and a record it does not take is parsed by
+`serde_json`, which decides what is damaged. PostgreSQL leaves them out in SQL, and `MemStore` leaves nothing out. The
+byte limit counts the values asked for, so it falls at the same row on every store. The object listing and a verb's `shape` name their members; a verb's `query`, the walk below a governing
+anchor and a row that a site check judges load whole records. Code above the store that needs a value the load left out
+fails with `unavailable` and never treats it as absent. `Store::query` returns whole rows and serves the replay
+floor's scan. A row carries a `Record`. `MemStore` hands out the record it holds, shared, so a listing copies only
+the readable values its projection keeps, and it copies them without the lock of all objects. A write puts a new
+record in the map and never edits one. The size estimate is kept with the record.
+
+**Access rules above an object.** `Store::get_rule` answers the part of a record that what is below it is judged by.
+`MemStore` takes it from the record without a copy of the rest. `Store::get_rules` answers all the ancestors of one walk
+in one PostgreSQL query, as of one moment. It leaves out a farther record whose rule is over 16 KiB or takes the whole
+record, and the walk asks for that one when it gets there. `FsStore` keeps the last few rules with their state files open
+(`host/src/store/rule_files.rs`) and uses one again only while the path still names that file, unchanged. This holds
+across processes, an isolation worker's included, because every write puts a new file in the place of the old one. A
+file it has not kept is parsed whole, so a damaged record fails the read here as it does in `get_attrs`.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

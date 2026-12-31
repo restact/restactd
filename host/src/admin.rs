@@ -219,7 +219,7 @@ pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: Hea
             let _mark = mark;
             let turn = match lease {
                 Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
-                None => crate::bootstrap::CompileTurn::Boot,
+                None => crate::bootstrap::CompileTurn::Unqueued,
             };
             crate::bootstrap::bootstrap_with(&st3, turn, plan)
         })

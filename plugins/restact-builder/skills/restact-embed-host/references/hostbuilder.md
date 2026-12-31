@@ -24,7 +24,7 @@ the `Result` from `main`, which prints a second `Error:` line.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
-`VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
+`ScriptTier`, `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
 `RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)
@@ -36,10 +36,13 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
+  .require_script_tier(tier: ScriptTier) -> Self   // JavaScript | Python: refuse to start without that runner
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
+  .secret_lookup(lookup: impl SecretLookup + 'static) -> Self // ADR-0087: your own source of secrets
 ```
 
-- `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
+- `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`). Its verb name is camelCase
+  (`[a-z][a-zA-Z0-9]*`), else the host refuses to start.
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
@@ -56,7 +59,8 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   the executable (`bin/app` or `target/debug/app` → sibling `share/`), or set `RESTACT_{JS,PY}_RUNNER_WASM` (`off` turns
   one off). A source build has no baked hash: pin with `RESTACT_{JS,PY}_RUNNER_SHA`. Without a pin, a data directory that
   holds a script verb keeps its stored runner when the runner file is missing from its default place. Check
-  `service.acceptedSourceLanguages`.
+  `service.acceptedSourceLanguages`, or call `require_script_tier` (or set `RESTACT_REQUIRE_SCRIPT_TIERS=js,python`) so the
+  server refuses to start when the runner does not load; a stored runner does not count.
 - **Debug builds:** Cargo ignores a dependency's `[profile]`, so your crate does not get restactd's
   `[profile.dev.package.*]` overrides (the Cranelift compile path at `opt-level = 3`). Without them a cold debug boot can
   hit `RESTACT_COMPILE_CPU_SECONDS` (30 s) compiling the JS or Python runner: a boot warning, that tier off, `415` on
@@ -66,6 +70,15 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
+- `secret_lookup`: connectors and verified webhooks ask `fn lookup(&self, &SecretRequest) -> Result<SecretValue, SecretRefusal>`
+  instead of the server's own secrets. `SecretRequest` has `name` (untrusted), `principal` and `usage`
+  (`SecretUse::Connector { path, .. }` or `Webhook { route, owner, .. }`). Your code decides permission **and** binding; the server
+  checks neither again, asks at every use and caches nothing. Refuse with `Denied` (also for an unknown name), `NotBound`,
+  `NoValue` or `Failed`; any error converts into `Failed` and its text is dropped (the log gets one fixed `secret-lookup:` line). Set your own time
+  limit: a waiting connector call holds one of the `RESTACT_EGRESS_MAX_INFLIGHT` slots, and an unsigned delivery can cause a lookup.
+  Test yours with `SecretRequest::new(name, &principal, SecretUse::connector(path))` or `SecretUse::webhook(route, owner)`. Two lookups, or one
+  beside `RESTACT_SECRETS_URL`, refuse the boot. `secrets-management` is then not advertised and `/secrets` is `404`. Only the server process
+  asks, never an isolation worker.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
@@ -86,7 +99,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
   binary; route `<path>:get`) and the values of a listing with a `filter` or `readMask` (same route; a refused object shows no
   values, or is left out of a filtered page; a binary object is judged by its members) and the events of a stream (`Scope::under` only; per subscriber, live and replayed; `name()` is the event's name, `route()` the object's path; a refused, failed or late one is left out with no `gap`), as `fn(&SiteResult) -> bool` or `Result<bool, E>`. `Skip::Actions`, `Skip::Responses`, `Skip::Objects`, `Skip::Errors`, `Skip::Listings` and `Skip::Events`
   in `Hook::skip` are optional.
-- A refused, failed or late action answer drops the held writes and frees the `Idempotency-Key`. For an action that is not an HTTP verb, a finished child's writes, published events, outbound calls and native host changes stay, and at the `conditional` level so do writes to other objects and any `set-at-if`, with the hooks they fired.
+- A refused, failed or late action answer drops the held writes and frees the `Idempotency-Key`. For an action that is not an HTTP verb, a finished child's writes, published events, outbound calls and native host changes stay, and at the `conditional` level so do writes to other objects and any `set-at-if` or `update-at-if`, with the hooks they fired.
 - `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`, alone or with an unquoted `charset=utf-8`; it may `read` one member once, replace the
   input and set `max_bytes`; `None` refuses. Over `:get`, a plain read of stored data is refused and a listing withholds the values.
 - Refusal = `422` `result-refused`; hook failure = `500`; late = `504` (a stored read's checks have 2,000 ms; so does one listing page, which then ends early with a `nextPageToken`, and one event); oversize prepared input = `413`.
@@ -97,7 +110,7 @@ Rules on what leaves an address. Full text and an example: `docs/building-applic
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, delete_at, remove_bytes_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, update_at/update_at_if and their update_value_* forms, remove_at, delete_at, remove_bytes_at, publish, compose, compose_limited and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -132,9 +145,11 @@ or slow upstream service, return `unavailable` (503).
 | `delete()` / `delete_at(path)` | delete `this` / another object, authorized as a data-plane `DELETE` (a verb never removes a verb under strict binding) |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
+| `update_at(path, name, value)` / `update_at_if(path, name, value, expected: Option<&str>, compare: Option<&str>)` | write only if an object is stored, and compare a property first (`compare` defaults to `name`); `update_value_at`/`update_value_at_if` carry `serde_json::Value` |
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/` and could begin an object path, any other fails with `invalid-input`; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
+| `compose_limited(verb, input: Vec<u8>, limits: CallLimits) -> Result<Vec<u8>, _>` | `compose` with `CallLimits { fuel: Option<u64>, wall_ms: Option<u32> }` for this call: at least one, none zero, else `invalid-input`; `call-limit` when the call passes one (returned by this handler it becomes `cpu-budget` or `timeout`); what the callee committed stays; set `wall_ms` as well as `fuel` for a verb you do not trust |
 | `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`; the topic object's `$policy.publish` list must admit it, and a native verb matches no `code:` entry, so with sign-in one run by anyone but the topic's owner needs a list or `RESTACT_EVENT_PUBLISH_DEFAULT` |
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` fails the invocation with `forbidden` unless `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
 | `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |

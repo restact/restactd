@@ -394,25 +394,6 @@ fn flatten_query(declared: Option<&[String]>, raw: &Value) -> Result<Vec<(String
     Ok(out)
 }
 
-/// The host feature that provides the secrets mount and its `seal` action.
-const SECRETS_FEATURE: &str = "secrets-management";
-
-/// The mount's own `seal`: server code, unlike an uploaded verb that happens to share the name.
-fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
-    verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
-}
-
-/// The object of a route whose verb name is exactly `seal`.
-pub(crate) fn seal_object(route: &str) -> Option<&str> {
-    let (object, verb) = route.rsplit_once(':')?;
-    (verb.split('/').next().map(str::trim) == Some("seal")).then_some(object)
-}
-
-/// The answer to a refused seal. Fixed text: nothing of the call is repeated.
-const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
-     not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
-     \"restact call <path>:seal -\" (the input on stdin) or over HTTP.";
-
 /// What `reachable` says of a verify-gated verb (ADR-0161 D22).
 pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
 
@@ -425,8 +406,6 @@ pub struct Catalog {
     verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
     /// Whose each listed route is, for the foreign-action gate (ADR-0190).
     pub foreign: crate::mcp::foreign::ForeignIndex,
-    /// The hosts that advertise the secrets mount.
-    secrets_hosts: Vec<usize>,
 }
 
 impl Catalog {
@@ -451,29 +430,6 @@ impl Catalog {
             route,
         )
         .filter(|v| v.http_verb.is_some())
-    }
-
-    /// The one rule every verb call passes before anything is sent: the refusal when `route` may
-    /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
-    /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
-    pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
-        let object = seal_object(route)?;
-        if !self.secrets_hosts.contains(&host) {
-            return None;
-        }
-        let route = format!("{}:seal", restact::route::drop_empty_segments(object));
-        let listed = || self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v));
-        // Any matching mount entry wins: an upload that outranks it in the listing does not change
-        // which verb the host runs on a mount path.
-        let on_mount = restact::http_verb::find_in(listed().filter(|(_, v)| is_mount_seal(v)), &route).is_some();
-        if !on_mount && restact::http_verb::find_in(listed(), &route).is_some() {
-            return None;
-        }
-        let mut result = CallToolResult::structured_error(
-            serde_json::json!({"title": "seal is not a tool", "detail": SEAL_REFUSAL}),
-        );
-        result.content = vec![rmcp::model::ContentBlock::text(SEAL_REFUSAL)];
-        Some(result)
     }
 
     /// Resolve a route to its verb kind on the given host, the generic invokers' kind lookup (M8). The
@@ -670,6 +626,16 @@ fn path_param_collision_message(route: &str) -> String {
     )
 }
 
+/// The stderr line for a declared root `$ref` that the bridge leaves in place while it adds its own arguments.
+fn root_ref_kept_message(route: &str) -> String {
+    let route = restact::output::sanitize_line(route);
+    format!(
+        "restact mcp: route '{route}''s declared input schema has a root $ref that the bridge does not replace \
+         by its definition, because that could change what the schema accepts; if that definition allows no other properties, no \
+         arguments satisfy the tool's schema, because the bridge adds its own at the root"
+    )
+}
+
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
 /// index if one is configured — everything `build_catalog` needs per host, replacing
 /// the M0–M4 `(usize, &str, &DiscoveryDoc)` tuple now that there's a third,
@@ -739,14 +705,9 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
 
     let query_hosts: std::collections::HashSet<usize> =
         docs.iter().filter(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY)).map(|hd| hd.host).collect();
-    let secrets_hosts: Vec<usize> =
-        docs.iter().filter(|hd| hd.doc.service.has_feature(SECRETS_FEATURE)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .map(|e| {
-            let hidden = e.verb.is_verify_gated() || (secrets_hosts.contains(&e.host) && is_mount_seal(e.verb));
-            NameEntry { host_name: e.host_name, route: e.route, listed: !hidden }
-        })
+        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
         .collect();
     let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
@@ -772,6 +733,22 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             None => route_schemas.and_then(|s| s.input.clone()).unwrap_or_else(permissive_schema),
         };
+        let query_schema = verb
+            .http_verb
+            .as_ref()
+            .filter(|_| query_hosts.contains(&host))
+            .and_then(|http| query_argument_schema(&http.request_query));
+        // The bridge's own arguments go at the root, where a closed definition behind a declared root `$ref`
+        // would refuse them. The verb's schema is otherwise used as it is.
+        if verb.input_schema.is_some()
+            && input_schema.contains_key("$ref")
+            && (route_is_templated(route) || query_schema.is_some())
+        {
+            match super::openapi::declared_definition_at_root(&input_schema) {
+                Some(root) => input_schema = Arc::new(root),
+                None => eprintln!("{}", root_ref_kept_message(route)),
+            }
+        }
         // restact#78: a wildcard-templated route's own dynamic tool has no other way to
         // receive the concrete object path a call binds to — merge in a required
         // `__path` property (see `resolve_templated_route`'s doc comment for the
@@ -782,35 +759,38 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        let behind_ref = input_schema
+            .contains_key("$ref")
+            .then(|| super::openapi::declared_definition_at_root(&input_schema))
+            .flatten();
         let declares_query = !wrapped_input
-            && input_schema
+            && behind_ref
+                .as_ref()
+                .unwrap_or(&input_schema)
                 .get("properties")
                 .and_then(Value::as_object)
                 .is_some_and(|p| p.contains_key(QUERY_ARG_NAME));
         let mut offers_query = false;
         if let Some(http) = &verb.http_verb {
             description.push_str(HTTP_RESULT_NOTE);
-            if query_hosts.contains(&host) {
-                if let Some(schema) = query_argument_schema(&http.request_query) {
-                    offers_query = true;
-                    if declares_query {
-                        eprintln!(
-                            "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
+            if let Some(schema) = query_schema {
+                offers_query = true;
+                if declares_query {
+                    eprintln!(
+                        "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
                              the bridge's query argument shadows it and a value sent there never reaches the verb",
-                            restact::output::sanitize_line(route)
-                        );
-                    }
-                    let mut m = (*input_schema).clone();
-                    if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
-                    {
-                        props.insert(QUERY_ARG_NAME.to_string(), schema);
-                    }
-                    input_schema = Arc::new(m);
-                    description.push_str(
-                        "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
-                         string or a list of strings); they are sent in the URL, never in the body.",
+                        restact::output::sanitize_line(route)
                     );
                 }
+                let mut m = (*input_schema).clone();
+                if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut() {
+                    props.insert(QUERY_ARG_NAME.to_string(), schema);
+                }
+                input_schema = Arc::new(m);
+                description.push_str(
+                    "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
+                         string or a list of strings); they are sent in the URL, never in the body.",
+                );
             }
             let ceiling = ceilings.get(&host).and_then(Option::as_ref);
             if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
@@ -873,7 +853,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     tools.extend(built_in_tools(gates, &has_feature, multi_host, &host_names));
 
     let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+    Catalog { tools, by_name, verbs, foreign }
 }
 
 /// The bridge's own tools that `gates` open, with what `has_feature` adds to them. The call-time
@@ -1258,7 +1238,7 @@ fn deploy_verb_tool(
         ("mem_mb", "Memory limit for one run, in MiB."),
         ("wall_ms", "Wall-clock limit for one run, in milliseconds."),
     ] {
-        properties.insert(key.to_string(), serde_json::json!({"type": "integer", "minimum": 0, "description": what}));
+        properties.insert(key.to_string(), serde_json::json!({"type": "integer", "minimum": 1, "description": what}));
     }
     for (key, what) in [
         ("compose", "compose (calling other verbs)"),
@@ -1363,7 +1343,7 @@ fn deploy_verb_tool(
         "verify_secret".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The secret reference the signature is checked against, e.g. \"ws/1/secrets/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
+            "description": "The name of the secret the signature is checked against, e.g. \"ws/1/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
         }),
     );
     properties.insert(
@@ -1434,7 +1414,7 @@ fn deploy_verb_tool(
              and a status of 400 or more the verb set is a tool error with the same shape. \
              `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
              `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: \"none\"`.\n\n\
-             Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
+             Webhook section: `verify` (a scheme) and `verify_secret` (the secret's name) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
              no call_function or call_action recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
              that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
@@ -1739,8 +1719,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> 
              and any `final` declaration — properties already stored but absent from \
              `value` are left untouched. A field whose value is JSON null REMOVES that \
              property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
-             doesn't exist yet. A secret value on the secrets mount is not written by this or any tool: a \
-             person sets it with \"restact call <path>:seal -\" or over HTTP. The object's expected fields, when documented, are in the \
+             doesn't exist yet. A secret is not an object: no tool reads or writes /secrets, and a \
+             person sets a secret's value over HTTP, outside your context. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."
         ),
@@ -1895,7 +1875,7 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
         ));
     }
     // The route is judged first, and a wrong `input` is answered here: serde's message would quote
-    // it, and it may be a secret sent to a misspelled `seal` route.
+    // it, and it may hold a secret.
     let member = |name: &str| arguments.as_ref().and_then(|args| args.get(name));
     let route = match member("route").and_then(Value::as_str) {
         Some(route) => {
@@ -1953,7 +1933,21 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
             || is_json
             || e == "application/xml"
             || e.ends_with("+xml")
-            || matches!(e, "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded")
+            || e.ends_with("+yaml")
+            || matches!(
+                e,
+                "application/javascript"
+                    | "application/ecmascript"
+                    | "application/x-www-form-urlencoded"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+                    | "application/sql"
+                    | "application/graphql"
+                    | "application/x-ndjson"
+                    | "application/ndjson"
+                    | "application/jsonl"
+            )
     });
     let mime = declared.filter(|_| essence.is_some());
     if textual {
@@ -3835,7 +3829,7 @@ mod tests {
         }
         for key in ["fuel", "mem_mb", "wall_ms"] {
             assert_eq!(props[key]["type"], "integer", "{key}");
-            assert!(props[key].get("minimum").is_some(), "{key}");
+            assert_eq!(props[key]["minimum"], 1, "{key}: the host refuses 0");
         }
         for key in ["compose", "object_data"] {
             assert_eq!(props[key]["enum"], json!(["deny"]), "{key}");
@@ -4178,6 +4172,30 @@ mod tests {
             b"caf\xe9",
             "text/plain; charset=utf-8",
         );
+
+        // Every textual application type is text, never JSON; not UTF-8, or off the list, is a blob.
+        for ct in [
+            "application/xml",
+            "application/atom+xml",
+            "application/javascript",
+            "application/ecmascript",
+            "application/x-www-form-urlencoded",
+            "application/yaml",
+            "Application/X-YAML; charset=utf-8",
+            "application/openapi+yaml",
+            "application/toml",
+            "application/sql",
+            "application/graphql",
+            "application/x-ndjson",
+            "application/ndjson",
+            "application/jsonl",
+        ] {
+            let r = body_result(b"1", Some(ct), URI);
+            assert!(r.content[0].as_text().is_some(), "{ct}: {r:?}");
+            assert_eq!((only_text(&r), &r.structured_content), ("1", &None), "{ct}");
+            assert_blob(&body_result(b"\xff\xfe", Some(ct), URI), b"\xff\xfe", ct);
+        }
+        assert_blob(&body_result(b"1", Some("application/zip"), URI), b"1", "application/zip");
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
         for ct in ["application/json", "Text/JSON; x=1", "application/problem+json; charset=utf-8"] {
@@ -4588,6 +4606,128 @@ mod tests {
         let by_ref = input(json!({"$ref": "#/components/schemas/Body"}));
         assert!(by_ref["properties"]["n"].is_object() && by_ref["properties"]["__query"].is_object(), "{by_ref}");
         assert_eq!(by_ref, input(body.clone()));
+    }
+
+    /// The tool schema of a declared input on a route with a placeholder.
+    fn declared_on_template(schema: &Value) -> Value {
+        let doc = doc_with_declared("docs/{id}:rename", Some(schema.clone()), None);
+        let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        tool_input(cat.tools.iter().find(|t| t.name.ends_with("rename")).unwrap())
+    }
+
+    fn rename_definition() -> Value {
+        json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"], "additionalProperties": false})
+    }
+
+    #[test]
+    fn a_declared_root_ref_takes_the_path_argument() {
+        let inline = declared_on_template(&rename_definition());
+        assert!(inline["properties"]["title"].is_object() && inline["properties"]["__path"].is_object(), "{inline}");
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": rename_definition()}});
+        assert_eq!(declared_on_template(&by_ref), inline);
+
+        let mut untyped = rename_definition();
+        untyped.as_object_mut().unwrap().remove("type");
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": untyped}});
+        assert_eq!(declared_on_template(&by_ref), inline, "the root's own type is enough");
+    }
+
+    #[test]
+    fn a_declared_root_ref_takes_the_query_argument_and_is_verbatim_without_one() {
+        let by_ref = json!({"type": "object", "$ref": "#/$defs/Rename", "$defs": {"Rename": rename_definition()}});
+        let input = |query: &[&str]| {
+            let mut doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(query));
+            doc.verbs[0].verb.input_schema = Some(by_ref.clone());
+            tool_input(find_tool(&build_catalog(&[hd(0, "default", &doc)], false, true, true), "demo__go"))
+        };
+        let with_query = input(&["a"]);
+        assert!(with_query.get("$ref").is_none(), "{with_query}");
+        assert!(
+            with_query["properties"]["title"].is_object() && with_query["properties"]["__query"].is_object(),
+            "{with_query}"
+        );
+        assert_eq!(input(&[]), by_ref);
+    }
+
+    #[test]
+    fn an_encoded_root_ref_leads_to_the_definition_the_host_resolves() {
+        let inline = declared_on_template(&rename_definition());
+        for (reference, name) in
+            [("#/$defs/My%20Type", "My Type"), ("#/$defs/a~1b", "a/b"), ("#/$defs/a%7E1b", "a/b"), ("#/%24defs/T", "T")]
+        {
+            let mut schema = json!({"type": "object", "$ref": reference, "$defs": {name: rename_definition()}});
+            let got = declared_on_template(&schema);
+            assert_eq!(got["properties"], inline["properties"], "{reference}");
+            assert_eq!(got["additionalProperties"], json!(false), "{reference}");
+            // An open definition whose name is the undecoded text must not be taken instead.
+            let raw = reference.rsplit('/').next().unwrap();
+            if raw != name {
+                schema["$defs"][raw] = json!({"type": "object"});
+                assert_eq!(declared_on_template(&schema)["additionalProperties"], json!(false), "{reference}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_argument_declared_behind_a_root_ref_is_the_verbs_own() {
+        let definition = json!({"type": "object", "properties": {"__query": {"type": "string"}}});
+        let schema = json!({"type": "object", "$ref": "#/$defs/A", "$defs": {"A": definition}});
+        for route in ["docs:find", "docs/{id}:find"] {
+            let doc = doc_with_declared(route, Some(schema.clone()), None);
+            let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            assert!(cat.by_name.values().any(|e| e.route == route && e.own_query), "{route}");
+        }
+        let mut doc = query_doc(&["verb-http-handler", "verb-http-query"], Some(&["a"]));
+        doc.verbs[0].verb.input_schema = Some(schema);
+        let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        assert!(!cat.by_name["demo__go"].own_query, "the bridge's own argument wins");
+    }
+
+    #[test]
+    fn a_declared_recursive_definition_stays_strict_below_the_root() {
+        for nested in ["#/$defs/Node", "#/$defs/%4Eode", "#/%24defs/Node"] {
+            let node =
+                json!({"type": "object", "properties": {"child": {"$ref": nested}}, "additionalProperties": false});
+            let got = declared_on_template(&json!({"type": "object", "$ref": "#/$defs/Node", "$defs": {"Node": node}}));
+            assert!(got.get("$ref").is_none() && got["properties"]["__path"].is_object(), "{nested}: {got}");
+            assert_eq!(got["properties"]["child"], json!({"$ref": nested}));
+            assert_eq!(got["$defs"]["Node"], node, "{nested}: the nested definition is unchanged");
+        }
+    }
+
+    #[test]
+    fn a_declared_root_ref_that_cannot_be_copied_stays_a_reference() {
+        let closed = rename_definition();
+        let cases = [
+            ("a reference to the root", json!({"$ref": "#"})),
+            (
+                "a cycle",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}}),
+            ),
+            ("an external reference", json!({"$ref": "https://example.com/rename.json"})),
+            ("a dangling reference", json!({"$ref": "#/$defs/Gone", "$defs": {"Rename": closed}})),
+            ("a constraint beside it", json!({"$ref": "#/$defs/A", "required": ["title"], "$defs": {"A": closed}})),
+            ("properties beside it", json!({"$ref": "#/$defs/A", "properties": {"x": true}, "$defs": {"A": closed}})),
+            ("a definition that admits nothing", json!({"$ref": "#/$defs/A", "$defs": {"A": false}})),
+            ("a definition that is not an object", json!({"$ref": "#/$defs/A", "$defs": {"A": {"type": "array"}}})),
+            (
+                "a node that means the root",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {"properties": {"child": {"$ref": "#"}}, "additionalProperties": false}}}),
+            ),
+            (
+                "an identifier in an escaped name",
+                json!({"$ref": "#/$defs/a~1b", "$defs": {"a/b": {"$id": "https://example.com/b", "type": "object"}}}),
+            ),
+        ];
+        for (what, mut schema) in cases {
+            schema["type"] = json!("object");
+            let got = declared_on_template(&schema);
+            assert_eq!(got["$ref"], schema["$ref"], "{what}");
+            assert_eq!(got.get("$defs"), schema.get("$defs"), "{what}");
+            assert!(got["required"].as_array().unwrap().contains(&json!("__path")), "{what}");
+        }
+        let message = root_ref_kept_message("x:y\u{1b}[31m\nrestact mcp: FORGED");
+        assert!(message.contains("x:y") && !message.contains('\u{1b}') && !message.contains('\n'), "{message:?}");
     }
 
     #[test]

@@ -68,7 +68,7 @@ granted only with `event=allow`, `llm=allow` or `webhook=allow`
 withheld because its flag was left out. On later deployments, omitting a flag keeps
 the previous decision. A newly declared capability gets the first-deployment default.
 
-Inspect the contract with `wasm-tools`.
+Inspect the contract with `wasm-tools`, which [`scripts/bootstrap.sh`](start/install.md#optional-pieces) installs.
 
 ```sh
 wasm-tools component wit wit/
@@ -210,7 +210,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
   own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
-  still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
+  still held, and after a successful `set-at-if` or `update-at-if` on the bound object's own path `get` returns the new
   value, which replaces an earlier `set` or `remove` of that name by this call. In a verb that runs as
   its caller, the host loads the inherited values the verb declares before it runs. When those the caller
   may read take more than 32 MiB once parsed together, it loads none and each `get` resolves its own
@@ -225,7 +225,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   For an object the caller may neither read nor write, it answers as on an absent object: a creation refusal
   (`object-too-large`, then `quota` at the object limit, then `ancestor-claim`), else `not-found`. A held write that
   breaks the size limit and another creation limit is refused for its size. Writes
-  to the bound object are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
+  to the bound object are held until the verb returns and dropped if it fails. `set`, `set-at`, `set-at-if`, `update-at` and `update-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
   A write that would create an object with more than 32 path segments is `invalid-input` too, as
@@ -234,8 +234,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
   does and under the same read gate, and every other name is a fresh read of the stored object, so a
-  `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
-  reading the buffered value until a `set-at-if` of it succeeds, so such a loop converges only for names
+  `set-at-if` or `update-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
+  reading the buffered value until a `set-at-if` or `update-at-if` of it succeeds, so such a loop converges only for names
   the call has not written. The
   exception: while the call is creating the object and the store does not hold it yet, an inherited member
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
@@ -254,6 +254,17 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   overlapping calls that read and write the same `instance` property can both succeed, and one update is lost
   ([a pattern that prevents it](guides/object-data.md#make-an-invocation-atomic)). A write that has committed stays when an
   embedding application's [site check](building-applications.md#what-is-checked-and-what-you-can-skip) refuses the action's answer.
+- `update-at(path, name, value)` (feature `object-update`) is `set-at` that never creates: `not-found` when no object is stored at
+  `path`, or when the one stored is one the caller may neither write nor read. An object the call created exists; one it deleted does not.
+  It commits where `set-at` does, and on the bound object's own path it is held like `set`. A held write is checked again at the commit:
+  if the object is gone, the invocation fails with `conflict` (`409`) and none of its held writes is stored. A `shared`-scoped name of the
+  bound object is written without the check.
+- `update-at-if(path, name, value, expected, compare)` (feature `object-update`) writes `name` only if an object is stored at `path` and
+  its property `compare` (`name` when none) equals `expected` (`none` means not set): `not-found` for an absent object,
+  `precondition-failed` for a differing value, and also, without comparing, for a property the caller may not read. It tests committed
+  state and commits at the call, as `set-at-if` does, and is refused with `unsupported-consistency` under `atomic-invocation` and in an
+  HTTP verb. A reserved or `shared`-scoped name in `name` or `compare` is `forbidden`. Neither update publishes `onCreate`.
+  See [Write only to an object that exists](guides/object-data.md#write-only-to-an-object-that-exists).
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set` or `set-at`. Removing a property that is not
@@ -265,15 +276,15 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
   actions only, a `function` gets `forbidden-side-effect`). A delete is authorized and refused exactly as a data-plane `DELETE` of that
   object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
-  without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
+  without the `delete` list's authority, over an `@` segment, and `409` `governing-anchor` where a marked
   anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
   definition is anchored to is refused `object-binding` (`409`), whatever the caller's authority over that verb, and nothing is deleted.
   Where it is not refused, it also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it.
   Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
-  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
-  committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
+  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at`, `query` and `query-select` read
+  committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
   an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
   puts is discarded silently). A write that a declared property's `final` or `acl` refuses at commit answers `409` `property-final` or `403`
@@ -291,6 +302,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
 - `query` reads a page of objects under a path prefix. It reads committed state only: a write this call still holds does not change how a row matches, orders or reads, an object it would create has no row, and `get` or `get-at` reads it back. A non-empty prefix must end in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A page may be shorter than `limit`, even empty, and still carry a cursor, so go on until there is no cursor. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
+- `query-select` (feature `verb-object-query-select`) is `query` with a list of property names: each row carries only those. The rows,
+  their order, the bounds and the refusals are those of `query`, and `order-by` and `predicate` may name a property that is not selected.
+  A name that is unset, unreadable or reserved is left out without an error, an empty list gives no properties, more than 1,024 names are
+  `invalid-input`, and a cursor is not bound to the selection. See [Return only some properties](guides/object-data.md#return-only-some-properties).
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
@@ -318,11 +333,29 @@ same name for the same objects, the save can be refused ([Overlapping declaratio
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
-A declaration can change while a verb runs. If the running verb meets a property that has become `shared`, `get` answers
-the stored shared value from then on, not the object's own, and a `set` or `remove` follows the new declaration. A
-write that it made to the property before the change is refused when the call commits
-([Store failures at commit](http-api.md#store-failures-at-commit)). Under `RESTACT_ISOLATION=process` a call keeps the
-declarations it started with until it ends, for its reads and for its commit.
+A declaration can change while a verb runs. From then on `get` reads the property from the store again and follows the
+new declaration, unless the call wrote it. If the property has become `shared`, `get` answers the stored shared value,
+not the object's own, and a `set` or `remove` follows the new declaration.
+
+Two kinds of write are then refused with `unavailable`, at the latest when the call commits
+([Store failures at commit](http-api.md#store-failures-at-commit)):
+
+- a write that the call made to the property before its value moved: between `instance` and `shared`, or from one
+  definition's shared value to another's;
+- a value that the call writes to the property, before or after the change, when its declaration was removed and none
+  applies any more. A removal of the property is not refused.
+
+This holds for the object the verb is bound to and for writes to other objects that the call holds until its end. A write
+to another object that is stored at once follows the declarations it finds.
+
+A `set-at-if` or `update-at-if` can compare a value that the object does not store itself, such as an inherited one. When
+that property's declaration changes during the comparison, the verb gets `unavailable`, not `precondition-failed`, and
+nothing is stored. Try it again a few times at most: once the declaration is removed, every try can fail until the call
+ends.
+
+Under `RESTACT_ISOLATION=process` a call keeps the declarations it started with until it ends, for its reads and for its
+commit. On PostgreSQL there is one exception: before a `shared` value is stored, the server reads from the database
+whether it is still declared.
 
 ### A refused write of a declared property ends the call
 
@@ -341,7 +374,7 @@ the verb's call, on every tier and also when the verb catches the error:
   may catch it and keeps its own writes.
 
 A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
-`set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
+`set-at-if`, `update-at`, `update-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
@@ -447,7 +480,7 @@ composed yours gets an ordinary `forbidden` error.
 
 ### When the caller scopes your writes
 
-A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
+A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
 
 ### Publishing to a topic
 
@@ -493,6 +526,8 @@ use bindings::rest_act::plugin::compose::invoke as call_verb;
 let counted = call_verb("docs:wordCount", text.as_bytes())
     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
 ```
+
+The same interface has `invoke_limited`, which [limits one call](guides/composition.md#limit-one-call) by compute, time or both.
 
 ```sh
 # declare the call graph with ?calls=
@@ -566,12 +601,14 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
 | `apiRoot()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
+| `composeLimited(verb, input, {fuel?, wallMs?})` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Throws `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wallMs` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
+| `obj.updateAt(path, name, value)` / `obj.updateAtIf(path, name, value, expected, compare)` | `object.update-at`/`update-at-if` | writes that never create (feature `object-update`): `not-found` for an absent object; `updateAtIf` writes only if the property `compare` (default `name`) equals `expected` (`null` means not set), else `precondition-failed`; a `null` or `undefined` `value` is `invalid-input` |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `undefined` when anonymous |
 | `caller.subjectKind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -582,6 +619,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -751,14 +789,17 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `log(msg)` | `host.log` | structured logging |
 | `api_root()` | `host.api-root` | the path of the API root, `/act` here, for the [links a verb writes](#link-to-an-object-or-a-verb) |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
+| `compose_limited(verb, input="", fuel=None, wall_ms=None)` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Raises `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wall_ms` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
+| `obj.update_at(path, name, value)` / `obj.update_at_if(path, name, value, expected=None, compare=None)` | `object.update-at`/`update-at-if` | writes that never create (feature `object-update`): `not-found` for an absent object; `update_at_if` writes only if the property `compare` (default `name`) equals `expected` (`None` means not set), else `precondition-failed`; a `None` `value` is `invalid-input` |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` fails the call with `invalid-input` |
+| `obj.query_select(prefix, properties, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query-select` | `obj.query` whose rows carry only the names in `properties`, which may be empty (feature `verb-object-query-select`) |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -770,16 +811,18 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
-The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
-before they call the host. A missing argument, a value that is not a string where one is
-required (`None` included), an extra positional argument or an unknown keyword raises
-`invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`,
-`verb`, `input`, `topic`, `data`; `req` for `llm.complete`). The last argument of `compose`
-(`input`) and of `publish` (`data`) may be left out, and then reads as empty. If it is given
-it must be a string, and `None` is not a string: unlike `set_at_if` and `query`, which read
-`None` as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
-object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
-also throws on a missing or non-string argument.
+The `obj` and `caller` methods, `compose`, `compose_limited`, `publish` and `llm.complete` check
+their arguments before they call the host. A missing argument, a value that is not a string where
+one is required (`None` included), an extra positional argument or an unknown keyword raises
+`invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`, `verb`,
+`input`, `topic`, `data`; `req` for `llm.complete`). The `input` of `compose` and `compose_limited`
+and the `data` of `publish` may be left out, and then read as empty. If one is given it must be a
+string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
+wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `query`
+and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. The
+`prefix` of `query_select` must be given, and `None` there is the whole store. A
+limit must be an int; a bool or a float raises `invalid-input`. A method belongs to its own object,
+so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier also throws on a missing or non-string argument.
 
 Deploy the source the same way as a component. The `Content-Type` declares the
 language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:
@@ -989,7 +1032,14 @@ def handle(input):
     return {"headers": {"content-type": "text/plain"}, "body": value}
 ```
 
-Deploy lookup.py on its own route with `lang=text/x-python` and `kind=function`. Enable HTTP handling and declare plain text as an allowed response type, as in the JavaScript example.
+Deploy lookup.py on its own route and call it.
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @lookup.py \
+  'localhost:8080/act/modules?verb=demo:lookup&kind=function&exec=public&lang=text/x-python&http=true&http_produces=text/plain'
+curl -si localhost:8080/act/demo:lookup
+# HTTP/1.1 404 Not Found, body "no note yet"
+```
 
 ### Rust: the SDK `http` feature
 
@@ -1059,7 +1109,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
 ### Composition, hooks and schedules
 
 An HTTP verb composes functions only: a call to an action, or one admitted only by a `*:` pattern, is refused
-`forbidden-side-effect`. `set-at-if` is refused in an HTTP verb (`unsupported-consistency`), because its writes
+`forbidden-side-effect`. `set-at-if` and `update-at-if` are refused in an HTTP verb (`unsupported-consistency`), because its writes
 commit when it returns. A composed HTTP verb's header fields and content type are dropped; if it answered `400` or
 more, the caller sees an error code that status names (`400`, `415`, `422` `invalid-input`; `403` `forbidden`;
 `404`, `410` `not-found`; `409` `conflict`). A hook, schedule or subscription that runs an HTTP verb records the
@@ -1079,7 +1129,7 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
 - `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
   name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
   `Authorization`, which OpenAPI ignores), the declared query names as query parameters, and a `Location` response header on `302` and `303`.
-- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<reference>`; the host checks the
+- A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<secret name>`; the host checks the
   signature and the replay guard before the verb runs. See [Receive signed webhooks](guides/webhooks.md).
 - Discovery gives the verb an `httpVerb` member (`requestHeaders`, `requestQuery` with `*` last, `produces` with its own type first,
   `redirects`) and lists `request` and `response` in its `interfaces`.
@@ -1125,7 +1175,7 @@ To document a verb in an OpenAPI 3.1 spec, use the [`x-restact`](../openapi/) ex
 `kind`, `binding`, `capabilities`, `callGraph`, `consistency`, and async support, aligned
 field-for-field with the WIT contract. The schema is strict and enforces spec rules as cross-field
 constraints (a function can't invoke an action, composition requires `plugin-compose`, accessor
-names are the reserved data-method names, etc.). Validate with:
+names are the reserved data-method names, etc.). Validate with the script below, which needs the Python packages PyYAML and jsonschema:
 
 ```sh
 python3 openapi/scripts/validate.py

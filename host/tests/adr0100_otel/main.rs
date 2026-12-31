@@ -28,8 +28,6 @@ pub(crate) mod openbao_stub;
 pub(crate) mod otlp_stub;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
-#[path = "../common/seal.rs"]
-pub(crate) mod seal;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]
@@ -113,11 +111,12 @@ mod adr0100_logbridge_credential_leak;
 #[cfg(feature = "otel")]
 mod adr0100_otlp_tls;
 #[cfg(feature = "otel")]
-mod adr0100_seal_export;
+mod adr0100_secret_export;
 #[cfg(feature = "otel")]
 mod adr0799_otel_http_no_global_tls_provider;
 #[cfg(feature = "otel")]
 mod adr0799_otel_https_no_global_tls_provider;
+mod metrics_list_d5;
 
 /// Runs a test that mutates process-global telemetry or rustls state in a fresh child process,
 /// so `cargo test` (single process) matches `cargo nextest` (one process per test).

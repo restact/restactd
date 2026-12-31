@@ -559,11 +559,7 @@ impl WasmtimeExecutor {
                     let (op, v) = split_route(edge);
                     match crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v) {
                         Ok((dv, _, _)) => {
-                            // The pin's owner holds U+0000, which a stored record cannot (PostgreSQL jsonb), and
-                            // no lent-authority check reads a native's.
-                            if !self.ctx.registry.is_pin(&dv) {
-                                owners.insert(edge.clone(), dv.policy.owner.clone());
-                            }
+                            owners.insert(edge.clone(), dv.policy.owner.clone());
                             if kind == VerbKind::Action && dv.kind != VerbKind::Function {
                                 actions.insert(edge.clone());
                             }
@@ -655,7 +651,7 @@ impl WasmtimeExecutor {
         // refused on a host without it, by the same capability flag discovery's token reads. The interface is
         // always linked, so only the function names tell. Wasm components only, as for `llm` above.
         if !self.ctx.object_delete_supported {
-            if let Some(bad) = self.object_delete_import(&component) {
+            if let Some(bad) = self.function_import(&component, "rest-act:plugin/object", &["delete", "delete-at"]) {
                 return Err(DeployError::DisallowedImport(bad));
             }
         }
@@ -677,16 +673,16 @@ impl WasmtimeExecutor {
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports, charge }))
     }
 
-    /// The first of `object.delete` and `object.delete-at` that `component` imports, named as a link failure names it.
-    fn object_delete_import(&self, component: &Component) -> Option<String> {
+    /// The first of `functions` that `component` imports from `interface`, named as a link failure names it.
+    fn function_import(&self, component: &Component, interface: &str, functions: &[&str]) -> Option<String> {
         use wasmtime::component::types::ComponentItem;
         let engine = &self.ctx.engine;
         component.component_type().imports(engine).find_map(|(name, item)| {
-            if !is_interface(name, "rest-act:plugin/object") {
+            if !is_interface(name, interface) {
                 return None;
             }
             let ComponentItem::ComponentInstance(inst) = item.ty else { return None };
-            let found = inst.exports(engine).map(|(n, _)| n.to_string()).find(|n| n == "delete" || n == "delete-at");
+            let found = inst.exports(engine).map(|(n, _)| n.to_string()).find(|n| functions.contains(&n.as_str()));
             found.map(|f| format!("{name} (function '{f}')"))
         })
     }

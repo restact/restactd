@@ -17,6 +17,7 @@ use crate::http_util::{
     claim_unavailable_problem, failed_verb_problem, request_in_flight_problem, restact_status_for, ItemId,
 };
 use crate::http_verb::webhook::account::CostAccount;
+use crate::http_verb::webhook::verify::{AuditReason, DeliveryOutcome};
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::query_params::ParsedQuery;
 use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
@@ -461,7 +462,7 @@ pub(crate) async fn invoke_op(
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -672,7 +673,7 @@ async fn idem_gate_in(
         Err(StartingHopError::Refused(r)) => return Err(Box::new(r.response(route))),
         Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "idempotency claim task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "idempotency claim task failed: {join}");
             return Err(Box::new(problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -773,7 +774,7 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
 }
 
 fn unreadable_replay(route: &str) -> Response {
-    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+    tracing::error!(route = %crate::egress::escape_field(route), "a stored idempotent result does not parse; refusing to replay it");
     problem(
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal",
@@ -971,7 +972,7 @@ pub(crate) async fn invoke_action(
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -1284,28 +1285,28 @@ async fn run_http_verb(
         if let Some(w) = webhook.as_mut() {
             // Accepted on a commit and on an outcome that may have committed; released on any refusal or error.
             let cfg = st.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
-            let record = |outcome: &str, reason: &str| {
+            let record = |outcome: DeliveryOutcome, reason: AuditReason| {
                 if let Some(cfg) = cfg {
                     crate::http_verb::webhook::verify::record(&cfg.audit, &route2, &w.scheme, outcome, reason, None);
                 }
             };
             match &res {
                 Ok(o) if o.status < 400 => {
-                    record("accepted", "none");
+                    record(DeliveryOutcome::Accepted, AuditReason::NoReason);
                     w.guard.accept();
                 }
                 Err(_) if reqctx2.unknown_outcome() => {
-                    record("unknown", "none");
+                    record(DeliveryOutcome::Unknown, AuditReason::NoReason);
                     w.guard.accept();
                 }
                 Err(InvokeError::Quota(_)) => {
-                    record("refused", "quota");
+                    record(DeliveryOutcome::Refused, AuditReason::Quota);
                     w.guard.release();
                 }
                 // The verb's own failure, a status of 400 or more, or a host refusal (the pin's `Superseded` 503, a `requires`
                 // refusal, `Unavailable`): no draft reason fits, so the outcome stands alone.
                 _ => {
-                    record("released", "none");
+                    record(DeliveryOutcome::Released, AuditReason::NoReason);
                     w.guard.release();
                 }
             }
@@ -1352,18 +1353,25 @@ async fn run_http_verb(
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let lost = lost.lock_safe().take();
-    let lost_record = |reason: &str| {
+    let lost_record = |reason: AuditReason| {
         if let Some(cfg) = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref()) {
-            crate::http_verb::webhook::verify::record(&cfg.audit, route, &scheme, "refused", reason, None);
+            crate::http_verb::webhook::verify::record(
+                &cfg.audit,
+                route,
+                &scheme,
+                DeliveryOutcome::Refused,
+                reason,
+                None,
+            );
         }
     };
     match lost {
         Some(crate::webhook_replay::WebhookStart::Accepted) => {
-            lost_record("replay");
+            lost_record(AuditReason::Replay);
             return Err(Box::new(accepted_replay_response()));
         }
         Some(crate::webhook_replay::WebhookStart::InFlight) => {
-            lost_record("in-flight");
+            lost_record(AuditReason::InFlight);
             return Err(Box::new(in_flight_response(route)));
         }
         Some(crate::webhook_replay::WebhookStart::Unavailable) => {
@@ -1393,7 +1401,7 @@ fn http_run_response(
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -1624,17 +1632,18 @@ async fn webhook_pipeline(
     use crate::webhook_replay::WebhookClaim;
     let cfg = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
     // One place records every refusal: the counter, and the audit line unless the limiter withholds it.
-    let audit = |reason: &str, scope: Option<&str>| {
+    let audit = |reason: AuditReason, scope: Option<&str>| {
         if let Some(cfg) = cfg {
-            v::record(&cfg.audit, route, &decl.scheme, "refused", reason, scope);
+            v::record(&cfg.audit, route, &decl.scheme, DeliveryOutcome::Refused, reason, scope);
         }
     };
     let refuse = |r: v::Refused| {
         audit(r.reason, r.scope);
         Box::new(refusal_response(route, &r))
     };
-    let (Some(cfg), Some(cache)) = (cfg, state.webhook_keys.as_ref()) else {
-        return Err(refuse(v::unavailable("secret-unavailable")));
+    let cache = state.webhook_keys.as_deref().filter(|_| state.secret_lookup.is_none());
+    let Some(cfg) = cfg.filter(|_| cache.is_some() || state.secret_lookup.is_some()) else {
+        return Err(refuse(v::unavailable(AuditReason::SecretUnavailable)));
     };
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
     let note = lookup_note(state);
@@ -1664,7 +1673,7 @@ async fn webhook_pipeline(
         Ok(r) => r,
         Err(j) => {
             // The panic text can carry internal detail, so the client gets a fixed one.
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execute check failed: {j}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "execute check failed: {j}");
             return Err(Box::new(problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -1683,25 +1692,31 @@ async fn webhook_pipeline(
         return Err(Box::new(invoke_error_to_problem(route, e)));
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme)
-        .ok_or_else(|| refuse(v::unavailable("not-bound")))?;
+        .ok_or_else(|| refuse(v::unavailable(AuditReason::NotBound)))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
-    // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
-    let reference = {
-        let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
-        run_blocking_read(read_permit, move || {
-            v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
-                let read = state.exec.object_get_for_use(r, &crate::wasm_exec::registrant_principal(&owner))?;
-                Ok::<_, InvokeError>(read.map(|(record, _)| record))
-            })
-        })
-        .await
-    };
-    reference.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
     let tag = v::owner_tag(owner);
-    let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
-    let mac =
-        v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
+    v::check_accepted_by(decl, owner).map_err(refuse)?;
+    // Both forms block, so they run off the reactor (ADR-0100 D4 carries the span across).
+    let (decl2, route2, owner2) = (decl.clone(), route.to_string(), owner.to_string());
+    let key = if let Some(lookup) = state.secret_lookup.clone() {
+        // An embedder's lookup may wait on another service, so it holds its own permit and not a store read's.
+        drop(read_permit);
+        let permit = cfg.lookups.acquire(tag).await;
+        let asked = hop_holding(permit, move || v::ask_key(lookup.as_ref(), &decl2, &route2, &owner2, scheme)).await;
+        asked.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?
+    } else {
+        let state2 = state.clone();
+        let checked = run_blocking_read(read_permit, move || {
+            let read = |name: &str, who: &Principal| state2.exec.secrets().secret_for_use(name, who);
+            v::check_reference(&state2.secret_source(&read), &decl2, &route2, &owner2)
+        })
+        .await;
+        let id = checked.map_err(|_| refuse(v::unavailable(AuditReason::SecretUnavailable)))?.map_err(refuse)?;
+        let Some(cache) = cache else { return Err(refuse(v::unavailable(AuditReason::SecretUnavailable))) };
+        v::resolve_key(cache, tag, &id, scheme).await.map_err(refuse)?
+    };
+    let mac = v::check_signature(&cfg.mac, tag, &parsed, body, key).await.map_err(refuse)?;
     // A query the verb does not declare (a verify-gated verb declares none) is refused here, after the signature
     // and before the replay identity is claimed, so a re-sent delivery with an added parameter is refused, not
     // acknowledged as a replay.
@@ -1713,13 +1728,13 @@ async fn webhook_pipeline(
                 .await;
         match refused {
             Ok(Some(e)) => {
-                audit("none", None);
+                audit(AuditReason::NoReason, None);
                 return Err(Box::new(invoke_error_to_problem(route, e)));
             }
             Ok(None) => {}
             Err(j) => {
-                tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "query check failed: {j}");
-                return Err(refuse(v::unavailable("secret-unavailable")));
+                tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "query check failed: {j}");
+                return Err(refuse(v::unavailable(AuditReason::SecretUnavailable)));
             }
         }
     }
@@ -1731,7 +1746,7 @@ async fn webhook_pipeline(
     let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
     let ticket = state.claim_limiter.admit_account(&account).await.map_err(|r| {
         let share = r == crate::claim_limiter::Refusal::Share;
-        audit(if share { "quota" } else { "guard-full" }, None);
+        audit(if share { AuditReason::Quota } else { AuditReason::GuardFull }, None);
         Box::new(refusal_response(route, &v::claim_not_admitted(share)))
     })?;
     let claimed = {
@@ -1744,28 +1759,28 @@ async fn webhook_pipeline(
     };
     let claimed = claimed.map_err(|join| {
         // A panic answers as a failed check, like the reference hop above, not as claim capacity.
-        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "webhook claim task failed: {join}");
-        refuse(v::unavailable("secret-unavailable"))
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "webhook claim task failed: {join}");
+        refuse(v::unavailable(AuditReason::SecretUnavailable))
     })?;
     let guard = match claimed {
         Ok(g) => g,
         Err(WebhookClaim::Accepted) => {
-            audit("replay", None);
+            audit(AuditReason::Replay, None);
             return Err(Box::new(accepted_replay_response()));
         }
         Err(WebhookClaim::InFlight) => {
-            audit("in-flight", None);
+            audit(AuditReason::InFlight, None);
             return Err(Box::new(in_flight_response(route)));
         }
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
         Err(WebhookClaim::Unavailable) => return Err(refuse(v::guard_unavailable())),
-        Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
+        Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable(AuditReason::SecretUnavailable))),
     };
     // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.
     let slot = match state.principal_inflight.try_slot_account(&account) {
         Ok(slot) => slot,
         Err(()) => {
-            audit("quota", None);
+            audit(AuditReason::Quota, None);
             guard.release_awaited().await;
             return Err(Box::new(problem(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1809,6 +1824,10 @@ impl AsyncStart {
             }
             resp
         };
+        // Counted before the operation exists, so the stop knows of every one that is answered `202` (ADR-0166).
+        let Some(accepted) = state.accepted_ops.accept() else {
+            return refuse(&mut claim, crate::http_util::draining_problem());
+        };
         // Quota pre-check (mirrors the data-plane write path): refuse to register an operation a tenant has
         // no budget to run, rather than accepting it and only surfacing the refusal on poll. The actual fuel
         // is debited by the executor.
@@ -1851,29 +1870,56 @@ impl AsyncStart {
         // links to it.
         use tracing::Instrument as _;
         let root = crate::telemetry::new_async_root_linked_to_kickoff();
-        let stored_scope = write_scope.clone();
-        rt.spawn(
-            continue_operation(state, id.clone(), route, principal, actor, write_scope, input, slot, charge)
-                .instrument(root),
-        );
-
         let status_url = format!("/operations/{id}");
         // One serialization feeds the response and the stored record, so a replay is identical.
         let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
-        let mut resp = Response::new(Body::from(body.clone()));
+        let (committing, committed) = tokio::sync::oneshot::channel();
+        let stored = claim.as_ref().map(|c| StoredStart {
+            ck: c.ck.clone(),
+            result: wrap_scoped(write_scope.as_deref(), encode_async_replay(&status_url, &body)),
+            committed,
+        });
+        let result = stored.as_ref().map(|s| s.result.clone());
+        rt.spawn(
+            continue_operation(state, id, route, principal, actor, write_scope, input, slot, charge, accepted, stored)
+                .instrument(root),
+        );
+        let mut resp = Response::new(Body::from(body));
         *resp.status_mut() = StatusCode::ACCEPTED;
         resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Ok(v) = HeaderValue::from_str(&status_url) {
             resp.headers_mut().insert(LOCATION, v);
         }
-        if let Some(mut c) = claim.take() {
-            c.state
-                .shared
-                .idem_commit(&c.ck, wrap_scoped(stored_scope.as_deref(), encode_async_replay(&status_url, &body)));
+        if let Some((mut c, result)) = claim.take().zip(result) {
+            c.state.shared.idem_commit(&c.ck, result);
             c.disarm();
         }
+        drop(committing);
         resp
     }
+}
+
+/// The key and stored `202` of a keyed asynchronous start, so an operation that never runs can take them back.
+struct StoredStart {
+    ck: String,
+    result: Vec<u8>,
+    /// Closes once the start has committed the key.
+    committed: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Settle an operation the stop came before (ADR-0166): its key is new again and it ends as failed. Blocks.
+fn settle_unstarted(st: &AppState, id: &str, route: &str, stored: Option<StoredStart>) {
+    if let Some(s) = stored {
+        let _ = s.committed.blocking_recv();
+        st.shared.idem_forget(&s.ck, &s.result);
+    }
+    let problem = problem_value(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server stopped before this operation started, and nothing ran; send the request again".to_string(),
+        route,
+    );
+    st.shared.op_settle(id, Err(OpError { problem, failure: None }));
 }
 
 /// The operation's run. The outcome is mapped and settled on the run's blocking thread; where it arrives
@@ -1889,10 +1935,31 @@ async fn continue_operation(
     input: Vec<u8>,
     slot: Option<crate::principal_inflight::Slot>,
     charge: Option<Arc<crate::body_budget::Charge>>,
+    accepted: crate::accepted_ops::Accepted,
+    stored: Option<StoredStart>,
 ) {
     let _charge = charge;
+    // Held here to the end as well, so the stop also waits for the settle after a panic.
+    let accepted = Arc::new(accepted);
+    let permit = tokio::select! {
+        biased;
+        () = accepted.closed() => None,
+        p = acquire_wasm_permit(&st.wasm_limiter, None) => Some(p.unwrap_or(InflightPermit::new(None))),
+    };
+    let Some(permit) = permit else {
+        let hop = st.claim_limiter.finish().await;
+        let r = route.clone();
+        if let Err(join) = hop_holding(hop, move || settle_unstarted(&st, &id, &r, stored)).await {
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(&route), "settling an operation that did not start failed: {join}");
+        }
+        return;
+    };
+    let running = accepted.clone();
     let (st_inner, r, id2) = (st.clone(), route.clone(), id.clone());
-    let result = run_wasm_blocking(&st.wasm_limiter, move || {
+    let result = run_with_permit(permit, move || {
+        if !running.start() {
+            return settle_unstarted(&st_inner, &id2, &r, stored);
+        }
         let _lent = lend_slot(&slot);
         let _slot = slot;
         // The actor is captured at start and moves into the continuation (D6 a): the operation completes
@@ -1928,7 +1995,7 @@ async fn continue_operation(
     .await;
     if let Err(join) = result {
         // The panic text can carry store detail, and the operation record is readable by the caller.
-        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous operation task failed: {join}");
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(&route), "asynchronous operation task failed: {join}");
         let problem = problem_value(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -2001,7 +2068,7 @@ pub(crate) async fn start_async(
         Ok((resp, _adm)) => resp,
         Err(join) => {
             // The claim's guard went down with the closure and released itself.
-            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous start task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route = %crate::egress::escape_field(route), "asynchronous start task failed: {join}");
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

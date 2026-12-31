@@ -23,8 +23,10 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod compose_limits;
 mod failure_detail;
 mod guest_contract;
+mod secrets;
 mod write_scope;
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -125,6 +127,7 @@ impl Runner {
             "OPT/OBJBIND",
             "OPT/DELETE-REFUSE",
             "AUTHZ/FRESHKEY",
+            "AUTHZ/REDEPLOY-NONREADER",
             "AUTHZ/WRITE-AUTHORITY",
             "AUTHZ/CASCADE",
             "AUTHZ/ANCESTOR-CLAIM",
@@ -315,9 +318,9 @@ fn deployed(route: &str, r: &Resp) -> Result<(), String> {
         deploy_replaced(r)
     }
 }
-/// A `PUT :verb/policy` that replaced the policy: the draft names no status, and RFC 9110 9.3.4
-/// allows `200` with a body as well as `204`.
-fn policy_written(r: &Resp) -> Result<(), String> {
+/// A write or a removal of what is already there, a rollback or an `OPTIONS`: the drafts name no status, and RFC 9110
+/// allows `200` with a body as well as `204`. The `DELETE` of a schedule, a subscription or a grant is `204` by its draft.
+fn succeeded(r: &Resp) -> Result<(), String> {
     if [200, 204].contains(&r.status) {
         Ok(())
     } else {
@@ -393,6 +396,8 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-delete", "object-data-access"),
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
+    ("object-update", "object-data-access"),
+    ("verb-object-query-select", "verb-object-query"),
 ];
 
 fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
@@ -670,7 +675,7 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
     let path = format!("/act/{route_q}/props");
     let h = &[("content-type", "application/json")];
     let body = format!(r#"{{"dataProperties":{decls_json}}}"#);
-    status(&c.send("PUT", &path, h, Some(body.as_bytes()))?, 204)
+    succeeded(&c.send("PUT", &path, h, Some(body.as_bytes()))?)
 }
 
 /// A server with data properties need not expose `props`, and may restrict its methods (draft §Verb properties):
@@ -1268,15 +1273,12 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
                 &[],
                 |fs| evt_has(fs, "onChange"),
                 || {
-                    status(
-                        &c.send(
-                            "PUT",
-                            &format!("/act/{topic}"),
-                            &[("content-type", "application/json")],
-                            Some(br#"{"k":"w"}"#),
-                        )?,
-                        204,
-                    )
+                    succeeded(&c.send(
+                        "PUT",
+                        &format!("/act/{topic}"),
+                        &[("content-type", "application/json")],
+                        Some(br#"{"k":"w"}"#),
+                    )?)
                 },
             )?;
             if !evt_has(&frames, "onChange") {
@@ -1379,7 +1381,7 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         r.run("OPT/EVENT-REPLAY-AUTHZ-FLOOR", Level::Optional("event-subscriptions"), |c| {
             let topic = evt_topic(c, "confevtf")?;
             let json = [("content-type", "application/json")];
-            let put = |body: &[u8]| status(&c.send("PUT", &format!("/act/{topic}"), &json, Some(body))?, 204);
+            let put = |body: &[u8]| succeeded(&c.send("PUT", &format!("/act/{topic}"), &json, Some(body))?);
             // Two onChange events before the change; the first frame's id is the resume cursor.
             let before = evt_stream(
                 c,
@@ -2328,7 +2330,7 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
                     &[("content-type", "application/json"), ("authorization", auth.as_str())],
                     Some(br#"{"execute":"public"}"#),
                 );
-                if !matches!(&opened, Ok(resp) if resp.status == 204) {
+                if !matches!(&opened, Ok(resp) if succeeded(resp).is_ok()) {
                     eprintln!("fatal: could not open ':rootping' to execution as the operator");
                     std::process::exit(2);
                 }
@@ -3358,7 +3360,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/DISC-02", Must, |c| {
         let r = c.send("OPTIONS", "/act/conf:run", &[], None)?;
-        status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
+        succeeded(&r).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
     });
 
     // Draft §taxonomy (Idempotency-Key): a server that advertises `idempotency-key` honours the key, so a
@@ -3919,7 +3921,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
-    // A null for an absent member is a no-op write: still 204, nothing else changes.
+    // A null for an absent member is a no-op write: it succeeds and nothing else changes.
     r.run("OPT/PUTNULL-02", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
         stored(&c.send("PUT", "/act/confnull/2", j, Some(br#"{"a":"1"}"#))?)?;
@@ -3959,8 +3961,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let j = &[("content-type", "application/json")];
         stored(&c.send("PUT", "/act/confnull/5", j, Some(br#"{"a":"1"}"#))?)?;
         let put = c.send("PUT", "/act/confnull/5", j, Some(br#"{"a":1}"#))?;
-        if ![204, 400, 422].contains(&put.status) {
-            return Err(format!("PUT {{\"a\":1}} must be 204, 400 or 422, got {}: {}", put.status, put.body));
+        if ![200, 204, 400, 422].contains(&put.status) {
+            return Err(format!("PUT {{\"a\":1}} must be 200, 204, 400 or 422, got {}: {}", put.status, put.body));
         }
         let got = c.send("GET", "/act/confnull/5", &[], None)?;
         status(&got, 200)?;
@@ -4195,7 +4197,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // One body for every reader: a verb is born owner-only, so open its read, then the run's credential, a
         // second credential and the anonymous caller must all be served the same bytes.
         let json = [("content-type", "application/json")];
-        policy_written(&c.send("PUT", "/act/confmeta:og/policy", &json, Some(br#"{"read":"public"}"#))?)?;
+        succeeded(&c.send("PUT", "/act/confmeta:og/policy", &json, Some(br#"{"read":"public"}"#))?)?;
         let meta_path = "/act/confmeta:og/meta";
         let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
         let mut readers = vec![("the run's credential", c.send("GET", meta_path, &[], None)?)];
@@ -5225,7 +5227,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         // The served body is itself an accepted body, and a PUT replaces every declaration.
         let h = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/act/dp-shape:op/props", h, Some(got.body.as_bytes()))?, 204)?;
+        succeeded(&c.send("PUT", "/act/dp-shape:op/props", h, Some(got.body.as_bytes()))?)?;
         dp_props(c, "dp-shape:op", r#"[{"name":"c"}]"#)?;
         let after = c.send("GET", "/act/dp-shape:op/props", &[], None)?;
         let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
@@ -5449,7 +5451,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = &[("content-type", "application/json")];
             let declared = c.send("PUT", &format!("/act/{route}/props"), h, Some(decl.as_bytes()))?;
-            if declared.status != 204 {
+            if succeeded(&declared).is_err() {
                 return Err(format!(
                     "{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})",
                     declared.status
@@ -5676,6 +5678,190 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err(format!("a function's refused remove must leave b: {}", keep.body));
             }
             Ok(())
+        });
+    }
+
+    // A verb that writes only to an object that exists (feature object-update). The data plane reads back every case,
+    // so an answer that lies about what was stored fails. A server without object-cas must refuse update-at-if.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJUPDATE-01", "object-update") {
+        let no_cas = !r.features.contains("object-cas");
+        r.run("OPT/OBJUPDATE-01", Optional("object-update"), |c| {
+            let base = format!("confupd{}", run_uid());
+            // An absent `expected` or `compare` member reaches the call as undefined, which means "not set".
+            let src = br#"function invoke(i){ var o=JSON.parse(i);
+                if (o.op==="at") obj.updateAt(o.path,o.name,o.value); else obj.updateAtIf(o.path,o.name,o.value,o.expected,o.compare);
+                return "ok"; }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:up"), src)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/host"), j, Some(br#"{"h":"1"}"#))?)?;
+            let call = |mut args: serde_json::Value, path: &str| -> Result<Resp, String> {
+                args["path"] = serde_json::Value::String(format!("{base}/{path}"));
+                c.send("POST", &format!("/act/{base}/host:up"), &[], Some(args.to_string().as_bytes()))
+            };
+            let refused = |got: Resp, want: u16, code: &str| -> Result<(), String> {
+                status(&got, want).and_then(|_| contains(&got.body, code))
+            };
+            let read = |path: &str| -> Result<serde_json::Value, String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let absent = |path: &str| -> Result<(), String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 404).map_err(|e| format!("{path} must not have been created: {e}"))
+            };
+            stored(&c.send("PUT", &format!("/act/{base}/rec"), j, Some(br#"{"k":"old","owner":"ann"}"#))?)?;
+
+            status(&call(serde_json::json!({"op":"at","name":"k","value":"new"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v["k"] != "new" || v["owner"] != "ann" {
+                return Err(format!("updateAt must write k and keep the rest: {v}"));
+            }
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "gone")?, 404, "not-found")?;
+            absent("gone")?;
+
+            let locked = br#"{"k":"old","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/hidden"), j, Some(locked))?)?;
+            let direct = c.send("GET", &format!("/act/{base}/hidden"), &[], None)?;
+            if direct.status == 200 {
+                return Err("control: the caller must not be able to read the locked object".to_string());
+            }
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "hidden")?, 404, "not-found")
+                .map_err(|e| format!("an object the caller may neither read nor write must look absent: {e}"))?;
+            let readable = br#"{"k":"old","$policy":{"read":["public"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/readonly"), j, Some(readable))?)?;
+            refused(call(serde_json::json!({"op":"at","name":"k","value":"x"}), "readonly")?, 403, "forbidden")?;
+            if read("readonly")?["k"] != "old" {
+                return Err("a refused updateAt must leave the value".to_string());
+            }
+
+            let matching = serde_json::json!({"op":"if","name":"k","value":"swapped","expected":"new"});
+            if no_cas {
+                refused(call(matching, "rec")?, 501, "unsupported-consistency")
+                    .map_err(|e| format!("updateAtIf on a server that does not advertise object-cas: {e}"))?;
+                return match read("rec")?["k"] == "new" {
+                    true => Ok(()),
+                    false => Err("a refused updateAtIf must write nothing".to_string()),
+                };
+            }
+            status(&call(matching.clone(), "rec")?, 200)?;
+            refused(call(matching, "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["k"] != "swapped" {
+                return Err("updateAtIf must write on a match and only then".to_string());
+            }
+            let first = serde_json::json!({"op":"if","name":"added","value":"a1"});
+            status(&call(first.clone(), "rec")?, 200)?;
+            refused(call(first.clone(), "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["added"] != "a1" {
+                return Err("updateAtIf with expected not set must set a new property once".to_string());
+            }
+            refused(call(first, "gone")?, 404, "not-found")?;
+            absent("gone")?;
+            refused(
+                call(serde_json::json!({"op":"if","name":"k","value":"x","expected":"bob","compare":"owner"}), "rec")?,
+                412,
+                "precondition-failed",
+            )?;
+            status(
+                &call(serde_json::json!({"op":"if","name":"k","value":"by-owner","expected":"ann","compare":"owner"}), "rec")?,
+                200,
+            )?;
+            let v = read("rec")?;
+            match v["k"] == "by-owner" && v["owner"] == "ann" {
+                true => Ok(()),
+                false => Err(format!("compare must name the property tested, not the one written: {v}")),
+            }
+        });
+    }
+
+    // `querySelect` is `query` with a list of property names (feature verb-object-query-select): each page is held
+    // against `query` with the same arguments, so only the carried properties may differ.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-SELECT-01", "verb-object-query-select") {
+        r.run("OPT/OBJQUERY-SELECT-01", Optional("verb-object-query-select"), |c| {
+            let base = format!("confqsel{}", run_uid());
+            let src = br#"function invoke(i){ var a=JSON.parse(i); return JSON.stringify(a.all ? obj.query(a) : obj.querySelect(a)); }"#;
+            deploy_replaced(&c.send(
+                "POST",
+                &format!("/act/modules?verb={base}tool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000"),
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?)?;
+            let j = &[("content-type", "application/json")];
+            for (id, rank, group) in [("1", "c", "g"), ("2", "a", "g"), ("3", "b", "g"), ("4", "d", "h")] {
+                let body = format!(r#"{{"name":"n{id}","rank":"{rank}","group":"{group}"}}"#);
+                stored(&c.send("PUT", &format!("/act/{base}/{id}"), j, Some(body.as_bytes()))?)?;
+            }
+            let ask = |args: &serde_json::Value| -> Result<Resp, String> {
+                c.send("GET", &qin(&format!("/act/{base}tool:q"), &args.to_string()), &[], None)
+            };
+            let page = |args: &serde_json::Value| -> Result<serde_json::Value, String> {
+                let got = ask(args)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            // Path, order value and properties of each row.
+            type Row = (String, serde_json::Value, serde_json::Value);
+            let rows = |v: &serde_json::Value| -> Result<Vec<Row>, String> {
+                let a = v["objects"].as_array().ok_or_else(|| format!("`objects` must be an array: {v}"))?;
+                Ok(a.iter()
+                    .map(|o| {
+                        let path = o["path"].as_str().unwrap_or_default().to_string();
+                        (path, o["orderValue"].clone(), o["properties"].clone())
+                    })
+                    .collect())
+            };
+            let args = |extra: serde_json::Value| {
+                let mut a = serde_json::json!({"prefix": format!("{base}/"), "orderBy": "rank", "descending": true,
+                    "predicate": {"key": "group", "value": "g"}, "limit": 50});
+                for (k, v) in extra.as_object().into_iter().flatten() {
+                    a[k.as_str()] = v.clone();
+                }
+                a
+            };
+            let full = rows(&page(&args(serde_json::json!({"all": true})))?)?;
+            let order: Vec<&str> = full.iter().map(|r| r.0.rsplit('/').next().unwrap_or_default()).collect();
+            if order != ["1", "3", "2"] {
+                return Err(format!("control: query must filter on group and rank descending: {full:?}"));
+            }
+            let held = |got: &[Row], keep: &[&str]| -> Result<(), String> {
+                let want: Vec<Row> = full
+                    .iter()
+                    .map(|(path, value, props)| {
+                        let mut props = props.as_object().cloned().unwrap_or_default();
+                        props.retain(|k, _| keep.contains(&k.as_str()));
+                        (path.clone(), value.clone(), serde_json::Value::Object(props))
+                    })
+                    .collect();
+                match got == want.as_slice() {
+                    true => Ok(()),
+                    false => Err(format!("selecting {keep:?}: want {want:?}, got {got:?}")),
+                }
+            };
+            // The filter and the order name properties that are not selected, and one selected name is set nowhere.
+            for keep in [&["name"][..], &["name", "nosuch"], &["name", "group"], &[]] {
+                held(&rows(&page(&args(serde_json::json!({"properties": keep})))?)?, keep)?;
+            }
+            let none = ask(&args(serde_json::json!({})))?;
+            if none.status == 200 {
+                return Err(format!("querySelect without properties must fail: {}", truncate(&none.body)));
+            }
+            contains(&none.body, "invalid-input")?;
+
+            let first = page(&args(serde_json::json!({"properties": ["name"], "limit": 1})))?;
+            let got = rows(&first)?;
+            let want = (full[0].0.clone(), full[0].1.clone(), serde_json::json!({"name": "n1"}));
+            if got != [want] {
+                return Err(format!("a one-row page must hold the first row with its name only: {first}"));
+            }
+            if first["cursor"].is_null() {
+                return Err(format!("a one-row page of three must carry a cursor: {first}"));
+            }
+            let next = page(&args(serde_json::json!({"properties": ["rank"], "limit": 1, "cursor": first["cursor"]})))?;
+            let want = vec![(full[1].0.clone(), full[1].1.clone(), serde_json::json!({"rank": "b"}))];
+            match rows(&next)? == want {
+                true => Ok(()),
+                false => Err(format!("another selection must continue from the cursor: want {want:?}, got {next}")),
+            }
         });
     }
 
@@ -6273,10 +6459,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     .map_err(|e| format!("{v} survives the refusal: {e}"))?;
             }
             for v in &routes {
-                status(&c.send("DELETE", &format!("/act/{v}/code"), &[], None)?, 204)?;
+                succeeded(&c.send("DELETE", &format!("/act/{v}/code"), &[], None)?)?;
             }
             let del = c.send("DELETE", "/act/objelev", &[], None)?;
-            status(&del, 204).map_err(|e| format!("with the listed verbs gone the object deletes: {e}"))?;
+            succeeded(&del).map_err(|e| format!("with the listed verbs gone the object deletes: {e}"))?;
             status(&c.send("GET", "/act/objelev:plain/meta", &[], None)?, 404)
                 .map_err(|e| format!("the ordinary verb goes with its object: {e}"))
         });
@@ -6864,12 +7050,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OPTS-01", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/act/conf:wc/code", &[], None)?;
         let allow = r.allow.clone().unwrap_or_default();
-        status(&r, 204).and_then(|_| contains(&allow, "PUT")).and_then(|_| contains(&allow, "DELETE"))
+        succeeded(&r).and_then(|_| contains(&allow, "PUT")).and_then(|_| contains(&allow, "DELETE"))
     });
     r.run("OPT/OPTS-02", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/act/conf:wc/meta", &[], None)?;
         let allow = r.allow.clone().unwrap_or_default();
-        status(&r, 204).and_then(|_| contains(&allow, "GET")).and_then(|_| {
+        succeeded(&r).and_then(|_| contains(&allow, "GET")).and_then(|_| {
             if allow.contains("PUT") {
                 Err("meta is read-only but Allow lists PUT".into())
             } else {
@@ -6894,7 +7080,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Code DELETE round-trip. Draft §Verb properties.
     r.run("OPT/CODE-04", Optional("code-management"), |c| {
-        status(&c.send("DELETE", "/act/conf:tmp/code", &[], None)?, 204)?;
+        succeeded(&c.send("DELETE", "/act/conf:tmp/code", &[], None)?)?;
         status(&c.send("GET", "/act/conf:tmp/code", &[], None)?, 404)
     });
 
@@ -7025,7 +7211,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("OPT/POL-02", Optional("code-management"), |c| {
         let body = br#"{"execute":"owner"}"#;
-        policy_written(&c.send("PUT", "/act/conf:wc/policy", &[("content-type", "application/json")], Some(body))?)?;
+        succeeded(&c.send("PUT", "/act/conf:wc/policy", &[("content-type", "application/json")], Some(body))?)?;
         let r = c.send("GET", "/act/conf:wc/policy", &[], None)?;
         contains(&r.body, "\"execute\":\"owner\"")
     });
@@ -7366,6 +7552,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     vnd_checks(r, has_py, r.features.contains("source-languages"));
     guest_contract::checks(r, disc);
+    compose_limits::checks(r, disc);
     draft_rule_checks(r);
     http_verb_checks(r, disc);
 
@@ -7379,25 +7566,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
     code_override_checks(r, alice.clone(), bob.clone());
+    secrets::absent_check(r);
     match (alice, bob) {
         (Some(a), Some(b)) => {
             authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc))
         }
         _ => {
+            secrets::without_tokens(r);
             for id in [
                 "AUTHZ/OWNER-01",
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
                 "AUTHZ/DATAPLANE-QUERY",
-                "OPT/SECRETS-LISTS-CONNECTORS",
-                "OPT/SECRETS-LISTS-VERIFIERS",
                 "AUTHZ/MCP-BADTOKEN-401",
                 "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
                 "AUTHZ/OWNER-FIXED-VERB",
                 "AUTHZ/OWNER-CLIENT-SUBJECT",
                 "AUTHZ/REDEPLOY-NONGRANTEE-403",
+                "AUTHZ/REDEPLOY-NONREADER-409",
                 "AUTHZ/REDEPLOY-GRANTEE",
                 "OPT/VERB-OWNED-04",
                 "AUTHZ/REDEPLOY-MANAGE-403",
@@ -7406,6 +7594,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/FRESHKEY-OTHER-403",
                 "AUTHZ/FRESHKEY-WILDCARD-403",
                 "AUTHZ/WRITE-AUTHORITY-OWNER-403",
+                "AUTHZ/CAS-NONREADER",
+                "AUTHZ/UPDATE-NONREADER",
+                "AUTHZ/UPDATE-COMPARE-ACL",
                 "AUTHZ/CASCADE-FAILCLOSED",
                 "AUTHZ/CASCADE-PARITY",
                 "AUTHZ/CASCADE-REFUSE-PARITY",
@@ -7433,6 +7624,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
 }
+
+/// An `updateAtIf` of `k` that answers `swapped`, or the host's own code taken from the error's tag.
+const UPDATE_IF_JS: &str = r#"function invoke(i){ var o=JSON.parse(i); try { obj.updateAtIf(o.path,"k",o.v,o.exp,o.cmp); return "swapped"; } catch(e) { var m=String((e&&e.message)||e); return m.indexOf("\x01restact-host-error\x01")===0 ? m.split("\x01")[2] : "untagged: "+m; } }"#;
 
 /// `hostCode`, as the authoring guide documents it, and a composer: composes the route in its input and
 /// reports what happened, as `ok:<output>` or `caught:<hostCode>:<message text>`.
@@ -7688,7 +7882,7 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 //
 // Every check deploys the `http-probe` fixture (`RESTACT_FIX_HTTP`) as an HTTP verb and drives it with a list
 // of ops (see examples/http-probe/src/ops.rs). The fixture holds no op that needs a token beyond the probe's own
-// imports (events, `object-cas`, `object-remove`, `object-binary-write`); a check that needs one first needs a second
+// imports (events, `object-cas`, `object-remove`, `object-binary-write`, `object-update`); a check that needs one first needs a second
 // fixture in the `RESTACT_FIX_*` table and a gate on that op's token. A function takes its ops as `?input=`, an action as the body.
 // The checks assert only what the draft fixes; a server's own choices (its ceiling, its redirect origins,
 // refusals the draft leaves open) are not asserted.
@@ -7929,8 +8123,7 @@ fn httpv_fresh_key(tag: &str) -> String {
 
 // ---- Webhook verification (feature `webhook-verification`) ------------------------------------------
 //
-// A check writes a key under the secrets mount named by `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` (the mount's
-// path to a secret's parent, such as `ws/1/secrets`) listing the verb and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`
+// A check writes a key at a name of its own under `/secrets`, bound to the verb and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`
 // (the subject of the configured bearer), deploys the probe fixture as a verify-gated action, and sends
 // deliveries signed here with HMAC-SHA256 as a sender would. Whatever the verdict, the check then removes the
 // receiver verb and its secret.
@@ -8016,23 +8209,22 @@ fn webhook_random_key() -> Result<[u8; 32], String> {
     Ok(k)
 }
 
-/// The secrets mount path and the verifier owner the webhook checks need, or the `UNAVAILABLE` skip naming the missing variable.
-fn webhook_env() -> Result<(String, String), String> {
-    let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
-        return Err(format!(
-            "{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"
-        ));
-    };
+/// A fresh folder under `/secrets` for this check's key and the verifier owner it names, or the `UNAVAILABLE` skip saying what is
+/// missing. A server may verify webhooks with keys it takes from elsewhere, and then the suite has no way to give it one.
+fn webhook_env(c: &Client) -> Result<(String, String), String> {
+    if !parse_features(&c.send("GET", "/.well-known/restact", &[], None)?.body).contains("secrets-management") {
+        return Err(format!("{UNAVAILABLE}secrets-management is not advertised, so the check cannot store a key"));
+    }
     let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
         format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
     })?;
-    Ok((mount, owner))
+    Ok((format!("confwh{}", run_uid()), owner))
 }
 
 /// Removes the receiver verb and its secret. A 404 is success (already gone); both deletes are attempted.
-fn webhook_teardown(c: &Client, mount: &str, name: &str, route: &str) -> Result<(), String> {
+fn webhook_teardown(c: &Client, folder: &str, name: &str, route: &str) -> Result<(), String> {
     let mut failed = Vec::new();
-    for (what, path) in [("verb", format!("/act/{route}/code")), ("secret", format!("/act/{mount}/{name}"))] {
+    for (what, path) in [("verb", format!("/act/{route}/code")), ("secret", format!("/secrets/{folder}/{name}"))] {
         match c.send("DELETE", &path, &[], None) {
             Ok(r) if (200..300).contains(&r.status) || r.status == 404 => {}
             Ok(r) => failed.push(format!("deleting the {what} {path} answered {}", r.status)),
@@ -8048,11 +8240,11 @@ fn webhook_teardown(c: &Client, mount: &str, name: &str, route: &str) -> Result<
 
 /// Where a receiver's secret lives, which verb deploys, what the secret holds and the deploy parameters it adds.
 struct WebhookReceiver<'a> {
-    mount: &'a str,
+    folder: &'a str,
     name: &'a str,
     route: &'a str,
     value: &'a str,
-    verifiers: &'a str,
+    verifiers: &'a serde_json::Value,
     deploy_params: &'a str,
     /// A JavaScript source deployed in place of the probe fixture.
     script: Option<&'a str>,
@@ -8066,21 +8258,12 @@ fn webhook_receiver(
     rx: &WebhookReceiver,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params, script } = rx;
+    let WebhookReceiver { folder, name, route, value, verifiers, deploy_params, script } = rx;
+    let body = serde_json::json!({"value": value, "verifiers": verifiers}).to_string();
     let json = [("content-type", "application/json")];
-    let meta = serde_json::json!({"verifiers": verifiers}).to_string();
-    let put = c.send("PUT", &format!("/act/{mount}/{name}"), &json, Some(meta.as_bytes()))?;
-    let refused = |r: &Resp| {
-        format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", r.status, truncate(&r.body))
-    };
+    let put = c.send("PUT", &format!("/secrets/{folder}/{name}"), &json, Some(body.as_bytes()))?;
     if !(200..300).contains(&put.status) {
-        return Err(refused(&put));
-    }
-    let key = serde_json::json!({"value": value}).to_string();
-    let sealed = c.send("POST", &format!("/act/{mount}/{name}:seal"), &json, Some(key.as_bytes()))?;
-    if !(200..300).contains(&sealed.status) {
-        let _ = webhook_teardown(c, mount, name, route);
-        return Err(refused(&sealed));
+        return Err(format!("storing the key at /secrets answered {}: {}", put.status, truncate(&put.body)));
     }
     // The receiver needs only its own body output, so object data and composition are withheld.
     let deployed = match script {
@@ -8088,7 +8271,7 @@ fn webhook_receiver(
         None => httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")),
     };
     let outcome = deployed.and_then(|()| check());
-    match (outcome, webhook_teardown(c, mount, name, route)) {
+    match (outcome, webhook_teardown(c, folder, name, route)) {
         (Ok(()), td) => td,
         (Err(e), Ok(())) => Err(e),
         // The teardown text is appended, so an UNAVAILABLE skip keeps its prefix and stays a skip.
@@ -8099,13 +8282,14 @@ fn webhook_receiver(
 /// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
 /// refusal needs no signature and carries no `signature-invalid` code.
 fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
-    let (mount, owner) = webhook_env()?;
+    let (folder, owner) = webhook_env(c)?;
     let key = to_hex(&webhook_random_key()?);
     let route = "confwhmethod:recv";
-    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
-    let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhmethod", webhook_runs_as(owner_run));
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]);
+    let params =
+        format!("&exec=public{}&verify=github&verify_secret={folder}/confwhmethod", webhook_runs_as(owner_run));
     let rx = WebhookReceiver {
-        mount: &mount,
+        folder: &folder,
         name: "confwhmethod",
         route,
         value: &key,
@@ -8136,14 +8320,14 @@ fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
 /// missing field, (where the scheme has a timestamp) a stale timestamp and (for `standard-webhooks`) an empty
 /// `webhook-id` are `403` `signature-invalid` with the draft's reason.
 fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
-    let (mount, owner) = webhook_env()?;
+    let (folder, owner) = webhook_env(c)?;
     if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == scheme)) {
         return Err(format!("{UNAVAILABLE}webhookSchemes does not list '{scheme}'"));
     }
     // The marker and message id only need to be unique per run; they are independent of the key.
     let nonce = httpv_fresh_key(scheme);
     let raw = webhook_random_key()?;
-    // The sender signs exactly what the mount stores: the text of a hex secret, or the decoded `whsec_` bytes.
+    // The sender signs exactly what the server stores: the text of a hex secret, or the decoded `whsec_` bytes.
     let (value, key) = if scheme == "standard-webhooks" {
         (format!("whsec_{}", to_base64(&raw)), raw.to_vec())
     } else {
@@ -8153,10 +8337,10 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
     // The key is under a name per scheme and the verb under a route per scheme, both stable across runs.
     let name = format!("confwh-{}", scheme.replace('-', ""));
     let route = format!("{name}:recv");
-    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
-    let params = format!("&exec=public{}&verify={scheme}&verify_secret={mount}/{name}", webhook_runs_as(owner_run));
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]);
+    let params = format!("&exec=public{}&verify={scheme}&verify_secret={folder}/{name}", webhook_runs_as(owner_run));
     let rx = WebhookReceiver {
-        mount: &mount,
+        folder: &folder,
         name: &name,
         route: &route,
         value: &value,
@@ -8442,18 +8626,19 @@ fn second_delivery_refused_at_once(held: &Held) -> Result<(), String> {
 /// HTTP Verbs "Claims": a second delivery of an identity whose first is running is answered `request-in-flight` at
 /// once, without waiting for the first; after the first commits, a later one is the replay.
 fn webhook_in_flight_check(c: &Client, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
-    let (mount, owner) = webhook_env()?;
+    let (folder, owner) = webhook_env(c)?;
     if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == "github")) {
         return Err(format!("{UNAVAILABLE}webhookSchemes does not list 'github'"));
     }
     let key = to_hex(&webhook_random_key()?);
     let route = "confwhflight:recv";
-    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
-    let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhflight", webhook_runs_as(owner_run));
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]);
+    let params =
+        format!("&exec=public{}&verify=github&verify_secret={folder}/confwhflight", webhook_runs_as(owner_run));
     // The delivery is anonymous, so the verb writes the latch object only where it runs as the deployer.
     let source = held_source(owner_run);
     let rx = WebhookReceiver {
-        mount: &mount,
+        folder: &folder,
         name: "confwhflight",
         route,
         value: &key,
@@ -9732,8 +9917,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // Webhook verification (HTTP Verbs extension, feature `webhook-verification`): each scheme the server lists
-    // verifies a signed delivery and refuses the rest. The checks write their own key under the secrets mount
-    // the harness names; with none named they skip.
+    // verifies a signed delivery and refuses the rest. The checks store their own key at
+    // `/secrets`; on a server without it they skip.
     {
         let wtok = Level::Optional(WEBHOOK_TOKEN);
         let listed = webhook_schemes(&disc.body);
@@ -10254,10 +10439,10 @@ fn private_object_checks(r: &mut Runner, ah: &str, bh: &str) {
         refused_as(&c.send("DELETE", &inner, &a_only, None)?, "governing-anchor")?;
         status(&c.send("GET", &inner, &a_only, None)?, 200).map_err(|e| format!("the refused delete: {e}"))?;
         status(&c.send("GET", &page, &b_only, None)?, 404).map_err(|e| format!("after the refused delete: {e}"))?;
-        status(&c.send("DELETE", &page, &a_only, None)?, 204)?;
-        status(&c.send("DELETE", &inner, &a_only, None)?, 204)
+        succeeded(&c.send("DELETE", &page, &a_only, None)?)?;
+        succeeded(&c.send("DELETE", &inner, &a_only, None)?)
             .map_err(|e| format!("control: with nothing below it the delete goes through: {e}"))?;
-        status(&c.send("DELETE", &outer, &a_only, None)?, 204)
+        succeeded(&c.send("DELETE", &outer, &a_only, None)?)
     });
 
     // Draft §Authorization policy: a `$policy` the server would not apply is refused and stores nothing.
@@ -10423,8 +10608,8 @@ fn object_list_checks(r: &mut Runner, ah: &str, bh: &str) {
             status(&c.send("GET", &below, &b_only, None)?, 404).map_err(|e| format!("the nearest policy decides: {e}"))?;
             refused_as(&c.send("DELETE", &shut, &a_only, None)?, "governing-anchor")?;
             status(&c.send("GET", &shut, &a_only, None)?, 200).map_err(|e| format!("the refused delete: {e}"))?;
-            status(&c.send("DELETE", &below, &a_only, None)?, 204)?;
-            status(&c.send("DELETE", &shut, &a_only, None)?, 204)
+            succeeded(&c.send("DELETE", &below, &a_only, None)?)?;
+            succeeded(&c.send("DELETE", &shut, &a_only, None)?)
                 .map_err(|e| format!("control: with nothing below it the delete goes through: {e}"))
         });
     } else {
@@ -10818,7 +11003,7 @@ fn wildcard_property_writes(c: &Client, ns: &str, wc: &[u8]) -> Result<(), Strin
         .map_err(|e| format!("the wildcard definition does not serve the sibling {ns}/1:v: {e}"))?;
 
     let policy = c.send("PUT", &format!("{property}/policy"), &json, Some(br#"{"execute":"public"}"#))?;
-    policy_written(&policy).map_err(|e| format!("a policy write at %7Bid%7D: {e}"))?;
+    succeeded(&policy).map_err(|e| format!("a policy write at %7Bid%7D: {e}"))?;
     let discovery = c.send("GET", "/.well-known/restact", &[], None)?;
     status(&discovery, 200)?;
     let below = format!("{ns}/");
@@ -11192,7 +11377,7 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
     stored(&c.send("PUT", &object, &aj, Some(opened))?)?;
     deploy_replaced(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &aw, Some(demo))?)?;
     properties_take(c, &a, &format!("{o}:v"), &[("policy", &["GET", "PUT"]), ("code", &["DELETE"])])?;
-    policy_written(&c.send("PUT", &policy, &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
+    succeeded(&c.send("PUT", &policy, &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
     let intact = |after: &str| -> Result<(), String> {
         status(&c.send("GET", &object, &a, None)?, 200)
             .map_err(|e| format!("{after}, the object is gone or unreadable: {e}"))?;
@@ -11285,7 +11470,7 @@ fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), Stri
     }
     let del = c.send("DELETE", &guarded, &[], None)?;
     if mode == "implicit" {
-        status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
+        succeeded(&del).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
         status(&c.send("GET", &object, &[], None)?, 404)?;
         for path in [format!("{exact}/meta"), format!("{beneath}/meta")] {
             status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("the verb stays: {e}"))?;
@@ -11310,7 +11495,7 @@ fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), Stri
     for code in [format!("{exact}/code"), format!("{beneath}/code")] {
         stored(&c.send("DELETE", &code, &[], None)?)?;
     }
-    status(&c.send("DELETE", &guarded, &[], None)?, 204).map_err(|e| format!("with no verb left: {e}"))?;
+    succeeded(&c.send("DELETE", &guarded, &[], None)?).map_err(|e| format!("with no verb left: {e}"))?;
     status(&c.send("GET", &object, &[], None)?, 404)
 }
 
@@ -11565,7 +11750,7 @@ fn open_write(c: &Client, ah: &str, route: &str) -> Result<(), String> {
     let mut doc: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
     doc["write"] = serde_json::json!(["owner", "sub:bob"]);
     let aj = [("authorization", ah), ("content-type", "application/json")];
-    policy_written(&c.send("PUT", &policy, &aj, Some(doc.to_string().as_bytes()))?)
+    succeeded(&c.send("PUT", &policy, &aj, Some(doc.to_string().as_bytes()))?)
 }
 
 /// A verb of alice's that bob holds `write` on, with the rollback request for it.
@@ -11601,6 +11786,62 @@ fn rollback_restored(c: &Client, ah: &str, route: &str, target: &serde_json::Val
         ));
     }
     Ok(())
+}
+
+/// Under strict binding a caller who may not read an object, and may not change its verb, gets the answer of a path that
+/// holds no object: for a deployment over the verb and, where the server has it, for a rollback.
+fn nonreader_redeploy(c: &Client, ah: &str, bh: &str, history: bool) -> Result<Option<String>, String> {
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let bw = [("authorization", bh), ("content-type", "application/wasm")];
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let uid = run_uid();
+    let (hidden, open) = (format!("confnr-{uid}"), format!("confnrpub-{uid}"));
+    for (o, read) in [(&hidden, "owner"), (&open, "public")] {
+        let body = format!(r#"{{"k":"v","$policy":{{"read":["{read}"],"write":["owner"],"delete":["owner"]}}}}"#);
+        stored(&c.send("PUT", &format!("/act/{o}"), &aj, Some(body.as_bytes()))?)?;
+        deploy_replaced(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &aw, Some(&demo))?)?;
+    }
+    status(&c.send("GET", &format!("/act/{hidden}"), &[("authorization", bh)], None)?, 404)?;
+    let same = |what: &str, hidden_answer: &Resp, free_answer: &Resp, free: &str| {
+        let norm = |r: &Resp, o: &str| {
+            let doc = json_of(r);
+            (r.status, problem_code(r), doc["detail"].as_str().unwrap_or("").replace(o, "<O>"))
+        };
+        if free_answer.status != 409 || problem_code(free_answer) != "object-binding" {
+            return Err(format!(
+                "{what} on a path with no object: wanted 409 object-binding, got {} {}",
+                free_answer.status,
+                truncate(&free_answer.body)
+            ));
+        }
+        if norm(hidden_answer, &hidden) != norm(free_answer, free) {
+            return Err(format!(
+                "{what}: an object the caller may not read and a path with no object answer differently: {} {} / {} {}",
+                hidden_answer.status,
+                truncate(&hidden_answer.body),
+                free_answer.status,
+                truncate(&free_answer.body)
+            ));
+        }
+        Ok(())
+    };
+    let deploy = |o: &str| c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &bw, Some(&demo));
+    let free = format!("confnrfree-{uid}");
+    same("a deployment over the verb", &deploy(&hidden)?, &deploy(&free)?, &free)?;
+    let no_rollback = rollback_missing(c, &[("authorization", ah)], &format!("{hidden}:v"), history)?;
+    if no_rollback.is_none() {
+        // The verb of `open` is inherited below it, so this path has a verb and no object.
+        let free = format!("{open}/none");
+        let target = format!(r#"{{"sha256":"{}"}}"#, "0".repeat(64));
+        let roll = |o: &str| c.send("POST", &format!("/act/{o}:v/rollback"), &bj, Some(target.as_bytes()));
+        same("a rollback", &roll(&hidden)?, &roll(&free)?, &free)?;
+    }
+    // Nothing was replaced: alice still runs her verb.
+    let run = c.send("POST", &format!("/act/{hidden}:v"), &[("authorization", ah)], Some(b"echo mine"))?;
+    status(&run, 200).and_then(|_| contains(&run.body, "mine"))?;
+    Ok(no_rollback)
 }
 
 fn strict_redeploy_grantee(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
@@ -11727,15 +11968,24 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // without changing the owner or the policy, and neither `policy` nor deleting the verb is
     // reachable through `write` (both are `manage`). Under a coupled binding mode the object's own
     // ownership gates a non-owner's redeployment first, so there the grantee cases use a rollback instead.
-    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", Must, |c| {
+    // Bob may read the object where the server has a `$policy` to say so. Under strict binding a server without one
+    // cannot show him the object, and a caller who may not read it is not told that the verb is there.
+    let object_policy = r.features.contains("object-policy");
+    let readable = if client::coupled() && !object_policy { Level::Optional("object-policy") } else { Must };
+    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", readable, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let body: &[u8] = if object_policy {
+            br#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        } else {
+            br#"{"k":"v"}"#
+        };
         stored(&c.send(
             "PUT",
             "/act/confrd1",
             &[("authorization", ah.as_str()), ("content-type", "application/json")],
-            Some(br#"{"k":"v"}"#),
+            Some(body),
         )?)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?)?;
         status(&c.send("POST", "/act/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
@@ -11743,6 +11993,15 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let run = c.send("POST", "/act/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
         status(&run, 200).and_then(|_| contains(&run.body, "mine"))
     });
+    if gate(r, "AUTHZ/REDEPLOY-NONREADER-409", "object-binding")
+        && gate(r, "AUTHZ/REDEPLOY-NONREADER-409", "object-policy")
+    {
+        let history = r.features.contains("verb-history");
+        r.run("AUTHZ/REDEPLOY-NONREADER-409", Level::Optional("object-binding"), |c| {
+            let no_rollback = nonreader_redeploy(c, &ah, &bh, history)?;
+            Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
+        });
+    }
     if r.features.contains("code-management") {
         let strict = client::coupled();
         let history = r.features.contains("verb-history");
@@ -11767,7 +12026,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            policy_written(&c.send("PUT", "/act/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
+            succeeded(&c.send("PUT", "/act/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/act/confrd2:v/policy", &a_only, None)?;
             status(&before, 200)?;
             let rep = c.send("POST", "/act/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
@@ -11803,7 +12062,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
                 let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
                 deploy_replaced(&c.send("POST", "/act/modules?verb=confo4:v&kind=action", &aw, Some(&demo))?)?;
-                policy_written(&c.send("PUT", "/act/confo4:v/policy", &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
+                succeeded(&c.send("PUT", "/act/confo4:v/policy", &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
                 if owned_bit(c, &ah, "confo4:v")? != Some(true) {
                     return Err("the owner must read true on a verb she deployed and opened write on, before anyone else writes".into());
                 }
@@ -11843,7 +12102,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            policy_written(&c.send("PUT", "/act/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
+            succeeded(&c.send("PUT", "/act/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/act/confrd3:v/policy", &a_only, None)?;
             // `write` reaches neither the policy nor the verb's existence.
             status(
@@ -11910,7 +12169,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 if deploy_replaced(&dep).is_err() {
                     return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
                 }
-                policy_written(&c.send("PUT", "/act/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?)
+                succeeded(&c.send("PUT", "/act/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?)
                     .map_err(|e| format!("{UNAVAILABLE}the operator could not open ':confrootr' for writing: {e}"))?;
                 // An ordinary caller's re-deploy through the deployment profile, then `PUT :code`; the rollback
                 // leg runs only where `verb-history` is advertised.
@@ -12059,8 +12318,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // Bob reads the descendant only through the anchor's `read` list.
         status(&c.send("GET", &format!("/act/{o}/governed"), &b, None)?, 200)
             .map_err(|e| format!("the anchor still governs the descendant: {e}"))?;
-        status(&c.send("DELETE", &format!("/act/{o}/governed"), &a, None)?, 204)?;
-        status(&c.send("DELETE", &format!("/act/{o}"), &a, None)?, 204)
+        succeeded(&c.send("DELETE", &format!("/act/{o}/governed"), &a, None)?)?;
+        succeeded(&c.send("DELETE", &format!("/act/{o}"), &a, None)?)
             .map_err(|e| format!("the owner, once only a self-governed descendant is left: {e}"))?;
         status(&c.send("GET", &format!("/act/{o}/own"), &b, None)?, 404)
             .map_err(|e| format!("the descendant with its own policy keeps it: {e}"))?;
@@ -12085,15 +12344,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     Some(&counter),
                 )?)?;
                 props_exposed_as(c, &ah, "acgv/%7Bid%7D:bump", &["PUT"])?;
-                status(
-                    &c.send(
-                        "PUT",
-                        "/act/acgv/%7Bid%7D:bump/props",
-                        &aj,
-                        Some(br#"{"dataProperties":[{"name":"count"}]}"#),
-                    )?,
-                    204,
-                )?;
+                succeeded(&c.send(
+                    "PUT",
+                    "/act/acgv/%7Bid%7D:bump/props",
+                    &aj,
+                    Some(br#"{"dataProperties":[{"name":"count"}]}"#),
+                )?)?;
                 stored(&c.send("PUT", "/act/acgv/1/inner", &aj, Some(br#"{"k":"v"}"#))?)?;
                 let refused = c.send("POST", "/act/acgv/1:bump", &[("authorization", oh.as_str())], None)?;
                 status(&refused, 409)
@@ -12168,7 +12424,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         deploy_replaced(&c.send("POST", "/act/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?)?;
         props_exposed_as(c, &ah, "cinh:decl", &["PUT"])?;
         let props = br#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
-        status(&c.send("PUT", "/act/cinh:decl/props", &aj, Some(props))?, 204)?;
+        succeeded(&c.send("PUT", "/act/cinh:decl/props", &aj, Some(props))?)?;
         stored(&c.send("PUT", "/act/cinh", &aj, Some(br#"{"sec":"C-SECRET","pub":"C-OPEN"}"#))?)?;
         stored(&c.send("PUT", "/act/cinh/1", &bj, Some(br#"{"x":"1"}"#))?)?;
         let got = c.send("GET", "/act/cinh/1", &[("authorization", bh.as_str())], None)?;
@@ -12225,7 +12481,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         contains(&cur.body, "\"owner\":\"bob\"")?;
         // An unchanged re-save (GET-then-PUT) is a no-op.
-        policy_written(&c.send("PUT", "/act/confown:v/policy", &bj, Some(cur.body.as_bytes()))?)?;
+        succeeded(&c.send("PUT", "/act/confown:v/policy", &bj, Some(cur.body.as_bytes()))?)?;
         // A present-but-non-string owner is malformed.
         status(&c.send("PUT", "/act/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
@@ -12329,7 +12585,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:keep&kind=action", &h, Some(&demo))?)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let w = c.send("PUT", "/act/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
-        policy_written(&w)?;
+        succeeded(&w)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:keep&kind=action", &h, Some(&demo))?)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/act/conf:keep", &b, Some(b"echo ok"))?, 200)
@@ -12340,7 +12596,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         deploy_replaced(&c.send("POST", &format!("/act/modules?verb={verb}&kind=action"), &h, Some(&demo))?)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        policy_written(&c.send("PUT", &format!("/act/{verb}/policy"), &hj, Some(policy.as_bytes()))?)
+        succeeded(&c.send("PUT", &format!("/act/{verb}/policy"), &hj, Some(policy.as_bytes()))?)
     };
     let dv_list = |c: &Client, who: Option<&str>| -> Result<Vec<String>, String> {
         let d = match who {
@@ -12597,7 +12853,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let a = [("authorization", ah.as_str())];
         let first = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
         let no_rollback = rollback_missing(c, &a, "conf:cvc", history)?;
-        status(&c.send("PUT", "/act/conf:cvc/code", &h, Some(&wc))?, 204)?;
+        succeeded(&c.send("PUT", "/act/conf:cvc/code", &h, Some(&wc))?)?;
         if no_rollback.is_none() {
             let head = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
             // Rollback is compared against the CURRENT head, not the target.
@@ -12608,7 +12864,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             };
             status(&send_rb("\"stale\"")?, 412)?;
             status(&send_rb(&first)?, 412)?; // the target's tag is not the head's
-            status(&send_rb(&head)?, 204)?;
+            succeeded(&send_rb(&head)?)?;
         }
         // DELETE: stale refuses and keeps the verb; fresh deletes.
         let cur = c.send("GET", "/act/conf:cvc/code", &a, None)?.etag.ok_or("no ETag")?;
@@ -12616,7 +12872,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("DELETE", "/act/conf:cvc/code", &del_stale, None)?, 412)?;
         status(&c.send("GET", "/act/conf:cvc/code", &a, None)?, 200)?;
         let del = [("authorization", ah.as_str()), ("if-match", cur.as_str())];
-        status(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?, 204)?;
+        succeeded(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?)?;
         Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
     });
     // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
@@ -12627,7 +12883,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // where `verb-history` and the `rollback` property are there.
     // Under a coupled binding mode the object gate refuses bob's PUT :verb/code and redeploy on either verb before the
     // hook rule is reached. Rollback is exempt from that gate, so bob's hook rollback (403) against his control
-    // rollback (204) is what tells the owner-only rule from the gate, and the check is skipped without it.
+    // rollback is what tells the owner-only rule from the gate, and the check is skipped without it.
     let conditional = r.features.contains("verb-conditional-requests");
     if r.features.contains("lifecycle-hooks") && r.features.contains("code-management") {
         r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
@@ -12667,7 +12923,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
             }
             for u in ["/act/confhk/%7Bid%7D:onChange", "/act/conf:hkctl"] {
-                status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
+                succeeded(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?)?;
             }
             // The rollback request for each verb, or none where the server takes no rollback.
             let target = |route: &str| -> Result<Option<String>, String> {
@@ -12713,15 +12969,17 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             }
             // The hook: the owner may roll back and replace.
             if let Some(body) = &hook_target {
-                status(
-                    &c.send("POST", "/act/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?,
-                    204,
-                )?;
+                succeeded(&c.send(
+                    "POST",
+                    "/act/confhk/%7Bid%7D:onChange/rollback",
+                    &json_a,
+                    Some(body.as_bytes()),
+                )?)?;
             }
-            status(&c.send("PUT", "/act/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
+            succeeded(&c.send("PUT", "/act/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?)?;
             // Control: the same grant on a plain verb still reaches its code.
             if let Some(body) = &control_target {
-                status(&c.send("POST", "/act/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
+                succeeded(&c.send("POST", "/act/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?)?;
             }
             if client::coupled() {
                 // The object gate, not the verb's grant, refuses a non-owner's replacement.
@@ -12732,7 +12990,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     return Err(format!("a refused replacement changed the control's code ({was} -> {now})"));
                 }
             } else {
-                status(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)?;
+                succeeded(&c.send("PUT", "/act/conf:hkctl/code", &wasm_b, Some(&wc))?)?;
             }
             let rollback = no_rollback.map(|why| format!("rollback legs not run: {why}"));
             let mut notes: Vec<String> = rollback.into_iter().collect();
@@ -12783,8 +13041,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             stored(&c.send("PUT", &format!("/act/confhgo/{id}"), &aj, Some(opened.as_bytes()))?)?;
             stored(&c.send("PUT", &format!("/act/confhgc/{id}"), &aj, Some(closed2.as_bytes()))?)?;
             stored(&c.send("PUT", &format!("/act/confhgo/{id}"), &aj, Some(br#"{"color":"blue"}"#))?)?;
-            status(&c.send("DELETE", &format!("/act/confhgc/{id}"), &a_only, None)?, 204)?;
-            status(&c.send("DELETE", &format!("/act/confhgo/{id}"), &a_only, None)?, 204)?;
+            succeeded(&c.send("DELETE", &format!("/act/confhgc/{id}"), &a_only, None)?)?;
+            succeeded(&c.send("DELETE", &format!("/act/confhgo/{id}"), &a_only, None)?)?;
             // A server may fire hooks after the write returns, so wait for the open parent's tags.
             let want: Vec<String> = ["onCreate", "onChange", "onDelete"].iter().map(|h| format!("o{uid}_{h}")).collect();
             let started = std::time::Instant::now();
@@ -12832,14 +13090,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let a = [("authorization", ah.as_str())];
         for action in ["read", "execute", "write"] {
             let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
-            policy_written(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(body.as_bytes()))?)?;
+            succeeded(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(body.as_bytes()))?)?;
             let g = c.send("GET", "/act/conf:rdm/policy", &a, None)?;
             status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
         }
         // A single matcher is accepted as a bare string.
-        policy_written(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
+        succeeded(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
         // One leading '/' is removed before the policy is stored (core "API root").
-        policy_written(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:/confws/a"}"#))?)?;
+        succeeded(&c.send("PUT", "/act/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:/confws/a"}"#))?)?;
         let g = c.send("GET", "/act/conf:rdm/policy", &a, None)?;
         status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
         if g.body.contains("readers:/") {
@@ -12884,15 +13142,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         // Per-property ACL: 400. The control (same body shape, a supported matcher) is accepted, so
         // the 400 below is the matcher's refusal and not the body's shape.
-        status(
-            &c.send(
-                "PUT",
-                "/act/conf:rdn/props",
-                &hj,
-                Some(br#"{"dataProperties":[{"name":"body","acl":{"read":["owner"]}}]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/conf:rdn/props",
+            &hj,
+            Some(br#"{"dataProperties":[{"name":"body","acl":{"read":["owner"]}}]}"#),
+        )?)?;
         status(
             &c.send(
                 "PUT",
@@ -12920,15 +13175,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let b = [("authorization", bh.as_str())];
         rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:rdx&kind=action", &h, Some(&demo))?)?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/conf:rdx/policy",
-                &hj,
-                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdx/ws"],"write":["owner"]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/conf:rdx/policy",
+            &hj,
+            Some(br#"{"read":["owner"],"execute":["owner","readers:confrdx/ws"],"write":["owner"]}"#),
+        )?)?;
         // Not a reader yet: 403. The verb owner passes via `owner`.
         status(&c.send("POST", "/act/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
         status(&c.send("POST", "/act/conf:rdx", &a, Some(b"echo ok"))?, 200)?;
@@ -12941,7 +13193,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // Re-grant, then delete the object: fails closed (everyone but `owner`).
         rdput(c, "confrdx/ws", &ah, r#"["owner","sub:bob"]"#)?;
         status(&c.send("POST", "/act/conf:rdx", &b, Some(b"echo ok"))?, 200)?;
-        status(&c.send("DELETE", "/act/confrdx/ws", &a, None)?, 204)?;
+        succeeded(&c.send("DELETE", "/act/confrdx/ws", &a, None)?)?;
         status(&c.send("POST", "/act/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
         status(&c.send("POST", "/act/conf:rdx", &a, Some(b"echo ok"))?, 200)
     });
@@ -12952,15 +13204,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let b = [("authorization", bh.as_str())];
         rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:rdmr&kind=action", &h, Some(&demo))?)?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/conf:rdmr/policy",
-                &hj,
-                Some(br#"{"read":["owner","readers:confrdm/ws"],"execute":["owner"],"write":["owner"]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/conf:rdmr/policy",
+            &hj,
+            Some(br#"{"read":["owner","readers:confrdm/ws"],"execute":["owner"],"write":["owner"]}"#),
+        )?)?;
         status(&c.send("GET", "/act/conf:rdmr/meta", &b, None)?, 403)?;
         rdput(c, "confrdm/ws", &ah, r#"["owner","sub:bob"]"#)?;
         status(&c.send("GET", "/act/conf:rdmr/meta", &b, None)?, 200)?;
@@ -12975,15 +13224,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=conf:rdr&kind=action", &h, Some(&demo))?)?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/conf:rdr/policy",
-                &hj,
-                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdr/ws"],"write":["owner"]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/conf:rdr/policy",
+            &hj,
+            Some(br#"{"read":["owner"],"execute":["owner","readers:confrdr/ws"],"write":["owner"]}"#),
+        )?)?;
         let reg = br#"{"target":"conf:rdr","intervalSeconds":3600}"#;
         reaped(c, |reap| {
             // bob's create; whatever it made is removed as bob, one that should have been refused included.
@@ -13020,7 +13266,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let callee = br#"function invoke(i){ return "inner"; }"#;
             let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
             deploy_replaced(&c.send("POST", "/act/modules?verb=rdchain:inner&kind=action&lang=text/javascript&wall_ms=30000", &ha, Some(callee))?)?;
-            policy_written(&c.send(
+            succeeded(&c.send(
                 "PUT",
                 "/act/rdchain:inner/policy",
                 &hj,
@@ -13325,7 +13571,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 status(&c.send("GET", &format!("{nested}{q}"), &[("authorization", ah.as_str())], None)?, 200)
                     .map_err(|e| format!("the outer owner reads the nested anchor's policy back, {q}: {e}"))?;
             }
-            policy_written(&c.send("PUT", &nested, &aj, Some(format!("{{{marked_alice_only}}}").as_bytes()))?)
+            succeeded(&c.send("PUT", &nested, &aj, Some(format!("{{{marked_alice_only}}}").as_bytes()))?)
                 .map_err(|e| format!("the outer owner sets the nested anchor's policy: {e}"))?;
             status(&c.send("PUT", &nested, &bj, Some(format!("{{{grab}}}").as_bytes()))?, 403)
                 .map_err(|e| format!("the nested object's own owner may not set its policy: {e}"))?;
@@ -13373,7 +13619,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 status(&public, 200).map_err(|e| format!("without `{missing}`: the refused rule was stored: {e}"))?;
             }
             let all = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-            policy_written(&c.send("PUT", &theirs, &aj, Some(all))?).map_err(|e| format!("all three named: {e}"))?;
+            succeeded(&c.send("PUT", &theirs, &aj, Some(all))?).map_err(|e| format!("all three named: {e}"))?;
             status(&c.anonymous().send("GET", &theirs, &[], None)?, 404)
                 .map_err(|e| format!("the accepted rule is in force: {e}"))?;
             let own = format!("{folder}/own");
@@ -13478,6 +13724,105 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             contains(&call(bh.as_str(), &free, r#""k":"k","v":"second""#)?, "precondition-failed").map_err(|e| format!("a second create-if-absent: {e}"))
         });
     }
+    // `update-at-if` by the same kind of principal: `expected` is never compared, neither with the property written nor
+    // with the one `compare` names, so no answer tells a stored value or that a property is not set. An absent object is
+    // `not-found`. Controls: the owner's stale and matching calls.
+    if !r.features.contains("object-cas") {
+        r.absent("AUTHZ/UPDATE-NONREADER", "object-cas");
+    } else if js_gate(r, has_js, "AUTHZ/UPDATE-NONREADER", "object-update")
+        && gate(r, "AUTHZ/UPDATE-NONREADER", "object-policy")
+    {
+        r.run("AUTHZ/UPDATE-NONREADER", Level::Optional("object-update"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let path = format!("/act/confupdnr{uid}:swap");
+            let dep = c.send("POST", &format!("/act/modules?verb=confupdnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(UPDATE_IF_JS.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            let boxp = format!("confupdbox{uid}");
+            let call = |who: &str, target: &str, mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+                args["path"] = target.into();
+                let got = c.send("POST", &path, &[("authorization", who)], Some(args.to_string().as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                if got.body != want {
+                    return Err(format!("{what}: wanted {want}, got {}", truncate(&got.body)));
+                }
+                Ok(())
+            };
+            stored(&c.send("PUT", &format!("/act/{boxp}"), &aj, Some(br#"{"k":"x","other":"o","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            for (what, args) in [
+                ("the stored value", serde_json::json!({"v":"bob","exp":"x"})),
+                ("a wrong value", serde_json::json!({"v":"bob","exp":"zzz"})),
+                ("none", serde_json::json!({"v":"bob"})),
+                ("the stored value of compare", serde_json::json!({"v":"bob","exp":"o","cmp":"other"})),
+                ("a wrong value of compare", serde_json::json!({"v":"bob","exp":"zzz","cmp":"other"})),
+                ("none for a compare that is not set", serde_json::json!({"v":"bob","cmp":"unset"})),
+            ] {
+                call(bh.as_str(), &boxp, args, "precondition-failed", &format!("expected = {what}"))?;
+            }
+            contains(&c.send("GET", &format!("/act/{boxp}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            call(bh.as_str(), &format!("confupdfree{uid}"), serde_json::json!({"v":"first"}), "not-found", "an absent object")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"zzz"}), "precondition-failed", "control: the owner's stale expected")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"x"}), "swapped", "control: the owner's matching swap")?;
+            call(ah.as_str(), &boxp, serde_json::json!({"v":"alice2","exp":"o","cmp":"other"}), "swapped", "control: the owner's matching compare")
+        });
+    }
+    // The property `compare` names has its own read rule: bob may read and write the object, and may not read `secret`.
+    // A server that checks the read right on the property written, and not on the one compared, tells its value.
+    if !r.features.contains("object-cas") {
+        r.absent("AUTHZ/UPDATE-COMPARE-ACL", "object-cas");
+    } else if js_gate(r, has_js, "AUTHZ/UPDATE-COMPARE-ACL", "object-update")
+        && gate(r, "AUTHZ/UPDATE-COMPARE-ACL", "object-policy")
+        && gate(r, "AUTHZ/UPDATE-COMPARE-ACL", "data-properties")
+    {
+        r.run("AUTHZ/UPDATE-COMPARE-ACL", Level::Optional("object-update"), |c| {
+            let base = format!("confupdacl{}", run_uid());
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            stored(&c.send("PUT", &format!("/act/{base}"), &aj, Some(br#"{"seed":"0"}"#))?)?;
+            let dep = c.send("POST", &format!("/act/modules?verb={base}/%7Bid%7D:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(UPDATE_IF_JS.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            props_exposed_as(c, ah.as_str(), &format!("{base}/%7Bid%7D:swap"), &["PUT"])?;
+            succeeded(&c.send(
+                "PUT",
+                &format!("/act/{base}/%7Bid%7D:swap/props"),
+                &aj,
+                Some(br#"{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}"#),
+            )?)?;
+            let one = format!("{base}/1");
+            stored(&c.send("PUT", &format!("/act/{one}"), &aj, Some(br#"{"k":"x","open":"o","secret":"s","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            let seen = c.send("GET", &format!("/act/{one}"), &[("authorization", bh.as_str())], None)?;
+            status(&seen, 200).and_then(|_| contains(&seen.body, "\"k\":\"x\""))?;
+            if seen.body.contains("secret") {
+                return Err("control: the caller must not read the declared property".to_string());
+            }
+            let call = |who: &str, mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+                args["path"] = one.as_str().into();
+                let got = c.send("POST", &format!("/act/{one}:swap"), &[("authorization", who)], Some(args.to_string().as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                if got.body != want {
+                    return Err(format!("{what}: wanted {want}, got {}", truncate(&got.body)));
+                }
+                Ok(())
+            };
+            for (what, args) in [
+                ("the stored value", serde_json::json!({"v":"bob","exp":"s","cmp":"secret"})),
+                ("a wrong value", serde_json::json!({"v":"bob","exp":"zzz","cmp":"secret"})),
+                ("none", serde_json::json!({"v":"bob","cmp":"secret"})),
+            ] {
+                call(bh.as_str(), args, "precondition-failed", &format!("expected = {what} of a property the caller may not read"))?;
+            }
+            contains(&c.send("GET", &format!("/act/{one}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            call(bh.as_str(), serde_json::json!({"v":"bob","exp":"o","cmp":"open"}), "swapped", "control: a property the caller may read")?;
+            call(ah.as_str(), serde_json::json!({"v":"alice","exp":"s","cmp":"secret"}), "swapped", "control: the owner")
+        });
+    }
     // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the
@@ -13493,14 +13838,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         deploy_replaced(&c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         props_exposed_as(c, &ah, "cnar/%7Bid%7D:op", &["PUT"])?;
-        status(
+        succeeded(
             &c.send(
                 "PUT",
                 "/act/cnar/%7Bid%7D:op/props",
                 &h_json,
                 Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#),
             )?,
-            204,
         )?;
         // bob may read the object, so his refusal is about writing.
         let readable = br#"{"seed":"0","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
@@ -13528,24 +13872,22 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         stored(&c.send("PUT", "/act/cnar", &h_json, Some(br#"{"seed":"0"}"#))?)?;
         deploy_replaced(&c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?)?;
         props_exposed_as(c, &ah, "cnar/%7Bid%7D:op", &["PUT"])?;
-        status(
+        succeeded(
             &c.send(
                 "PUT",
                 "/act/cnar/%7Bid%7D:op/props",
                 &h_json,
                 Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#),
             )?,
-            204,
         )?;
         stored(&c.send("PUT", "/act/cnar/2", &h_json, Some(br#"{"seed":"0"}"#))?)?;
-        status(
+        succeeded(
             &c.send(
                 "PUT",
                 "/act/cnar/2",
                 &h_json,
                 Some(br#"{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#),
             )?,
-            204,
         )?;
         stored(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?)?;
         status(&c.send("PUT", "/act/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
@@ -13579,7 +13921,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if saved.status == 409 {
                 return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
             }
-            status(&saved, 204)?;
+            succeeded(&saved)?;
         }
         let path = format!("/act/{ns}/1");
         stored(&c.send("PUT", &path, &h_json, Some(br#"{"r":"listed"}"#))?)?;
@@ -13611,7 +13953,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
             status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
             props_exposed_as(c, &ah, &route, &["PUT"])?;
-            status(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?, 204)?;
+            succeeded(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?)?;
             stored(&c.send("PUT", &object, &h_json, Some(br#"{"note":"kept"}"#))?)?;
             refused_as(&c.send("PUT", &props, &h_json, Some(br#"{"dataProperties":[]}"#))?, "conflict")
                 .map_err(|e| format!("a props write that leaves the name out: {e}"))?;
@@ -13619,9 +13961,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 let del = c.send("DELETE", &code, &[("authorization", ah.as_str())], None)?;
                 refused_as(&del, "conflict").map_err(|e| format!("a code delete: {e}"))?;
             }
-            status(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?, 204)
+            succeeded(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?)
                 .map_err(|e| format!("the write that opens the rule: {e}"))?;
-            status(&c.send("PUT", &props, &h_json, Some(br#"{"dataProperties":[]}"#))?, 204)
+            succeeded(&c.send("PUT", &props, &h_json, Some(br#"{"dataProperties":[]}"#))?)
                 .map_err(|e| format!("removing the opened rule: {e}"))?;
             let got = c.send("GET", &object, &[("authorization", ah.as_str())], None)?;
             status(&got, 200).and_then(|_| contains(&got.body, "kept"))?;
@@ -13645,7 +13987,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             stored(&c.send("PUT", &anchor, &h_json, Some(br#"{"seed":"0"}"#))?)?;
             status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)?;
             props_exposed_as(c, &ah, &route, &["PUT"])?;
-            status(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?, 204)?;
+            succeeded(&c.send("PUT", &props, &h_json, Some(KEPT_CLOSED))?)?;
             stored(&c.send("PUT", &object, &h_json, Some(br#"{"note":"kept"}"#))?)?;
             let del = c.send("DELETE", &anchor, &owner, None)?;
             refused_as(&del, "object-binding")?;
@@ -13657,9 +13999,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             }
             status(&c.send("GET", &anchor, &owner, None)?, 200)
                 .map_err(|e| format!("the object survives the refusal: {e}"))?;
-            status(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?, 204)
+            succeeded(&c.send("PUT", &props, &h_json, Some(KEPT_OPENED))?)
                 .map_err(|e| format!("the write that opens the rule: {e}"))?;
-            status(&c.send("DELETE", &anchor, &owner, None)?, 204)
+            succeeded(&c.send("DELETE", &anchor, &owner, None)?)
                 .map_err(|e| format!("with the rule opened the object deletes: {e}"))?;
             let _ = c.send("DELETE", &object, &owner, None);
             Ok(())
@@ -13677,15 +14019,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             Some(br#"function invoke(i){ obj.set("pub","y"); return "ok"; }"#),
         )?)?;
         props_exposed_as(c, &ah, "cnarv/%7Bid%7D:setter", &["PUT"])?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/cnarv/%7Bid%7D:setter/props",
-                &h_json,
-                Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/cnarv/%7Bid%7D:setter/props",
+            &h_json,
+            Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#),
+        )?)?;
         // A value alice wrote in an earlier run would read as a persisted refused write.
         let obj = format!("cnarv/{}", run_uid());
         let (path, setter) = (format!("/act/{obj}"), format!("/act/{obj}:setter"));
@@ -13756,15 +14095,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         props_exposed_as(c, &ah, "confvault/%7Bid%7D:op", &["PUT"])?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/confvault/%7Bid%7D:op/props",
-                &h_json,
-                Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/confvault/%7Bid%7D:op/props",
+            &h_json,
+            Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
+        )?)?;
         // The object is readable, so leaving it out of bob's listing is the property rule's doing.
         let entry = format!(r#"{{"sec":"s"{open}}}"#);
         stored(&c.send("PUT", "/act/confvault/1", &h_json, Some(entry.as_bytes()))?)?;
@@ -13790,15 +14126,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         props_exposed_as(c, &ah, "confpvault/%7Bid%7D:op", &["PUT"])?;
-        status(
-            &c.send(
-                "PUT",
-                "/act/confpvault/%7Bid%7D:op/props",
-                &h_json,
-                Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
-            )?,
-            204,
-        )?;
+        succeeded(&c.send(
+            "PUT",
+            "/act/confpvault/%7Bid%7D:op/props",
+            &h_json,
+            Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
+        )?)?;
         // The object is readable, so leaving it out of bob's listing is the property rule's doing.
         let entry = format!(r#"{{"sec":"s"{open}}}"#);
         stored(&c.send("PUT", "/act/confpvault/1", &h_json, Some(entry.as_bytes()))?)?;
@@ -13894,14 +14227,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         };
         policy_refused()?;
         props_exposed_as(c, &ah, "confmail/%7Bid%7D:op", &["PUT"])?;
-        status(
+        succeeded(
             &c.send(
                 "PUT",
                 "/act/confmail/%7Bid%7D:op/props",
                 &h_json,
                 Some(br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}"#),
             )?,
-            204,
         )?;
         // A letter addressed to bob: bob reads the body; alice (writer, not the
         // addressee) does not — the matcher resolves against the instance.
@@ -14470,10 +14802,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
-    secrets_birth_checks(r, &ah, &bh);
-    secrets_lists_checks(r, &ah, has_js);
-    secrets_seal_checks(r, &ah, &bh, has_js);
-    deleg_seal_checks(r, &ah, &bh, has_js);
+    secrets::checks(r, &ah, &bh, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -14751,7 +15080,7 @@ fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         let list = |c: &Client, accounts: serde_json::Value| -> Result<(), String> {
             let h = [("authorization", ah), ("content-type", "application/json")];
             let body = serde_json::json!({ "invokerVia": accounts }).to_string();
-            policy_written(&c.send("PUT", "/act/invca:hook/policy", &h, Some(body.as_bytes()))?)
+            succeeded(&c.send("PUT", "/act/invca:hook/policy", &h, Some(body.as_bytes()))?)
         };
         let call =
             |c: &Client, route: &str| c.send("POST", &format!("/act/{route}"), &[("authorization", bh)], Some(b"x"));
@@ -14935,7 +15264,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             // d2 is revoked BEFORE it is deleted; d1 stays readable.
             put_obj_as(c, ah, &d2, r#"{"v":"1","$policy":{"read":["owner"]}}"#)?;
             for t in [&d1, &d2] {
-                status(&c.send("DELETE", &format!("/act/{t}"), &[("authorization", ah)], None)?, 204)?;
+                succeeded(&c.send("DELETE", &format!("/act/{t}"), &[("authorization", ah)], None)?)?;
             }
             if !poll_body(c, bh, &rec1, "\"saw\":\"yes\"", 15)? {
                 return Err("a reader at delete time did not receive onDelete".into());
@@ -14989,7 +15318,7 @@ fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
         }
     }
     let del =
-        |c: &Client, p: &str| status(&c.send("DELETE", &format!("/act/{p}"), &[("authorization", ah)], None)?, 204);
+        |c: &Client, p: &str| succeeded(&c.send("DELETE", &format!("/act/{p}"), &[("authorization", ah)], None)?);
     // Delete `p` and require the owner's stream to carry its onDelete.
     let delivered = |c: &Client, who: &str, stream: &str, p: &str, who_label: &str| -> Result<(), String> {
         let frames = stream_run(c, who, stream, || del(c, p), |fs| evt_has(fs, "onDelete"))?;
@@ -15822,7 +16151,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         let pol = c.anonymous().send("GET", &format!("/act/{route}/policy"), &[("authorization", auth)], None)?;
         status(&pol, 200)?;
         let h = [("authorization", auth), ("content-type", "application/json")];
-        status(&c.anonymous().send("PUT", &format!("/act/{route}/policy"), &h, Some(pol.body.as_bytes()))?, 204)
+        succeeded(&c.anonymous().send("PUT", &format!("/act/{route}/policy"), &h, Some(pol.body.as_bytes()))?)
     };
     let deploy = |c: &Client, auth: &str, verb: &str, q: &str, src: &[u8]| -> Result<Resp, String> {
         let h = [("authorization", auth), ("content-type", "text/javascript")];
@@ -15944,7 +16273,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
             let h = [("authorization", dt.as_str()), ("content-type", "application/json")];
             let admit = br#"{"execute":["owner","sub:bob"]}"#;
-            policy_written(&c.anonymous().send("PUT", "/act/dgpol:act/policy", &h, Some(admit))?)?;
+            succeeded(&c.anonymous().send("PUT", "/act/dgpol:act/policy", &h, Some(admit))?)?;
             if meta_bound_via(c, ah, "dgpol:act")?.as_deref() != Some("bob") {
                 return Err("a delegated policy write stamps the elevated verb (boundVia = bob)".into());
             }
@@ -15976,15 +16305,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     let ver = |label: &str| format!(r#"function invoke(i){{ return "{label}"; }}"#);
                     deploy_replaced(&deploy(c, ah, "dgrr:act", "&exec=public", ver("one").as_bytes())?)?;
                     let h = [("authorization", ah), ("content-type", "application/json")];
-                    status(
-                        &c.anonymous().send(
-                            "PUT",
-                            "/act/dgrr:act/policy",
-                            &h,
-                            Some(br#"{"write":["owner","sub:gina"]}"#),
-                        )?,
-                        204,
-                    )
+                    succeeded(&c.anonymous().send(
+                        "PUT",
+                        "/act/dgrr:act/policy",
+                        &h,
+                        Some(br#"{"write":["owner","sub:gina"]}"#),
+                    )?)
                     .map_err(|e| format!("giving the groups principal write (its sub must be `gina`): {e}"))?;
                     let (g, dt, _v) = grant_and_exchange(c, &reap, &gh, "bob", bh, r#","read_only":false"#)?;
                     // Versions two and three replace the verb deployed above.
@@ -16028,10 +16354,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         ("authorization", if coupled { dt.as_str() } else { ah }),
                         ("content-type", "application/json"),
                     ];
-                    status(
-                        &c.anonymous().send("POST", "/act/dgrr:act/rollback", &hj, Some(rb.to_string().as_bytes()))?,
-                        204,
-                    )?;
+                    succeeded(&c.anonymous().send(
+                        "POST",
+                        "/act/dgrr:act/rollback",
+                        &hj,
+                        Some(rb.to_string().as_bytes()),
+                    )?)?;
                     if coupled {
                         drop_grant()?;
                     }
@@ -16256,8 +16584,7 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 /// shared owner after waiting out the window, so the case still runs.
 ///
 /// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
-/// `deleg_more_checks`, `deleg_provenance_checks`, `deleg_actor_checks` and the two of
-/// `deleg_seal_checks`. Together they stay
+/// `deleg_more_checks`, `deleg_provenance_checks`, `deleg_actor_checks` and the two of `secrets::checks`. Together they stay
 /// under 30 per window only because the QUIET/settle waits in those cases (at least 64 s at the
 /// 2 s schedule interval, 104 s at 10 s, between her 28th and 29th write, per review; the fixed window is 60 s) span a window boundary. Recount over those
 /// functions before shortening any wait.
@@ -16271,51 +16598,12 @@ fn own_owner_auth(env: &str, shared: &str) -> String {
     }
 }
 
-// ---- The secrets mount's `seal` verb (feature `secrets-management`) --------
-
-const SEAL_VALUE: &str = "sk-test-conformance-0000";
-const SEAL_VALUE_2: &str = "sk-test-conformance-1111";
-
-fn seal(c: &Client, auth: &str, path: &str, body: &serde_json::Value, extra: &[(&str, &str)]) -> Result<Resp, String> {
-    let mut h = vec![("authorization", auth), ("content-type", "application/json")];
-    h.extend_from_slice(extra);
-    c.send("POST", &format!("/act/{path}:seal"), &h, Some(body.to_string().as_bytes()))
-}
-
-/// The version a successful `seal` answers.
-fn seal_version(r: &Resp) -> Result<String, String> {
-    status(r, 200)?;
-    match serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["version"].as_str().map(String::from))
-    {
-        Some(v) if !v.is_empty() => Ok(v),
-        _ => Err(format!("a successful seal answers {{\"version\":\"...\"}}: {}", truncate(&r.body))),
-    }
-}
-
 fn client_error(r: &Resp, what: &str) -> Result<(), String> {
     if (400..500).contains(&r.status) {
         Ok(())
     } else {
         Err(format!("{what} is not refused with a 4xx: {} {}", r.status, truncate(&r.body)))
     }
-}
-
-/// A discovery entry for `seal` whose route pattern covers `path`.
-fn is_seal_entry(e: &serde_json::Value, path: &str) -> bool {
-    let route = e["route"].as_str().unwrap_or("").trim_start_matches('/');
-    let Some((pattern, "seal")) = route.rsplit_once(':') else {
-        return false;
-    };
-    let (pat, got): (Vec<_>, Vec<_>) = (pattern.split('/').collect(), path.split('/').collect());
-    pat.len() == got.len() && pat.iter().zip(&got).all(|(p, g)| (p.starts_with('{') && p.ends_with('}')) || p == g)
-}
-
-/// Whether an MCP tool name is the `seal` of the mount that holds `path`: bare, or beside the mount's collection segment.
-fn names_seal_tool(name: &str, path: &str) -> bool {
-    let collection = path.rsplit('/').nth(1).unwrap_or_default();
-    let tokens: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
-    tokens.contains(&"seal")
-        && (tokens.len() == 1 || tokens.iter().any(|t| *t == collection || *t == collection.trim_end_matches('s')))
 }
 
 /// What a caller sees of an answer, by part: the status, each header field but `Date`, and each member of the body.
@@ -16340,7 +16628,7 @@ fn answer_parts(r: &Resp, path: &str) -> AnswerParts {
     parts
 }
 
-/// A part that tells the answers at existing references from those at free paths: one side always gives one value (or
+/// A part that tells the answers at names that hold something from those at free ones: one side always gives one value (or
 /// always lacks the part), and the other never does. A part that varies within both sides, such as a request id, a
 /// timing or a hash of the body, tells nothing.
 fn telling_part(existing: &[AnswerParts], free: &[AnswerParts]) -> Option<String> {
@@ -16355,700 +16643,8 @@ fn telling_part(existing: &[AnswerParts], free: &[AnswerParts]) -> Option<String
         let (held, open) = (values(existing, part), values(free, part));
         let marks = |one: &[Option<String>], other: &[Option<String>]| one.len() == 1 && !other.contains(&one[0]);
         let tells = marks(&held, &open) || marks(&open, &held);
-        tells.then(|| format!("{part}: {held:?} where a reference exists, {open:?} at a free path"))
+        tells.then(|| format!("{part}: {held:?} where something exists, {open:?} at a free name"))
     })
-}
-
-/// Runs `check` with a fresh name under the mount, then deletes every reference it named.
-fn with_references<T>(c: &Client, ah: &str, check: impl FnOnce(&mut dyn FnMut(&str) -> String) -> T) -> T {
-    let mut made: Vec<String> = Vec::new();
-    let base = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").unwrap_or_default();
-    let res = check(&mut |tag| {
-        let p = format!("{base}-{}", httpv_fresh_key(tag));
-        made.push(p.clone());
-        p
-    });
-    for p in &made {
-        let _ = c.send("DELETE", &format!("/act/{p}"), &[("authorization", ah)], None);
-    }
-    res
-}
-
-/// A registration of `target` is refused; the control registers `control` first, so the refusal is about the target.
-fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, target: &str) -> Result<(), String> {
-    let h = [("authorization", ah), ("content-type", "application/json")];
-    for (body, refused) in [(control, false), (target, true)] {
-        let r = c.send("POST", list, &h, Some(body.as_bytes()))?;
-        if let Some(id) =
-            serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["id"].as_str().map(String::from))
-        {
-            let _ = c.send("DELETE", &format!("{list}/{id}"), &[("authorization", ah)], None);
-        }
-        if refused {
-            status(&r, 403).map_err(|e| format!("a registration at {list} targeting `seal`: {e}"))?;
-        } else {
-            status(&r, 201).map_err(|e| format!("control: an ordinary registration at {list}: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
-/// Both invocation tools refuse `seal` at the free path `p` for the credential `auth`, and nothing is stored there.
-fn facet_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
-    let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
-    for tool in ["call_function", "call_action"] {
-        let got = mcp_tool_result(&mcp_tool_call(c, auth, tool, args.clone())?)?;
-        let problem = &got["structuredContent"];
-        if !mcp_is_error(&got) || problem["status"] != 403 || problem["restact_code"] != "forbidden" {
-            return Err(format!(
-                "{tool} of the mount's `seal` is not a tool error with a 403 forbidden problem: {got}"
-            ));
-        }
-        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-            .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
-    }
-    // Control: `ah` may seal the same path over HTTP, so the refusal is the facet's.
-    seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-        .map(|_| ())
-        .map_err(|e| format!("control: seal over HTTP: {e}"))
-}
-
-/// The facet names no `seal` of the mount and calls none, so no secret reaches it through a model.
-fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
-    if !gate(r, "OPT/SECRETS-SEAL-FACET", "mcp-facet") {
-        return;
-    }
-    r.run("OPT/SECRETS-SEAL-FACET", Level::Optional("secrets-management"), |c| {
-        let list = mcp_request(c, Some(ah), "tools/list", serde_json::json!({}))?;
-        let tools = list["tools"].as_array().ok_or_else(|| format!("no tools: {list}"))?;
-        if tools.iter().any(|t| t["name"].as_str().is_none_or(|n| names_seal_tool(n, path))) {
-            return Err(format!("tools/list names a `seal` tool: {list}"));
-        }
-        let listed = mcp_tool_result(&mcp_tool_call(c, ah, "list_verbs", serde_json::json!({}))?)?;
-        let verbs = listed["structuredContent"]["verbs"]
-            .as_array()
-            .ok_or_else(|| format!("list_verbs has no verbs array: {listed}"))?;
-        if verbs.iter().any(|e| is_seal_entry(e, path)) {
-            return Err(format!("list_verbs names the mount's `seal` for {path}"));
-        }
-        with_references(c, ah, |fresh| {
-            let p = fresh("facet");
-            facet_refuses_seal(c, ah, ah, &p)
-        })
-    });
-}
-
-/// A verb that declares `seal` and calls it is refused, for a caller who may seal the same path over HTTP.
-fn secrets_seal_compose_check(r: &mut Runner, ah: &str, has_js: bool) {
-    if !js_gate(r, has_js, "OPT/SECRETS-SEAL-COMPOSE", "composition") {
-        return;
-    }
-    r.run("OPT/SECRETS-SEAL-COMPOSE", Level::Optional("secrets-management"), |c| {
-        with_references(c, ah, |fresh| composition_refuses_seal(c, ah, ah, &fresh("cmp")))
-    });
-}
-
-/// A verb of `ah` that declares `seal` at the free path `p` and calls it, invoked with the credential `auth`, is
-/// refused as `forbidden`, and nothing is stored there.
-fn composition_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
-    let c = &c.anonymous();
-    let space = httpv_fresh_key("sealcmp");
-    let (plain, run, seal_route) = (format!("{space}:plain"), format!("{space}:run"), format!("{p}:seal"));
-    let res = (|| {
-        status(&deploy_kind(c, ah, &plain, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
-        // A body `seal` takes, so a server that ran it would store the value.
-        let input = format!(r#"'{{"value":"{SEAL_VALUE}"}}'"#);
-        let src = VND_JS_COMPOSER.replace(r#""p""#, &input);
-        let calls = format!("&exec=public&calls={plain},{seal_route}");
-        status(&deploy_kind(c, ah, &run, "action", &calls, src.as_bytes())?, 201)
-            .map_err(|e| format!("deploying a verb that calls `seal`: {e}"))?;
-        let call = |target: &str| {
-            let got = c.send("POST", &format!("/act/{run}"), &[("authorization", auth)], Some(target.as_bytes()))?;
-            status(&got, 200)?;
-            Ok::<_, String>(got.body)
-        };
-        let ran = call(&plain)?;
-        if !ran.starts_with("ok:") {
-            return Err(format!("control: a composed call of a plain verb: {}", truncate(&ran)));
-        }
-        let got = call(&seal_route)?;
-        if !got.starts_with("caught:forbidden:") {
-            return Err(format!("a composed call of `seal` is not refused as forbidden: {}", truncate(&got)));
-        }
-        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-            .map_err(|e| format!("the refused call stored something: {e}"))?;
-        // Control: the verb's owner may seal this path over HTTP, so the refusal is the composition's.
-        seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-            .map(|_| ())
-            .map_err(|e| format!("control: seal over HTTP: {e}"))
-    })();
-    let made = [format!("/act/{run}/code"), format!("/act/{plain}/code"), format!("/act/{space}")];
-    remove_fixtures(c, &[("authorization", ah)], &made.each_ref().map(String::as_str));
-    res
-}
-
-/// `seal` under a delegated token, where the refusal is the one any caller gets and not `delegation-bound`.
-fn deleg_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
-    let has_path = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").is_ok_and(|p| !p.is_empty());
-    let has_mount = r.features.contains("secrets-management");
-    if !has_path || !has_mount {
-        for id in ["AUTHZ/DELEG-SECRET-FACET", "AUTHZ/DELEG-SECRET-COMPOSE"] {
-            if has_mount {
-                r.skip(id, "needs RESTACT_CONFORMANCE_SECRETS_PATH");
-            } else {
-                r.absent(id, "secrets-management");
-            }
-        }
-        return;
-    }
-    r.run("AUTHZ/DELEG-SECRET-FACET", Level::Optional("mcp-delegated-tokens"), |c| {
-        let c = &c.anonymous();
-        let reap = Reap::new();
-        let res = with_references(c, ah, |fresh| {
-            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
-            // Controls: the facet admits the token, and its grant is read-only.
-            let listed = mcp_tool_result(&mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?)?;
-            if mcp_is_error(&listed) {
-                return Err(format!("control: list_verbs under the delegated token: {listed}"));
-            }
-            let h = [("authorization", dt.as_str()), ("content-type", "application/json")];
-            let put = c.send("PUT", &format!("/act/{}", fresh("dgro")), &h, Some(br#"{"label":"x"}"#))?;
-            is_delegation_bound(&put).map_err(|e| format!("control: a write under a read-only grant: {e}"))?;
-            facet_refuses_seal(c, ah, &dt, &fresh("dgfacet"))
-        });
-        reap.reap(c);
-        res
-    });
-    if js_gate(r, has_js, "AUTHZ/DELEG-SECRET-COMPOSE", "composition") {
-        r.run("AUTHZ/DELEG-SECRET-COMPOSE", Level::Optional("delegated-tokens"), |c| {
-            let c = &c.anonymous();
-            let reap = Reap::new();
-            let res = with_references(c, ah, |fresh| {
-                let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
-                composition_refuses_seal(c, ah, &dt, &fresh("dgcmp"))
-            });
-            reap.reap(c);
-            res
-        });
-    }
-}
-
-/// A query parameter on `seal` is refused without looking at the reference, so a caller who may not read it (`bh`)
-/// gets one answer whether or not it exists.
-fn secrets_seal_query_check(r: &mut Runner, ah: &str, bh: &str) {
-    r.run("OPT/SECRETS-SEAL-QUERY", Level::Optional("secrets-management"), |c| {
-        with_references(c, ah, |fresh| {
-            // Tags of one length, so no two paths differ in a `Content-Length`.
-            let held = [fresh("qh1"), fresh("qh2")];
-            let free = [fresh("qf1"), fresh("qf2")];
-            let mut versions = Vec::new();
-            for path in &held {
-                versions.push(seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?);
-            }
-            for path in held.iter().chain(&free) {
-                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", bh)], None)?, 404)
-                    .map_err(|e| format!("control: the second caller must not read {path}: {e}"))?;
-            }
-            for query in ["conformance=1", "input=1"] {
-                let ask = |auth: &str, path: &str| -> Result<Resp, String> {
-                    let h = [("authorization", auth), ("content-type", "application/json")];
-                    let body = serde_json::json!({"value": SEAL_VALUE_2}).to_string();
-                    let got = c.send("POST", &format!("/act/{path}:seal?{query}"), &h, Some(body.as_bytes()))?;
-                    if got.status != 400 || problem_code(&got) != "invalid-input" {
-                        return Err(format!(
-                            "a seal with ?{query} is not 400 invalid-input: {} {}",
-                            got.status,
-                            truncate(&got.body)
-                        ));
-                    }
-                    Ok(got)
-                };
-                ask(ah, &held[0]).map_err(|e| format!("the owner, an existing reference: {e}"))?;
-                ask(ah, &free[0]).map_err(|e| format!("the owner, a free path: {e}"))?;
-                let (mut at_held, mut at_free) = (Vec::new(), Vec::new());
-                // Each round turns the order, so a value that moves with time or with the replica sits on both sides.
-                for round in 0..4 {
-                    for existing in [round % 2 == 0, round % 2 != 0] {
-                        let (path, side, what) = if existing {
-                            (&held[round / 2], &mut at_held, "an existing reference")
-                        } else {
-                            (&free[round / 2], &mut at_free, "a free path")
-                        };
-                        let got = ask(bh, path).map_err(|e| format!("a caller who may not read it, {what}: {e}"))?;
-                        side.push(answer_parts(&got, path));
-                    }
-                }
-                if let Some(part) = telling_part(&at_held, &at_free) {
-                    return Err(format!("the refusal of ?{query} tells a caller whether the reference exists: {part}"));
-                }
-            }
-            for path in &free {
-                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", ah)], None)?, 404)
-                    .map_err(|e| format!("a refused seal created the reference: {e}"))?;
-            }
-            for (path, version) in held.iter().zip(versions) {
-                seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
-                    .map_err(|e| format!("a refused seal changed the version: {e}"))?;
-            }
-            Ok(())
-        })
-    });
-}
-
-/// The Events draft only asks (SHOULD) that a target no firing could run is refused at registration;
-/// refusing the firing itself is the MUST.
-fn secrets_seal_registration_check(r: &mut Runner, ah: &str, has_js: bool) {
-    let (has_sched, has_subs) = (r.features.contains("schedules"), r.features.contains("verb-subscriptions"));
-    if !has_js || !(has_sched || has_subs) {
-        r.skip("OPT/SECRETS-SEAL-REGISTRATION", "needs a JavaScript source tier and schedules or verb-subscriptions");
-        return;
-    }
-    r.run("OPT/SECRETS-SEAL-REGISTRATION", Level::Should, |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("reg");
-            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
-            let run = format!("{}:run", httpv_fresh_key("sealreg"));
-            status(&deploy_kind(c, ah, &run, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
-            let res = (|| {
-                if has_sched {
-                    let body = |t: &str| format!(r#"{{"target":"{t}","intervalSeconds":3600}}"#);
-                    seal_registration_refused(c, ah, "/act/schedules", &body(&run), &body(&format!("{p}:seal")))?;
-                }
-                if has_subs {
-                    let topic = format!("{}/t", httpv_fresh_key("sealtopic"));
-                    put_obj_as(c, ah, &topic, r#"{"s":"v"}"#)?;
-                    let body = |t: &str| format!(r#"{{"topic":"{topic}","target":"{t}"}}"#);
-                    let res = seal_registration_refused(
-                        c,
-                        ah,
-                        "/act/subscriptions",
-                        &body(&run),
-                        &body(&format!("{p}:seal")),
-                    );
-                    let _ = c.send("DELETE", &format!("/act/{topic}"), &[("authorization", ah)], None);
-                    res?;
-                }
-                Ok::<(), String>(())
-            })();
-            let _ = c.send("DELETE", &format!("/act/{run}/code"), &[("authorization", ah)], None);
-            res
-        })
-    });
-}
-
-fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
-    const IDS: [&str; 11] = [
-        "OPT/SECRETS-SEAL-FACET",
-        "OPT/SECRETS-SEAL-COMPOSE",
-        "OPT/SECRETS-SEAL-QUERY",
-        "OPT/SECRETS-SEAL-REGISTRATION",
-        "OPT/SECRETS-SEAL",
-        "OPT/SECRETS-SEAL-IFVERSION",
-        "OPT/SECRETS-SEAL-REFUSALS",
-        "OPT/SECRETS-SEAL-DISCOVERY",
-        "OPT/SECRETS-SEAL-OFF-MOUNT",
-        "OPT/SECRETS-SEAL-DEPLOY",
-        "OPT/SECRETS-PUT-VALUE",
-    ];
-    let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
-        for id in IDS {
-            r.skip(id, "needs RESTACT_CONFORMANCE_SECRETS_PATH");
-        }
-        return;
-    };
-    secrets_seal_facet_check(r, ah, &path);
-    secrets_seal_compose_check(r, ah, has_js);
-    secrets_seal_query_check(r, ah, bh);
-    let opt = Level::Optional("secrets-management");
-    secrets_seal_registration_check(r, ah, has_js);
-    let value = serde_json::json!({"value": SEAL_VALUE});
-
-    r.run("OPT/SECRETS-SEAL", opt, |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("seal");
-            let mut last = String::new();
-            for (step, v) in [("create", SEAL_VALUE), ("rotate", SEAL_VALUE_2)] {
-                let version = seal_version(&seal(c, ah, &p, &serde_json::json!({"value": v}), &[])?)
-                    .map_err(|e| format!("{step}: {e}"))?;
-                if version == last {
-                    return Err(format!("{step}: the version did not change from {last}"));
-                }
-                last = version;
-                let g = c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?;
-                status(&g, 200).map_err(|e| format!("GET after {step}: {e}"))?;
-                if g.body.contains(SEAL_VALUE) || g.body.contains(SEAL_VALUE_2) {
-                    return Err(format!("GET after {step} returns the secret value"));
-                }
-            }
-            Ok(())
-        })
-    });
-
-    r.run("OPT/SECRETS-SEAL-IFVERSION", opt, |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("ifv");
-            let at =
-                |path: &str, v: &str| seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": v}), &[]);
-            let mismatch = |r: Resp, what: &str| -> Result<(), String> {
-                status(&r, 412).map_err(|e| format!("{what}: {e}"))?;
-                if problem_code(&r) != "precondition-failed" {
-                    return Err(format!("{what}: the 412 is not precondition-failed: {}", truncate(&r.body)));
-                }
-                Ok(())
-            };
-            let v1 = seal_version(&at(&p, "0")?).map_err(|e| format!("\"0\" on an absent path: {e}"))?;
-            let v2 = seal_version(&at(&p, &v1)?).map_err(|e| format!("a matching ifVersion: {e}"))?;
-            mismatch(at(&p, &v1)?, "a stale ifVersion")?;
-            mismatch(at(&p, "0")?, "\"0\" on a reference that has a value")?;
-            seal_version(&at(&p, &v2)?)
-                .map_err(|e| format!("after two mismatches the version must be unchanged: {e}"))?;
-
-            let meta = fresh("ifm");
-            stored(&c.send(
-                "PUT",
-                &format!("/act/{meta}"),
-                &[("authorization", ah), ("content-type", "application/json")],
-                Some(br#"{"label":"x"}"#),
-            )?)?;
-            seal_version(&at(&meta, "0")?).map_err(|e| format!("\"0\" on a reference with no value: {e}"))?;
-
-            let absent = fresh("ifa");
-            mismatch(at(&absent, "1")?, "a version on an absent path")?;
-            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
-                .map_err(|e| format!("the refused seal created the reference: {e}"))
-        })
-    });
-
-    r.run("OPT/SECRETS-SEAL-REFUSALS", opt, |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("ref");
-            let version = seal_version(&seal(c, ah, &p, &value, &[])?)?;
-            let key = httpv_fresh_key("sealkey");
-            let next = serde_json::json!({"value": SEAL_VALUE_2});
-            for (what, header) in [
-                ("Prefer: respond-async", ("prefer", "respond-async")),
-                ("Idempotency-Key", ("idempotency-key", key.as_str())),
-                ("If-Match", ("if-match", "*")),
-            ] {
-                let got = seal(c, ah, &p, &next, &[header])?;
-                if got.status != 400 || problem_code(&got) != "invalid-input" {
-                    return Err(format!(
-                        "a seal with {what} is not 400 invalid-input: {} {}",
-                        got.status,
-                        truncate(&got.body)
-                    ));
-                }
-            }
-            let absent = fresh("refa");
-            for (what, body) in [
-                ("an unknown member", serde_json::json!({"value": SEAL_VALUE_2, "ifversion": version})),
-                ("a number as value", serde_json::json!({"value": 1})),
-                ("a null value", serde_json::json!({"value": null})),
-            ] {
-                for path in [&p, &absent] {
-                    let got = seal(c, ah, path, &body, &[])?;
-                    status(&got, 400).map_err(|e| format!("a seal with {what}: {e}"))?;
-                    if problem_code(&got) != "invalid-input" {
-                        return Err(format!("a seal with {what} is not invalid-input: {}", truncate(&got.body)));
-                    }
-                }
-            }
-            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
-                .map_err(|e| format!("a refused seal created the reference: {e}"))?;
-            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
-                .map_err(|e| format!("a refused seal changed the version: {e}"))?;
-            Ok(())
-        })
-    });
-
-    if r.anonymous {
-        r.skip("OPT/SECRETS-SEAL-DISCOVERY", "needs RESTACT_CONFORMANCE_TOKEN");
-    } else {
-        r.run("OPT/SECRETS-SEAL-DISCOVERY", opt, |c| {
-            let entries = |resp: &Resp| -> Result<Vec<serde_json::Value>, String> {
-                status(resp, 200)?;
-                Ok(json_of(resp)["verbs"]
-                    .as_array()
-                    .ok_or("discovery has no verbs array")?
-                    .iter()
-                    .filter(|e| is_seal_entry(e, &path))
-                    .cloned()
-                    .collect())
-            };
-            let own = entries(&c.send("GET", "/.well-known/restact", &[("authorization", ah)], None)?)?;
-            if !own.iter().any(|e| e["verb"]["kind"] == "action") {
-                return Err(format!("discovery lists no `seal` action whose route covers {path}"));
-            }
-            let anon = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
-            if anon.status != 401 && !entries(&anon)?.is_empty() {
-                return Err("discovery lists `seal` to the anonymous principal".into());
-            }
-            Ok(())
-        });
-    }
-
-    r.run("OPT/SECRETS-SEAL-OFF-MOUNT", opt, |c| {
-        let p = format!("{}/o", httpv_fresh_key("sealoff"));
-        let both = [("idempotency-key", "\"sealoff\""), ("prefer", "respond-async")];
-        for extra in [&[][..], &both[..]] {
-            let res = seal(c, ah, &p, &value, extra)?;
-            status(&res, 404).map_err(|e| format!("seal off the mount {extra:?}: {e}"))?;
-            if problem_code(&res) != "not-found" {
-                return Err(format!("seal off the mount {extra:?} is not `not-found`: {}", truncate(&res.body)));
-            }
-        }
-        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-            .map_err(|e| format!("seal off the mount stored something: {e}"))
-    });
-
-    if has_js {
-        r.run("OPT/SECRETS-SEAL-DEPLOY", opt, |c| {
-            // The name is reserved at every path, so one path is on the mount and one is off it.
-            let paths = [format!("{path}-{}", httpv_fresh_key("dep")), format!("{}/o", httpv_fresh_key("sealdep"))];
-            let drop_at = |suffix: &str| {
-                for at in &paths {
-                    let _ = c.send("DELETE", &format!("/act/{at}{suffix}"), &[("authorization", ah)], None);
-                }
-            };
-            let check = || {
-                for at in &paths {
-                    // A strict-binding server deploys only on an object that exists.
-                    put_obj_as(c, ah, at, r#"{"label":"x"}"#)?;
-                    let refused = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
-                    client_error(&refused, &format!("a deployment of {at}:seal"))?;
-                    // Control: another verb name deploys at the same path.
-                    let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
-                    status(&other, 201).map_err(|e| format!("control: {at}:rotate: {e}"))?;
-                }
-                Ok(())
-            };
-            let result = check();
-            drop_at(":seal/code");
-            drop_at(":rotate/code");
-            drop_at("");
-            result
-        });
-    } else {
-        r.skip("OPT/SECRETS-SEAL-DEPLOY", "needs a JavaScript source tier to author the probe verb");
-    }
-
-    r.run("OPT/SECRETS-PUT-VALUE", opt, |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("put");
-            let hj = [("authorization", ah), ("content-type", "application/json")];
-            let refused = |body: String| -> Result<(), String> {
-                let r = c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?;
-                status(&r, 400).map_err(|e| format!("PUT of value: {e}"))?;
-                let detail = json_of(&r)["detail"].as_str().unwrap_or("").to_string();
-                if problem_code(&r) != "invalid-input" || !detail.contains("seal") {
-                    return Err(format!("the refusal is not invalid-input naming `seal`: {}", truncate(&r.body)));
-                }
-                Ok(())
-            };
-            refused(format!(r#"{{"value":"{SEAL_VALUE}"}}"#))?;
-            status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                .map_err(|e| format!("the refused PUT created the reference: {e}"))?;
-            stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(br#"{"label":"x"}"#))?)
-                .map_err(|e| format!("control: a metadata PUT on a mount path: {e}"))?;
-            refused(format!(r#"{{"value":"{SEAL_VALUE}","label":"y"}}"#))?;
-            refused(r#"{"value":null}"#.to_string())?;
-            let version = seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
-            let absent = fresh("putv");
-            for body in [r#"{"version":"9"}"#, r#"{"version":null,"label":"z"}"#] {
-                for path in [&p, &absent] {
-                    let got = c.send("PUT", &format!("/act/{path}"), &hj, Some(body.as_bytes()))?;
-                    status(&got, 400).map_err(|e| format!("PUT of version: {e}"))?;
-                    if problem_code(&got) != "invalid-input" {
-                        return Err(format!("the PUT of version is not invalid-input: {}", truncate(&got.body)));
-                    }
-                }
-            }
-            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
-                .map_err(|e| format!("the refused PUT of version created the reference: {e}"))?;
-            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
-                .map_err(|e| format!("a refused PUT changed the version: {e}"))?;
-            let g = c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?;
-            status(&g, 200)?;
-            if g.body.contains(SEAL_VALUE) || json_of(&g)["label"] != "x" {
-                return Err(format!("a refused PUT changed the reference: {}", truncate(&g.body)));
-            }
-            Ok(())
-        })
-    });
-}
-
-// A reference born at the secrets mount is owner-only: a creating write whose own `$policy` is broader is
-// refused and creates nothing, and the reference `seal` creates is owner-only. The harness names a path under the mount in
-// RESTACT_CONFORMANCE_SECRETS_PATH (discovery does not advertise it).
-fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
-    let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
-        r.skip("OPT/SECRETS-BIRTH-POLICY", "needs RESTACT_CONFORMANCE_SECRETS_PATH");
-        return;
-    };
-    r.run("OPT/SECRETS-BIRTH-POLICY", Level::Optional("secrets-management"), |c| {
-        let hj = [("authorization", ah), ("content-type", "application/json")];
-        let broader = [
-            ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
-            ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
-            ("extra writer", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
-            ("extra deleter", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
-        ];
-        let mut made = Vec::new();
-        let res = (|| {
-            for (i, (label, policy)) in broader.iter().enumerate() {
-                let p = format!("{path}-bp{i}");
-                made.push(p.clone());
-                let body = format!(r#"{{"$policy":{policy}}}"#);
-                let put = c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?;
-                if put.status != 400 || problem_code(&put) != "invalid-input" {
-                    return Err(format!(
-                        "a creating write with a broader $policy ({label}) is not 400 invalid-input: {} {}",
-                        put.status,
-                        truncate(&put.body)
-                    ));
-                }
-                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                    .map_err(|e| format!("the refused creating write ({label}) created the reference: {e}"))?;
-            }
-            // `seal` takes no policy, so the reference it creates is owner-only too.
-            let sealed = format!("{path}-bps");
-            made.push(sealed.clone());
-            seal_version(&seal(c, ah, &sealed, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-                .map_err(|e| format!("control: seal does not create the reference: {e}"))?;
-            status(&c.send("GET", &format!("/act/{sealed}"), &[("authorization", bh)], None)?, 404)
-                .map_err(|e| format!("the reference seal created is not owner-only, another caller finds it: {e}"))?;
-            // Controls: an owner-only policy stands, and a policy-less create is born owner-only.
-            for (i, body) in
-                [r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#, r#"{"label":"x"}"#]
-                    .iter()
-                    .enumerate()
-            {
-                let p = format!("{path}-ctl{i}");
-                made.push(p.clone());
-                stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?)
-                    .map_err(|e| format!("control: an owner-only creating write is refused: {e}"))?;
-                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", bh)], None)?, 404)
-                    .map_err(|e| format!("control: the reference is not owner-only, another caller finds it: {e}"))?;
-            }
-            Ok(())
-        })();
-        for p in &made {
-            let _ = c.send("DELETE", &format!("/act/{p}"), &[("authorization", ah)], None);
-        }
-        res
-    });
-}
-
-// A read of a secret reference shows `connectors` and `verifiers` only as the reference stores them, never a default or
-// an inherited value (connectors "Destination affinity", http-verbs "The verifiers member").
-fn secrets_lists_checks(r: &mut Runner, ah: &str, has_js: bool) {
-    let path = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty());
-    // The features under which the drafts give `connectors` a meaning; without one it is an ordinary member.
-    let listed = ["mediated-egress", "llm-connector", "webhook-connector", "webhook-verification"];
-    if !listed.iter().any(|t| r.features.contains(*t)) {
-        r.skip("OPT/SECRETS-LISTS-CONNECTORS", &format!("needs one of {}", listed.join(", ")));
-    } else if gate(r, "OPT/SECRETS-LISTS-CONNECTORS", "secrets-management")
-        && gate(r, "OPT/SECRETS-LISTS-CONNECTORS", "property-inheritance")
-        && js_gate(r, has_js, "OPT/SECRETS-LISTS-CONNECTORS", "data-properties")
-    {
-        match &path {
-            None => r.skip("OPT/SECRETS-LISTS-CONNECTORS", "needs RESTACT_CONFORMANCE_SECRETS_PATH"),
-            Some(path) => {
-                r.run("OPT/SECRETS-LISTS-CONNECTORS", Level::Optional("secrets-management"), |c| {
-                    secrets_list_unstored(c, ah, path, "connectors")
-                });
-            }
-        }
-    }
-    if gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "secrets-management")
-        && gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "webhook-verification")
-        && gate(r, "OPT/SECRETS-LISTS-VERIFIERS", "property-inheritance")
-        && js_gate(r, has_js, "OPT/SECRETS-LISTS-VERIFIERS", "data-properties")
-    {
-        match &path {
-            None => r.skip("OPT/SECRETS-LISTS-VERIFIERS", "needs RESTACT_CONFORMANCE_SECRETS_PATH"),
-            Some(path) => {
-                r.run("OPT/SECRETS-LISTS-VERIFIERS", Level::Optional("secrets-management"), |c| {
-                    secrets_list_unstored(c, ah, path, "verifiers")
-                });
-            }
-        }
-    }
-}
-
-/// Declares `member` and an ordinary property alike over the folder of `base`, then reads a reference there. The
-/// ordinary property shows what a read does with a default and an inherited value, so an absent `member` means something.
-fn secrets_list_unstored(c: &Client, ah: &str, base: &str, member: &str) -> Result<(), String> {
-    let (folder, _) = base.rsplit_once('/').ok_or("RESTACT_CONFORMANCE_SECRETS_PATH names no parent path")?;
-    let u = run_uid();
-    let (reference, label) = (format!("{base}-lists-{u}"), format!("conflists{u}"));
-    let carrier = format!("{folder}/%7Bid%7D:lists{u}");
-    let h = [("authorization", ah), ("content-type", "application/json")];
-    let auth = [("authorization", ah)];
-    let folder_uri = format!("/act/{folder}");
-    // Read before the deploy, which may create the folder's object. A stored one is the operator's: left alone.
-    let above = c.send("GET", &folder_uri, &auth, None)?;
-    if above.status == 200 {
-        return Err(format!("{UNAVAILABLE}{folder} already holds an object, which this check would change"));
-    }
-    status(&above, 404).map_err(|e| format!("control: GET {folder_uri}: {e}"))?;
-    deploy_js_as(c, ah, &carrier, br#"function invoke(i){ return "{}"; }"#)?;
-    let res = (|| {
-        props_exposed_as(c, ah, &carrier, &["PUT"])?;
-        // Each value is the JSON text of a list, as the member holds it.
-        let list = |tag: &str| {
-            let name = format!("{reference}-{tag}");
-            if member == "verifiers" {
-                serde_json::json!([{"route": format!("{name}:hook"), "owner": "conformance"}]).to_string()
-            } else {
-                serde_json::json!([name]).to_string()
-            }
-        };
-        let acl = serde_json::json!({"read": ["public"], "write": ["owner"]});
-        let declare = |name: &str, default: String| serde_json::json!({"name": name, "inherit": true, "default": default, "acl": acl});
-        let decls = serde_json::json!({"dataProperties": [
-            declare(member, list("default")),
-            declare(&label, "from-default".into()),
-        ]});
-        let props = format!("/act/{carrier}/props");
-        status(&c.send("PUT", &props, &h, Some(decls.to_string().as_bytes()))?, 204)
-            .map_err(|e| format!("declaring {member}: {e}"))?;
-        let uri = format!("/act/{reference}");
-        stored(&c.send("PUT", &uri, &h, Some(br#"{"note":"conformance"}"#))?)?;
-        let read = |want_label: &str, what: &str| -> Result<serde_json::Value, String> {
-            let got = c.send("GET", &uri, &auth, None)?;
-            status(&got, 200)?;
-            let v = json_of(&got);
-            if v[&label] != want_label {
-                return Err(format!(
-                    "control: {what} of an ordinary property does not show in a read of the reference: {}",
-                    truncate(&got.body)
-                ));
-            }
-            Ok(v)
-        };
-        if !read("from-default", "a declared default")?[member].is_null() {
-            return Err(format!("a read of the reference shows a declared default as `{member}`"));
-        }
-        let above = serde_json::json!({ label.as_str(): "from-ancestor", member: list("ancestor") });
-        stored(&c.send("PUT", &folder_uri, &h, Some(above.to_string().as_bytes()))?)?;
-        if !read("from-ancestor", "an inherited value")?[member].is_null() {
-            return Err(format!("a read of the reference shows an inherited value as `{member}`"));
-        }
-        let own = list("own");
-        let body = serde_json::json!({ member: own }).to_string();
-        stored(&c.send("PUT", &uri, &h, Some(body.as_bytes()))?)?;
-        if read("from-ancestor", "an inherited value")?[member] != own.as_str() {
-            return Err(format!("a read of the reference does not show the `{member}` it stores"));
-        }
-        Ok(())
-    })();
-    // Other checks share this mount: the reference, the folder's values and the declarations all go.
-    let _ = c.send("DELETE", &format!("/act/{reference}"), &auth, None);
-    let _ = c.send("DELETE", &folder_uri, &auth, None);
-    let _ = c.send("PUT", &format!("/act/{carrier}/props"), &h, Some(br#"{"dataProperties":[]}"#));
-    let _ = c.send("DELETE", &format!("/act/{carrier}/code"), &auth, None);
-    res
 }
 
 fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
@@ -17059,7 +16655,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     let feat = |t: &str| r.features.contains(t);
     // A server that admits delegated tokens at /mcp (ADR-0188) is held to AUTHZ/DELEG-MCP-* instead of the refusal.
     let mcp_refuses_delegated = feat("mcp-facet") && !feat("mcp-delegated-tokens");
-    let (has_hist, has_sched, has_subs, has_sse, has_mcp, has_hooks, has_ti, has_secrets, has_ro) = (
+    let (has_hist, has_sched, has_subs, has_sse, has_mcp, has_hooks, has_ti, has_ro) = (
         feat("verb-history"),
         feat("schedules"),
         feat("verb-subscriptions"),
@@ -17067,7 +16663,6 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         mcp_refuses_delegated,
         feat("lifecycle-hooks"),
         feat("targeted-invalidation"),
-        feat("secrets-management"),
         feat("runs-as-owner"),
     );
     let any = |c: &Client| c.anonymous();
@@ -17264,37 +16859,6 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         reap.reap(c);
         res
     });
-
-    // AUTHZ/DELEG-SECRET-VALUE needs the secrets mount's path, which discovery does not
-    // advertise: the harness names a path under it in RESTACT_CONFORMANCE_SECRETS_PATH.
-    match std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) {
-        Some(path) if has_secrets => {
-            r.run("AUTHZ/DELEG-SECRET-VALUE", opt, |c| {
-                let reap = Reap::new();
-                let res = (|| {
-                    let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
-                    let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                    let p = format!("{path}-{}", httpv_fresh_key("deleg"));
-                    let value = serde_json::json!({"value": SEAL_VALUE});
-                    let res = (|| {
-                        is_delegation_bound(&seal(&any(c), &dt, &p, &value, &[])?)?;
-                        status(&any(c).send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)?;
-                        // Control: the subject's own bearer seals the same path.
-                        seal_version(&seal(&any(c), ah, &p, &value, &[])?)?;
-                        // A metadata-only create is allowed.
-                        stored(&any(c).send("PUT", &format!("/act/{p}-meta"), &hj, Some(br#"{"label":"x"}"#))?)
-                    })();
-                    for made in [p.clone(), format!("{p}-meta")] {
-                        let _ = any(c).send("DELETE", &format!("/act/{made}"), &[("authorization", ah)], None);
-                    }
-                    res
-                })();
-                reap.reap(c);
-                res
-            });
-        }
-        _ => r.skip("AUTHZ/DELEG-SECRET-VALUE", "needs secrets-management and RESTACT_CONFORMANCE_SECRETS_PATH"),
-    }
 
     // TRACES: $owner is the subject; the history entry names the actor (deployedVia) and no
     // grant; the event payload of a delegated data-plane write carries `actor`. The payload is
@@ -17503,7 +17067,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let pol = any(c).send("GET", &format!("/act/{act}/policy"), &[("authorization", ah)], None)?;
                 status(&pol, 200)?;
                 let ha = [("authorization", ah), ("content-type", "application/json")];
-                policy_written(&any(c).send("PUT", &format!("/act/{act}/policy"), &ha, Some(pol.body.as_bytes()))?)?;
+                succeeded(&any(c).send("PUT", &format!("/act/{act}/policy"), &ha, Some(pol.body.as_bytes()))?)?;
                 status(&any(c).send("POST", &format!("/act/{act}"), &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, &counter)?;
                 std::thread::sleep(std::time::Duration::from_secs(quiet));
@@ -17545,7 +17109,16 @@ fn issued(id: String) -> String {
 /// "fresh object" assertions lie.
 fn run_uid() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    issued(format!("{t:x}"))
+    issued(format!("{:x}", next_uid(&LAST_UID, u64::try_from(t).unwrap_or(u64::MAX))))
+}
+
+static LAST_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `now`, or one more than `last` where the clock has not moved on: some clocks step in microseconds.
+fn next_uid(last: &std::sync::atomic::AtomicU64, now: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = last.try_update(Relaxed, Relaxed, |l| Some(now.max(l.saturating_add(1)))).unwrap_or_else(|l| l);
+    now.max(before.saturating_add(1))
 }
 
 /// One `created`/`updated` member of a provenance body: only `subject`, `actor`, `at`; the given
@@ -18584,7 +18157,7 @@ fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -
     ident_deploy(c, ah, &route, "action", "&exec=public&object=allow", py, src)?;
     let hj = [("authorization", ah), ("content-type", "application/json")];
     props_exposed_as(c, ah, &route, &["PUT"])?;
-    status(&c.anonymous().send("PUT", &format!("/act/{route}/props"), &hj, Some(IDENT_CLAIM_PROPS))?, 204)?;
+    succeeded(&c.anonymous().send("PUT", &format!("/act/{route}/props"), &hj, Some(IDENT_CLAIM_PROPS))?)?;
     let put = |obj: &str, n: &str| {
         stored(&c.anonymous().send(
             "PUT",
@@ -18817,7 +18390,7 @@ mod chain_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, record_line,
+        detail_names, detail_names_any, next_uid, problem_detail, qin, reading_of, reads_real, record_line,
         repeated_field_outcome, Outcome, Record, Resp,
     };
 
@@ -18825,11 +18398,21 @@ mod tests {
         Resp { status, headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..problem(body) }
     }
 
+    /// Some clocks step in microseconds, so two ids are often taken at one reading, and a clock can step back.
+    #[test]
+    fn ids_taken_at_one_clock_reading_differ() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let at = 1_798_700_000_000_000_000;
+        let ids: Vec<u64> = [at, at, at, at - 5_000, at + 1_000].into_iter().map(|now| next_uid(&last, now)).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "each id is new and greater: {ids:?}");
+        assert_eq!((ids[0], ids[4]), (at, at + 1_000), "an id is the clock's reading when that is new");
+    }
+
     #[test]
     fn telling_part_finds_what_marks_one_side_and_nothing_that_varies_within_it() {
         let body = |path: &str, detail: &str| {
             format!(
-                r#"{{"status":400,"restact_code":"invalid-input","detail":"{detail}","instance":"/act/{path}:seal"}}"#
+                r#"{{"status":400,"restact_code":"invalid-input","detail":"{detail}","instance":"/secrets/{path}"}}"#
             )
         };
         // Four answers at two paths of one side, the n-th made by `at(n, path)`.
@@ -18898,6 +18481,7 @@ mod tests {
             "OPT/OBJBIND-STRICT",
             "OPT/DELETE-REFUSE-CASCADE",
             "AUTHZ/FRESHKEY-01",
+            "AUTHZ/REDEPLOY-NONREADER-409",
             "AUTHZ/CASCADE-FAILCLOSED",
             "AUTHZ/CASCADE-PARITY",
             "AUTHZ/CASCADE-REFUSE-PARITY",
@@ -18999,6 +18583,11 @@ mod tests {
         ] {
             assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
         }
+
+        let limits = super::compose_limits::requires_composition;
+        assert!(limits(&set(&["composition", "composition-limits"])).is_ok());
+        assert!(limits(&set(&["composition"])).is_ok());
+        assert!(limits(&set(&["composition-limits", "compose-patterns"])).is_err());
     }
 
     fn problem(body: &str) -> Resp {
@@ -19571,16 +19160,5 @@ mod tests {
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/b/{id}:other")));
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/c/{id}:probe")));
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/act/a/{id}/b/{id}:probe");
-    }
-
-    #[test]
-    fn a_tool_name_is_the_mounts_seal_only_if_it_names_it() {
-        let path = "ws/1/secrets/conf-birth";
-        for name in ["seal", "secrets_seal", "seal-secret", "ws/{ws}/secrets/{name}:seal"] {
-            assert!(super::names_seal_tool(name, path), "{name}");
-        }
-        for name in ["unseal", "sealed_secrets", "seal_envelope", "call_action", "list_objects"] {
-            assert!(!super::names_seal_tool(name, path), "{name}");
-        }
     }
 }

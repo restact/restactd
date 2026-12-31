@@ -65,8 +65,8 @@ const SELF_JUDGED: &str = "`readers_can_read` judges its own read, which WRAPPED
 
 const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "bound_write_target", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "bound_below_mount_refusal", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "get_value", calls: &["rules_if_shared_at"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "copy_value", calls: &["rules_if_shared_at"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "is_shared_now", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
     Reviewed {
@@ -77,7 +77,12 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed { file: "wasm_exec.rs", function: "buffer_foreign_set", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "buffer_foreign_remove", calls: &["write_policy"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "remove", calls: &["write_policy", "resolve_property"], why: VERB },
+    Reviewed {
+        file: "wasm_exec.rs",
+        function: "bound_stored_target",
+        calls: &["write_policy", "resolve_property"],
+        why: VERB,
+    },
     Reviewed { file: "wasm_exec.rs", function: "persist_object_data_checked", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "add_rule_records", calls: &["resolve_property"], why: VERB },
     Reviewed {
@@ -111,6 +116,7 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["resolve_property"],
         why: VERB,
     },
+    Reviewed { file: "wasm_exec/data.rs", function: "object_update_at_if", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "buffered_set_check", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "bound_policy", calls: &["write_policy"], why: VERB },
     Reviewed {
@@ -132,7 +138,30 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["nearest_marked_anchor"],
         why: WRITE,
     },
-    Reviewed { file: "wasm_exec/data.rs", function: "secret_seal", calls: &["write_policy"], why: WRITE },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "may_write_secret",
+        calls: &["effective_object_policy_checked"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_put",
+        calls: &["effective_object_policy"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_delete",
+        calls: &["effective_object_policy_checked"],
+        why: WRITE,
+    },
+    Reviewed {
+        file: "wasm_exec/data/secret_records.rs",
+        function: "secret_page_judged",
+        calls: &["effective_object_policy"],
+        why: "`secret_page` calls it inside its `judged` closure",
+    },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "delete_authority",
@@ -207,6 +236,18 @@ const REVIEWED: &[Reviewed] = &[
         why: VIEW,
     },
     Reviewed { file: "registry.rs", function: "rules_if_shared_at", calls: &["effective_properties"], why: RESOLVER },
+    Reviewed {
+        file: "registry.rs",
+        function: "declaration_gone",
+        calls: &["resolve_property"],
+        why: "asks what a write is refused with; it judges no stored object",
+    },
+    Reviewed {
+        file: "registry.rs",
+        function: "any_read_name",
+        calls: &["resolve_property"],
+        why: "picks the names to compare after a read; the read judges, and is checked or listed itself",
+    },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "query_page",

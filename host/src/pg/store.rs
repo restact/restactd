@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    deadline_check, page_from_sorted, prefix_upper_bound, row_parsed_size, sha256_hex, sort_value, Cursor,
-    DeclaredName, DeploymentRecord, GrantActor, GrantRecord, PageKey, Probe, Query, QueryRow, RegistrationRecord,
-    Store, StoredDeclarations, UnknownKind, ORDER_KEY_PREFIX_BYTES,
+    deadline_check, loaded_row_size, nameable, page_from_sorted, prefix_upper_bound, sha256_hex, sort_value, Attrs,
+    Cursor, DeclaredName, DeploymentRecord, GrantActor, GrantRecord, LeftOut, PageKey, Probe, Query, QueryRow,
+    RegistrationRecord, Store, StoredDeclarations, UnknownKind, Want, ORDER_KEY_PREFIX_BYTES,
 };
 use futures_util::TryStreamExt;
 use sqlx::Row;
@@ -201,6 +201,29 @@ thread_local! {
     static STATEMENT_SIZES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WHOLE_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The whole records read on this thread for their rules.
+#[cfg(test)]
+pub(crate) fn whole_rules() -> usize {
+    WHOLE_RULES.get()
+}
+
+/// The record and rule reads this thread has sent.
+#[cfg(test)]
+pub(crate) fn read_trips() -> usize {
+    READ_TRIPS.get()
+}
+
+#[cfg(test)]
+fn note_read_trip() {
+    READ_TRIPS.set(READ_TRIPS.get() + 1);
+}
+
 /// How many paths each load statement of this thread asked for, since the last call.
 #[cfg(test)]
 pub(crate) fn take_statement_sizes() -> Vec<usize> {
@@ -211,6 +234,58 @@ pub(crate) fn take_statement_sizes() -> Vec<usize> {
 /// the order is fixed, so no sort carries it.
 const LOAD_SQL: &str = "SELECT k.object_path, o.attrs FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
     JOIN LATERAL (SELECT attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true ORDER BY k.n";
+
+/// [`LOAD_SQL`] for a load that names its members. Of each record: the `$` members and those in `$2` as one
+/// object, and each other name with whether its value is the subject `$3` or a list holding it. `@>` is asked of
+/// strings and lists only, and never `?`, which matches object keys too. A record that is no object comes back
+/// as it is, to fail its decode. `#> '{}'` unpacks the stored record once; without it each use unpacks it again.
+const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
+    (CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN r.kept ELSE o.attrs END)::text, r.left_out::text \
+    FROM unnest($1::text[]) WITH ORDINALITY AS k(object_path, n) \
+    JOIN LATERAL (SELECT attrs #> '{}' AS attrs FROM object_attrs a WHERE a.object_path = k.object_path OFFSET 0) o ON true \
+    CROSS JOIN LATERAL (SELECT \
+    COALESCE(jsonb_object_agg(m.key, m.value) FILTER (WHERE m.asked), '{}') AS kept, \
+    COALESCE(jsonb_object_agg(m.key, COALESCE(jsonb_typeof(m.value) IN ('string', 'array') \
+    AND m.value @> to_jsonb($3::text), false)) FILTER (WHERE NOT m.asked), '{}') AS left_out \
+    FROM (SELECT e.key, e.value, starts_with(e.key, '$') OR e.key = ANY($2::text[]) AS asked \
+    FROM jsonb_each(CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN o.attrs ELSE '{}' END) e) m) r \
+    ORDER BY k.n";
+
+/// The `$policy` and the `$owner` of each record of `$1`. The whole record comes in their place where that policy can hold a
+/// `prop:` matcher, whose property is then needed too, and where the record is no object, to fail its decode. That is for
+/// `$2` alone, which the walk judges next: another such record, or one with a rule over `$3` bytes, is only marked.
+const RULE_SQL: &str = "SELECT r.object_path, m.later, \
+    CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$policy' END, \
+    CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$owner' END, \
+    CASE WHEN NOT m.later AND w.whole THEN r.attrs END \
+    FROM (SELECT object_path, attrs #> '{}' AS attrs FROM object_attrs WHERE object_path = ANY($1::text[]) OFFSET 0) r \
+    CROSS JOIN LATERAL (SELECT COALESCE(jsonb_typeof(r.attrs) <> 'object' OR strpos(r.attrs->>'$policy', 'prop:') > 0 \
+    OR strpos(r.attrs->>'$policy', chr(92)) > 0, false) AS whole OFFSET 0) w \
+    CROSS JOIN LATERAL (SELECT r.object_path <> $2 AND (w.whole OR COALESCE(octet_length(r.attrs->>'$policy'), 0) \
+    + COALESCE(octet_length(r.attrs->>'$owner'), 0) > $3) AS later OFFSET 0) m";
+
+/// The longest rule that is read before the walk reaches its record.
+const MAX_AHEAD_BYTES: i32 = 16 * 1024;
+
+/// The rule of a row of [`RULE_SQL`] that came without its whole record.
+fn rule_row(row: &sqlx::postgres::PgRow) -> io::Result<Attrs> {
+    let mut rule = Attrs::new();
+    for (name, at) in [("$policy", 2), ("$owner", 3)] {
+        if let Some(value) = row.try_get(at).map_err(to_io)? {
+            rule.insert(name.to_string(), value);
+        }
+    }
+    Ok(rule)
+}
+
+/// One row of [`LOAD_ONLY_SQL`], its kept members decoded once.
+fn reduced_row(row: &sqlx::postgres::PgRow) -> io::Result<(Attrs, LeftOut)> {
+    let kept: &str = row.try_get(1).map_err(to_io)?;
+    let attrs = serde_json::from_str(kept).map_err(|e| map_stored_row_err(e, "object"))?;
+    let left_out: &str = row.try_get(2).map_err(to_io)?;
+    let left_out = serde_json::from_str(left_out).map_err(|e| map_stored_row_err(e, "object"))?;
+    Ok((attrs, LeftOut(left_out)))
+}
 
 /// One row of the property-order key statement. A string past the bound comes as its prefix and digest.
 fn page_key(row: &sqlx::postgres::PgRow) -> io::Result<PageKey> {
@@ -400,9 +475,10 @@ pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner')
 /// `ON CONFLICT` also reaches a counts row committed while the delete waited, which an `UPDATE` misses.
 /// `held` reads the tally from the locked row, since a plain read sees it as it was before the wait. The
 /// `INSERT` names `held` in its `WHERE` so that the read comes before the change.
-pub(super) fn delete_attrs_sql() -> String {
+/// `only`: a further condition on the row.
+pub(super) fn delete_attrs_sql(only: &str) -> String {
     format!(
-        "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
+        "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1{only} \
          RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
                    ({ROW_CHARGE_SQL}) AS charge), \
          held AS (SELECT n, bytes FROM object_counts WHERE owner = (SELECT owner FROM gone) FOR UPDATE), \
@@ -428,6 +504,27 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// Whether a row that has an owner was deleted: where `read` is given, only while the row is still that.
+    fn delete_row(&self, object_path: &str, read: Option<serde_json::Value>) -> io::Result<bool> {
+        let pool = self.backend.pool();
+        let key = object_path.to_string();
+        let (gone, drifted) = self.backend.block(async move {
+            // The "before" values are absent for a counts row this statement stored or could not see at its start.
+            let sql = delete_attrs_sql(if read.is_some() { " AND attrs = $2" } else { "" });
+            let mut delete = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(&key);
+            if let Some(read) = &read {
+                delete = delete.bind(read);
+            }
+            let before: Option<(Option<i64>, Option<i64>, i64)> = delete.fetch_optional(&pool).await.map_err(to_io)?;
+            let drifted = before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c));
+            Ok((before.is_some(), drifted))
+        })?;
+        if drifted {
+            warn_count_drift();
+        }
+        Ok(gone)
+    }
+
     /// The routes a declaration read visits, listed from the route index alone.
     fn declaration_routes(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
         let mut routes = Vec::new();
@@ -508,12 +605,13 @@ impl PgStore {
     /// with the rows locked, the net per-owner change is checked against the object and storage caps
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
-    /// nothing written.
+    /// nothing written. `fresh`: `AlreadyExists` when any of the paths has a row.
     fn write_rows(
         &self,
         writes: &[(String, crate::store::Attrs)],
         deletes: &[String],
         caps: (Option<u64>, Option<u64>),
+        fresh: bool,
     ) -> io::Result<()> {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
@@ -533,7 +631,7 @@ impl PgStore {
             // A repeat write by the owner the row already has moves no count: one statement, no
             // transaction. The WHERE is judged on the locked row, so a racing owner change makes
             // it match nothing and the write falls through to the full path below.
-            if let ([(key, owner, charge, value)], true) = (rows.as_slice(), deletes.is_empty()) {
+            if let ([(key, owner, charge, value)], true, false) = (rows.as_slice(), deletes.is_empty(), fresh) {
                 // The old row must charge the same bytes too, else the owner's tally moves.
                 let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE object_attrs SET attrs = $2 \
@@ -586,6 +684,9 @@ impl PgStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?;
+            if fresh && !stored.is_empty() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             let mut blobs: std::collections::BTreeSet<String> =
                 stored.iter().filter_map(|(_, _, b, _)| b.clone()).collect();
             let gained: Vec<String> = rows
@@ -743,7 +844,7 @@ fn map_blob_write_err(e: sqlx::Error) -> io::Error {
 
 /// The first key of the two-int advisory locks that serialize the writers of one object path. The coordinator's
 /// per-object locks use the one-bigint form, a different key space.
-const PATH_LOCK_CLASS: i32 = 0x0722;
+pub(crate) const PATH_LOCK_CLASS: i32 = 0x0722;
 
 /// The first key of the advisory lock that serializes one owner's creates of one registration kind across
 /// nodes (`create_registration`); apart from `PATH_LOCK_CLASS` and the operations lock class in `shared.rs`.
@@ -1360,6 +1461,8 @@ impl Store for PgStore {
         if has_nul(object_path) {
             return Ok(BTreeMap::new());
         }
+        #[cfg(test)]
+        note_read_trip();
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
@@ -1383,12 +1486,89 @@ impl Store for PgStore {
         })
     }
 
+    fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
+        self.get_rules(&mut std::iter::once(object_path.to_string()))?
+            .remove(object_path)
+            .unwrap_or_else(|| Err(io::Error::other("the store gave no answer for the rule asked for")))
+    }
+
+    fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
+        let mut paths = paths.peekable();
+        let Some(first) = paths.peek().cloned() else { return Ok(BTreeMap::new()) };
+        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
+        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
+        if keys.is_empty() {
+            return Ok(rules);
+        }
+        let first = if has_nul(&first) { String::new() } else { first };
+        #[cfg(test)]
+        note_read_trip();
+        let pool = self.backend.pool();
+        let rows = self.backend.block(async move {
+            let asked = sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES);
+            asked.fetch_all(&pool).await.map_err(to_io)
+        })?;
+        for row in rows {
+            let path: String = row.try_get(0).map_err(to_io)?;
+            if row.try_get(1).map_err(to_io)? {
+                rules.remove(&path);
+                continue;
+            }
+            let record = match row.try_get::<Option<serde_json::Value>, _>(4).map_err(to_io) {
+                Err(e) => Err(e),
+                Ok(None) => rule_row(&row),
+                Ok(Some(whole)) => {
+                    #[cfg(test)]
+                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
+                    serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object"))
+                }
+            };
+            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
+        }
+        Ok(rules)
+    }
+
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (self.object_cap, self.storage_cap))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (self.object_cap, self.storage_cap), false)
+    }
+
+    /// One statement that names the row it replaces, so a copy of it that lands late finds another row and does nothing.
+    fn put_attrs_if(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        read: &crate::store::Attrs,
+    ) -> io::Result<bool> {
+        if read.is_empty() {
+            // "No row" can be true again after a delete, but the transaction holds the path's lock from its first statement:
+            // a later creation succeeds only once an earlier one has ended, so none can land after it.
+            let row = [(object_path.to_string(), attrs.clone())];
+            return match self.write_rows(&row, &[], (self.object_cap, self.storage_cap), true) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            };
+        }
+        let tally = |a: &crate::store::Attrs| (a.str_of("$owner").map(String::from), crate::store::row_charge(a));
+        if tally(attrs) != tally(read) {
+            return Err(io::Error::other("a conditional write may not change the owner or its bytes"));
+        }
+        let (new, old) = (serde_json::to_value(attrs).map_err(to_io)?, serde_json::to_value(read).map_err(to_io)?);
+        let (pool, key) = (self.backend.pool(), object_path.to_string());
+        self.backend.block(async move {
+            let done = sqlx::query("UPDATE object_attrs SET attrs = $2 WHERE object_path = $1 AND attrs = $3")
+                .bind(&key)
+                .bind(&new)
+                .bind(&old)
+                .execute(&pool)
+                .await
+                .map_err(map_blob_write_err)?;
+            Ok(done.rows_affected() == 1)
+        })
     }
 
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (None, None))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (None, None), false)
     }
 
     /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
@@ -1401,7 +1581,7 @@ impl Store for PgStore {
         if writes.is_empty() {
             return Ok(());
         }
-        self.write_rows(writes, &[], (self.object_cap, self.storage_cap))
+        self.write_rows(writes, &[], (self.object_cap, self.storage_cap), false)
     }
 
     /// The writes and the deletions in ONE transaction: the deleted rows go with the writes, and the counts
@@ -1410,26 +1590,17 @@ impl Store for PgStore {
         if writes.is_empty() && deletes.is_empty() {
             return Ok(());
         }
-        self.write_rows(writes, deletes, (self.object_cap, self.storage_cap))
+        self.write_rows(writes, deletes, (self.object_cap, self.storage_cap), false)
     }
 
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
-        let pool = self.backend.pool();
-        let key = object_path.to_string();
-        let drifted = self.backend.block(async move {
-            // The "before" values are absent for a counts row this statement stored or could not see at its start.
-            let before: Option<(Option<i64>, Option<i64>, i64)> =
-                sqlx::query_as(sqlx::AssertSqlSafe(delete_attrs_sql()))
-                    .bind(&key)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
-            Ok(before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)))
-        })?;
-        if drifted {
-            warn_count_drift();
-        }
-        Ok(())
+        self.delete_row(object_path, None).map(drop)
+    }
+
+    fn delete_attrs_if(&self, object_path: &str, read: &crate::store::Attrs) -> io::Result<bool> {
+        let read = serde_json::to_value(read).map_err(to_io)?;
+        // No row with an owner went: there is none left, or it is another one.
+        Ok(self.delete_row(object_path, Some(read))? || self.get_attrs(object_path)?.is_empty())
     }
 
     fn object_cap(&self) -> Option<u64> {
@@ -1618,7 +1789,7 @@ impl Store for PgStore {
                     // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
                     // never `map_deployment_row_err`.
                     serde_json::from_value(v)
-                        .map(|attrs| QueryRow { path, attrs })
+                        .map(|attrs: Attrs| QueryRow { path, attrs: attrs.into(), left_out: LeftOut::default() })
                         .map_err(|e| map_stored_row_err(e, "object"))
                 })
                 .collect::<io::Result<_>>()?;
@@ -1675,9 +1846,15 @@ impl Store for PgStore {
     fn load_rows(
         &self,
         paths: &[String],
+        want: Want<'_>,
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(Vec<QueryRow>, usize)> {
+        // The names and subject of `Want::Only`, owned for the statements' futures.
+        let only = match want {
+            Want::All => None,
+            Want::Only { names, subject } => Some(Arc::new((names.clone(), nameable(subject).map(str::to_string)))),
+        };
         let asked: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
         let mut rows: Vec<QueryRow> = Vec::new();
         let mut held = 0usize;
@@ -1691,8 +1868,18 @@ impl Store for PgStore {
             STATEMENT_SIZES.with_borrow_mut(|s| s.push(ask.len()));
             let ask = ask.to_vec();
             let pool = self.backend.pool();
+            let only = only.clone();
             let (got, total, failed) = self.backend.block(async move {
-                let mut stream = sqlx::query(LOAD_SQL).bind(ask).fetch(&pool);
+                let (want, query) = match &only {
+                    None => (Want::All, sqlx::query(LOAD_SQL).bind(ask)),
+                    Some(o) => {
+                        let (names, subject) = (&o.0, o.1.as_deref());
+                        let bound: Vec<String> = names.iter().filter(|n| !has_nul(n)).cloned().collect();
+                        let query = sqlx::query(LOAD_ONLY_SQL).bind(ask).bind(bound).bind(subject.map(str::to_string));
+                        (Want::Only { names, subject }, query)
+                    }
+                };
+                let mut stream = query.fetch(&pool);
                 let (mut got, mut held, mut failed) = (Vec::new(), held, None);
                 // The statement is read to its end, so the connection goes back clean; a row past the
                 // limit is neither decoded nor kept.
@@ -1701,14 +1888,21 @@ impl Store for PgStore {
                         continue;
                     }
                     let path: String = row.try_get(0).map_err(to_io)?;
-                    let attrs = row
-                        .try_get(1)
-                        .map_err(to_io)
-                        .and_then(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")));
-                    match attrs {
-                        Ok(attrs) => {
-                            held = held.saturating_add(row_parsed_size(&attrs));
-                            got.push(QueryRow { path, attrs });
+                    let record = match want {
+                        Want::All => row
+                            .try_get(1)
+                            .map_err(to_io)
+                            .and_then(|v| {
+                                serde_json::from_value::<Attrs>(v).map_err(|e| map_stored_row_err(e, "object"))
+                            })
+                            .map(|attrs| (attrs, LeftOut::default())),
+                        Want::Only { .. } => reduced_row(&row),
+                    };
+                    match record {
+                        Ok((attrs, left_out)) => {
+                            let loaded = QueryRow { path, attrs: attrs.into(), left_out };
+                            held = held.saturating_add(loaded_row_size(want, &loaded));
+                            got.push(loaded);
                         }
                         Err(e) => failed = Some((path, e)),
                     }
@@ -2718,7 +2912,7 @@ mod tests {
                 "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
+                "get_attrs" | "get_rules" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
                 "grants"
                 | "grant"

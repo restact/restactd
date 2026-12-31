@@ -147,9 +147,9 @@ clippy-features: ## Clippy on the host with the `openbao`, `otel` and `postgres`
 	cargo clippy -p restactd --features openbao,otel,postgres --all-targets -- -D warnings
 
 .PHONY: clippy-guests
-clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (object,json) and both runner TCBs, + the SDK unit tests
-	cargo clippy --manifest-path $(SDK_MANIFEST) --features object,json --all-targets -- -D warnings
-	cargo test --manifest-path $(SDK_MANIFEST) --features object,json
+clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (compose,object,json) and both runner TCBs, + the SDK unit tests
+	cargo clippy --manifest-path $(SDK_MANIFEST) --features compose,object,json --all-targets -- -D warnings
+	cargo test --manifest-path $(SDK_MANIFEST) --features compose,object,json
 	cargo clippy --manifest-path $(JS_MANIFEST) --all-targets -- -D warnings
 	cargo clippy --manifest-path $(PY_MANIFEST) --all-targets -- -D warnings
 
@@ -503,7 +503,8 @@ check-runner-routing: ## Self-test of the runner-routing guard, then the guard: 
 .PHONY: ci-result-test check-ci-jobs
 ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
 	bash scripts/ci/test-ci-result.sh
-check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
+check-ci-jobs: ## Self-tests of the ci.yml job-graph guard and of the script that deals the postgres-lib parts, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
+	python3 -I scripts/ci/pg-lib-part.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
@@ -892,6 +893,10 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
+.PHONY: metrics-list
+metrics-list: ## Rewrite docs/operate/metrics.json and the metrics table in docs/operate/observability.md from the code
+	cargo test -p restactd --lib telemetry::instruments_tests::write_the_metric_list -- --ignored --exact
+
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh

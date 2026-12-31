@@ -918,33 +918,49 @@ mod tests {
     /// What `drain` reads from: the bus's live receiver or the global tap.
     trait Recv {
         async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError>;
+        fn try_recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::TryRecvError>;
     }
     impl Recv for crate::events::LiveReceiver {
         async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
             crate::events::LiveReceiver::recv(self).await
+        }
+        fn try_recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::TryRecvError> {
+            crate::events::LiveReceiver::try_recv(self)
         }
     }
     impl Recv for tokio::sync::broadcast::Receiver<Event> {
         async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
             tokio::sync::broadcast::Receiver::recv(self).await
         }
+        fn try_recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::TryRecvError> {
+            tokio::sync::broadcast::Receiver::try_recv(self)
+        }
     }
 
-    /// Everything a live receiver gets until `last` arrives (plus a short grace for a trailing frame):
-    /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
+    /// What a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it: whether it
+    /// was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw. The queue is complete only if
+    /// the sender is done.
     async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
-        use tokio::sync::broadcast::error::RecvError;
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let wait = if reached { Duration::from_millis(800) } else { Duration::from_secs(15) };
-            match tokio::time::timeout(wait, rx.recv()).await {
-                Ok(Ok(ev)) if ev.name == "gap" => gap = true,
-                Ok(Ok(ev)) => {
+            let next = if reached {
+                rx.try_recv().map_err(|e| match e {
+                    TryRecvError::Lagged(n) => RecvError::Lagged(n),
+                    TryRecvError::Empty | TryRecvError::Closed => RecvError::Closed,
+                })
+            } else {
+                tokio::time::timeout_at(end, rx.recv()).await.unwrap_or(Err(RecvError::Closed))
+            };
+            match next {
+                Ok(ev) if ev.name == "gap" => gap = true,
+                Ok(ev) => {
                     seen.push(ev.seq);
                     reached |= ev.seq >= last;
                 }
-                Ok(Err(RecvError::Lagged(_))) => gap = true,
-                Ok(Err(RecvError::Closed)) | Err(_) => break,
+                Err(RecvError::Lagged(_)) => gap = true,
+                Err(RecvError::Closed) => break,
             }
         }
         (gap, seen)
@@ -1183,7 +1199,7 @@ mod tests {
     /// restact#681: a publish whose commit lands after a later seq was allocated is never skipped by the
     /// listener. Here one publisher holds its transaction open while another publishes; the second must wait
     /// (seqs are allocated in commit order) and both reach the node's bus.
-    /// Kills: allocating the seq before taking the lock; a `seq > last_seen` drain over out-of-order commits.
+    /// Kills: a publish that does not wait for the ledger lock; a `seq > last_seen` drain over out-of-order commits.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_late_commit_is_never_skipped_by_deliver_since_681() {
         scratch_nodes(2, |url| async move {
@@ -1203,12 +1219,16 @@ mod tests {
             .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows, pre_delete_read)");
             let t = b.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(!h.is_finished(), "the second publish must wait for the first transaction, or seq order is not commit order");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(
+                waited,
+                Some(true),
+                "the second publish must wait for the first transaction, or seq order is not commit order"
+            );
             tx.commit().await.expect("commit");
             let s2 = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(s2 as i64 > s1, "the later commit has the later seq ({s1} then {s2})");
-            let end = std::time::Instant::now() + Duration::from_secs(15);
+            let end = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 let have: Vec<u64> = bus.subscribe(topic, 0).0.iter().map(|e| e.seq).collect();
                 if have == vec![s1 as u64, s2] {
@@ -1539,15 +1559,20 @@ mod tests {
                 *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
-            let (gap, _) = drain(&mut rx, newest).await;
-            assert!(!gap, "nothing has been trimmed yet");
+            let (gap, seen) = drain(&mut rx, newest).await;
+            assert!(!gap && seen.len() == 3, "nothing has been trimmed yet ({seen:?})");
             // A reset on another node.
             let other = node(&url, bounds(1 << 30, 100));
             other.store.wipe_all().expect("wipe");
             deliver_since(&pool, &bus, &mut last_seen).await;
-            let (gap, _) = drain(&mut rx, u64::MAX).await;
-            assert!(gap, "a peer caught up to the newest pre-reset event must be told of the reset");
-            let (gap, _) = drain(&mut tap, u64::MAX).await;
+            assert!(
+                rx.try_recv().is_ok_and(|ev| ev.name == "gap"),
+                "a peer caught up to the newest pre-reset event must be told of the reset, with the log still empty"
+            );
+            let after = t.publish(topic, "after", "{}", None);
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(drain(&mut rx, after).await, (false, vec![after]), "told once, and then the next event arrives");
+            let (gap, _) = drain(&mut tap, after).await;
             assert!(gap, "and so is the subscription tap");
         })
         .await;
@@ -1572,8 +1597,8 @@ mod tests {
                 .expect("lock the ledger");
             let t = pg.event_transport.clone();
             let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}", None));
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
+            let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || h.is_finished()).await;
+            assert_eq!(waited, Some(true), "the publish must wait for the ledger lock (the intercept)");
             assert_eq!(
                 seq_state(&mut probe).await,
                 before,
@@ -2742,10 +2767,12 @@ mod tests {
             let (gap, seen) = drain(&mut tap, e4).await;
             assert!(!gap, "no gap was signalled");
             assert_eq!(seen, vec![e3, e4], "the tap yields what committed after the node connected, and nothing older");
+            let e5 = a.event_transport.publish(topic, "e5", "{}", None);
+            assert_eq!(drain(&mut tap, e5).await, (false, vec![e5]), "and each of them once");
             let (rows, _rx, gap) = bus.subscribe_with_gap(topic, 0);
             assert_eq!(
                 rows.iter().map(|e| e.seq).collect::<Vec<_>>(),
-                vec![e1, e2, e3, e4],
+                vec![e1, e2, e3, e4, e5],
                 "replay still comes from event_log"
             );
             assert!(!gap);
@@ -2958,7 +2985,6 @@ mod tests {
     /// Kills: no live filter (the earlier incarnation's event, the boundary and the duplicate arrive).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_catch_up_drain_does_not_hand_a_live_stream_events_from_before_the_delete() {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         with_scratch_db(big_bounds(), |pg, _url| async move {
             let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
@@ -2987,14 +3013,8 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), axum::http::StatusCode::OK);
             let mut stream = resp.into_body().into_data_stream();
-            let mut text = String::new();
             // The replay carries the re-created object's onCreate, so the stream is open and past its replay.
-            while !text.contains("event: onCreate") {
-                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
-                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                    _ => break,
-                }
-            }
+            let mut text = crate::tests::http_tests::read_until(&mut stream, "event: onCreate").await;
             assert!(
                 text.contains("event: onCreate"),
                 "setup: the replay holds the new incarnation's onCreate: {text:?}"
@@ -3011,19 +3031,11 @@ mod tests {
             let fresh = t.publish(topic, "mine-note", "{\"m\":\"own\"}", None);
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, fresh as i64, "setup: the drain reached the newest row");
-            while !text.contains("mine-note") {
-                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
-                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                    _ => break,
-                }
-            }
+            text.push_str(&crate::tests::http_tests::read_until(&mut stream, "mine-note").await);
             assert!(
                 text.contains("event: mine-note"),
                 "control: an event published after the stream opened arrives: {text:?}"
             );
-            while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
-                text.push_str(&String::from_utf8_lossy(&c));
-            }
             assert!(
                 !text.contains("EARLIER-INCARNATION"),
                 "the drain handed the stream an event from before the delete: {text:?}"
@@ -3153,7 +3165,6 @@ mod tests {
     /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
     /// way the node's catch-up drain then hands the stream the row, as the listener would.
     async fn ondelete_frames_after_a_delete(race: bool) -> usize {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         let mut frames = 0;
         with_scratch_db(big_bounds(), |pg, _url| {
@@ -3207,17 +3218,11 @@ mod tests {
                     assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed");
                 }
                 deliver_since(&pool, &bus, &mut last_seen).await;
+                pg.event_transport.publish(topic, "note", "{\"m\":\"LAST\"}", None);
+                deliver_since(&pool, &bus, &mut last_seen).await;
                 let mut stream = resp.into_body().into_data_stream();
-                let mut text = String::new();
-                while !text.contains("event: onDelete") {
-                    match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
-                        Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                        _ => break,
-                    }
-                }
-                while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
-                    text.push_str(&String::from_utf8_lossy(&c));
-                }
+                let text = crate::tests::http_tests::read_until(&mut stream, "LAST").await;
+                assert!(text.contains("LAST"), "control: the event after the delete arrives: {text:?}");
                 *frames = text.matches("event: onDelete").count();
             }
         })
@@ -3252,7 +3257,6 @@ mod tests {
     /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
-        use tokio_stream::StreamExt as _;
         use tower::ServiceExt as _;
         if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
             assert!(
@@ -3297,13 +3301,7 @@ mod tests {
             assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
             deliver_since(&pool, &bus, &mut last_seen).await;
             let mut stream = resp.into_body().into_data_stream();
-            let mut text = String::new();
-            while !text.contains("event: gap") {
-                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
-                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
-                    _ => break,
-                }
-            }
+            let text = crate::tests::http_tests::read_until(&mut stream, "event: gap").await;
             assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
         })
         .await;
@@ -3331,14 +3329,11 @@ mod tests {
     struct LateNode {
         st: Arc<crate::app_state::AppState>,
         bus: Arc<EventBus>,
-        exact: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
-        subtree: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
+        exact: axum::body::BodyDataStream,
+        subtree: axum::body::BodyDataStream,
     }
 
-    async fn open_stream(
-        st: &Arc<crate::app_state::AppState>,
-        uri: &str,
-    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>> {
+    async fn open_stream(st: &Arc<crate::app_state::AppState>, uri: &str) -> axum::body::BodyDataStream {
         use tower::ServiceExt as _;
         let resp = crate::grants::test_router(st)
             .oneshot(
@@ -3352,19 +3347,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK, "open {uri}");
-        Box::pin(resp.into_body().into_data_stream())
-    }
-
-    /// Everything the stream delivers until it has been quiet for a moment.
-    async fn read_quiet(
-        stream: &mut std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
-    ) -> String {
-        use tokio_stream::StreamExt as _;
-        let mut text = String::new();
-        while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(700), stream.next()).await {
-            text.push_str(&String::from_utf8_lossy(&c));
-        }
-        text
+        resp.into_body().into_data_stream()
     }
 
     /// The object `topic` exists and is public, a peer then publishes `LATE-A` and `LATE-B`, the owner changes
@@ -3420,7 +3403,7 @@ mod tests {
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &n.bus, &mut last_seen).await;
-            let text = read_quiet(&mut n.exact).await;
+            let text = crate::tests::http_tests::read_until(&mut n.exact, "AFTER").await;
             assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
             assert!(text.contains("event: onChange"), "control: the change's own onChange arrives: {text:?}");
             assert!(
@@ -3444,7 +3427,14 @@ mod tests {
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &n.bus, &mut last_seen).await;
-            let text = read_quiet(&mut n.subtree).await;
+            // The stream merges the object's events with the parent's own, so each side needs its own last event.
+            pg.event_transport.publish("pglate/sub", "note", "{\"m\":\"PARENT-LAST\"}", None);
+            deliver_since(&pool, &n.bus, &mut last_seen).await;
+            let mut text = crate::tests::http_tests::read_until(&mut n.subtree, "AFTER").await;
+            if !text.contains("PARENT-LAST") {
+                text.push_str(&crate::tests::http_tests::read_until(&mut n.subtree, "PARENT-LAST").await);
+            }
+            assert!(text.contains("PARENT-LAST"), "control: the parent's own event arrives: {text:?}");
             assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
             assert!(
                 !text.contains("LATE-A") && !text.contains("LATE-B"),
@@ -3530,7 +3520,7 @@ mod tests {
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
-            let text_a = read_quiet(&mut a).await;
+            let text_a = crate::tests::http_tests::read_until(&mut a, "SHARED").await;
             assert!(
                 text_a.contains("SHARED"),
                 "control: the first subscriber's gate ran before the change and admits the event: {text_a:?}"
@@ -3540,7 +3530,10 @@ mod tests {
                 axum::http::StatusCode::NO_CONTENT,
                 "setup: the harmless change commits"
             );
-            let text_b = read_quiet(&mut b).await;
+            pg.event_transport.publish(topic, "note", "{\"m\":\"LAST\"}", None);
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let text_b = crate::tests::http_tests::read_until(&mut b, "LAST").await;
+            assert!(text_b.contains("LAST"), "control: the event published after the change arrives: {text_b:?}");
             assert!(
                 !text_b.contains("SHARED"),
                 "the second subscriber was given an event published before a change its gate ran after: {text_b:?}"
@@ -3578,7 +3571,7 @@ mod tests {
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
-            let text = read_quiet(&mut exact).await;
+            let text = crate::tests::http_tests::read_until(&mut exact, "TWO").await;
             assert!(
                 text.contains("ONE") && text.contains("TWO"),
                 "an unchanged object's drained events must arrive: {text:?}"
@@ -4156,13 +4149,9 @@ mod tests {
             assert_eq!(got.len(), 2, "fixture: the rows are held");
             let mut pc = conn(&url).await;
             let now = crate::store::now_unix() as i64;
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
-            let waited = tokio::time::timeout(Duration::from_secs(2), &mut prune).await;
-            held.rollback().await.expect("release");
-            if waited.is_err() {
-                prune.await.expect("prune task");
-            }
-            assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
+            let prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600, 0).await });
+            let (waited, _) = crate::pg::test_support::waited_on_held_rows(held, prune).await;
+            assert!(!waited, "prune_tick waited on rows another transaction holds");
             let cleared: Vec<i64> = sqlx::query_scalar(
                 "SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq",
             )

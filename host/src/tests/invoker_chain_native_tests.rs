@@ -119,6 +119,22 @@ fn invoker_chain_native_list_is_checked_at_boot() {
     }
 }
 
+/// A native verb no `calls` entry could name is refused at boot, so refusing such an entry never refuses a real verb.
+#[test]
+fn a_native_verb_name_outside_the_grammar_is_refused_at_boot() {
+    let check = |route: &str| {
+        let spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+        crate::HostBuilder::new().register_native_verb(route, spec, ignoring(false)).check_native_verbs()
+    };
+    for good in ["nat:who", ":who", "nat/{id}:onEnter2"] {
+        check(good).expect(good);
+    }
+    for bad in ["nat:my-verb", "nat:Who", "nat:", "nat/x"] {
+        let e = check(bad).expect_err(bad);
+        assert!(e.contains(bad) && e.contains("camelCase"), "{bad}: {e}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invoker_chain_native() {
     run_async_cases!(
