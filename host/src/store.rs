@@ -8751,9 +8751,14 @@ mod tests {
                 s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
             }
         }
+        for s in [&mem as &dyn Store, &fs] {
+            for p in ["@replay-floor/feed/1", "@shared/feed"] {
+                s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
+            }
+        }
         let copied = || mem.index_copied.load(std::sync::atomic::Ordering::Relaxed);
         let cursors = [None, Some("a"), Some("feed/alice/2"), Some("feed0"), Some("zz/1")];
-        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10)] {
+        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10), ("@shared/", 1)] {
             for order_by in [None, Some("ts".to_string())] {
                 for descending in [false, true] {
                     for cursor in cursors {
@@ -8769,11 +8774,19 @@ mod tests {
                             let what = format!("{prefix:?} {order_by:?} desc={descending} {cursor:?} limit={limit}");
                             let before = copied();
                             let rows = qpaths(&mem.query(&q).unwrap().0);
-                            assert_eq!(copied() - before, under, "query {what}");
-                            let keys = mem.page_keys(&q).unwrap().0;
-                            assert_eq!(copied() - before, 2 * under, "page_keys {what}");
+                            // Only a query of the whole store has the host's own records.
+                            let own = if prefix.is_empty() { 2 } else { 0 };
+                            assert_eq!(copied() - before, under + own, "query {what}");
+                            let keys = |s: &dyn Store| -> Vec<String> {
+                                s.page_keys(&q).unwrap().0.into_iter().map(|k| k.path).collect()
+                            };
+                            let mem_keys = keys(&mem);
+                            assert_eq!(copied() - before, 2 * under + own, "page_keys {what}");
                             assert_eq!(rows, qpaths(&fs.query(&q).unwrap().0), "{what}");
-                            assert_eq!(rows, keys.into_iter().map(|k| k.path).collect::<Vec<_>>(), "{what}");
+                            assert_eq!(mem_keys, keys(&fs), "{what}");
+                            if own == 0 {
+                                assert_eq!(rows, mem_keys, "{what}");
+                            }
                             assert!(rows.iter().all(|p| p.starts_with(prefix)), "{what}: {rows:?}");
                         }
                     }

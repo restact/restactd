@@ -9,7 +9,7 @@ use crate::store::{sha256_hex, Attrs, Cursor, FsStore, MemStore, Query, QueryRow
 use crate::tests::fault_store_tests::FaultStore;
 #[cfg(feature = "postgres")]
 use crate::tests::grants_tests::backends_exclusive_with_spare;
-use crate::tests::grants_tests::{backends, uniq, Backend, Scratch};
+use crate::tests::grants_tests::{backends, backends_own_db, uniq, Backend, Scratch};
 
 fn root() -> String {
     let u: String = uniq("ps").chars().filter(char::is_ascii_alphanumeric).collect();
@@ -362,4 +362,73 @@ fn a_load_statement_is_sized_by_what_the_last_load_used() {
     assert_eq!(sizes, vec![64]);
     assert_eq!(load(40_000).1, vec![64], "an early stop shortens no later load");
     assert_eq!(load(usize::MAX).1, vec![64, 128, 108]);
+}
+
+/// The host's own records, whose paths start with `@`, lie between these objects in path order.
+const AROUND: [&str; 6] = ["1/a", "?/a", "?/b", "A/a", "a/a", "z/a"];
+
+fn seed_around(store: &Arc<dyn Store>, hidden: usize) {
+    for (i, path) in AROUND.iter().enumerate() {
+        put(store, path, &[("$owner", json!("alice")), ("k", json!(i % 3))]);
+    }
+    for i in 0..hidden {
+        put(store, &format!("@replay-floor/gone/{i:04}"), &[("$replay-floor", json!("e:1")), ("k", json!(1))]);
+    }
+    put(store, "@", &[("k", json!(1))]);
+    put(store, "@shared/a", &[("k", json!(1))]);
+}
+
+/// The keys of the whole store are its objects', in every order and from every place in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_the_whole_store_holds_no_internal_key() {
+    for b in backends_own_db().await {
+        seed_around(&b.store, 10);
+        for order in [None, Some("k")] {
+            for descending in [false, true] {
+                let at = format!("{} order={order:?} desc={descending}", b.name);
+                let q = query("", order, descending, 0, None);
+                let every = b.store.query(&q).expect("query").0;
+                assert_eq!(every.len(), AROUND.len() + 12, "{at}: the whole query has them");
+                let shows = |rows: &[QueryRow]| -> Vec<String> {
+                    rows.iter().map(|r| r.path.clone()).filter(|p| !p.starts_with('@')).collect()
+                };
+                for n in [1, 2, 3, 6, 7, 0] {
+                    let got: Vec<String> = walk(&b.store, &q, n).into_iter().map(|r| r.path).collect();
+                    assert_eq!(got, shows(&every), "{at}: {n} keys at a time");
+                }
+                for (i, row) in every.iter().enumerate() {
+                    let from = Query { cursor: Some(after(order, row)), ..q.clone() };
+                    let got: Vec<String> = walk(&b.store, &from, 2).into_iter().map(|r| r.path).collect();
+                    assert_eq!(got, shows(&every[i + 1..]), "{at}: after {}", row.path);
+                }
+            }
+        }
+        let inside = query("@replay-floor/", None, false, 4, None);
+        assert_eq!(walk(&b.store, &inside, 4).len(), 10, "{}: the host still pages its own", b.name);
+    }
+}
+
+/// What was deleted costs a listing nothing: the page is full, and no token tells of records that are not objects.
+#[tokio::test(flavor = "multi_thread")]
+async fn internal_records_spend_no_part_of_a_listing() {
+    for b in backends_own_db().await {
+        seed_around(&b.store, 40);
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let alice = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+        let bob = crate::auth::Principal { subject: Some("bob".into()), ..Default::default() };
+        for order in [None, Some("k")] {
+            for descending in [false, true] {
+                let at = format!("{} order={order:?} desc={descending}", b.name);
+                let page = |who, filter| {
+                    exec.query_objects_capped("", order, descending, filter, 50, None, who, AROUND.len()).expect("a page")
+                };
+                let (rows, next) = page(&alice, None);
+                assert_eq!((rows.len(), next), (AROUND.len(), None), "{at}");
+                let (rows, next) = page(&alice, Some(("k", "2")));
+                assert_eq!((rows.len(), next), (2, None), "{at}: filtered");
+                let (rows, next) = page(&bob, None);
+                assert_eq!((rows.len(), next), (0, None), "{at}: a caller who may read none");
+            }
+        }
+    }
 }
