@@ -26,6 +26,13 @@ use crate::wasm_exec::InvokeError;
 
 use super::{to_io, PgBackend};
 
+/// A session advisory lock per path of `$1`, shared where `$2` says so, taken one after the other in the order given: the
+/// planner keeps a subquery with an ORDER BY apart, so the locks are asked for row by row above it. `hashtextextended` maps the
+/// path to the stable bigint the lock is keyed on.
+const LOCK_PASS_SQL: &str = "SELECT CASE WHEN shared THEN pg_advisory_lock_shared(h) ELSE pg_advisory_lock(h) END \
+     FROM (SELECT hashtextextended(k, 0) AS h, shared \
+     FROM unnest($1::text[], $2::bool[]) WITH ORDINALITY AS t(k, shared, n) ORDER BY n) s";
+
 pub struct PgCoordinator {
     backend: Arc<PgBackend>,
     /// Per-node snapshot-read locks: the fixed stripe array, as in-process.
@@ -206,7 +213,8 @@ impl PgCoordinator {
         Ok(Self { backend, locks: LockStripes::new()? })
     }
 
-    /// One session advisory lock per key, taken in key order on one lock-pool connection.
+    /// One session advisory lock per key, taken in key order on one lock-pool connection by one statement, whose
+    /// `statement_timeout` therefore bounds the waits of the whole pass.
     fn hold_advisory_locks(
         &self,
         exclusive: &[&str],
@@ -241,20 +249,12 @@ impl PgCoordinator {
                     return;
                 }
             };
-            // Take a session advisory lock per key, in sorted order. `hashtextextended`
-            // maps the path text to the stable bigint the lock is keyed on.
-            for (k, shared) in &sorted {
-                let sql = if *shared {
-                    "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))"
-                } else {
-                    "SELECT pg_advisory_lock(hashtextextended($1, 0))"
-                };
-                if let Err(e) = sqlx::query(sql).bind(k).execute(&mut *conn).await {
-                    // Release whatever we took before bailing.
-                    let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
-                    let _ = locked_tx.send(Err(to_io(e)));
-                    return;
-                }
+            let (keys, shared): (Vec<String>, Vec<bool>) = sorted.into_iter().unzip();
+            if let Err(e) = sqlx::query(LOCK_PASS_SQL).bind(keys).bind(shared).execute(&mut *conn).await {
+                // Session locks outlive the statement that took them: release those of a pass that failed part way.
+                let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
+                let _ = locked_tx.send(Err(to_io(e)));
+                return;
             }
             let _ = locked_tx.send(Ok(()));
             // Park until the body finishes. A dropped sender (body panicked) also
@@ -497,7 +497,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::coordinator::Coordinator;
-    use crate::pg::test_support::{connect_in, node_of, reserve, POOLS_WEIGHT};
+    use crate::pg::test_support::{
+        connect, connect_in, connect_with_env, node_of, reserve, scope, StatementTap, POOLS_WEIGHT,
+    };
     use crate::pg::{PgBackend, PgBackends};
     use crate::wasm_exec::InvokeError;
 
@@ -692,6 +694,99 @@ mod tests {
             });
             let again = again.expect("the session's queries");
             assert!(matches!(again, Ok(Ok(()))), "{first} then {second} on one session waited or failed: {again:?}");
+        }
+    }
+
+    #[test]
+    fn one_pass_takes_its_locks_in_one_statement() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(nodes("one_pass_takes_its_locks_in_one_statement").is_none());
+            return;
+        };
+        let tap = StatementTap::new(&url);
+        let a = connect_in(reserve(POOLS_WEIGHT), &tap.url).expect("connect through the tap");
+        let [k1, k2, k3, k4, k5] = [1, 2, 3, 4, 5].map(|n| key(&format!("pass-count-{n}")));
+        let pg = node_of(&a);
+        let mut held = Vec::new();
+        tap.take("");
+        a.coordinator
+            .with_locks_shared(&[&k4, &k2], &[&k5, &k1, &k3], &mut || {
+                held = [&k1, &k2, &k3, &k4, &k5].map(|k| locks(&pg, k, true)).concat();
+                Ok(())
+            })
+            .expect("with_locks_shared");
+        assert_eq!(held, ["ShareLock", "ExclusiveLock", "ShareLock", "ExclusiveLock", "ShareLock"]);
+        let sent = tap.take("pg_advisory_lock");
+        assert_eq!(sent.len(), 1, "the five locks took {sent:#?}");
+    }
+
+    /// Three keys, the exclusive one between two shared ones.
+    fn a_mixed_pass(what: &str) -> [String; 3] {
+        let keys = [1, 2, 3].map(|n| key(&format!("{what}-{n}")));
+        assert!(keys.is_sorted());
+        keys
+    }
+
+    #[test]
+    fn a_pass_that_waits_holds_the_keys_before_and_has_not_asked_for_those_after() {
+        let Some([a, b]) = nodes("a_pass_that_waits_holds_the_keys_before_and_has_not_asked_for_those_after") else {
+            return;
+        };
+        let [k1, k2, k3] = a_mixed_pass("pass-order");
+        let pg = node_of(&a);
+        let first = Holder::take(&a, &[], &[&k2]);
+        assert!(first.entered());
+        let pass = Holder::take(&b, &[&k2], &[&k3, &k1]);
+        assert!(eventually(|| locks(&pg, &k2, false) == ["ExclusiveLock"]), "the pass never came to the held key");
+        assert_eq!(locks(&pg, &k1, true), ["ShareLock"]);
+        assert!(locks(&pg, &k3, true).is_empty() && locks(&pg, &k3, false).is_empty(), "a later key was asked for");
+        assert!(pass.is_waiting());
+        first.release();
+        assert!(pass.entered());
+        assert_eq!(locks(&pg, &k3, true), ["ShareLock"]);
+        pass.release();
+        assert!(eventually(|| [&k1, &k2, &k3].iter().all(|k| locks(&pg, k, true).is_empty())));
+    }
+
+    /// A pass that gives up with one key of three held. The server ends the wait first, or the caller does.
+    #[test]
+    fn a_pass_that_times_out_keeps_no_lock() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(nodes("a_pass_that_times_out_keeps_no_lock").is_none());
+            return;
+        };
+        let _scope = scope(reserve(3 * POOLS_WEIGHT));
+        let a = connect(&url).expect("node a");
+        let pg = node_of(&a);
+        for (statement_ms, op_ms, says) in
+            [("6000", "60000", "advisory lock acquire failed"), ("0", "3000", "advisory lock acquire timed out")]
+        {
+            let limits = [("RESTACT_PG_STATEMENT_TIMEOUT_MS", statement_ms), ("RESTACT_PG_OP_TIMEOUT_MS", op_ms)];
+            let b = connect_with_env(&url, &limits).expect("node b");
+            let [k1, k2, k3] = a_mixed_pass("pass-timeout");
+            let first = Holder::take(&a, &[&k2], &[]);
+            assert!(first.entered());
+            let c = b.coordinator.clone();
+            let (x, s) = (k2.clone(), [k1.clone(), k3.clone()]);
+            let pass = std::thread::spawn(move || {
+                let mut ran = false;
+                let r = c.with_locks_shared(&[&x], &[&s[0], &s[1]], &mut || {
+                    ran = true;
+                    Ok(())
+                });
+                (r, ran)
+            });
+            assert!(eventually(|| locks(&pg, &k1, true) == ["ShareLock"]), "{says}: the pass never took its first key");
+            let (r, ran) = pass.join().expect("the pass");
+            assert!(matches!(&r, Err(InvokeError::Trap(m)) if m.starts_with(says)), "{says}: {r:?}");
+            assert!(!ran, "{says}: the body ran without its locks");
+            first.release();
+            let free =
+                || [&k1, &k2, &k3].iter().all(|k| locks(&pg, k, true).is_empty() && locks(&pg, k, false).is_empty());
+            assert!(eventually(free), "{says}: a lock outlived the pass");
+            let again = Holder::take(&b, &[&k1, &k2, &k3], &[]);
+            assert!(again.entered(), "{says}: the node cannot take the keys again");
+            again.release();
         }
     }
 
