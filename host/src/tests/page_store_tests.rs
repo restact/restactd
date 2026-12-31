@@ -420,7 +420,8 @@ async fn internal_records_spend_no_part_of_a_listing() {
             for descending in [false, true] {
                 let at = format!("{} order={order:?} desc={descending}", b.name);
                 let page = |who, filter| {
-                    exec.query_objects_capped("", order, descending, filter, 50, None, who, AROUND.len()).expect("a page")
+                    exec.query_objects_capped("", order, descending, filter, 50, None, who, AROUND.len())
+                        .expect("a page")
                 };
                 let (rows, next) = page(&alice, None);
                 assert_eq!((rows.len(), next), (AROUND.len(), None), "{at}");

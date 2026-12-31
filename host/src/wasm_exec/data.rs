@@ -893,24 +893,10 @@ impl ExecCtx {
         Ok(!matches!(self.store.probe_foreign_descendant(path, None, 1)?, crate::store::Probe::None))
     }
 
-    /// Whether any object is stored. Internal `@` keys are no objects, and the keys below `@` sort first.
+    /// Whether any object is stored.
     fn any_object_stored(&self) -> std::io::Result<bool> {
-        let first_after = |cursor: Option<&str>| -> std::io::Result<Option<String>> {
-            let (keys, _) = self.store.page_keys(&crate::store::Query {
-                prefix: String::new(),
-                order_by: None,
-                descending: false,
-                predicate: None,
-                limit: 1,
-                cursor: cursor.map(|c| crate::store::Cursor::new(c, c)),
-                deadline: None,
-            })?;
-            Ok(keys.into_iter().next().map(|k| k.path))
-        };
-        match first_after(None)? {
-            Some(k) if k.starts_with('@') => Ok(first_after(Some("@\u{10FFFF}"))?.is_some()),
-            first => Ok(first.is_some()),
-        }
+        let (keys, _) = self.store.page_keys(&crate::store::Query { limit: 1, ..Default::default() })?;
+        Ok(!keys.is_empty())
     }
 
     /// Whether an object is stored that a rule declared by the verb at `route` may cover: strictly below the literal

@@ -401,17 +401,31 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
             sql.push_str(&format!(" AND object_path {gt} {cp}"));
         }
     }
+    // Keys of the whole store are its objects': the host's own, which start with `@`, are left out.
+    let own_left_out = keys_of.is_some() && q.prefix.is_empty();
+    let (own, rest) = crate::store::INTERNAL_KEYS;
+    let (below, above) = (format!("object_path ~<~ '{own}'"), format!("object_path ~>=~ '{rest}'"));
+    let mut order = String::new();
     if q.order_by.is_some() {
+        if own_left_out {
+            sql.push_str(&format!(" AND ({below} OR {above})"));
+        }
         let c = if q.descending { ">" } else { "<" };
-        sql.push_str(&format!(
+        order.push_str(&format!(
             " ORDER BY {rank} USING {c}, {txt} USING {lt}, {num} USING {c}, {bol} USING {c}, object_path USING {lt}"
         ));
     } else {
-        sql.push_str(&format!(" ORDER BY object_path USING {lt}"));
+        order.push_str(&format!(" ORDER BY object_path USING {lt}"));
     }
     if q.limit > 0 {
         let l = ph(&mut binds, BindValue::Int(q.limit as i64));
-        sql.push_str(&format!(" LIMIT {l}"));
+        order.push_str(&format!(" LIMIT {l}"));
+    }
+    if own_left_out && q.order_by.is_none() {
+        // A range of the index on each side of those keys. As one condition it would be a filter, which walks them.
+        let side = |range: &str| format!("(SELECT object_path FROM object_attrs WHERE true{sql} AND {range}{order})");
+        let sql = format!("SELECT object_path FROM ({} UNION ALL {}) k{order}", side(&below), side(&above));
+        return BuiltQuery { sql, binds };
     }
     let columns = match (keys_of, &ord_k) {
         (None, _) => "object_path, attrs".to_string(),
@@ -420,7 +434,7 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
             "object_path, {rank} AS r, {txt} AS t, (CASE WHEN jsonb_typeof({kj}) IN ('number', 'boolean') THEN {kj} END) AS v"
         ),
     };
-    let mut sql = format!("SELECT {columns} FROM object_attrs WHERE true{sql}");
+    let mut sql = format!("SELECT {columns} FROM object_attrs WHERE true{sql}{order}");
     if let (Some(page), Some(_)) = (keys_of, &ord_k) {
         // Cut after the sort and the limit. The whole string comes back for the page's last row only.
         let max = ORDER_KEY_PREFIX_BYTES;
