@@ -1,10 +1,10 @@
-//! The store's resource limiter, with restactd's values (`host/src/wasi_limits.rs` table cap, `HostState`'s
-//! limiter in `host/src/wasm_exec.rs`) and the header's memory cap.
+//! The store's resource limiter, with restactd's values (`host/src/wasm_exec/lifecycle.rs` pool
+//! totals, `host/src/wasi_limits.rs` table cap, `HostState`'s limiter) and the header's memory cap.
 //!
-//! The totals are what restactd's limiter allows one store. Each is a limiter method here too (Wasmtime
-//! consults it before creating an instance, memory or table):
+//! restactd enforces its totals through the pooling allocator; this build has none, so each total is
+//! a limiter method instead (Wasmtime consults it before creating an instance, memory or table):
 //!
-//! | restactd store limit                             | enforced by                       |
+//! | restactd pool total                              | enforced by                       |
 //! |--------------------------------------------------|-----------------------------------|
 //! | `total_core_instances`                           | `instances()`                     |
 //! | `total_component_instances`                      | none: a store holds one component |
