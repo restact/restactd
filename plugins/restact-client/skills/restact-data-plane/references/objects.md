@@ -168,6 +168,8 @@ If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).
 
+An operator (a `RESTACT_ADMIN_REOWN` subject, own credential) whose write would run an accessor somebody else owns or wrote gets `403 forbidden` naming it, unless it is native or a trusted author's. Repeat with `X-Restact-Operator-Exempt: run-accessor`, or `skip-accessor` on `PUT`/`DELETE` to act on the stored object (`restact put`/`rm` `--run-accessor`, `--skip-accessor`). Both, or `skip-accessor` on another method: `400`; `skip-accessor` from anyone else: `403`.
+
 ## Secrets (feature `secrets-management`)
 
 A credential for an outbound call or a webhook is not an object. It lives at `/secrets/<name>`, beside `/act`, and its value is never readable. Without the feature `/secrets` is `404`; never store a credential in an object instead.

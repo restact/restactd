@@ -7,6 +7,10 @@ All notable changes to this project are recorded here. The format follows
 
 Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.4
+
+- **Breaking:** an operator's (`RESTACT_ADMIN_REOWN`) own `PUT`, `PATCH`, `POST` or `DELETE` on an object that would run an accessor somebody else owns or wrote is refused `403` `forbidden`, unless the accessor is native or trusted by `RESTACT_TRUSTED_AUTHORS`. `X-Restact-Operator-Exempt` is now a comma-separated list: `run-accessor` runs the accessor, and `skip-accessor` (`PUT` and `DELETE`) acts on the stored object without it. `restact put` and `restact rm` take `--run-accessor` and `--skip-accessor`.
+
 ### Changed since v0.1.0-rc.3
 
 This is what changed for users, operators and embedding programs since that candidate. The sections after it describe the whole release and have the details of the short entries here.

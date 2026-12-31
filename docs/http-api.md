@@ -408,6 +408,30 @@ Boundaries:
 
 A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.
 
+#### An operator's object write and accessor verbs
+
+An operator is one of the `RESTACT_ADMIN_REOWN` subjects ([Configuration](configuration.md)) sending a request with
+their own credential. When their `PUT`, `PATCH`, `POST` or `DELETE` on an object would run an
+[accessor verb](concepts/verbs-and-objects.md#accessor-verbs) that somebody else owns or wrote, the host answers
+`403` `forbidden`, runs nothing and names the accessor. The operator repeats the request with one of two entries in
+`X-Restact-Operator-Exempt`, a comma-separated list:
+
+- `run-accessor` runs the accessor, as for any caller.
+- `skip-accessor`, on `PUT` and `DELETE` only, acts on the stored object without looking for an accessor. `$policy`,
+  property ACLs, `final`, the write scope, preconditions and the delete cascade of strict binding apply as they do on
+  an object that has no accessor.
+
+Both entries together, or `skip-accessor` on another method, are `400` `invalid-input`. From any other caller
+`skip-accessor` is `403` `forbidden`, unless an earlier check already refused the request. A delegated token of an
+operator is treated as any caller's. Every operator request that carries either entry is logged.
+
+A native verb, and one that [`RESTACT_TRUSTED_AUTHORS`](concepts/identity-and-authority.md#trusted-authors) trusts,
+run without the operator being asked. Code that the operator saved to their own accessor with a delegated credential
+counts as their own.
+
+An operator whom only an object's `$policy` admits cannot set `$policy` with `skip-accessor`, and
+[reowns](#operator-ownership-recovery-post-adminreown) the object first.
+
 ### Binary object values
 
 An object's value can be **binary** — an avatar, post media — not just JSON properties

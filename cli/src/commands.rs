@@ -155,6 +155,32 @@ pub struct WriteScopeArgs {
     pub write_scope_none: bool,
 }
 
+/// An operator's choice where their object write would reach an accessor (the reference host's operator header).
+#[derive(Args, Default)]
+pub struct AccessorArgs {
+    /// As an operator, run an accessor that somebody else owns or wrote
+    #[arg(long, conflicts_with = "skip_accessor")]
+    pub run_accessor: bool,
+    /// As an operator, act on the stored object without looking for an accessor
+    #[arg(long)]
+    pub skip_accessor: bool,
+}
+
+/// The operator header for `put` and `rm`, which carry it on object-data routes only.
+fn accessor_header(a: &AccessorArgs, path: &str) -> Result<Option<(&'static str, String)>, CliError> {
+    let value = match (a.run_accessor, a.skip_accessor) {
+        (true, _) => "run-accessor",
+        (_, true) => "skip-accessor",
+        _ => return Ok(None),
+    };
+    if path.contains(':') {
+        return Err(CliError::usage(
+            "--run-accessor and --skip-accessor apply to object paths, not to a verb or a verb property; nothing was sent",
+        ));
+    }
+    Ok(Some(("X-Restact-Operator-Exempt", value.to_string())))
+}
+
 /// The header value to send after the local checks, so a bad option fails before any prompt, read or request.
 fn scope_value(w: &WriteScopeArgs) -> Result<Option<String>, CliError> {
     write_scope_value(&w.write_scope, w.write_scope_none).map_err(CliError::usage)
@@ -297,6 +323,8 @@ pub struct PutArgs {
     pub if_match: Option<String>,
     #[command(flatten)]
     pub scope: WriteScopeArgs,
+    #[command(flatten)]
+    pub accessor: AccessorArgs,
 }
 
 #[derive(Args)]
@@ -308,6 +336,8 @@ pub struct RmArgs {
     pub yes: bool,
     #[command(flatten)]
     pub scope: WriteScopeArgs,
+    #[command(flatten)]
+    pub accessor: AccessorArgs,
 }
 
 /// What every command reads from the global flags.
@@ -1256,6 +1286,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if let Some(v) = &a.if_match {
         header_ok("--if-match", v)?;
     }
+    let accessor = accessor_header(&a.accessor, &a.path)?;
     let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     let (body, ct) = match a.file.as_deref() {
         None | Some("-") => (read_stdin(cx.max_bytes)?, default_content_type(None, a.content_type.as_deref())),
@@ -1268,6 +1299,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if let Some(v) = &scope {
         headers.push(("Restact-Write-Scope", v.clone()));
     }
+    headers.extend(accessor);
     let reply =
         cx.client.request("PUT", &path, Opts { headers, body: Some(body), ..Default::default() }).await.map_err(
             |e| {
@@ -1445,6 +1477,7 @@ pub(crate) fn ask(prompt: &str, declined: &str) -> Result<(), CliError> {
 
 pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let path = rm_url_path(&a.path).map_err(CliError::usage)?;
+    let accessor = accessor_header(&a.accessor, &a.path)?;
     let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     if !a.yes {
         need_terminal(format!(
@@ -1453,7 +1486,8 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
         ))?;
         ask(&format!("Remove {}?", sanitize_line(&a.path)), "not confirmed; nothing was removed")?;
     }
-    let headers = scope.iter().map(|v| ("Restact-Write-Scope", v.clone())).collect();
+    let mut headers: Vec<_> = scope.iter().map(|v| ("Restact-Write-Scope", v.clone())).collect();
+    headers.extend(accessor);
     let reply = cx.client.request("DELETE", &path, Opts { headers, ..Default::default() }).await.map_err(|e| {
         if a.path.contains(':') {
             unsupported_on_absent(e, "the verb is not there, or the server names its code differently")

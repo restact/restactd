@@ -106,7 +106,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     is a reference-host mechanism: not a draft requirement (the draft's exemption is a MAY, and a
     host that exempts in fewer cases stays conformant) and not registered. It is named so that no
     bridge or SDK sends it by default. `restact mcp` never sends it (`cli/src/host.rs`), and it is
-    documented beside `RESTACT_ADMIN_REOWN`.
+    documented beside `RESTACT_ADMIN_REOWN`. The header is a comma-separated list. It also carries `run-accessor` and
+    `skip-accessor` (ADR-0031), which concern accessor dispatch only and never exempt from this guard.
   - **How the result travels.** It reaches the one creation-admission function (D2) as the origin
     enum `Request { operator_exempt }` versus `VerbFrame`, and `VerbFrame` carries no exempt field.
     Every verb frame passes `VerbFrame`. The result is never a `Principal` field and never
@@ -343,7 +344,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   ancestor stay as they are. They do not have to be owned by, or consented to by, the
   descendant's owner at dispatch time. Consent is given at creation (D1). This keeps the
   collection owner's validator (`notes:update` over users' `notes/*`) working, which is the main
-  reason accessors exist.
+  reason accessors exist. An operator's own object write is the one exception: it asks first when the
+  accessor is somebody else's (ADR-0031, section 3).
 
   Its companion rule: **definitions never outlive their anchor's ownership.** A definition's
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses

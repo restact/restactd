@@ -136,6 +136,8 @@ By default, invoking a verb on someone else's object runs code the object's owne
 - On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own, or may not write. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
 - A read-only delegated grant admits only function invocations, so a shadow it reaches can return false output but cannot change state. A path-scoped sub-token runs no verb and no accessor: it reads the stored representation of an object directly.
 
+An operator's own `PUT`, `PATCH`, `POST` or `DELETE` on an object does not run an accessor that somebody else owns or wrote until the operator chooses to, unless it is native or trusted by `RESTACT_TRUSTED_AUTHORS` ([HTTP API](../http-api.md#an-operators-object-write-and-accessor-verbs)).
+
 An object's owner can shadow a verb the collection's owner deployed. The server offers no way to seal a definition against shadowing. Clients should treat verb output as untrusted when they don't own the object. Operators decide who may own the objects that shared verbs run against and, in doing so, who may define verbs there.
 
 ### Uploaded code is not scanned
