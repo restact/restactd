@@ -121,16 +121,16 @@ impl Hot {
         self.held.contains_key(digest)
     }
 
-    /// The entry if it was read from a file with this stamp. Any other is let go.
-    fn get(&mut self, digest: &[u8; 32], stamp: Option<&Stamp>) -> Option<Arc<[u8]>> {
-        let e = self.held.get_mut(digest)?;
+    /// The entry if it was read from a file with this stamp. Any other is let go and returned as the error, so that
+    /// the caller frees it after the lock.
+    fn get(&mut self, digest: &[u8; 32], stamp: Option<&Stamp>) -> Result<Arc<[u8]>, Option<Arc<[u8]>>> {
+        let Some(e) = self.held.get_mut(digest) else { return Err(None) };
         if Some(&e.stamp) != stamp {
-            self.remove(digest);
-            return None;
+            return Err(self.remove(digest));
         }
         self.uses += 1;
         e.used = self.uses;
-        Some(e.entry.clone())
+        Ok(e.entry.clone())
     }
 
     fn remove(&mut self, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
@@ -413,13 +413,14 @@ impl ArtifactServer {
         let path = self.entry_path(cache, sha);
         let mut found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
         bump(&self.counters.file_reads);
-        bump(&self.counters.entries_checked);
         if !self.vet(cache, &path, digest, &found.bytes) {
             return None;
         }
         // Verified under K before it carries a K_b tag: bytes an attacker wrote are never re-tagged.
         let mut copy = std::mem::take(&mut found.bytes);
-        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy).ok()?;
+        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy)
+            .map(|()| bump(&self.counters.entries_checked))
+            .ok()?;
         Some((copy, found))
     }
 
@@ -489,7 +490,8 @@ impl ArtifactServer {
         }
         let now = open_entry(&self.entry_path(cache, sha)).ok().flatten().and_then(|f| Some((f.metadata().ok()?, f)));
         let stamp = now.as_ref().map(|(md, _)| Stamp::of(md));
-        let entry = self.hot.lock_safe().get(digest, stamp.as_ref())?;
+        let kept = self.hot.lock_safe().get(digest, stamp.as_ref());
+        let entry = kept.ok()?;
         bump(&self.counters.memo_hits);
         cache.hits.fetch_add(1, Ordering::Relaxed);
         if let Some((md, file)) = &now {
