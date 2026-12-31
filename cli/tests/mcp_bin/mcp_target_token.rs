@@ -391,10 +391,11 @@ fn assert_url_refused(label: &str, r: &(Option<i32>, String, String), names: &st
             && r.2.contains(names)
             && r.2.contains("invalid server URL")
             && !r.2.contains("plain http"),
-        "{label}: {r:?}"
+        "{label}: exit {:?}, not the refusal of an invalid server URL that names {names}",
+        r.0
     );
     if !secret.is_empty() {
-        assert!(!r.2.contains(secret), "{label}: echoed {secret}: {}", r.2);
+        assert!(!r.2.contains(secret), "{label}: echoed the credential");
     }
 }
 

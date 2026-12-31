@@ -894,7 +894,7 @@ pub(crate) fn source_of(req: &axum::extract::Request) -> String {
 }
 
 /// A Problem Details response with the RFC 6749 §5.2 `error` member added (D3).
-fn oauth_problem(status: StatusCode, code: &str, error: &str, detail: &str) -> Response {
+fn token_problem(status: StatusCode, code: &str, error: &str, detail: &str) -> Response {
     let mut body = crate::http_util::problem_value(status, code, detail.to_string(), TOKEN_ROUTE);
     if let Some(o) = body.as_object_mut() {
         o.insert("error".into(), json!(error));
@@ -905,13 +905,13 @@ fn oauth_problem(status: StatusCode, code: &str, error: &str, detail: &str) -> R
 }
 
 fn invalid_request(detail: &str) -> Response {
-    oauth_problem(StatusCode::BAD_REQUEST, "invalid-input", "invalid_request", detail)
+    token_problem(StatusCode::BAD_REQUEST, "invalid-input", "invalid_request", detail)
 }
 
 /// Steps 3, 4 and 5 (and every redeem failure) answer with exactly this: the
 /// causes are indistinguishable on purpose, so the body is a constant.
 fn invalid_grant() -> Response {
-    oauth_problem(
+    token_problem(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "invalid_grant",
@@ -920,7 +920,7 @@ fn invalid_grant() -> Response {
 }
 
 fn quota_exceeded() -> Response {
-    let mut resp = oauth_problem(
+    let mut resp = token_problem(
         StatusCode::TOO_MANY_REQUESTS,
         "quota",
         "quota",

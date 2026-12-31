@@ -3043,10 +3043,9 @@ mod otlp {
             }
             // N2 (PR #161 review): the client-TLS variables are never read, so
             // a non-empty one is refused rather than silently ignored.
-            for var in CERTIFICATE_VARS {
-                if super::env_nonempty(var).is_some() {
-                    return Err(TelemetryError::CertificateVarSet(var));
-                }
+            let set = CERTIFICATE_VARS.into_iter().find(|var| super::env_nonempty(var).is_some());
+            if let Some(refusal) = set.map(TelemetryError::CertificateVarSet) {
+                return Err(refusal);
             }
             for var in [ENDPOINT, TRACES_ENDPOINT, METRICS_ENDPOINT, LOGS_ENDPOINT] {
                 let Some(v) = super::env_nonempty(var) else {
