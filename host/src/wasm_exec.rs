@@ -2720,7 +2720,7 @@ fn instance_gates(
     // with neither `$owner` nor `$policy` is held to the same anchor
     // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
-    if data::decided_as_creation(fresh) {
+    if data::decided_as_creation(principal, fresh) {
         let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
@@ -2774,7 +2774,7 @@ fn instance_gates(
         s.require_resolved()?;
     }
     let object_vetoed =
-        !data::decided_as_creation(fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
     if object_vetoed {
         for name in sorted_names(&d.wrote_instance) {
             if !d.instance_attrs.contains_key(name) && !fresh.contains_key(name) {

@@ -11,7 +11,7 @@ use crate::auth::Principal;
 use crate::policy::SEEDED_ATTR;
 use crate::store::Attrs;
 use crate::tests::anchored_definitions_tests::raw;
-use crate::tests::grants_tests::backends;
+use crate::tests::grants_tests::{backends, token};
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_on, scratch, spec, Rig, Verb};
 
 fn attrs(v: Value) -> Attrs {
@@ -156,17 +156,27 @@ async fn a_marked_folder_closes_what_it_governs() {
                 let folder =
                     json!({"$policy": {"inherit": true, "read": ["public"], "write": ["owner"], "delete": ["public"]}});
                 seed(&r, &root, folder, mark).expect("the folder");
-                let new = format!("{root}/new");
-                for op in [format!("setat {new} k v"), format!("deleteat {new}"), format!("deleteat {root}")] {
+                let (new, old) = (format!("{root}/new"), format!("{root}/old"));
+                seed(&r, &old, json!({"k": "v"}), false).expect("an item without the mark");
+                let ops = [
+                    format!("setat {new} k v"),
+                    format!("deleteat {new}"),
+                    format!("setat {old} k new"),
+                    format!("deleteat {old}"),
+                    format!("deleteat {root}"),
+                ];
+                for op in ops {
                     let cell = format!("[{} atomic={atomic} mark={mark}] {op}", b.name);
                     if mark && op == format!("deleteat {new}") {
                         continue; // nothing was made
                     }
-                    let before = (r.stored(&root), r.stored(&new));
+                    let closed = mark && op != format!("deleteat {old}");
+                    let before = (r.stored(&root), r.stored(&new), r.stored(&old));
                     let uri = format!("/act/{root}-tools/x:run");
                     let got = raw(&r.st, "POST", &uri, None, Some("text/plain"), &op).await;
-                    let same = (r.stored(&root), r.stored(&new)) == before;
-                    if mark && (!same || !got.text.starts_with("ERR:forbidden:")) || !mark && (same || got.text != "ok")
+                    let same = (r.stored(&root), r.stored(&new), r.stored(&old)) == before;
+                    if closed && (!same || !got.text.starts_with("ERR:forbidden:"))
+                        || !closed && (same || got.text != "ok")
                     {
                         failures.push(format!("{cell}: {} {}", got.status, got.text));
                     }
@@ -177,27 +187,47 @@ async fn a_marked_folder_closes_what_it_governs() {
     report(failures);
 }
 
+/// Such an object counts as not yet created (ADR-0111), so the mark must not change what a caller with a subject may do.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_marked_object_without_an_owner_is_closed_too() {
+async fn a_marked_object_without_an_owner_is_closed_to_the_same_caller_alone() {
+    let probe = have_probe();
+    let bob = token(&name("bob"));
     let mut failures = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
-            for mark in [true, false] {
-                let r = rig_on(b.store.clone(), atomic, None);
-                let root = name("so");
-                let _scratch = scratch(&b, &root);
-                Verb::Native.deploy_as(&r, &format!("{root}-tools/{{id}}"), "run", spec(&r.owner)).await;
-                let path = format!("{root}/item");
-                b.store.put_attrs(&path, &attrs(json!({"k": "v"}))).unwrap();
-                seed(&r, &path, json!({"k": "v"}), mark).expect("seeding writes it");
-                assert!(!r.stored(&path).contains_key("$owner"), "[{}] control: it has no owner", b.name);
-                let uri = format!("/act/{root}-tools/x:run");
-                let got = raw(&r.st, "POST", &uri, None, Some("text/plain"), &format!("setat {path} k new")).await;
-                let right = if mark { got.text.starts_with("ERR:forbidden:") } else { got.text == "ok" };
-                if !right || (r.stored(&path)["k"] == "v") != mark {
-                    failures.push(format!("[{} atomic={atomic} mark={mark}] {} {}", b.name, got.status, got.text));
+            let r = rig_on(b.store.clone(), atomic, None);
+            let root = name("so");
+            let _scratch = scratch(&b, &root);
+            Verb::Native.deploy_as(&r, &format!("{root}/{{id}}"), "run", spec(&r.owner)).await;
+            if let Some(w) = &probe {
+                Verb::Guest(w).deploy_as(&r, &format!("{root}/{{id}}"), "guest", spec(&r.owner)).await;
+            }
+            for (n, op) in ["setat {p} k new", "set k new", "setbytesat {p} text/plain x"].into_iter().enumerate() {
+                let guest = op.starts_with("setbytesat");
+                if guest && probe.is_none() {
+                    continue;
                 }
-                seed(&r, &path, json!({"k": "again"}), mark).expect("a later boot writes it");
+                for (mark, who) in [(true, None), (false, None), (true, Some(&bob)), (false, Some(&bob))] {
+                    let path = format!("{root}/o{n}{}{}", u8::from(mark), u8::from(who.is_some()));
+                    b.store.put_attrs(&path, &attrs(json!({"k": "v"}))).unwrap();
+                    seed(&r, &path, json!({"k": "v"}), mark).expect("seeding writes it");
+                    let before = r.stored(&path);
+                    assert!(!before.contains_key("$owner"), "[{}] control: it has no owner", b.name);
+                    assert_eq!(before.contains_key(SEEDED_ATTR), mark, "[{}] control: the mark", b.name);
+                    let at = if op.contains("{p}") { format!("{root}/elsewhere") } else { path.clone() };
+                    let uri = format!("/act/{at}:{}", if guest { "guest" } else { "run" });
+                    let body = format!("multi\n{}", op.replace("{p}", &path));
+                    let got = raw(&r.st, "POST", &uri, who.map(String::as_str), Some("text/plain"), &body).await;
+                    let same = r.stored(&path) == before;
+                    let closed = mark && who.is_none();
+                    let right = if closed { same && got.text.contains("forbidden") } else { !same && got.text == "ok" };
+                    if !right {
+                        let who = if who.is_some() { "bob" } else { "nobody" };
+                        let cell = format!("[{} atomic={atomic} mark={mark} {who}] {op}", b.name);
+                        failures.push(format!("{cell}: {} {}", got.status, got.text));
+                    }
+                    seed(&r, &path, json!({"k": "again"}), mark).expect("a later boot writes it");
+                }
             }
         }
     }
