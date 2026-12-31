@@ -24,6 +24,7 @@ const BEGIN: &str = "<!-- metrics-table:begin -->\n";
 const END: &str = "<!-- metrics-table:end -->";
 const UNDECLARED: &str = "undeclared.key";
 const NOT_A_VALUE: &str = "not-a-value";
+const HTTP_OK: u16 = 200;
 
 fn repo_file(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
@@ -340,6 +341,41 @@ fn the_check_refuses_what_the_table_does_not_declare() {
         }
     }
     assert!(missing > 0 && closed > 0, "control: the table has always labels and closed sets");
+}
+
+/// With metrics off (no `otel` build, or no exporter) a recording copies no label value. No lib test
+/// installs an exporter.
+#[test]
+fn a_recording_copies_no_label_while_metrics_are_off() {
+    use crate::http_verb::webhook::verify::{default_audit_limiter, record};
+    use crate::telemetry::metrics::work::{take, Work};
+
+    let freed = crate::store::Reclaimed { blobs: 1, bytes: 2 };
+    let span = tracing::Span::none();
+    take();
+    facade::record_http_active(1, "GET", Some("http"));
+    facade::record_http_duration("GET", Some("/act/{*path}"), HTTP_OK, Some("http"), 0.1);
+    facade::record_http_active(-1, "GET", Some("http"));
+    facade::record_invoke_duration_metric("ws/{id}:x", "function", "js", InvokeOutcome::Ok, "user", 0.1);
+    facade::record_invoke_fuel_metric("ws/{id}:x", "function", 7);
+    facade::record_invoke_inflight(1);
+    facade::record_worker_spawn_duration(WorkerExit::Ok, 0.1);
+    facade::record_store_op_duration("mem", "put", true, 0.1);
+    facade::record_events_published(EventsTopicClass::Object);
+    facade::record_events_dropped(1);
+    facade::record_schedule_fired(ScheduleOutcome::Ok);
+    facade::record_lifecycle(LifecycleOp::Upload, true, "user", "metric-work/{id}:x");
+    facade::record_egress_call(EgressOutcome::Ok, Some(200), 0.1); // two instruments
+    facade::record_egress_bytes("in", 1);
+    facade::record_llm_call(crate::llm::REGISTERED_PROVIDERS.first().copied(), EgressOutcome::Ok);
+    facade::record_llm_tokens(crate::llm::REGISTERED_PROVIDERS.first().copied(), EgressOutcome::Ok, "in", 1);
+    facade::record_auth_decision(Some("oidc"), "ok");
+    facade::record_policy_allow(&span);
+    facade::record_policy_deny(&span, PolicyDenyReason::Policy);
+    facade::record_guest_log_dropped("rate", 1);
+    facade::record_blob_reclaimed("fs", BlobReclaimPath::Boot, &freed); // two instruments
+    record(&default_audit_limiter(), "r", "github", DeliveryOutcome::Accepted, AuditReason::NoReason, None);
+    assert_eq!(take(), Work { recordings: 24, owned_labels: 0 });
 }
 
 /// The recording functions apply the check themselves, with or without `otel`.

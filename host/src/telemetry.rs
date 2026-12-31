@@ -45,6 +45,34 @@ mod instruments_tests;
 /// exporter" already covers that case, so this module never re-checks it);
 /// the non-`otel` build is a set of empty no-ops with the same signatures.
 pub(crate) mod metrics {
+    /// What recording costs, per thread, for the tests that hold it down.
+    #[cfg(test)]
+    pub(crate) mod work {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub(crate) struct Work {
+            pub(crate) recordings: usize,
+            /// Label values copied to the heap.
+            pub(crate) owned_labels: usize,
+        }
+
+        thread_local!(static WORK: Cell<Work> = const { Cell::new(Work { recordings: 0, owned_labels: 0 }) });
+
+        pub(super) fn recording() {
+            WORK.with(|w| w.set(Work { recordings: w.get().recordings + 1, ..w.get() }));
+        }
+
+        pub(super) fn owned_labels(n: usize) {
+            WORK.with(|w| w.set(Work { owned_labels: w.get().owned_labels + n, ..w.get() }));
+        }
+
+        /// The work since the last call.
+        pub(crate) fn take() -> Work {
+            WORK.with(Cell::take)
+        }
+    }
+
     #[cfg(not(feature = "otel"))]
     pub(crate) use noop_impl::*;
     #[cfg(feature = "otel")]
@@ -74,16 +102,35 @@ pub(crate) mod metrics {
         }
 
         pub(crate) fn add_counter(i: &'static Instrument, value: u64, attrs: &[(&'static str, String)]) {
+            add_counter_on(meter(), i, value, attrs);
+        }
+
+        pub(crate) fn add_counter_on(
+            meter: &Meter,
+            i: &'static Instrument,
+            value: u64,
+            attrs: &[(&'static str, String)],
+        ) {
             debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
             let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, Counter<u64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter().u64_counter(name).build()).add(value, &kvs(attrs));
+            reg.entry(name).or_insert_with(|| meter.u64_counter(name).build()).add(value, &kvs(attrs));
         }
 
         pub(crate) fn record_histogram(i: &'static Instrument, value: f64, attrs: &[(&'static str, String)]) {
             debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
             let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, Histogram<f64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
@@ -93,6 +140,11 @@ pub(crate) mod metrics {
 
         pub(crate) fn add_updown(i: &'static Instrument, value: i64, attrs: &[(&'static str, String)]) {
             debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
             let name = i.name();
             static REG: OnceLock<Mutex<HashMap<&'static str, UpDownCounter<i64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
@@ -128,16 +180,86 @@ pub(crate) mod metrics {
 
         pub(crate) fn add_counter(i: &'static Instrument, _value: u64, attrs: &[(&'static str, String)]) {
             debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
         }
         pub(crate) fn record_histogram(i: &'static Instrument, _value: f64, attrs: &[(&'static str, String)]) {
             debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
         }
         pub(crate) fn add_updown(i: &'static Instrument, _value: i64, attrs: &[(&'static str, String)]) {
             debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
+            #[cfg(test)]
+            {
+                super::work::recording();
+                super::work::owned_labels(attrs.len());
+            }
         }
         pub(crate) fn observe_gauge(i: &'static Instrument, _read: fn() -> u64) {
             debug_assert_eq!(check(i, Kind::Gauge, &[]), Ok(()));
         }
+    }
+}
+
+/// Two recordings on one instrument are inside the exporter's instrument at the same time.
+#[cfg(all(test, feature = "otel"))]
+mod metric_lock_tests {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use opentelemetry::metrics::{Counter, InstrumentBuilder, InstrumentProvider, Meter, SyncInstrument};
+    use opentelemetry::KeyValue;
+
+    use super::instruments::EVENTS_DROPPED;
+    use super::metrics::add_counter_on;
+    use crate::telemetry::facade::{EventsTopicClass, EVENTS_TOPIC_CLASS};
+
+    /// Each `measure` waits for the other one, and notes whether it came.
+    #[derive(Default)]
+    struct Rendezvous {
+        inside: Mutex<usize>,
+        arrived: Condvar,
+        met: Mutex<Vec<bool>>,
+    }
+
+    impl SyncInstrument<u64> for Rendezvous {
+        fn measure(&self, _: u64, _: &[KeyValue]) {
+            let mut inside = self.inside.lock().unwrap();
+            *inside += 1;
+            self.arrived.notify_all();
+            let (inside, _) = self.arrived.wait_timeout_while(inside, Duration::from_secs(20), |n| *n < 2).unwrap();
+            self.met.lock().unwrap().push(*inside == 2);
+        }
+    }
+
+    struct Provider(Arc<Rendezvous>);
+
+    impl InstrumentProvider for Provider {
+        fn u64_counter(&self, _: InstrumentBuilder<'_, Counter<u64>>) -> Counter<u64> {
+            Counter::new(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn two_recordings_on_one_instrument_do_not_wait_for_each_other() {
+        let seen = Arc::new(Rendezvous::default());
+        let meter = Meter::new(Arc::new(Provider(seen.clone())));
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let labels = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().into())];
+                    add_counter_on(&meter, &EVENTS_DROPPED, 1, &labels);
+                });
+            }
+        });
+        assert_eq!(*seen.met.lock().unwrap(), [true, true], "one recording waited for the other to finish");
     }
 }
 
