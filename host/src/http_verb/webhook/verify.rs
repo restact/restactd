@@ -10,7 +10,7 @@ use super::schemes::{self, Parsed, Reason, Scheme};
 use crate::quota::QuotaClock;
 use crate::secret_lookup::{self, Granted, SecretLookup, SecretRequest, SecretSource, SecretUse};
 use crate::sync::LockExt;
-use crate::telemetry::instruments;
+use crate::telemetry::instruments::{self, LabelValue};
 use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -527,8 +527,8 @@ pub(crate) fn delivery_labels(
     scheme: &str,
     outcome: DeliveryOutcome,
     reason: AuditReason,
-) -> [(&'static str, String); 3] {
-    [("scheme", scheme.to_string()), ("outcome", outcome.as_str().to_string()), ("reason", reason.as_str().to_string())]
+) -> [(&'static str, LabelValue<'_>); 3] {
+    [("scheme", LabelValue::Borrowed(scheme)), ("outcome", outcome.as_str().into()), ("reason", reason.as_str().into())]
 }
 
 /// Lines per reason per window for steps 1 to 4: enough to see a pattern, too few to fill a log.
@@ -613,7 +613,7 @@ impl AuditLimiter {
             return true;
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        let labels = [("reason", reason.as_str().to_string())];
+        let labels = [("reason", reason.as_str().into())];
         crate::telemetry::metrics::add_counter(&instruments::WEBHOOK_AUDIT_DROPPED, 1, &labels);
         false
     }

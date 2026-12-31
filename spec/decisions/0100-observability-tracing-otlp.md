@@ -353,10 +353,8 @@ connector) are sampling-dependent below ratio 1.0.
 | `restact.store.op.duration` | `s` | 0.0001 … 60 (a local write is tens of microseconds; a Postgres round trip reaches the 30 s statement timeout) |
 | `restact.invoke.fuel` | `{fuel}` | 1e3 … 1e11 in decades plus 3× steps across 1e5–1e8 (default ceiling 100 G) |
 
-**Residuals.** (a) Past the limit per-route metrics are gone until restart; only the access log still
-answers "which route". (b) With `otel` off, `facade::record_*` still builds owned `String`s before the
-no-op, and with `otel` on a per-instrument-kind `Mutex<HashMap>` serializes records; both are
-performance gaps, not correctness ones.
+**Residual.** Past the limit per-route metrics are gone until restart; only the access log still
+answers "which route".
 
 ### D6 — The guest log: escape first, then a two-bucket limiter keyed on `invoker`
 
@@ -721,7 +719,7 @@ sake: a diagnostic site converts only if its stderr bytes are preserved. No clai
   conversion lane and scripts that grep exact lines.
 - **The worker boundary** (D9): per-invocation guest-log buckets and a one-span invocation tree under
   process isolation.
-- Implementation gaps tracked as issues: graft/metric performance details (D5, D8).
+- Implementation gaps tracked as issues: graft performance details (D8).
 
 ## Verification principles
 
