@@ -92,7 +92,7 @@ pub(super) fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compo
 /// the tally holds this call alone.
 pub(super) fn run(rig: &Rig, route: &str) -> (Result<Vec<u8>, InvokeError>, u64) {
     let r = rig.exec.invoke(route, None, &who("erin"), Vec::new());
-    (r, rig.quotas.account_usage(&CostAccount::principal("erin")).0)
+    (r, rig.quotas.tally(&CostAccount::principal("erin")).0)
 }
 
 pub(super) fn rig(be: Be, stored: Stored) -> Rig {

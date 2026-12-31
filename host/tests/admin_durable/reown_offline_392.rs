@@ -1709,11 +1709,11 @@ fn d5_a_secret_is_counted_and_never_moved() {
     let d = fresh(&plain_base());
     let with_secrets = auth_env(INPROC, &[("RESTACT_SECRETS_URL", url.as_str())]);
     let h = boot(d.path(), &with_secrets);
-    let secret = "/secrets/ws/acme/keys/k";
+    let key_path = "/secrets/ws/acme/keys/k";
     let (status, _) =
-        h.call(Some(&mint("bob")), "PUT", secret, "application/json", br#"{"value":"reown-planted-value"}"#);
+        h.call(Some(&mint("bob")), "PUT", key_path, "application/json", br#"{"value":"reown-planted-value"}"#);
     assert_eq!(status, 201, "bob's secret");
-    let stored = h.json(&mint("bob"), secret);
+    let stored = h.json(&mint("bob"), key_path);
     h.stop();
     let values = std::fs::read(kept.path().join("secrets.json")).expect("the secrets file");
 
@@ -1735,8 +1735,8 @@ fn d5_a_secret_is_counted_and_never_moved() {
     assert!(std::fs::read(kept.path().join("secrets.json")).unwrap() == values, "the secrets file changed");
 
     let h = boot(d.path(), &with_secrets);
-    assert_eq!(h.json(&mint("bob"), secret), stored, "the secret stays bob's");
-    assert_eq!(h.get(Some(&mint("alice")), secret).0, 404, "alice was given the objects, not the secret");
+    assert_eq!(h.json(&mint("bob"), key_path), stored, "the secret stays bob's");
+    assert_eq!(h.get(Some(&mint("alice")), key_path).0, 404, "alice was given the objects, not the secret");
     let moved = h.json(&mint("alice"), "/act/ws/acme/x?meta=policy");
     assert_eq!(moved["owner"], "alice", "control: the objects moved: {moved}");
 }

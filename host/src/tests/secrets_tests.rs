@@ -837,7 +837,7 @@ fn a_write_past_the_requests_deadline_is_not_sent_to_the_backend() {
             assert!(matches!(put, Err(crate::InvokeError::Timeout)), "PUT {name}: {:?}", put.err());
         }
         let gone = secrets.secret_delete(NAME, &alice, &pre);
-        assert!(matches!(gone, Err(crate::InvokeError::Timeout)), "DELETE: {gone:?}");
+        assert!(matches!(gone, Err(crate::InvokeError::Timeout)), "DELETE did not time out");
     });
     assert_eq!(r.vault.calls("put") + r.vault.calls("delete"), asked, "the backend was asked");
     assert_eq!(record(&r, NAME), before);
