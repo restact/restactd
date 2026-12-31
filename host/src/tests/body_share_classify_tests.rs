@@ -524,6 +524,8 @@ async fn v2_odd_signed_payloads_keep_their_answers() {
                         "{name}, recognised={rec}"
                     );
                     assert!(mechanism == Some("hs256") && d.is_none(), "{name}, recognised={rec}");
+                    let x = (name == "a repeated other member").then_some("2");
+                    assert_eq!(p.claims.get("x").map(String::as_str), x, "{name}, recognised={rec}: the claim `x`");
                 }
                 (Err(resp), Err(detail)) => {
                     assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED, "{name}, recognised={rec}");
@@ -535,4 +537,17 @@ async fn v2_odd_signed_payloads_keep_their_answers() {
             }
         }
     }
+}
+
+/// A token that names both audiences counts as the delegated token it is where delegation is recognised, and as a
+/// confined, so anonymous, one elsewhere.
+#[tokio::test]
+async fn v3_a_token_with_both_audiences_classifies_as_the_chain_reads_it() {
+    let st = state(Cfg::default());
+    let aud = [crate::auth::SUBTOKEN_AUD, crate::auth::DELEGATED_AUD];
+    let h = bearer(&hs(
+        json!({"sub": "alice", "aud": aud, "prefix": "ws/1", "act": {"sub": "c"}, "grant": "g-none", "exp": FAR}),
+    ));
+    assert_eq!(who(&classify(&st, true, &h).await), Some(("alice".to_string(), Some("c".to_string()))));
+    assert!(classify(&st, false, &h).await.is_none());
 }

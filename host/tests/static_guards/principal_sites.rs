@@ -32,13 +32,13 @@ struct Place {
 /// Functions that return a principal nobody has asked the refusal about, or the claims of one. Each use is a place.
 const UNASKED: &[&str] = &[
     "authenticate",
+    "authenticate_bearer",
     "is_verified_delegated",
     "principal_from_claims",
     "principal_from_trusted_headers",
     "registrant",
     "registrant_principal",
     "sub_token_principal",
-    "verified_delegated_claims",
     "verify_async",
     "verify_cached",
     "verify_hs256",
@@ -111,9 +111,16 @@ const PLACES: &[Place] = &[
     Place {
         file: "auth.rs",
         function: "authenticate",
+        holds: &[("authenticate_bearer", 1)],
+        class: NoAuthority,
+        why: "its one caller, `null_origin_allowed`, decides only whether a browser page may read the answer",
+    },
+    Place {
+        file: "auth.rs",
+        function: "authenticate_bearer",
         holds: &[("Principal {", 1), ("Principal::anonymous", 1), ("sub_token_principal", 1), ("verify_hs256", 1)],
-        class: Asks(CHAIN),
-        why: BUILDER,
+        class: Asks(&["edge_auth.rs::reserve_subject", "edge_auth.rs::delegated_principal"]),
+        why: "builds the principal, or returns the claims that name the grant, for its callers",
     },
     Place {
         file: "auth.rs",
@@ -128,13 +135,6 @@ const PLACES: &[Place] = &[
         holds: &[("verify_hs256", 1)],
         class: NoAuthority,
         why: "says only that a token is a delegated one",
-    },
-    Place {
-        file: "auth.rs",
-        function: "verified_delegated_claims",
-        holds: &[("verify_hs256", 1)],
-        class: Asks(DELEGATED),
-        why: "returns the claims that name the grant",
     },
     Place {
         file: "oidc.rs",
@@ -174,12 +174,7 @@ const PLACES: &[Place] = &[
     Place {
         file: "edge_auth.rs",
         function: "authenticate_request_inner",
-        holds: &[
-            ("authenticate", 1),
-            ("principal_from_trusted_headers", 1),
-            ("verified_delegated_claims", 1),
-            ("verify_async", 1),
-        ],
+        holds: &[("authenticate_bearer", 1), ("principal_from_trusted_headers", 1), ("verify_async", 1)],
         class: Asks(&["edge_auth.rs::reserve_subject", "edge_auth.rs::delegated_principal"]),
         why: "the identity chain of every route, `/mcp` and an embedder's routes included",
     },
@@ -193,12 +188,7 @@ const PLACES: &[Place] = &[
     Place {
         file: "edge_auth.rs",
         function: "budget_class",
-        holds: &[
-            ("authenticate", 1),
-            ("principal_from_trusted_headers", 1),
-            ("verified_delegated_claims", 1),
-            ("verify_cached", 1),
-        ],
+        holds: &[("authenticate_bearer", 1), ("principal_from_trusted_headers", 1), ("verify_cached", 1)],
         class: Asks(&["edge_auth.rs::budget_class_subject", "edge_auth.rs::budget_class_delegated"]),
         why: "a request the identity chain refuses counts in the anonymous shares (ADR-0170)",
     },

@@ -10,6 +10,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 ### Changed since v0.1.0-rc.4
 
 - **Breaking:** an operator's (`RESTACT_ADMIN_REOWN`) own `PUT`, `PATCH`, `POST` or `DELETE` on an object that would run an accessor somebody else owns or wrote is refused `403` `forbidden`, unless the accessor is native or trusted by `RESTACT_TRUSTED_AUTHORS`. `X-Restact-Operator-Exempt` is now a comma-separated list: `run-accessor` runs the accessor, and `skip-accessor` (`PUT` and `DELETE`) acts on the stored object without it. `restact put` and `restact rm` take `--run-accessor` and `--skip-accessor`.
+- With delegation on, the server checks the signature of an ordinary HS256 token at most twice per request, where it was up to four times. What a token may do is unchanged.
 
 ### Changed since v0.1.0-rc.3
 
