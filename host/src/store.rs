@@ -23,7 +23,10 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod path_set;
 mod rule_files;
+
+use path_set::PathSet;
 
 use crate::policy::{
     parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, PublishList, Subject,
@@ -1450,7 +1453,7 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 /// `get_attrs` is injected so this core does not depend on either backend's storage
 /// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
 fn query_path_ordered_resume(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1539,7 +1542,7 @@ fn note_prefix_pass() {
 /// (any cursor value stays correct here). With a `limit`, `PageSelector::offer` enforces
 /// the cursor and keeps only the page's rows; with none, `finish_query` does both.
 fn query_full_prefix_scan(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1653,7 +1656,7 @@ impl<'a> PageSelector<'a> {
 /// `MemStore` and `FsStore` call through, so they can never diverge on WHEN the fast
 /// path is safe to take (only on HOW they read `get_attrs`).
 fn query_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1670,23 +1673,19 @@ pub(crate) const INTERNAL_KEYS: (&str, &str) = ("@", "A");
 /// The paths of `index` under `prefix` that [`Store::page_keys`] gives, after `after` and before `before`. An
 /// internal key is one of them only when the prefix names it: the range they fill is stepped over, not walked.
 fn paths_under<'a>(
-    index: &'a BTreeSet<String>,
+    index: &'a PathSet,
     prefix: &'a str,
     after: Option<&'a str>,
     before: Option<&'a str>,
 ) -> impl DoubleEndedIterator<Item = &'a String> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
-    // `range` panics on a start past its end.
     let span = |from: &'a str, to: Option<&'a str>| {
         let to = to.into_iter().chain(before).min();
-        let (start, at) = match after {
-            Some(a) if a >= from => (Excluded(a), a),
-            _ => (Included(from), from),
+        let start = match after {
+            Some(a) if a >= from => Excluded(a),
+            _ => Included(from),
         };
-        match to {
-            Some(to) if at >= to => std::collections::btree_set::Range::default(),
-            to => index.range::<str, _>((start, to.map_or(Unbounded, Excluded))),
-        }
+        index.range::<str, _>((start, to.map_or(Unbounded, Excluded)))
     };
     let (own, rest) = INTERNAL_KEYS;
     let (first, second) = match prefix.is_empty() {
@@ -1699,7 +1698,7 @@ fn paths_under<'a>(
 /// [`Store::page_keys`] over a sorted path `index`: path order takes the keys from the index, property order
 /// passes over the prefix.
 fn keys_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
@@ -1711,7 +1710,7 @@ fn keys_over_index(
 
 /// Path order, either way: no record is read unless there is a predicate to judge.
 fn path_keys(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
@@ -1749,7 +1748,7 @@ fn path_keys(
 
 /// Property order: one pass, keeping the keys of the first rows after the cursor and one record at a time.
 fn ordered_keys(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     col: &str,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
@@ -2210,7 +2209,7 @@ pub(crate) fn check_probe_deadline() -> io::Result<()> {
 
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     prefix: &str,
     owner: Option<&str>,
     bound: usize,
@@ -2256,7 +2255,7 @@ pub(crate) fn children_steps_take() -> usize {
 /// after `/`), so the cost is the children plus the child segments that have descendants, never the
 /// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
 fn children_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     parent: &str,
     after: Option<&str>,
     limit: usize,
@@ -3153,7 +3152,7 @@ pub trait Store: Send + Sync {
     /// store reads those. A property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
     /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
+        let index: PathSet = self.list_objects()?.into_iter().collect();
         keys_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
     }
 
@@ -3828,7 +3827,7 @@ pub struct MemStore {
     /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
     /// reading `attrs` directly and stays documented UNORDERED.
-    index: Mutex<BTreeSet<String>>,
+    index: Mutex<PathSet>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
     /// The identity key, its id and the mode the data was written under (ADR-0173 D3); `wipe_all` leaves all three.
@@ -3856,9 +3855,9 @@ impl MemStore {
     /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
     /// a delete takes the attrs lock before this one. Those of the whole store hold the host's own keys only
     /// where `internal` asks for them.
-    fn index_under(&self, prefix: &str, internal: bool) -> BTreeSet<String> {
+    fn index_under(&self, prefix: &str, internal: bool) -> PathSet {
         let index = self.index.lock_safe();
-        let under: BTreeSet<String> = if internal && prefix.is_empty() {
+        let under: PathSet = if internal && prefix.is_empty() {
             index.clone()
         } else {
             paths_under(&index, prefix, None, None).take_while(|p| p.starts_with(prefix)).cloned().collect()
@@ -3928,7 +3927,7 @@ impl MemStore {
                 }
                 None => {
                     rows.remove(*key);
-                    index.remove(*key);
+                    index.remove(key);
                 }
             }
         }
@@ -4356,7 +4355,7 @@ impl Store for MemStore {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
         let lo = format!("{prefix}/");
-        let window: BTreeSet<String> = self
+        let window: PathSet = self
             .index
             .lock_safe()
             .range(lo.clone()..)
@@ -5459,6 +5458,12 @@ impl FsStore {
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
     }
 
+    /// The index view as it stands, without catching it up.
+    #[cfg(test)]
+    pub(crate) fn index_view(&self) -> object_log::LogView {
+        self.index.lock_safe().log.clone()
+    }
+
     /// Make the write of the counts file fail (or work again).
     #[cfg(test)]
     pub(crate) fn set_fail_counts_write(&self, on: bool) {
@@ -5586,10 +5591,15 @@ impl FsStore {
         let done = object_log::catch_up(&self.log_path, &mut view.log)?;
         #[cfg(test)]
         self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
+        self.stamp_view(view, generation);
+        Ok(done)
+    }
+
+    /// Stamp a view just brought up to the file, and note whether it wants a fold.
+    fn stamp_view(&self, view: &mut IndexView, generation: u64) {
         view.generation = Some(generation);
         self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
         self.fold_above.store(view.log.fold_above(), std::sync::atomic::Ordering::Relaxed);
-        Ok(done)
     }
 
     /// Once per position: a write that appends nothing leaves the line in place.
@@ -5610,7 +5620,7 @@ impl FsStore {
     /// Catch up without the index lock, which the caller must not hold. A writer part-way can read as
     /// damage, so a failure is tried again under the shared lock. `at_boot`: no writer is at work, so a
     /// torn line is reported.
-    fn catch_up_unlocked(&self, at_boot: bool) -> io::Result<Arc<BTreeSet<String>>> {
+    fn catch_up_unlocked(&self, at_boot: bool) -> io::Result<PathSet> {
         let read = |view: &mut IndexView| {
             let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
             let done = self.catch_up_view(view, generation)?;
@@ -5627,7 +5637,7 @@ impl FsStore {
     }
 
     /// The object-path index for a listing: the view while its stamp holds, else caught up from disk.
-    pub(crate) fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
+    pub(crate) fn index_for_read(&self) -> io::Result<PathSet> {
         self.load_index_in_worker();
         {
             let view = self.index.lock_safe();
@@ -5730,7 +5740,7 @@ impl FsStore {
     fn index_record(&self, change: Change<'_>) -> io::Result<()> {
         let (tail, add, del) = {
             let view = self.index.lock_safe();
-            let listed = |p: &&str| view.log.paths.contains(*p);
+            let listed = |p: &&str| view.log.paths.contains(p);
             let add: Vec<&str> = change.add.iter().copied().filter(|p| !listed(p)).collect();
             let del: Vec<&str> = change.del.iter().copied().filter(listed).collect();
             (view.log.tail(), add, del)
@@ -5745,16 +5755,21 @@ impl FsStore {
             self.fail_index_cut.load(std::sync::atomic::Ordering::Relaxed),
             self.fail_index_whole.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let appended = object_log::append(&self.log_path, tail, &change);
+        let appended = object_log::append_line(&self.log_path, tail.clone(), &change);
         #[cfg(test)]
         object_log::set_append_fault(false, false, false);
         // Moved after a failure too: a listing may have applied a line that was then cut back.
         let generation = self.bump_index_gen();
-        let _written = appended?;
+        let appended = appended?;
         #[cfg(test)]
-        self.index_bytes.1.fetch_add(_written, std::sync::atomic::Ordering::Relaxed);
-        // The record is stored: if this read fails, the stale stamp makes the next one try again.
-        let _ = self.catch_up_view(&mut self.index.lock_safe(), generation);
+        self.index_bytes.1.fetch_add(appended.bytes, std::sync::atomic::Ordering::Relaxed);
+        let mut view = self.index.lock_safe();
+        if view.log.applied(&tail, &change, &appended) {
+            self.stamp_view(&mut view, generation);
+        } else {
+            // The record is stored: if this read fails, the stale stamp makes the next one try again.
+            let _ = self.catch_up_view(&mut view, generation);
+        }
         Ok(())
     }
 
@@ -7230,8 +7245,11 @@ impl Store for FsStore {
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // A completed isolation-worker write always bumps the stamp (see the comment above
-        // `ObjectIndexFault`). Sorted (BTreeSet).
-        Ok(self.index_for_read()?.iter().cloned().collect())
+        // `ObjectIndexFault`). Sorted.
+        let index = self.index_for_read()?;
+        let mut paths = Vec::with_capacity(index.len());
+        paths.extend(index.iter().cloned());
+        Ok(paths)
     }
 
     /// Ordered query over the sorted object index. A path-ordered
@@ -9305,7 +9323,7 @@ mod tests {
                 // A repeat write to an existing path doesn't duplicate the index entry.
                 s.put_attrs("counters/1", &a).unwrap();
                 s.put_attrs("@shared/counters/{id}", &a).unwrap();
-                // Sorted (BTreeSet iteration order).
+                // Sorted.
                 assert_eq!(s.list_objects().unwrap(), vec!["@shared/counters/{id}", "counters/1", "docs/intro"]);
                 // The index lives at objects.log.
                 assert!(dir.path().join("objects.log").exists());
@@ -13058,7 +13076,7 @@ mod scan_deadline_tests {
 
     type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
 
-    fn index() -> BTreeSet<String> {
+    fn index() -> PathSet {
         (0..10).map(|i| format!("s/r{i:02}")).collect()
     }
 
@@ -13066,7 +13084,7 @@ mod scan_deadline_tests {
     /// scan's result and how many reads it made.
     fn run_held(
         q: Query,
-        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Record>) -> Scanned,
+        scan: impl FnOnce(&PathSet, &Query, &mut dyn FnMut(&str) -> io::Result<Record>) -> Scanned,
     ) -> (Scanned, usize) {
         let deadline = Instant::now() + Duration::from_millis(300);
         let q = Query { deadline: Some(deadline), ..q };
@@ -13143,7 +13161,7 @@ mod page_key_tests {
             "p/b" => long("3"),
             _ => long("2"),
         };
-        let index: BTreeSet<String> = ["p/a", "p/b", "p/c"].iter().map(|p| p.to_string()).collect();
+        let index: PathSet = ["p/a", "p/b", "p/c"].iter().map(|p| p.to_string()).collect();
         for (limit, listed, more) in [(3, vec!["p/a", "p/c"], false), (1, vec!["p/a"], true)] {
             let q = Query {
                 prefix: "p/".into(),
