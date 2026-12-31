@@ -37,6 +37,7 @@ fn principal(sub: &str) -> Principal {
         groups: vec![],
         claims: std::collections::BTreeMap::new(),
         sub_scope: None,
+        seeding: Default::default(),
     }
 }
 

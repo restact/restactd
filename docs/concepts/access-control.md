@@ -39,7 +39,7 @@ A list is exact. `"read": ["sub:bob"]` lets Bob in and leaves the owner out, so 
 | Read a verb's code | `read` in the verb's policy | the verb's owner |
 | Replace a verb's code | `write` in the verb's policy, and strict binding also asks for the object | the verb's owner |
 
-An object that `anonymous` owns can be read by everyone. A caller who may not read an object gets `404`, as if it were not there. One who may only [find it in a listing](identity-and-authority.md#who-finds-an-object) gets `403`.
+An object that `anonymous` owns can be read by everyone. Where authentication is configured, a caller who is not signed in does not count as the owner of a [seeded one](../seeding.md#what-the-host-does) when it would be changed or deleted. A caller who may not read an object gets `404`, as if it were not there. One who may only [find it in a listing](identity-and-authority.md#who-finds-an-object) gets `403`.
 
 ## Rules come from the nearest place
 

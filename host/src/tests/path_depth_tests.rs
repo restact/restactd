@@ -218,6 +218,7 @@ fn principal(subject: &str) -> crate::auth::Principal {
         groups: vec![],
         claims: BTreeMap::new(),
         sub_scope: None,
+        seeding: Default::default(),
     }
 }
 

@@ -457,6 +457,7 @@ async fn engine_reads_hide_an_at_attribute() {
             groups: vec![],
             claims: std::collections::BTreeMap::new(),
             sub_scope: None,
+            seeding: Default::default(),
         };
         let ctx = fx.exec.ctx();
         assert_eq!(

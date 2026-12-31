@@ -792,7 +792,15 @@ impl OidcVerifier {
         let extra = crate::auth::scalar_claims_from_value(claims);
         // OIDC-verified principals are always ordinary (never a sub-token — that
         // credential type is HS256-only, ADR-0092 D2).
-        Ok(Principal { subject: Some(subject), scopes, roles, groups, claims: extra, sub_scope: None })
+        Ok(Principal {
+            subject: Some(subject),
+            scopes,
+            roles,
+            groups,
+            claims: extra,
+            sub_scope: None,
+            seeding: Default::default(),
+        })
     }
 }
 

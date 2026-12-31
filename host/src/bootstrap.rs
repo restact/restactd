@@ -95,19 +95,27 @@ impl RequiredTiers {
 
 /// In a coupled object-binding mode (ADR-0030) the object owns its verbs, so a seeded verb needs a backing object
 /// to exist, or the host would carry "ghost" verbs the mode forbids users from creating. Ensure the verb's deepest
-/// concrete-ancestor object exists (empty, anonymous-owned) before it is deployed. A no-op in `implicit` mode.
+/// concrete-ancestor object exists (empty, anonymous-owned, marked as seeded where authentication is configured)
+/// before it is deployed. `implicit` mode creates and marks none, and only takes off a mark that an earlier boot with
+/// authentication left.
 /// Best-effort: a store hiccup just leaves the object unmaterialized.
 pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
-    if !state.object_binding.is_coupled() {
-        return;
-    }
+    let coupled = state.object_binding.is_coupled();
     if let Some(obj) = crate::registry::concrete_ancestor(route) {
-        // `object_owner` is `Some` iff the object exists — an O(1) state read, not
-        // an O(N) index scan (PERF-2).
         // A store fault is not "absent": skip the create (it could not tell whether the object
         // exists), leaving the verb to deploy without its backing object, as any other boot miss.
-        let absent = match state.exec.object_owner(&obj) {
-            Ok(o) => o.is_none(),
+        // An object stored on an earlier boot is written again only when its mark no longer follows the server's
+        // authentication, and one that somebody owns never.
+        let due = match state.store.get_attrs(&obj) {
+            Ok(a) => {
+                let unowned = a.get("$owner").is_none_or(|o| o.as_str() == Some("anonymous"));
+                match (a.contains_key(crate::policy::SEEDED_ATTR), state.auth_configured()) {
+                    _ if a.is_empty() => coupled,
+                    (true, false) => unowned,
+                    (false, true) => unowned && coupled,
+                    _ => false,
+                }
+            }
             Err(e) => {
                 let obj = crate::egress::escape_field(&obj);
                 tracing::warn!(
@@ -117,23 +125,23 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
                 false
             }
         };
-        if absent {
+        if due {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
             if let Err(e) = state.exec.object_put_origin(
                 &obj,
-                &Principal::anonymous(),
+                &Principal::seeder(),
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeSet::new(),
                 None,
-                crate::ancestry_guard::CreateOrigin::Seed,
+                crate::ancestry_guard::CreateOrigin::seed(state),
             ) {
                 let obj = crate::egress::escape_field(&obj);
                 let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: bootstrap could not create the backing object '{obj}': {e}"
+                    "warning: bootstrap could not write the backing object '{obj}': {e}"
                 );
             }
         }

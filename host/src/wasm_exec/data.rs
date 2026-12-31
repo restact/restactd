@@ -73,7 +73,7 @@ fn observe_read(path: &str) {
 /// The log label of a write's origin (the `at` field of the operator log line).
 fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
-        CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
+        CreateOrigin::Request { .. } | CreateOrigin::Seed { .. } => "request write",
         CreateOrigin::VerbFrame => "verb write",
     }
 }
@@ -3293,6 +3293,16 @@ impl ExecCtx {
         // on every backend; a refusal above returned before this line. The
         // actor is the delegation record of the write's frame or request.
         crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
+        // Each boot writes every entry again, so the mark follows the server's authentication.
+        match origin {
+            CreateOrigin::Seed { mark: true } => {
+                fresh.insert(crate::policy::SEEDED_ATTR.to_string(), "1".into());
+            }
+            CreateOrigin::Seed { mark: false } => {
+                fresh.remove(crate::policy::SEEDED_ATTR);
+            }
+            _ => {}
+        }
         // ADR-0158 D1(a): any change to the stored `$policy` (set, changed, removed, or present on
         // creation) moves the object's replay floor, in the same write.
         // One to who may list it moves nothing: a stream with replay asks for `read` (ADR-0228).
@@ -3674,7 +3684,7 @@ impl ExecCtx {
         let effective = self.write_policy(path, current, principal);
         effective.require_resolved().map_err(gated)?;
         // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
-        if !decided_as_creation(current) {
+        if !decided_as_creation(principal, current) {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
             let allowed = effective.allows_write(principal);
@@ -5000,7 +5010,7 @@ impl ExecCtx {
         pending_create: bool,
     ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
         let stored = !pending_create && !instance_attrs.is_empty();
-        let eff = (stored || !decided_as_creation(instance_attrs))
+        let eff = (stored || !decided_as_creation(principal, instance_attrs))
             .then(|| self.write_policy(object_path, instance_attrs, principal));
         if let (true, Some(e)) = (stored, &eff) {
             e.require_resolved().map_err(|err| match err {
@@ -5027,7 +5037,7 @@ impl ExecCtx {
         principal: &Principal,
         pending_create: bool,
     ) -> Result<(), Deny> {
-        if !decided_as_creation(instance_attrs) {
+        if !decided_as_creation(principal, instance_attrs) {
             return Ok(());
         }
         let existing = !pending_create && !instance_attrs.is_empty();
@@ -6563,7 +6573,7 @@ impl ExecCtx {
         server_write: bool,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         // An existing object's writes are gated by the ordinary write path.
-        if !decided_as_creation(current) {
+        if !decided_as_creation(principal, current) {
             return Ok((None, Vec::new()));
         }
         // Read off the walk the gate makes anyway (ADR-0209).
@@ -6986,16 +6996,17 @@ fn data_member_object_grant(
     principal: &Principal,
     cache: &mut Option<bool>,
 ) -> bool {
-    object_grant_by(current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
+    object_grant_by(principal, current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
 }
 
 /// [`data_member_object_grant`]'s rule with the object-level decision left to the caller.
 fn object_grant_by(
+    principal: &Principal,
     current: &crate::store::Attrs,
     effective: Option<&EffectivePolicy<'_>>,
     decide: impl FnOnce(&EffectivePolicy<'_>) -> bool,
 ) -> bool {
-    match (decided_as_creation(current), effective) {
+    match (decided_as_creation(principal, current), effective) {
         (false, Some(eff)) => decide(eff),
         _ => true,
     }
@@ -7008,7 +7019,7 @@ pub(crate) fn object_write_grant_unrecorded(
     effective: &EffectivePolicy<'_>,
     principal: &Principal,
 ) -> bool {
-    object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
+    object_grant_by(principal, current, Some(effective), |eff| eff.allows_write(principal))
 }
 
 /// Whether a call may be bound to `path`: an addressable one, or the empty path of a verb at the root. A path that a
@@ -7042,9 +7053,11 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
 
 /// Whether a write to the record `attrs` is decided as a creation: nothing is stored, or the stored object has
 /// neither `$owner` nor a `$policy` of its own. With a `$policy`, whatever it holds, the object exists and that
-/// policy decides (ADR-0111).
-pub(super) fn decided_as_creation(attrs: &crate::store::Attrs) -> bool {
-    !attrs.contains_key("$owner") && !attrs.contains_key("$policy")
+/// policy decides (ADR-0111). So does the default policy for a caller whom the seeding mark closes out (ADR-0193 D11).
+pub(super) fn decided_as_creation(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
+    !attrs.contains_key("$owner")
+        && !attrs.contains_key("$policy")
+        && !crate::policy::closed_by_seeding(principal, attrs)
 }
 
 /// The object's `$owner` as stored; a non-string one matches no caller (ADR-0136 D6).
@@ -8361,7 +8374,7 @@ pub(crate) fn check_object_write(
                         return Err(InvokeError::Forbidden(format!(
                             "writing '$policy' on '{object_path}' requires its owner"
                         )));
-                    } else if !decided_as_creation(current) {
+                    } else if !decided_as_creation(principal, current) {
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`, `anonymous` where none is stored,
@@ -8388,9 +8401,10 @@ pub(crate) fn check_object_write(
 }
 
 /// Is `principal` the `$owner` recorded in `attrs`? A missing owner is `anonymous`; a
-/// non-string one matches no caller (ADR-0136 D6).
+/// non-string one matches no caller (ADR-0136 D6). A caller without a subject does not own what seeding marked.
 fn owns(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
-    crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
+    !crate::policy::closed_by_seeding(principal, attrs)
+        && crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
 }
 
 /// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
@@ -8480,7 +8494,8 @@ pub(crate) fn check_object_size_stamped(
     extra: Option<(&str, &serde_json::Value)>,
     owner_stamp: Option<&str>,
 ) -> std::result::Result<(), InvokeError> {
-    let host_owned = |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR;
+    let host_owned =
+        |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR || k == crate::policy::SEEDED_ATTR;
     let replaced = |k: &str| extra.is_some_and(|(n, _)| n == k);
     let mut keys = base.keys().filter(|k| !host_owned(k) && !replaced(k)).count();
     let mut bytes: usize = base
