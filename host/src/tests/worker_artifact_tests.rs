@@ -33,7 +33,7 @@ use wasmtime::component::Component;
 use crate::auth::Principal;
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_child::{ChildConfig, CompileMode};
-use crate::frames::{DecodedAnswer, FrameError};
+use crate::frames::{DecodedAnswer, FrameError, Tail};
 use crate::store::{MemStore, Store};
 use crate::tests::compile_deploy_tests::wat_unique;
 use crate::tests::compile_lazy_tests::stub_exe;
@@ -67,7 +67,7 @@ fn sealed(bytes: &[u8], key: &CacheKey) -> Vec<u8> {
 }
 
 fn entry_answer(entry: Vec<u8>) -> DecodedAnswer {
-    DecodedAnswer::Ok { id: 1, fields: json!({"id": 1, "ok": true, "outcome": "entry"}), tail: entry }
+    DecodedAnswer::Ok { id: 1, fields: json!({"id": 1, "ok": true, "outcome": "entry"}), tail: entry.into() }
 }
 
 fn failed_answer(class: &str, detail: &str, retry_after: u64, charge: bool) -> DecodedAnswer {
@@ -76,11 +76,11 @@ fn failed_answer(class: &str, detail: &str, retry_after: u64, charge: bool) -> D
     if charge {
         f["charge"] = true.into();
     }
-    DecodedAnswer::Ok { id: 1, fields: f, tail: Vec::new() }
+    DecodedAnswer::Ok { id: 1, fields: f, tail: Tail::default() }
 }
 
 fn missing_answer() -> DecodedAnswer {
-    DecodedAnswer::Ok { id: 1, fields: json!({"id": 1, "ok": true, "outcome": "missing"}), tail: Vec::new() }
+    DecodedAnswer::Ok { id: 1, fields: json!({"id": 1, "ok": true, "outcome": "missing"}), tail: Tail::default() }
 }
 
 fn opts() -> DeployOptions {
