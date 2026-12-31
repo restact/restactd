@@ -372,6 +372,8 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
     wasi_limits: crate::wasi_limits::WasiLimits,
+    /// The operator's per-verb memory ceiling at construction: a verb stored under a higher one is held to it.
+    max_verb_memory: usize,
     /// The most functions an uploaded component may define in total, checked before it is compiled.
     max_component_functions: usize,
     /// Whether `compile_code` compiles here or in a compile child (ADR-0164).
@@ -3707,7 +3709,23 @@ struct LimitTally {
     tables: usize,
 }
 
+/// The most core instances, memories and tables one frame's store may create, on either allocator: one verb
+/// can take only this much of the server's pool, and a worker has no pool to hold it back. The wasm runner's
+/// `limits.rs` mirrors the numbers.
+const STORE_CORE_INSTANCES: usize = 1000;
+const STORE_MEMORIES: usize = 256;
+const STORE_TABLES: usize = 256;
+
 impl wasmtime::ResourceLimiter for HostState {
+    fn instances(&self) -> usize {
+        STORE_CORE_INSTANCES
+    }
+    fn memories(&self) -> usize {
+        STORE_MEMORIES
+    }
+    fn tables(&self) -> usize {
+        STORE_TABLES
+    }
     fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
         // The engine would refuse this grow anyway and the guest's allocator would then abort, which
         // classifies as a trap, not a memory limit. Refusing it here also keeps it off the tally.
@@ -7354,6 +7372,7 @@ fn instantiate_and_call(
     state.wall.arm(deadline, tick_ms);
     let max_handles = state.ctx.wasi_limits.handles;
     state.table.set_max_capacity(max_handles);
+    state.max_memory = state.max_memory.min(state.ctx.max_verb_memory);
     let mut store = Store::new(engine, state);
     store.set_max_component_handles(max_handles);
     store.limiter(|s| s);
@@ -11539,6 +11558,8 @@ mod js_tick_env_tests;
 #[cfg(test)]
 mod py_clock_entropy_tests;
 
+#[cfg(test)]
+mod engine_pool_tests;
 #[cfg(test)]
 mod js_heap_cap_tests;
 

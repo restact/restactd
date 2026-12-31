@@ -206,15 +206,14 @@ impl WasmtimeExecutor {
             identity,
             wasi_limits,
             loaded_bound,
-            Self::default_engine,
+            |limits: &WasiLimits| Self::default_engine(role, limits),
         )
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
     /// component instance and one linear memory (both probe components define one memory), so
-    /// sequential invocations must reuse that slot. Core instance and table counts stay at their
-    /// production values (a component links several core instances), as does every other
-    /// limit. A pool that cannot be built is an error, never the on-demand fallback.
+    /// sequential invocations must reuse that slot. Core instances and tables are those of
+    /// `TEST_POOL_FRAMES` (a component links several of each); every other limit is production's. A pool that cannot be built is an error, never the on-demand fallback.
     #[cfg(test)]
     pub fn new_single_slot_pool(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> =
@@ -255,14 +254,14 @@ impl WasmtimeExecutor {
             identity,
             WasiLimits::default(),
             component_charge::default_bound(),
-            Self::on_demand_engine,
+            |_: &WasiLimits| Self::on_demand_engine(),
         )
     }
 
     /// Tests only: [`new`](Self::new) with a dedicated engine (bypassing the shared test engine) so
     /// engine-lifetime tests can observe the pooling allocator and ticker thread dropping with the executor.
     #[cfg(test)]
-    fn new_fresh_engine(store: Arc<dyn VerbStore>) -> Result<Self> {
+    pub(super) fn new_fresh_engine(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> =
             Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
@@ -282,22 +281,26 @@ impl WasmtimeExecutor {
         )
     }
 
-    /// The engine the executor serves on: a fresh one built from the production pool, except that the unit
-    /// tests share one process-wide engine whenever they ask for the stock limits.
-    #[cfg(not(test))]
-    fn default_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
-        Self::production_engine(wasi_limits)
-    }
-
-    #[cfg(test)]
-    fn default_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
-        if wasi_limits.table_elements == WasiLimits::default().table_elements
-            && max_verb_memory_bytes() == DEFAULT_MAX_VERB_MEMORY_BYTES
-        {
-            Self::test_shared_engine()
-        } else {
-            Self::production_engine(wasi_limits)
+    /// The engine the executor serves on. An isolation worker runs one call tree and exits, so it reserves no
+    /// pool: building and dropping one costs milliseconds whatever its size, and every per-store limit is held
+    /// by the store's own limiter. Everyone else serves on the production pool, except that the unit tests
+    /// share one process-wide engine whenever they ask for the stock limits.
+    fn default_engine(role: StoreRole, wasi_limits: &WasiLimits) -> Result<EngineParts> {
+        if role == StoreRole::IsolationWorker {
+            return Self::on_demand_engine();
         }
+        #[cfg(test)]
+        {
+            if wasi_limits.table_elements == WasiLimits::default().table_elements
+                && max_verb_memory_bytes() == DEFAULT_MAX_VERB_MEMORY_BYTES
+            {
+                return Self::test_shared_engine();
+            }
+            // Many of these run side by side, and full-size pools would together pass the address space.
+            Self::pooled_engine(wasi_limits, PoolSlots::for_frames(TEST_POOL_FRAMES))
+        }
+        #[cfg(not(test))]
+        Self::production_engine(wasi_limits)
     }
 
     /// An engine over `pool`, or over the on-demand allocator when `pool` is `None`.
@@ -337,7 +340,13 @@ impl WasmtimeExecutor {
     /// isolation (OS process / microVM) is a deferred Executor backend; the pooling allocator bounds blast
     /// radius and resource exhaustion in-process, and falls back to on-demand if the pool can't initialize.
     fn production_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
-        let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        let inflight = std::env::var("RESTACT_MAX_WASM_INFLIGHT").ok();
+        Self::pooled_engine(wasi_limits, PoolSlots::for_inflight(inflight.as_deref()))
+    }
+
+    /// An engine over a pool of `slots`, or the on-demand allocator when the pool cannot be reserved.
+    fn pooled_engine(wasi_limits: &WasiLimits, slots: PoolSlots) -> Result<EngineParts> {
+        let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes(), slots);
         let engine = match Self::new_engine(Some(pool)) {
             Ok(e) => e,
             Err(e) => {
@@ -351,10 +360,18 @@ impl WasmtimeExecutor {
         Self::start_engine(engine)
     }
 
+    /// Tests only: an engine over a small pool whose memories hold at most `max_memory` bytes.
+    #[cfg(test)]
+    pub(crate) fn small_pool_engine(max_memory: usize) -> Engine {
+        let pool = pooling_config(WasiLimits::default().table_elements, max_memory, PoolSlots::for_frames(8));
+        Self::new_engine(Some(pool)).expect("a small pool fits")
+    }
+
     /// Tests only: an engine whose pool holds exactly one component instance and one memory in total.
     #[cfg(test)]
     fn single_slot_engine(wasi_limits: &WasiLimits) -> Result<EngineParts> {
-        let mut pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        let slots = PoolSlots::for_frames(TEST_POOL_FRAMES);
+        let mut pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes(), slots);
         pool.total_component_instances(1);
         // The memory pool is sharded per thread, so one component slot alone does not
         // force a shared memory slot; one memory in total does.
@@ -364,9 +381,8 @@ impl WasmtimeExecutor {
         Self::start_engine(engine)
     }
 
-    /// Tests only: an engine on the on-demand allocator.
-    #[cfg(test)]
-    fn on_demand_engine(_wasi_limits: &WasiLimits) -> Result<EngineParts> {
+    /// An engine on the on-demand allocator. An artifact the pooled engine made opens in it, and the reverse.
+    fn on_demand_engine() -> Result<EngineParts> {
         Self::start_engine(Self::new_engine(None)?)
     }
 
@@ -382,11 +398,8 @@ impl WasmtimeExecutor {
         static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
         let res = SHARED.get_or_init(|| {
             let scale = shared_pool_scale();
-            let mut pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES);
-            pool.total_component_instances(POOL_COMPONENT_INSTANCES * scale);
-            pool.total_core_instances(POOL_CORE_INSTANCES * scale);
-            pool.total_memories(POOL_MEMORIES * scale);
-            pool.total_tables(POOL_TABLES * scale);
+            let slots = PoolSlots::for_frames(PoolSlots::for_inflight(None).memories * scale);
+            let pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES, slots);
             let engine = match Self::new_engine(Some(pool)) {
                 Ok(e) => e,
                 Err(e) => {
@@ -425,6 +438,7 @@ impl WasmtimeExecutor {
         let ctx = ExecCtx {
             engine,
             wasi_limits,
+            max_verb_memory: max_verb_memory_bytes(),
             max_component_functions: DEFAULT_MAX_COMPONENT_FUNCTIONS,
             compile_mode: crate::compile_child::CompileMode::InProcess,
             compile_cache,
@@ -1550,24 +1564,31 @@ impl EpochClock {
     }
 }
 
-const POOL_COMPONENT_INSTANCES: u32 = 1000;
-const POOL_CORE_INSTANCES: u32 = 1000;
-const POOL_MEMORIES: u32 = 256;
-const POOL_TABLES: u32 = 256;
+/// What one frame of an ordinary verb holds: a Rust, JavaScript or Python verb links three or four core
+/// instances, one memory and two tables (its own and the import shim's). A core instance is only counted,
+/// never reserved, so its share is generous.
+const FRAME_CORE_INSTANCES: u32 = 8;
+const FRAME_TABLES: u32 = 2;
+/// The most invocations the pool is sized for. At `MAX_DEPTH` frames each their memories reserve about 32 TiB
+/// of address space, a quarter of the 47 bits a process has. A higher `RESTACT_MAX_WASM_INFLIGHT`, or none,
+/// can run out of slots when enough calls compose deeply at once.
+const POOL_MAX_INFLIGHT: usize = 1024;
+/// Tests only: the frames the pool of a single test's own engine holds.
+#[cfg(test)]
+const TEST_POOL_FRAMES: u32 = 256;
 /// Tests only: production pools' worth of slots the tests' shared engine always reserves. No test needs more
 /// than one production pool's slots (each test executor could own a full pool of its own), and
-/// a call tree holds one memory per live frame, so a typical test holds a small fraction of one. The floor
-/// covers this many tests at that worst case at once, far past any real peak.
+/// a call tree holds one memory per live frame, so a typical test holds a small fraction of one.
 #[cfg(test)]
-const SHARED_POOL_MIN_SCALE: u32 = 32;
+const SHARED_POOL_MIN_SCALE: u32 = 4;
 /// Tests only: the most production pools' worth the shared engine reserves. The memory pool alone is then
-/// 64 x 256 slots of virtual address space (reserved, not resident), well under the 47-bit limit.
+/// 8 x 2048 slots of virtual address space (reserved, not resident), about half of the 47-bit limit.
 #[cfg(test)]
-const SHARED_POOL_MAX_SCALE: u32 = 64;
+const SHARED_POOL_MAX_SCALE: u32 = 8;
 
 /// Tests only: the shared engine's multiplier. The floor holds for any thread count; when the harness is
-/// asked for more than twice the floor in threads (`RUST_TEST_THREADS` or `--test-threads`) it grows to one
-/// pool per two threads, up to the ceiling.
+/// asked for more than sixteen times the floor in threads (`RUST_TEST_THREADS` or `--test-threads`) it grows
+/// to one pool per sixteen threads, up to the ceiling.
 #[cfg(test)]
 fn shared_pool_scale() -> u32 {
     let args: Vec<String> = std::env::args().collect();
@@ -1579,27 +1600,60 @@ fn shared_pool_scale() -> u32 {
     let from_env = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let threads = [from_args, from_env, Some(cores)].into_iter().flatten().max().unwrap_or(1);
-    (threads.div_ceil(2) as u32).clamp(SHARED_POOL_MIN_SCALE, SHARED_POOL_MAX_SCALE)
+    (threads.div_ceil(16) as u32).clamp(SHARED_POOL_MIN_SCALE, SHARED_POOL_MAX_SCALE)
+}
+
+/// How many of each slot the pool holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PoolSlots {
+    pub(super) component_instances: u32,
+    pub(super) core_instances: u32,
+    pub(super) memories: u32,
+    pub(super) tables: u32,
+}
+
+impl PoolSlots {
+    /// Slots for `frames` verb frames alive at once.
+    pub(super) fn for_frames(frames: u32) -> Self {
+        PoolSlots {
+            component_instances: frames,
+            core_instances: frames * FRAME_CORE_INSTANCES,
+            memories: frames,
+            tables: frames * FRAME_TABLES,
+        }
+    }
+
+    /// Slots for every call the in-flight cap admits, composed to the full depth: a caller keeps its instance
+    /// while its callee runs, so one permit holds up to `MAX_DEPTH` frames. `raw` is the cap's own variable; its
+    /// default is the floor, and `0` (no cap) takes the most. A malformed value refuses the boot elsewhere.
+    pub(super) fn for_inflight(raw: Option<&str>) -> Self {
+        let default = DEFAULT_MAX_WASM_INFLIGHT as usize;
+        let inflight = match raw.map_or(default, |v| v.trim().parse::<usize>().unwrap_or(default)) {
+            0 => POOL_MAX_INFLIGHT,
+            n => n.clamp(default, POOL_MAX_INFLIGHT),
+        };
+        Self::for_frames((inflight * MAX_DEPTH) as u32)
+    }
 }
 
 /// The pooling allocator's limits: pre-reserved, bounded instance and memory pools with guard regions, for
 /// DoS resistance and deterministic memory. One definition for the serving engine and the tests' shared one.
-fn pooling_config(table_elements: usize, max_memory: usize) -> PoolingAllocationConfig {
+fn pooling_config(table_elements: usize, max_memory: usize, slots: PoolSlots) -> PoolingAllocationConfig {
     let mut pool = PoolingAllocationConfig::default();
-    pool.total_component_instances(POOL_COMPONENT_INSTANCES);
-    pool.total_core_instances(POOL_CORE_INSTANCES);
-    pool.total_memories(POOL_MEMORIES);
-    pool.total_tables(POOL_TABLES);
+    pool.total_component_instances(slots.component_instances);
+    pool.total_core_instances(slots.core_instances);
+    pool.total_memories(slots.memories);
+    pool.total_tables(slots.tables);
     // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
     // caps dynamic growth at the same table-element cap.
     pool.table_elements(table_elements);
-    // Per-slot memory reservation = the per-verb memory CEILING (the same
+    // What a memory may use of its slot = the per-verb memory CEILING (the same
     // value the management plane clamps `?mem_mb=` to), so every grant the
     // upload plane can hand out is one the pool can actually back. A slot
     // below the ceiling let a guest's allocation trap INSIDE its granted
-    // budget (an unaccountable 500 instead of a working verb). Reservation
-    // is virtual address space, not resident memory; an over-large ceiling
-    // that the pool can't reserve falls back to on-demand.
+    // budget (an unaccountable 500 instead of a working verb). The slot itself
+    // reserves 4 GiB of address space and a guard whatever the ceiling; a
+    // ceiling over 4 GiB does not fit, and the engine falls back to on-demand.
     pool.max_memory_size(max_memory);
     pool
 }
@@ -2048,7 +2102,7 @@ mod tests {
         }
     }
 
-    /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
+    /// A dropped executor frees its engine and with it the pooling allocator's ~8 TiB address-space
     /// reservation (restact#828).
     #[test]
     fn a_dropped_executor_frees_its_engine() {

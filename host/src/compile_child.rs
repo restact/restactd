@@ -1138,8 +1138,8 @@ pub(crate) fn probe(exe: &Path, mode: ProbeMode) -> Result<ProbeReport, ProbeErr
 
 // -------------------------------------------------------------- child engine
 
-/// The child's engine: the host's one `Config`, with OnDemand allocation (a pool would reserve its
-/// address space in a process that never instantiates) and one compile thread unless `parallel`.
+/// The child's engine: the host's one `Config`, with OnDemand allocation, as an isolation worker's (a pool would
+/// reserve its address space in a process that never instantiates) and one compile thread unless `parallel`.
 /// Neither setting is in the compatibility hash or the fingerprint.
 pub(crate) fn child_engine(parallel: bool) -> anyhow::Result<Engine> {
     let mut config = crate::wasm_exec::engine_config();
