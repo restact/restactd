@@ -40,8 +40,8 @@ release has not happened.
   the owner counts is skipped when no owner's count falls.
 - **D4. Epoch and base.** A new file has a new epoch, so a reader of the old one reloads. Nothing inside `base` can be
   an unfinished append, so damage there always refuses. A file shorter than its header and base is damage.
-- **D5. Catch-up by position.** A process keeps one set and the position it has read to. It reads only what follows.
-  Before that it checks the header's epoch and re-reads the last appended line it applied, against its SHA-256: a line
+- **D5. Catch-up by position.** A process keeps one set and the position it has read or appended to. It reads only what
+  follows. Before that it checks the header's epoch and re-reads the last appended line it applied, against its SHA-256: a line
   that was cut back can be replaced by another of the same length. A changed epoch or line, or a shorter or missing
   file, means reading the whole file again. A reader never reads past the length it saw before it started.
 - **D6. The generation stamp.** ADR-0077's stamp still decides when a listing looks at the disk: this process's
@@ -87,7 +87,8 @@ release has not happened.
 - Creates cause a fold too, each time what was appended outgrows the base plus 1 MiB, so the file stays near twice its
   base plus 1 MiB at most while folds succeed. Under process isolation the call whose worker exits past the threshold
   pays for the fold.
-- A listing that overlaps a create makes that create copy the set once.
+- The set is kept in chunks of at most 1,024 paths. A write that overlaps a listing copies only the list of chunks and the
+  chunks it changes.
 - A process holds one set of paths, and loading it grows with the store. An isolation worker loads it before the verb
   starts, except for an uploaded verb that can use neither objects, nor other verbs, nor a model.
 - A fold runs inside the request that triggers it and holds the index lock: median 30 ms at 100,000 objects and 243 ms
@@ -136,8 +137,8 @@ pairs at 1,000,000):
 
 ## Residual risk
 
-- A running server does not notice damage in lines it has already read. Creates it acknowledges after that are in a
-  file the next start refuses. The JSON file was read whole on every create, so this is weaker than before.
+- A running server does not notice damage in lines it has already read or written. Creates it acknowledges after that
+  are in a file the next start refuses. The JSON file was read whole on every create, so this is weaker than before.
 - A file cut at a line boundary past `base` cannot be noticed. Lines are not chained, so two appends undone within one
   read can leave a stale entry in memory until the next reload.
 - An append in doubt can leave a stored row unlisted until its next write, and a delete of its governing anchor would
