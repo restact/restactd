@@ -381,6 +381,10 @@ mkfix jsr-entryform; edit "$t/examples/js-runner/src/lib.rs" 'Lazy { name: c"obj
 bad "a registry entry built by a helper" "HOST_GLOBALS has an entry in a form the gate cannot read"
 mkfix jsr-undefined; edit "$t/examples/js-runner/src/lib.rs" 'lazy::define(ctx, &HOST_GLOBALS, HOST_FLAGS)?;' ''
 bad "a registry nothing defines" "install_globals does not define HOST_GLOBALS"
+mkfix jsr-second; edit "$t/examples/js-runner/src/lib.rs" 'web::install(ctx)?;' 'web::install(ctx)?; lazy::define(ctx, &EXTRA_GLOBALS, HOST_FLAGS)?;'
+bad "a second registry" "install_globals defines another registry beside HOST_GLOBALS"
+mkfix jsr-early; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; if wide() { let all = o()?; member(&all, "hidden", f)?; return Ok(all.into_value()); }'
+bad "an early return of another object" "obj_global gives members to \`all\`"
 mkfix jsr-direct; edit "$t/examples/js-runner/src/lib.rs" 'web::install(ctx)?;' 'web::install(ctx)?; ctx.globals().set("extra", f)?;'
 bad "a global installed beside the registry" "a host global goes into HOST_GLOBALS"
 

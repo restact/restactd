@@ -223,7 +223,8 @@ fn a_read_builds_that_global_once_and_no_other() {
 }
 
 /// A build that meets the end of the heap ends the call as any other refusal does: no catch clause runs, and no half-built
-/// namespace is seen. The catch clause would read `publish`, which records a build.
+/// namespace is seen. The catch clause would read `publish`, which records a build, and the script reads `log` right after the
+/// namespace, so a stop with the namespace recorded and `log` not is one inside the build.
 #[test]
 fn a_build_that_runs_out_of_heap_ends_the_call() {
     const HEAP: usize = 2 * 1024 * 1024;
@@ -233,15 +234,16 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
             &format!("var f = 'x'.repeat({filler}); try {{ {read} }} catch (e) {{ publish; return 'caught'; }}"),
             HEAP,
         );
-        assert!(!lazy::take_built().contains(&"publish"), "a catch clause ran: {filler} {read}");
-        r
+        let names = lazy::take_built();
+        assert!(!names.contains(&"publish"), "a catch clause ran: {filler} {read}");
+        (r, names)
     };
     for (name, last, members) in [("obj", "shapeAt", 22), ("caller", "subjectKind", 9), ("console", "error", 5)] {
         // The largest filler that still fits when the call builds nothing.
         let (mut fits, mut over) = (0, HEAP);
         while over - fits > 64 {
             let mid = (fits + over) / 2;
-            if call(mid, "return 'x';").is_ok() {
+            if call(mid, "return 'x';").0.is_ok() {
                 fits = mid;
             } else {
                 over = mid;
@@ -250,10 +252,11 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
         // From there down, each step leaves the build a little more room, until all of it fits.
         let (mut stopped, mut built) = (0, 0);
         for spare in (0..32 * 1024).step_by(256) {
-            match call(
+            let (r, names) = call(
                 fits - spare,
-                &format!("return typeof {name} + Object.keys({name}).length + typeof {name}.{last};"),
-            ) {
+                &format!("{name}; log; return typeof {name} + Object.keys({name}).length + typeof {name}.{last};"),
+            );
+            match r {
                 Ok(v) => {
                     assert_eq!(v, format!("object{members}function"), "{name}: {spare} bytes to spare");
                     built += 1;
@@ -264,11 +267,14 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
                         ("memory-limit", "script heap limit exceeded"),
                         "{name}: {spare} bytes to spare"
                     );
-                    stopped += 1;
+                    stopped += usize::from(names.contains(&name) && !names.contains(&"log"));
                 }
             }
         }
-        assert!(stopped > 2 && built > 2, "{name}: the sweep must cross the build: {stopped} stopped, {built} built");
+        assert!(
+            stopped > 2 && built > 2,
+            "{name}: the sweep must cross the build: {stopped} stopped in it, {built} built"
+        );
     }
 }
 

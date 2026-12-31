@@ -314,6 +314,8 @@ def js_installed(src):
     out, spaces, problems = set(), {}, []
     if not re.search(r"\blazy::define\(\s*ctx\s*,\s*&HOST_GLOBALS\b", install):
         problems.append("install_globals does not define HOST_GLOBALS")
+    if len(re.findall(r"\blazy::define\b", install)) > 1:
+        problems.append("install_globals defines another registry beside HOST_GLOBALS")
     for u in sorted(set(re.findall(r"\.\s*(?:set|prop)\s*\(|\bglobals\s*\(|\bmember\s*\(", install))):
         problems.append(f"install_globals uses `{u}`: a host global goes into HOST_GLOBALS")
     entry = r"\bLazy\s*\{\s*name:\s*c\"(\w+)\"\s*,\s*init:\s*(\w+)\s*,?\s*\}"
@@ -338,6 +340,8 @@ def js_installed(src):
             problems.append(f"HOST_GLOBALS publishes {name} from {owner.get(got, got)}, not its own object")
             continue
         spaces[name] = recv
+        for other in sorted(set(re.findall(r"\bmember\(\s*&?\s*(\w+)", body)) - {recv}):
+            problems.append(f"{builder} gives members to `{other}`, not to {name}'s own object")
         added = rf"\bmember\(\s*&{recv}\s*,\s*\"(\w+)\""
         out |= {f"{name}.{m}" for m in re.findall(added, body)}
         # whatever is left of the object's uses after the understood forms are removed is unreadable
