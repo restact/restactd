@@ -311,6 +311,13 @@ pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>
     Ok(b)
 }
 
+/// A worker's backends on an address where nothing listens. Its pools connect on first use, so a test that never uses
+/// them opens no connection and needs no budget.
+pub(crate) fn unconnected_worker() -> super::PgWorkerBackends {
+    let _env = allow_plaintext();
+    super::connect_worker("postgres://nobody@127.0.0.1:1/none", None, None).expect("a lazy pool opens nothing")
+}
+
 /// A raw connection to `url`, counted against the thread's scope (a test's locker allowance). A connection
 /// outlives this call, so units reserved here would be released too early: open a [`scope`] first.
 pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {

@@ -166,10 +166,11 @@ implementations must give clients the same observable behavior.
   worker's store writes are complete (ADR-0077), up to the deadline. `child_wait.rs` holds the wait: `pidfd_open` and
   `poll` on Linux, so it ends as the worker does, and where those are refused or missing a `try_wait` after pauses of
   0.1 ms doubling to 5 ms. The deadline kill, the exit status behind the exit class and the `ReapGuard` are the
-  caller's. The worker, for its part, does not free its executor: after the reply `leave_to_process_exit` wipes the
-  identity key and K_b and leaves the registry, the object index and the instance pool to the kernel. It then
-  returns through `run`, so its last phase line and the telemetry guard still run. A verb that panicked, or a worker
-  that refused its request, still drops everything.
+  caller's. The worker, for its part, does not free all of its executor: once it has replied,
+  `leave_to_process_exit` leaves the registry, the engine with its instance pool and the filesystem store's index to the
+  kernel. The rest drops as usual, so the identity key, K_b and a database connection's session secrets are wiped
+  (`Store::must_drop_at_exit`). The worker then returns through `run`, so its last phase line and the telemetry guard
+  still run. A worker that panics or returns early, before that point, drops everything.
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
   boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`

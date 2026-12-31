@@ -28,19 +28,20 @@ fn wait_with(
     let mut open = Some(open);
     let mut watch = None;
     let mut next = FIRST_PAUSE;
+    // Read before every step that can block, since the one before it may have used up the time.
+    let left = || deadline().saturating_duration_since(Instant::now());
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        let left = deadline().saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left().is_zero() {
             return Ok(None);
         }
         // Opened while the child is not reaped, so its pid cannot name another process.
         if let Some(open) = open.take() {
             watch = open(child).ok();
         }
-        match watch.as_ref().map(|w| w.ended_within(left)) {
+        match watch.as_ref().map(|w| w.ended_within(left())) {
             Some(Ok(false)) => continue,
             Some(Ok(true)) => {
                 if let Some(status) = child.try_wait()? {
@@ -51,7 +52,7 @@ fn wait_with(
         }
         // A notice that failed, or that came for a child with no status yet, would answer at once each time.
         watch = None;
-        pause(next.min(left));
+        pause(next.min(left()));
         next = (next * 2).min(LONGEST_PAUSE);
     }
 }
@@ -144,12 +145,24 @@ mod tests {
         }
     }
 
+    /// Whether this system gives the notice; a kernel or a sandbox may refuse it, which the other tests cover.
+    #[cfg(target_os = "linux")]
+    fn no_notice(child: &Child) -> bool {
+        let refused = Watch::open(child).err();
+        if let Some(e) = &refused {
+            eprintln!("  (skip) pidfd_open: {e}");
+        }
+        refused.is_some()
+    }
+
     /// The point of the notice: the wait ends with the child, not at the next look.
     #[cfg(target_os = "linux")]
     #[test]
     fn with_the_kernels_notice_the_wait_never_pauses() {
         let mut child = sh("read x; exit 0");
-        Watch::open(&child).expect("this kernel has pidfd_open");
+        if no_notice(&child) {
+            return;
+        }
         let go = release_soon(&mut child);
         let mut pauses = 0;
         let got = wait_with(&mut child, far, Watch::open, |_| pauses += 1).unwrap();
@@ -182,6 +195,9 @@ mod tests {
     fn a_notice_that_is_wrong_is_used_once() {
         let mut child = sh("read x");
         let other = sh("exit 0");
+        if no_notice(&other) {
+            return;
+        }
         // The other child is left unreaped, so its notice stays ready.
         let wrong = |_: &Child| Watch::open(&other);
         let mut pauses = 0;
@@ -225,6 +241,25 @@ mod tests {
         go.join().unwrap();
     }
 
+    /// Time that runs out while the notice is opened is not waited for again.
+    #[test]
+    fn a_deadline_that_passes_during_the_open_ends_the_wait() {
+        for open in [Watch::open, refused] {
+            let mut child = sh("read x");
+            let opened = std::cell::Cell::new(false);
+            let deadline = || if opened.get() { Instant::now() } else { far() };
+            let slow = |c: &Child| {
+                opened.set(true);
+                open(c)
+            };
+            let start = Instant::now();
+            assert!(wait_with(&mut child, deadline, slow, std::thread::sleep).unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(30), "it waited the time read before the open");
+        }
+    }
+
+    // rustix has no `waitid` on some other unix systems.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_child_that_already_ended_is_reported_past_the_deadline() {
         let mut child = sh("exit 3");

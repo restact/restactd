@@ -27,28 +27,55 @@ fn options() -> DeployOptions {
     }
 }
 
-/// The two keys a worker is handed go, also after a call that used the context; the store stands for the rest, which is
-/// not freed.
+fn over(store: Arc<dyn VerbStore>) -> WasmtimeExecutor {
+    WasmtimeExecutor::new(store).unwrap()
+}
+
+/// The keys a worker is handed are wiped when their holder drops, so nothing may still hold one, also after a call that
+/// used the context. The registry stands for what is left to the kernel, and a store decides for itself.
 #[test]
-fn a_worker_about_to_end_wipes_its_keys_and_frees_nothing_else() {
-    let mut exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
-    exec.ctx.identity = Arc::new(crate::identity::IdentityConfig {
-        key: Some(zeroize::Zeroizing::new([7; 32])),
-        disclose_real: false,
-        claims: Vec::new(),
-    });
-    exec.deploy("exit/a:run", &crate::tests::compile_deploy_tests::wat_unique(2857), options()).expect("deploy");
-    exec.invoke("exit/a:run", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect("the verb runs");
-    let boot_key = restact_cwasm::CacheKey::from_bytes(&[9; 32]).unwrap();
-    exec.set_artifact_channel(boot_key, Arc::new(|_, _| Err(crate::frames::FrameError::Malformed("not asked"))));
+fn a_worker_about_to_end_drops_its_keys_and_leaves_what_is_only_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+    for (what, mut exec, store_left) in
+        [("files", over(fs), true), ("any other store", over(Arc::new(crate::store::MemStore::new())), false)]
+    {
+        exec.ctx.identity = Arc::new(crate::identity::IdentityConfig {
+            key: Some(zeroize::Zeroizing::new([7; 32])),
+            disclose_real: false,
+            claims: Vec::new(),
+        });
+        exec.deploy("exit/a:run", &crate::tests::compile_deploy_tests::wat_unique(2857), options()).expect("deploy");
+        let boot_key = restact_cwasm::CacheKey::from_bytes(&[9; 32]).unwrap();
+        exec.set_artifact_channel(boot_key, Arc::new(|_, _| Err(crate::frames::FrameError::Malformed("not asked"))));
+        // The deploy left the component loaded, so the call asks the channel for nothing.
+        exec.invoke("exit/a:run", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect("the verb runs");
 
-    let identity = Arc::downgrade(&exec.ctx.identity);
-    let artifact = Arc::downgrade(exec.ctx.artifact.as_ref().unwrap());
-    let (registry, store) = (Arc::downgrade(&exec.ctx.registry), Arc::downgrade(&exec.store));
+        let identity = Arc::downgrade(&exec.ctx.identity);
+        let artifact = Arc::downgrade(exec.ctx.artifact.as_ref().unwrap());
+        let coordinator = Arc::downgrade(&exec.ctx.coordinator);
+        let (registry, store) = (Arc::downgrade(&exec.ctx.registry), Arc::downgrade(&exec.store));
+        exec.leave_to_process_exit();
+
+        assert!(identity.upgrade().is_none(), "{what}: the identity key is still held");
+        assert!(artifact.upgrade().is_none(), "{what}: the per-boot artifact key is still held");
+        assert!(coordinator.upgrade().is_none(), "{what}: the coordinator is still held");
+        assert!(registry.upgrade().is_some(), "{what}: the registry was freed");
+        assert_eq!(store.upgrade().is_some(), store_left, "{what}: the store");
+    }
+}
+
+/// A TLS connection to the database wipes its session secrets when it drops, so both holders of the connections must go.
+/// The pools are lazy: no server is needed.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_worker_about_to_end_drops_its_database_connections() {
+    let pg = crate::pg::test_support::unconnected_worker();
+    let held = (Arc::downgrade(&pg.store), Arc::downgrade(&pg.coordinator));
+    let mut exec = over(Arc::new(crate::store::MemStore::new()));
+    exec.store = pg.store.clone();
+    exec.ctx.store = pg.store;
+    exec.ctx.coordinator = pg.coordinator;
     exec.leave_to_process_exit();
-
-    // Both keys are wiped when their holder is dropped, so nothing may still hold one.
-    assert!(identity.upgrade().is_none(), "the identity key is still held");
-    assert!(artifact.upgrade().is_none(), "the per-boot artifact key is still held");
-    assert!(registry.upgrade().is_some() && store.upgrade().is_some(), "the teardown ran");
+    assert!(held.0.upgrade().is_none() && held.1.upgrade().is_none(), "the connection pools are still held");
 }

@@ -3081,6 +3081,12 @@ pub trait Store: Send + Sync {
     /// (whose view of `objects.log` is cached) overrides it.
     fn note_foreign_write(&self) {}
 
+    /// Whether a process that is about to end must still drop this store. True unless it is only memory and files,
+    /// which the kernel reclaims: a connection holds session secrets that its drop wipes.
+    fn must_drop_at_exit(&self) -> bool {
+        true
+    }
+
     /// Compact what other processes have appended, if it is due. The server calls this after reaping a
     /// worker, because a worker never compacts (ADR-0218 D9). Best effort; it may block.
     ///
@@ -7120,6 +7126,9 @@ impl Store for FsStore {
     fn recount_owner_objects(&self) -> io::Result<()> {
         let _guard = self.index_lock()?;
         self.recount_locked().map(|_| ())
+    }
+    fn must_drop_at_exit(&self) -> bool {
+        false
     }
     fn note_foreign_write(&self) {
         // A worker subprocess was reaped (ADR-0077 item 2): it may have written

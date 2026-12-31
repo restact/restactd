@@ -707,7 +707,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             }
         };
         // The response goes out before anything is freed: a kill that lands after this point still finds the whole
-        // response in the pipe. The parent waits for this process to end, so the executor is not freed at all.
+        // response in the pipe. The parent waits for this process to end, so what is slow to free is left to the exit.
         let sent = {
             let _reply = phase_timing::worker("reply");
             process_exec::fit_reply(&mut resp, process_exec::reply_limit())
