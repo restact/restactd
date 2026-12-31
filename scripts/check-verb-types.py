@@ -32,8 +32,9 @@ import re
 import sys
 
 NAMESPACES = ("obj", "caller", "llm", "console", "request", "response")  # globals that are objects, not functions
-JS_RECEIVERS = {"g": "", "obj": "obj", "caller": "caller", "llm_obj": "llm", "console": "console",
-                "request_obj": "request", "response_obj": "response"}
+# namespace -> the variable its builder in the JS runner fills
+JS_RECEIVERS = {"obj": "obj", "caller": "caller", "llm": "llm_obj", "console": "console",
+                "request": "request_obj", "response": "response_obj"}
 JS_ENTRY = {"invoke", "handle"}  # the entry point the author defines
 TYPING_MODULES = {"typing", "typing_extensions", "__future__"}
 
@@ -291,40 +292,61 @@ def py_all_toplevel(tree):
 
 # ---- runners ---------------------------------------------------------------------------------
 
-def js_installed(src):
-    """Return (installed, namespaces, problems) for install_globals, or None if it is absent.
-
-    Only `<recv>.set("literal", ..)` on the known receivers, and `g.set("ns", recv)` publishing a
-    namespace, are understood. Any other use of those variables inside install_globals (a `.prop(`
-    definition, a computed member name, a helper that receives the object) is reported as a problem
-    rather than silently missed."""
-    m = re.search(r"\bfn\s+install_globals\b", src)
+def rust_fn_body(src, name):
+    """The text from a top-level fn's name to its closing brace, without comments, or None."""
+    m = re.search(rf"^(?:pub(?:\([^)]*\))?\s+)?fn\s+{name}\b", src, flags=re.M)
     if not m:
         return None
     end = re.search(r"^\}", src[m.end():], flags=re.M)
-    body = strip_c_comments(src[m.end():m.end() + end.start()] if end else src[m.end():])
+    return strip_c_comments(src[m.end():m.end() + end.start()] if end else src[m.end():])
+
+
+def js_installed(src):
+    """Return (installed, namespaces, problems) for the HOST_GLOBALS registry, or None if it or install_globals is absent.
+
+    A `Lazy { name: c"x", init: f }` entry installs x. The builder of a namespace adds its members with
+    `member(&<obj>, "literal", ..)` and returns that object. Any other use of the object (a `.set(` or `.prop(`, a computed
+    member name, a helper that receives it) is reported as a problem rather than silently missed."""
+    reg = re.search(r"\bstatic\s+HOST_GLOBALS\s*:[^=]*=\s*\[(.*?)^\];", src, flags=re.S | re.M)
+    install = rust_fn_body(src, "install_globals")
+    if not reg or install is None:
+        return None
     out, spaces, problems = set(), {}, []
-    recvs = "|".join(JS_RECEIVERS)
-    for name, var in re.findall(r"\bg\.set\(\s*\"(\w+)\"\s*,\s*(\w+)\s*\)", body):
-        if name in NAMESPACES:
-            if JS_RECEIVERS.get(var) == name:
-                spaces[name] = var
-            else:
-                problems.append(f"install_globals publishes {name} from {var}, not its own object")
-    for recv, name in re.findall(r"\b(%s)\.set\(\s*\"(\w+)\"" % recvs, body):
-        pre = JS_RECEIVERS[recv]
-        if pre == "" and name in NAMESPACES:
+    if not re.search(r"\blazy::define\(\s*ctx\s*,\s*&HOST_GLOBALS\b", install):
+        problems.append("install_globals does not define HOST_GLOBALS")
+    for u in sorted(set(re.findall(r"\.\s*(?:set|prop)\s*\(|\bglobals\s*\(|\bmember\s*\(", install))):
+        problems.append(f"install_globals uses `{u}`: a host global goes into HOST_GLOBALS")
+    entry = r"\bLazy\s*\{\s*name:\s*c\"(\w+)\"\s*,\s*init:\s*(\w+)\s*,?\s*\}"
+    entries = strip_c_comments(reg.group(1))
+    if re.sub(entry, "", entries).strip(" \n,"):
+        problems.append("HOST_GLOBALS has an entry in a form the gate cannot read (only Lazy { name: c\"literal\", init: builder })")
+    owner = {recv: ns for ns, recv in JS_RECEIVERS.items()}
+    for name, builder in re.findall(entry, entries):
+        body = rust_fn_body(src, builder)
+        if body is None:
+            problems.append(f"HOST_GLOBALS builds {name} with {builder}, which is not a function of this file")
             continue
-        out.add(f"{pre}.{name}" if pre else name)
-    # whatever is left of the receivers' uses after the understood forms are removed is unreadable
-    rest = body
-    rest = re.sub(r"\bg\.set\(\s*\"\w+\"\s*,\s*\w+\s*\)", "", rest)
-    rest = re.sub(r"\b(%s)\.set\(\s*\"\w+\"" % recvs, "", rest)
-    rest = re.sub(r"\blet\s+(?:mut\s+)?(%s)\b" % recvs, "", rest)
-    rest = re.sub(r"\"(?:[^\"\\\n]|\\.)*\"", '""', rest)
-    for u in sorted(set(re.findall(r"\b(%s)\b\s*(\.\s*\w+|[,)\n;(]|$)" % recvs, rest))):
-        problems.append(f"install_globals uses `{u[0]}{u[1].strip()}` in a form the gate cannot read "
-                        "(only `<obj>.set(\"literal\", ..)` registrations are understood)")
+        returned = re.search(r"\bOk\((\w+)\.into_value\(\)\)\s*$", body)
+        recv = JS_RECEIVERS.get(name)
+        if recv is None:
+            out.add(name)
+            if re.search(r"\bmember\s*\(", body):
+                problems.append(f"{builder} gives {name} members, but it is not a namespace the gate knows")
+            continue
+        if not returned or returned.group(1) != recv:
+            got = returned.group(1) if returned else "something the gate cannot read"
+            problems.append(f"HOST_GLOBALS publishes {name} from {owner.get(got, got)}, not its own object")
+            continue
+        spaces[name] = recv
+        added = rf"\bmember\(\s*&{recv}\s*,\s*\"(\w+)\""
+        out |= {f"{name}.{m}" for m in re.findall(added, body)}
+        # whatever is left of the object's uses after the understood forms are removed is unreadable
+        rest = re.sub(added, "", body)
+        rest = re.sub(rf"\blet\s+(?:mut\s+)?{recv}\b|\bOk\({recv}\.into_value\(\)\)\s*$", "", rest)
+        rest = re.sub(r"\"(?:[^\"\\\n]|\\.)*\"", '""', rest)
+        for u in sorted(set(re.findall(rf"\b{recv}\b\s*(\.\s*\w+|[,)\n;(]|$)", rest))):
+            problems.append(f"{builder} uses `{recv}{u.strip()}` in a form the gate cannot read "
+                            "(only `member(&<obj>, \"literal\", ..)` registrations are understood)")
     return out, spaces, problems
 
 
@@ -766,7 +788,7 @@ def run(root):
     if jsrc is not None:
         res = js_installed(jsrc)
         if res is None:
-            print("check-verb-types: cannot run: examples/js-runner/src/lib.rs: install_globals not found", file=sys.stderr)
+            print("check-verb-types: cannot run: examples/js-runner/src/lib.rs: install_globals or HOST_GLOBALS not found", file=sys.stderr)
             return 2
         inst, spaces, probs = res
         for pr in probs:
@@ -777,7 +799,7 @@ def run(root):
             fail(f"js-runner installs {n}, which sdk/bindings.json does not list")
         for ns in sorted({n.split(".")[0] for n in want["js"] if "." in n}):
             if ns not in spaces:
-                fail(f"js-runner never publishes the {ns} global (no g.set(\"{ns}\", ..))")
+                fail(f"js-runner never publishes the {ns} global (no HOST_GLOBALS entry)")
 
     # 7: web-platform globals
     if check_web(root, web, fail, need) is None:

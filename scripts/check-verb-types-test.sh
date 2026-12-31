@@ -105,25 +105,44 @@ P
 from restact import log as log, obj as obj, caller as caller
 B
   cat > "$t/examples/js-runner/src/lib.rs" <<'R'
-fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    let g = ctx.globals();
-    g.set("log", log_fn.clone())?;
-    console.set("log", log_fn)?;
-    g.set("console", console)?;
-    obj.set("get", f)?;
-    obj.set(
+static HOST_GLOBALS: [Lazy; 4] = [
+    Lazy { name: c"log", init: log_global },
+    Lazy { name: c"console", init: console_global },
+    Lazy { name: c"obj", init: obj_global },
+    Lazy { name: c"caller", init: caller_global },
+];
+fn install_globals(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    lazy::define(ctx, &HOST_GLOBALS, HOST_FLAGS)?;
+    web::install(ctx)?;
+    Ok(())
+}
+fn log_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Ok(log_fn(ctx)?.into_value())
+}
+fn console_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let console = Object::new(ctx.clone())?;
+    member(&console, "log", log_fn(ctx)?)?;
+    Ok(console.into_value())
+}
+fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    member(&obj, "get", f)?;
+    member(
+        &obj,
         "getAt",
         f,
     )?;
-    obj.set("query", f)?;
-    obj.set("set", f)?;
-    g.set("obj", obj)?;
-    caller.set("subject", f)?;
-    caller.set("isAnonymous", f)?;
-    g.set("caller", caller)?;
-    Ok(())
+    member(&obj, "query", f)?;
+    member(&obj, "set", f)?;
+    Ok(obj.into_value())
 }
-fn other() { obj.set("notThisOne", f); }
+fn caller_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let caller = Object::new(ctx.clone())?;
+    member(&caller, "subject", f)?;
+    member(&caller, "isAnonymous", f)?;
+    Ok(caller.into_value())
+}
+fn other() { member(&obj, "notThisOne", f); }
 #[cfg(test)]
 mod tests {
     const PINNED_GLOBALS: &[&str] = &[
@@ -255,13 +274,13 @@ mkfix bi-nofile; rm "$t/sdk/python/__builtins__.pyi"
 bad "a missing __builtins__.pyi" "__builtins__.pyi is missing"
 
 # runners
-mkfix jsr-missing; edit "$t/examples/js-runner/src/lib.rs" 'caller.set("isAnonymous", f)?;' ''
+mkfix jsr-missing; edit "$t/examples/js-runner/src/lib.rs" 'member(&caller, "isAnonymous", f)?;' ''
 bad "a name the JS runner does not install" "js-runner does not install caller.isAnonymous"
-mkfix jsr-extra; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.set("shapeAt", f)?;'
+mkfix jsr-extra; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; member(&obj, "shapeAt", f)?;'
 bad "a name the JS runner installs unlisted" "js-runner installs obj.shapeAt"
-mkfix jsr-wrongfn; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' ''
-edit "$t/examples/js-runner/src/lib.rs" 'obj.set("notThisOne", f);' 'obj.set("query", f);'
-bad "a registration outside install_globals does not count" "js-runner does not install obj.query"
+mkfix jsr-wrongfn; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' ''
+edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "notThisOne", f);' 'member(&obj, "query", f);'
+bad "a registration outside the builder does not count" "js-runner does not install obj.query"
 mkfix pyr-ext; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&["log", "compose"]'
 bad "an EXTERNALS entry the table lacks" "py-runner EXTERNALS has compose"
 mkfix pyr-ext-missing; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&[]'
@@ -344,16 +363,26 @@ mkfix pyr-body-closure; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ
         ),'
 ok "a closure on its own line"
 
-mkfix jsr-prop; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.prop("extra", f)?;'
-bad "a member defined with .prop(" "install_globals uses \`obj.prop\`"
-mkfix jsr-helper; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; add_members(&ctx, &obj)?;'
-bad "a member installed from a helper" "install_globals uses \`obj)\`"
-mkfix jsr-const; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.set(NAME, f)?;'
-bad "a const-named member" "install_globals uses \`obj.set\`"
-mkfix jsr-nopublish; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' ''
+mkfix jsr-prop; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; obj.prop("extra", f)?;'
+bad "a member defined with .prop(" "obj_global uses \`obj.prop\`"
+mkfix jsr-set; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; obj.set("extra", f)?;'
+bad "a member assigned with .set(" "obj_global uses \`obj.set\`"
+mkfix jsr-helper; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; add_members(&ctx, &obj)?;'
+bad "a member installed from a helper" "obj_global uses \`obj)\`"
+mkfix jsr-const; edit "$t/examples/js-runner/src/lib.rs" 'member(&obj, "query", f)?;' 'member(&obj, "query", f)?; member(&obj, NAME, f)?;'
+bad "a const-named member" "obj_global uses \`obj,\`"
+mkfix jsr-nopublish; edit "$t/examples/js-runner/src/lib.rs" 'Lazy { name: c"obj", init: obj_global },' ''
 bad "the obj global never published" "never publishes the obj global"
-mkfix jsr-wrongpub; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' 'g.set("obj", caller)?;'
+mkfix jsr-wrongpub; edit "$t/examples/js-runner/src/lib.rs" 'init: obj_global' 'init: caller_global'
 bad "obj published from the wrong object" "publishes obj from caller"
+mkfix jsr-nobuilder; edit "$t/examples/js-runner/src/lib.rs" 'init: obj_global' 'init: missing_global'
+bad "a builder the file does not have" "builds obj with missing_global"
+mkfix jsr-entryform; edit "$t/examples/js-runner/src/lib.rs" 'Lazy { name: c"obj", init: obj_global },' 'Lazy { name: c"obj", init: obj_global }, lazy_entry(c"extra"),'
+bad "a registry entry built by a helper" "HOST_GLOBALS has an entry in a form the gate cannot read"
+mkfix jsr-undefined; edit "$t/examples/js-runner/src/lib.rs" 'lazy::define(ctx, &HOST_GLOBALS, HOST_FLAGS)?;' ''
+bad "a registry nothing defines" "install_globals does not define HOST_GLOBALS"
+mkfix jsr-direct; edit "$t/examples/js-runner/src/lib.rs" 'web::install(ctx)?;' 'web::install(ctx)?; ctx.globals().set("extra", f)?;'
+bad "a global installed beside the registry" "a host global goes into HOST_GLOBALS"
 
 # d.ts forms
 mkfix js-fnvar; edit "$t/sdk/js/restact.d.ts" "declare function log(message: string): void;" "declare var log: (message: string) => void;"
@@ -504,6 +533,8 @@ ok "a value return wrapped before its null arm"
 cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }
 mkfix no-install; edit "$t/examples/js-runner/src/lib.rs" "fn install_globals" "fn install_other"
 cant "a JS runner without install_globals"
+mkfix no-registry; edit "$t/examples/js-runner/src/lib.rs" "static HOST_GLOBALS" "static OTHER_GLOBALS"
+cant "a JS runner without HOST_GLOBALS"
 mkfix no-externals; edit "$t/examples/py-runner/src/lib.rs" "EXTERNALS" "OTHERS"
 cant "a py runner without EXTERNALS"
 mkfix no-dispatch; edit "$t/examples/py-runner/src/lib.rs" "fn dispatch" "fn other"
