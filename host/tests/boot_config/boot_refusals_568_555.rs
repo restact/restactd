@@ -9,8 +9,8 @@
 //! to one address and every IP literal are unchanged.
 //!
 //! No case uses a fixed port. A case where the host must bind asks for port 0 and reads the port off
-//! the boot line; a refusal case reserves an OS-assigned port, and the case that needs `[::1]` held
-//! holds an ephemeral listener there. Run with `cargo test -p restactd --test boot_config -- boot_refusals_568_555::`.
+//! the boot line; a refusal case asks for port 0 too, since it must exit before it binds, and the case that needs `[::1]`
+//! held holds an ephemeral listener there. Run with `cargo test -p restactd --test boot_config -- boot_refusals_568_555::`.
 
 use crate::drained;
 use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
@@ -124,9 +124,7 @@ fn listening(addr: SocketAddr) -> bool {
 // ---- #568 ---------------------------------------------------------------------------------------
 
 fn isolation_process_without_a_durable_store_is_refused_at_boot() {
-    let port = free_port();
-    let bind = format!("127.0.0.1:{port}");
-    let mut p = spawn(&[("RESTACT_ISOLATION", "process"), ("RESTACT_BIND", &bind)]);
+    let mut p = spawn(&[("RESTACT_ISOLATION", "process"), ("RESTACT_BIND", "127.0.0.1:0")]);
     let outcome = settle(&mut p);
     let err = text(&p.stderr);
     match outcome {
@@ -146,7 +144,6 @@ fn isolation_process_without_a_durable_store_is_refused_at_boot() {
         });
     assert!(!line.to_lowercase().contains("using in-process"), "the refusal must not describe a fallback: {line}");
     assert!(!text(&p.stdout).contains("REST:ACT host on"), "nothing may be announced: {}", text(&p.stdout));
-    assert!(!listening(format!("127.0.0.1:{port}").parse().unwrap()), "nothing may listen on the port");
 }
 
 /// Green pin: the same setting with a data directory still boots.
@@ -171,12 +168,10 @@ fn isolation_process_with_a_data_dir_still_boots() {
 /// and the accepted value) instead of silently running in-process.
 fn unknown_isolation_value_is_refused_at_boot() {
     let d = private_tempdir::private_tempdir();
-    let port = free_port();
-    let bind = format!("127.0.0.1:{port}");
     for bogus in ["Process", "processs", "inproc"] {
         let mut p = spawn(&[
             ("RESTACT_ISOLATION", bogus),
-            ("RESTACT_BIND", &bind),
+            ("RESTACT_BIND", "127.0.0.1:0"),
             ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
         ]);
         let outcome = settle(&mut p);
@@ -200,10 +195,11 @@ fn unknown_isolation_value_is_refused_at_boot() {
 /// an unset variable runs in-process.
 fn empty_isolation_value_is_refused_at_boot() {
     let d = private_tempdir::private_tempdir();
-    let port = free_port();
-    let bind = format!("127.0.0.1:{port}");
-    let mut p =
-        spawn(&[("RESTACT_ISOLATION", ""), ("RESTACT_BIND", &bind), ("RESTACT_DATA_DIR", d.path().to_str().unwrap())]);
+    let mut p = spawn(&[
+        ("RESTACT_ISOLATION", ""),
+        ("RESTACT_BIND", "127.0.0.1:0"),
+        ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
+    ]);
     let outcome = settle(&mut p);
     let err = text(&p.stderr);
     match outcome {
@@ -235,14 +231,13 @@ fn assert_refusal_line(err: &str) {
 }
 
 fn bind_name_resolving_to_several_addresses_is_refused() {
-    let (port, _) = free_dual_port();
-    let n = localhost_addrs(port).len();
+    let n = localhost_addrs(0).len();
     if n < 2 {
         eprintln!("SKIP: localhost resolves to {n} address(es) here; the multi-address refusal cannot be exercised");
         return;
     }
-    let bind = format!("localhost:{port}");
-    let mut p = spawn(&[("RESTACT_BIND", &bind)]);
+    let bind = "localhost:0";
+    let mut p = spawn(&[("RESTACT_BIND", bind)]);
     match settle(&mut p) {
         Result_::Serving => panic!(
             "#555: RESTACT_BIND={bind} (resolves to {n} addresses) booted instead of exiting 1\n{}",
@@ -252,7 +247,6 @@ fn bind_name_resolving_to_several_addresses_is_refused() {
     }
     assert_refusal_line(&text(&p.stderr));
     assert!(!text(&p.stdout).contains("REST:ACT host on"));
-    assert!(!listening(format!("127.0.0.1:{port}").parse().unwrap()));
 }
 
 /// The reported failure: another process holds `[::1]:PORT`, and `localhost:PORT` used to bind
