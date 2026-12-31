@@ -401,6 +401,8 @@ impl ExecCtx {
         // The object's verdict if no anchor is found; `None` until the walk meets the `$policy` above it.
         let mut gate_unanchored: Option<Verdict> = None;
         let mut floor = ancestor_memo_floor(path);
+        // The rules above, once no value is looked for: a record that may hold one is read whole, and drops them.
+        let mut ahead = Ahead::default();
         for ancestor in ancestor_paths(path) {
             let waiting = gate.is_some() || slots.iter().any(|s| s.pending(possible));
             if !waiting && slots.iter().all(|s| s.covered() == possible) {
@@ -413,13 +415,17 @@ impl ExecCtx {
             if (gate.is_some() && gate_unanchored.is_none()) || slots.iter().any(Slot::awaits_policy) {
                 names.push("$policy");
             }
-            let found = self.ancestor(&ancestor, &mut floor, Need::Holder(&names)).map_err(|e| {
-                if !waiting {
-                    return store_fault(&ancestor, "read", &e);
-                }
-                verdict_span(false);
-                self.anchor_walk_refusal(path, &AnchorWalkError::Store(e.to_string()))
-            })?;
+            #[cfg(test)]
+            inherit_test_hooks::reached(inherit_test_hooks::Point::AskAncestor, &ancestor, "");
+            let rest = || ancestor_paths(&ancestor);
+            let found =
+                self.ancestor_of(&ancestor, &mut floor, Need::Holder(&names), &mut ahead, &rest).map_err(|e| {
+                    if !waiting {
+                        return store_fault(&ancestor, "read", &e);
+                    }
+                    verdict_span(false);
+                    self.anchor_walk_refusal(path, &AnchorWalkError::Store(e.to_string()))
+                })?;
             #[cfg(test)]
             let _live = inherit_test_hooks::LiveRecord::new();
 
@@ -478,6 +484,10 @@ impl ExecCtx {
                 // down.
                 let (mut more_read, mut more_list) = (false, false);
                 if let Ok(Some(h)) = &handed {
+                    if h.takes_in().is_some() {
+                        // The lists above are read now, and what is left of the walk may not be older.
+                        ahead.clear();
+                    }
                     match self.taken_in_or_malformed(path, &h.path, h.takes_in().unwrap_or_default(), principal)? {
                         Some(found) => {
                             let holds = |list: &Option<Vec<Subject>>| {

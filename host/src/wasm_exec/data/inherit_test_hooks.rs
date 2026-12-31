@@ -8,6 +8,8 @@ use std::sync::{Mutex, PoisonError};
 /// Where a one-shot hook runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Point {
+    /// In the pass, before it asks for the record of the ancestor at `path` (`name` is empty).
+    AskAncestor,
     /// In the pass, before it judges the value of `name` on the ancestor at `path`.
     HolderVerdict,
     /// In a bound `get` of `name`, before it resolves again what stands in place of a value the call removed.

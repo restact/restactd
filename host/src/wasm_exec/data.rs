@@ -2564,13 +2564,8 @@ impl ExecCtx {
 
     /// A strict ancestor: a memo hit only when stamped after `floor`, the record judged so far, and holding
     /// what `need` asks for, else a fresh store read (see [`AncestorMemo`]). A plain read with no
-    /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call.
-    fn ancestor(&self, path: &str, floor: &mut Floor, need: Need<'_>) -> std::io::Result<Ancestor> {
-        self.ancestor_of(path, floor, need, &mut Ahead::default(), &Vec::new)
-    }
-
-    /// [`ancestor`](Self::ancestor) in a walk: `rest` is what the walk may ask next, and `ahead` what the store has
-    /// answered of it already.
+    /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call. `rest` is what the
+    /// walk may ask next, and `ahead` what the store has answered of it already.
     fn ancestor_of(
         &self,
         path: &str,
@@ -2588,6 +2583,8 @@ impl ExecCtx {
             Some(found)
         });
         if let Some(found) = hit {
+            // It may be newer than what the store answered ahead.
+            ahead.clear();
             return Ok(found);
         }
         let whole = need.of_whole() || ANCESTOR_MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.held_whole(path)));
@@ -2619,6 +2616,12 @@ impl ExecCtx {
             floor.held = m.keep(path, found.clone());
         });
         Ok(found)
+    }
+
+    /// [`ancestor_of`](Self::ancestor_of) outside a walk.
+    #[cfg(test)]
+    fn ancestor(&self, path: &str, floor: &mut Floor, need: Need<'_>) -> std::io::Result<Ancestor> {
+        self.ancestor_of(path, floor, need, &mut Ahead::default(), &Vec::new)
     }
 
     /// Whether `inherited` in the list of the record `attrs` at `path` takes `p` in, for [`Self::reference_reads`];
