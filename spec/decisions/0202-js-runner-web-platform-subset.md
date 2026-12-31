@@ -173,7 +173,7 @@ bytes into an engine allocation, the same helper the web globals use.
   spends about 10,000 fuel more than its two parses alone, for the clock read between the base's parse and the input's. The first use of a name builds its classes; `host/tests/js_runner_web_cost.rs` (opt-in, `--ignored`)
   prints each first use and the marginal fuel of each operation (the full figures are what it prints; the
   gap table in `examples/js-runner/README.md` carries the largest stretch between clock reads of each). `js_runner.wasm`
-  grows from 1,187,342 to about 1,446,000 bytes. The trivial verb spends about 2.75M fuel. The first use of a name costs,
+  grows from 1,187,342 to about 1,446,000 bytes. The trivial verb spends about 2.51M fuel. The first use of a name costs,
   in fuel, as `js_runner_web_cost` measures it: the probe statement (`typeof Name`, or a call) is part of the script, and
   the statement and the call it makes cost fuel of their own, so each figure includes about 7,700 for the probe itself (the
   harness's `typeof Object` control row measures 7,742, so `self`, a plain property, costs nothing of its own).
