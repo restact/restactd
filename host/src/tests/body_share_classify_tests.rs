@@ -442,12 +442,15 @@ async fn hmacs<T>(f: impl std::future::Future<Output = T>) -> (T, u32) {
 async fn v1_one_pass_checks_an_hs256_signature_once() {
     let st = state(Cfg::default());
     let sub_token = json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "ws/1", "exp": FAR});
+    let (alice, bob) = (hs(json!({"sub": "alice", "exp": FAR})), hs(json!({"sub": "bob", "exp": FAR})));
+    // Alice's payload under the signature of bob's token.
+    let forged = format!("{}.{}", alice.rsplit_once('.').unwrap().0, bob.rsplit_once('.').unwrap().1);
     for (name, tok) in [
         ("ordinary", token("alice")),
         ("sub-token", hs(sub_token)),
         ("delegated", delegated("alice", "client:abc", FAR)),
         ("expired", hs(json!({"sub": "alice", "exp": 1000}))),
-        ("forged", crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef")),
+        ("forged", forged),
     ] {
         let h = bearer(&tok);
         for recognised in [false, true] {
