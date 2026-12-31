@@ -1696,7 +1696,7 @@ fn path_keys(
             (a, e) => a.or(e),
         };
         match upper {
-            // `range` panics on a start past its end, and nothing is below the prefix anyway.
+            // Nothing under the prefix sorts before it.
             Some(u) if u <= prefix => Box::new(std::iter::empty()),
             Some(u) => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(u))).rev()),
             None => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)).rev()),
@@ -7232,8 +7232,11 @@ impl Store for FsStore {
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // A completed isolation-worker write always bumps the stamp (see the comment above
-        // `ObjectIndexFault`). Sorted (BTreeSet).
-        Ok(self.index_for_read()?.iter().cloned().collect())
+        // `ObjectIndexFault`). Sorted.
+        let index = self.index_for_read()?;
+        let mut paths = Vec::with_capacity(index.len());
+        paths.extend(index.iter().cloned());
+        Ok(paths)
     }
 
     /// Ordered query over the sorted object index. A path-ordered
@@ -9294,7 +9297,7 @@ mod tests {
                 // A repeat write to an existing path doesn't duplicate the index entry.
                 s.put_attrs("counters/1", &a).unwrap();
                 s.put_attrs("@shared/counters/{id}", &a).unwrap();
-                // Sorted (BTreeSet iteration order).
+                // Sorted.
                 assert_eq!(s.list_objects().unwrap(), vec!["@shared/counters/{id}", "counters/1", "docs/intro"]);
                 // The index lives at objects.log.
                 assert!(dir.path().join("objects.log").exists());

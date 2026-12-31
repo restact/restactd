@@ -61,7 +61,7 @@ A damaged index is never read as an empty one. The host refuses to start on one 
 The limits of that check:
 
 - A last line that is unfinished or fails its checksum is what an interrupted write leaves, so it is dropped with a warning. A zeroed tail that covers several lines is dropped the same way. Damage anywhere else refuses.
-- A running server does not notice damage in lines it has already read. Creates it acknowledges after that are in a file that the next start refuses.
+- A running server does not notice damage in lines it has already read or written. That includes the last line, if it is damaged while a write adds the next one. Creates it acknowledges after that are in a file that the next start refuses.
 - A file cut short at the end of a line can go unnoticed, if the cut is past the part the last rewrite wrote. Two failed writes that are undone within one read can also leave a stale entry in memory until the file is next read whole.
 - If a write to the index fails and the disk also refuses to undo it, a stored object can be missing from listings until its next write, and deleting the object whose policy governs it would miss it. For a batch that deletes objects, the log carries an error that names them, and the batch's outcome is unknown.
 - An object can also stay unlisted if one process deletes it and creates it again and that create's index write fails.

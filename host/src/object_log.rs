@@ -125,17 +125,20 @@ impl LogView {
     /// Take in the line this process appended at `tail`, as a catch-up would, without reading it.
     /// `false`, with nothing changed, if the view has moved since or the file was written whole.
     pub(crate) fn applied(&mut self, tail: &LogTail, change: &Change<'_>, appended: &Appended) -> bool {
-        let (Some(line), Some(seen)) = (&appended.line, &mut self.seen) else { return false };
+        let (Some(line), Some(seen)) = (&appended.line, &self.seen) else { return false };
         if tail.epoch.as_deref() != Some(seen.epoch.as_str()) || tail.end != seen.end {
             return false;
         }
-        seen.last = Some((seen.end, Sha256::digest(line).into()));
-        seen.end += line.len() as u64;
         for p in change.add {
             self.apply(Cow::Borrowed(p), true);
         }
         for p in change.del {
             self.apply(Cow::Borrowed(p), false);
+        }
+        // The position moves last, as in `resume`: a view that stopped halfway reads the line again.
+        if let Some(seen) = &mut self.seen {
+            seen.last = Some((seen.end, Sha256::digest(line).into()));
+            seen.end += line.len() as u64;
         }
         true
     }

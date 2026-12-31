@@ -158,6 +158,25 @@ impl PathSet {
         Range { between: self.chunks.iter(), ..Range::default() }
     }
 
+    /// Panics if a chunk is empty or over [`CHUNK`], the paths are out of order, or two neighbours are both
+    /// small enough to have been joined. Returns the number of chunks.
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn check(&self) -> usize {
+        assert!(self.chunks.iter().all(|c| (1..=CHUNK).contains(&c.len())), "a chunk is empty or too long");
+        assert!(self.iter().zip(self.iter().skip(1)).all(|(a, b)| a < b), "paths out of order");
+        assert_eq!(self.chunks.iter().map(|c| c.len()).sum::<usize>(), self.len, "len");
+        let small = |c: &Arc<Vec<String>>| c.len() < CHUNK / 4;
+        assert!(!self.chunks.windows(2).any(|w| small(&w[0]) && small(&w[1])), "small neighbours not joined");
+        self.chunks.len()
+    }
+
+    /// How many chunks this set does not share with `other`.
+    #[cfg(test)]
+    pub(crate) fn chunks_not_in(&self, other: &PathSet) -> usize {
+        self.chunks.iter().filter(|c| !other.chunks.iter().any(|o| Arc::ptr_eq(c, o))).count()
+    }
+
     /// The chunk and place of the first path `before` does not hold for; one chunk past the last if none.
     fn seek(&self, before: impl Fn(&String) -> bool) -> (usize, usize) {
         let i = self.chunks.partition_point(|c| c.last().is_some_and(&before));

@@ -33,6 +33,7 @@ fn bounds<'a>(lo: &'a str, hi: &'a str, kinds: (usize, usize)) -> (Bound<&'a str
 
 #[track_caller]
 fn assert_same(set: &PathSet, model: &BTreeSet<String>, rng: &mut Rng, what: &str) {
+    set.check();
     assert_eq!(set.len(), model.len(), "{what}: len");
     assert_eq!(set.is_empty(), model.is_empty(), "{what}: is_empty");
     assert!(set.iter().eq(model.iter()), "{what}: iter");
@@ -51,6 +52,10 @@ fn assert_same(set: &PathSet, model: &BTreeSet<String>, rng: &mut Rng, what: &st
         for kinds in (0..3).flat_map(|l| (0..3).map(move |h| (l, h))) {
             if lo == hi && kinds == (1, 1) {
                 continue;
+            }
+            if lo < hi && kinds.0 < 2 && kinds.1 < 2 {
+                let crossed = set.range::<str, _>(bounds(&hi, &lo, kinds));
+                assert_eq!(crossed.count(), 0, "{what}: from {hi} to {lo}");
             }
             let r = bounds(&lo, &hi, kinds);
             let want: Vec<&String> = model.range::<str, _>(r).collect();
@@ -95,6 +100,9 @@ fn a_path_set_behaves_as_a_btree_set() {
         } else {
             assert_eq!(set.remove(&p), model.remove(&p), "remove, step {i}");
         }
+        if i % 50 == 0 {
+            set.check();
+        }
         let probe = path(rng.below(12 * CHUNK));
         assert_eq!(set.contains(&probe), model.contains(&probe), "contains, step {i}");
     }
@@ -102,8 +110,11 @@ fn a_path_set_behaves_as_a_btree_set() {
 
     // Long runs of deletes, to empty chunks and merge small ones.
     let doomed: Vec<String> = model.iter().enumerate().filter(|(i, _)| i % 2000 > 40).map(|(_, p)| p.clone()).collect();
-    for p in &doomed {
+    for (i, p) in doomed.iter().enumerate() {
         assert!(set.remove(p) && model.remove(p), "remove {p}");
+        if i % 50 == 0 {
+            set.check();
+        }
     }
     assert_same(&set, &model, &mut rng, "shrunk");
     assert_same(&held.0, &held.1, &mut rng, "the clone taken before");
@@ -166,8 +177,31 @@ fn a_write_to_a_shared_set_copies_one_chunk() {
             assert!(changed, "{what}: the {op} changed nothing");
             assert!(copied > 0 && copied <= most, "{what}, {op}: copied {copied} of {len} paths, at most {most}");
             assert_ne!(set, before, "{what}: a held set changed with the {op}");
+            assert!(set.chunks_not_in(&before) <= 2, "{what}, {op}: more chunks rebuilt than changed");
         }
         assert_eq!(held.len(), len, "{what}: a held set changed under its reader");
         assert_eq!(set.len(), len);
+    }
+}
+
+#[test]
+fn a_small_chunk_is_joined_to_a_neighbour() {
+    let mut set: PathSet = (0..2 * CHUNK).map(path).collect();
+    for i in (CHUNK / 4..CHUNK).chain(CHUNK..CHUNK + CHUNK / 4) {
+        assert!(set.remove(&path(i)));
+    }
+    assert_eq!(set.check(), 2);
+    let held = set.clone();
+    copied_take();
+    assert!(set.remove(&path(0)));
+    assert_eq!(set.check(), 1, "not joined");
+    assert_eq!(copied_take(), CHUNK, "both chunks are copied, once each");
+    assert_eq!((held.check(), held.len()), (2, CHUNK), "a held set changed under its reader");
+
+    // A neighbour without room is left alone.
+    let mut set: PathSet = (0..2 * CHUNK).map(path).collect();
+    for i in 0..CHUNK - 1 {
+        assert!(set.remove(&path(i)));
+        assert_eq!(set.check(), 2, "after {i}");
     }
 }
