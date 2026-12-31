@@ -584,7 +584,7 @@ impl WasmtimeExecutor {
         self.restore_refusal().map_or(Ok(()), Err)
     }
 
-    /// The resolved connector prefix, which the creating-write rule checks. A worker's environment holds no egress
+    /// The resolved connector prefix, which the connector rules check. A worker's environment holds no egress
     /// setting, so the parent hands it over in the request.
     pub(crate) fn worker_hand_over(&self) -> Option<String> {
         self.ctx.egress_connector_prefix.clone()

@@ -4973,9 +4973,8 @@ impl ExecCtx {
             name,
             pending_create,
         )?;
-        // ADR-0094 D1 rule 1 / restact#327: the connector birth rule, AFTER
-        // the authorization gates (an unauthorized writer never learns the prefix),
-        // at the call so the guest sees the refusal. Shared state writes no object.
+        // ADR-0094: a verb's call was refused by `connector_write_check` before this; it only backs that rule.
+        // Shared state writes no object.
         if !shared {
             // A birth is an absent object, as on the data plane (restact#418).
             let creating = pending_create || instance_attrs.is_empty();
@@ -5043,9 +5042,17 @@ impl ExecCtx {
         })
     }
 
-    /// The connector birth rule (ADR-0094) for a verb-tier write, which never
-    /// carries `$policy` (R2): a CREATE under the declared connector prefix refuses.
-    /// Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
+    /// A verb's write of an object under the connector prefix is refused, whatever is stored there. A direct write, an
+    /// embedder's route and seeding do not ask it.
+    pub(crate) fn connector_write_check(&self, object_path: &str) -> std::result::Result<(), InvokeError> {
+        match crate::egress::connector_verb_write_refusal(self.egress_connector_prefix.as_deref(), object_path) {
+            Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
+            None => Ok(()),
+        }
+    }
+
+    /// The connector birth rule (ADR-0094) behind [`connector_write_check`](Self::connector_write_check), which every
+    /// verb's write meets first: a create without a `$policy` under the connector prefix refuses. Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
     pub(crate) fn connector_birth_check(
         &self,
         object_path: &str,
@@ -14291,8 +14298,7 @@ mod tests {
             exec.ctx
                 .object_set_at("ws/1/plain/new", "k", serde_json::json!("v"), &alice(), 0)
                 .expect("an ordinary verb-tier create is untouched");
-            // And an UPDATE under the prefix is untouched too: seed the object with
-            // its own owner-only policy first, then write a property.
+            // This gate judges births only: `connector_write_check` refuses a verb's update before the write gets here.
             let governed: crate::store::Attrs = [
                 ("$owner".to_string(), "alice".to_string()),
                 ("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
@@ -14303,7 +14309,7 @@ mod tests {
             exec.ctx.store.put_attrs("ws/1/connectors/api", &governed).expect("seed");
             exec.ctx
                 .object_set_at("ws/1/connectors/api", "k", serde_json::json!("v"), &alice(), 0)
-                .expect("an update under the prefix is not a birth");
+                .expect("this gate judges births only");
         }
         crate::tests::test_support::run_cases!(a_verb_tier_create_under_the_connector_prefix_is_refused,);
     }
@@ -15393,9 +15399,8 @@ mod tests {
                 "an atomic bound set must not conjure a connector-shaped object"
             );
         }
-        /// Not a birth: an UPDATE under the prefix of an already-governed object still
-        /// lands through both buffered commit paths (the rule must not over-block).
-        fn issue_327_update_under_the_connector_prefix_is_not_a_birth_on_the_buffered_paths() {
+        /// An UPDATE of a stored connector is refused on both buffered commit paths too, whoever may write it.
+        fn issue_327_a_buffered_update_under_the_connector_prefix_is_refused() {
             for atomic in [false, true] {
                 let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                 let mut exec = WasmtimeExecutor::new(store).expect("executor");
@@ -15410,15 +15415,19 @@ mod tests {
                 let mut d = super::load_object_snapshot(&exec.ctx, path, path, &dv, &alice());
                 d.instance_attrs.insert("pub".into(), "x".into());
                 d.wrote_instance.insert("pub".into());
-                super::persist_object_data(&exec.ctx, &d, &alice());
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &alice(), atomic, None);
+                assert!(
+                    matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "connector-birth-ungoverned"),
+                    "atomic={atomic}: {r:?}"
+                );
                 let after = exec.ctx.store.get_attrs(path).unwrap();
-                assert_eq!(after.str_of("pub"), Some("x"), "atomic={atomic}: {after:?}");
+                assert_eq!(after.str_of("pub"), None, "atomic={atomic}: {after:?}");
             }
         }
         crate::tests::test_support::run_cases!(
             issue_327_atomic_foreign_set_at_create_under_the_connector_prefix_discards_the_set,
             issue_327_atomic_bound_set_create_under_the_connector_prefix_is_discarded,
-            issue_327_update_under_the_connector_prefix_is_not_a_birth_on_the_buffered_paths,
+            issue_327_a_buffered_update_under_the_connector_prefix_is_refused,
         );
     }
 

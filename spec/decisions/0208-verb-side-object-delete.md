@@ -68,7 +68,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **D4. Check order.** Each step answers as the data plane's equivalent:
   1. the `object` grant (`forbidden`), then function purity (`forbidden-side-effect`);
   2. for `delete-at`: the path cap, then addressability (`forbidden` for empty or `@`);
-  3. the invocation write scope (ADR-0187);
+  3. from the path alone, the invocation write scope (ADR-0187) and the connector prefix (ADR-0094 D1), which is a
+     rule for verbs and has no data-plane equivalent;
   4. a path this frame already deleted (`not-found`);
   5. under the object lock: existence (`not-found`); delete authority and anchor authority (`forbidden`, or
      `not-found` for a non-reader); **the strict refusal (`object-binding`)**; the governing-anchor refusal

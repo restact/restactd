@@ -35,8 +35,9 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   embedding API and both verb calls:
   - the governed-creation gate, then the object's effective write policy with first writer owns;
   - never a property ACL, because a binary write carries no property;
-  - the connector birth rule, which refuses a binary create under the declared connector prefix, since
-    such a write cannot carry a `$policy`.
+  - the connector rule ([ADR-0094](0094-mediated-outbound-call.md) D1): under the declared connector
+    prefix both verb calls are refused, and so is a direct binary create, since such a write cannot
+    carry a `$policy`.
 
   `set-bytes-at` falls under the cross-object intersection `set-at` uses: it succeeds only where the
   caller could have made the same `PUT`, so a verb is never a confused deputy. A `set-bytes-at` of the
@@ -52,7 +53,9 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   blob write.
   - `forbidden` without the `object` grant; `forbidden-side-effect` from a `function`, before anything
     else is checked.
-  - `invalid-input` for a NUL in the path and a bad media type (D2).
+  - `invalid-input` for a NUL in the path.
+  - `connector-birth-ungoverned` for a path under the declared connector prefix (ADR-0094 D1).
+  - `invalid-input` for a bad media type (D2).
   - `forbidden` for a path that does not address an object (empty, or in the reserved `@` namespace) and
     for the reserved delegation paths, at both consistency levels, whether or not a record exists there.
     This is the code the draft gives the first case.

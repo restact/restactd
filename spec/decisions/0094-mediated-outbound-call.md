@@ -92,17 +92,20 @@ accident. Two rules, both host-enforced:
    R4 / [ADR-0085] self-anchoring birth idiom). Two enforcement points. **At birth (OQ5, A6):** the
    operator declares the positional prefix connectors live under
    (`RESTACT_EGRESS_CONNECTOR_PREFIX`, a path pattern in which `*` and `{seg}` each
-   match one segment); a write that CREATES an object under it (data-plane, verb-tier `set-at` at the default
-   `conditional` level, or blob) must carry its own
+   match one segment); a direct write that CREATES an object under it (data-plane or embedder,
+   members or bytes) must carry its own
    `$policy` whose `write` and `delete` are each exactly `["owner"]` (rule 3), else the write is
    refused `connector-birth-ungoverned` (422). The ENGINE enforces it inside the object write lock,
    after the write-authorization gates, so it costs no extra store read and an unauthorized writer
-   never learns whether the object existed. Updates of existing objects are untouched. A
-   buffered verb-tier create is refused at the call: the guest's `set`/`set-at` gets
-   `connector-birth-ungoverned`, after the authorization gates and only for a create (no stored object).
-   The same check repeats at commit as the race backstop (a bound create is dropped, an
-   `atomic-invocation` commit discards the whole write set), so no verb-tier path creates an object
-   under the prefix (restact#327). The
+   never learns whether the object existed. A direct update of an existing object is an ordinary
+   write. **A verb changes nothing under the prefix.** A create, a write, a removal, a binary write
+   or a delete of an object there by a verb is refused with the same code, whoever the verb runs as:
+   a connector decides where its owner's credential goes, and to run a verb is not to agree to a new
+   destination. The rule covers every object call, composed verbs, accessors, hooks, schedule and
+   subscription firings and native verbs, at both consistency levels. The path alone decides, before
+   the write is authorized, so the answer does not say whether an object exists. The commit checks
+   every object it would write again, and a refusal there fails the invocation. A verb's `shared` state
+   is not an object, so the rule does not apply to it. The
    predicate is positional, not structural: the host cannot tell a connector from any other object
    by its members, so the prefix supplies a **place** whose occupants must be born governed; the
    host learns one prefix and nothing about any individual connector. **At call time:** a call
@@ -470,7 +473,7 @@ distinct caller fallback:
 | `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector, `splice.headers` naming a header the host reads an identity from |
 | `connector-kind-mismatch` | 422 | a typed connector reached this untyped surface (any non-`http` kind is refused first, before `splice` validation) |
 | `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own, or its policy is not D1 rule 3's literal owner-only |
-| `connector-birth-ungoverned` | 422 | OQ5's creating-write rule: the SHAPE of a write is refused (a separate code from the 403 above, which refuses a CALL through a stored connector) |
+| `connector-birth-ungoverned` | 422 | D1 rule 1's write rule: a direct create under the connector prefix is not born governed, or a verb changes an object there (a separate code from the 403 above, which refuses a CALL through a stored connector) |
 | `invalid-input` | 422 | method outside D2's six, or a header the host reads an identity from |
 | `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
@@ -533,6 +536,8 @@ value stays unusable until its owner rewrites it.
   around the DNS verification step.
 - **`NativeCtx` access with a worker-side `resolve()`** — rejected: plaintext must never exist in
   a re-exec'd-per-invocation process whose stdout is the response channel.
+- **Let a verb change a connector its principal owns** — rejected: running a verb would then be enough
+  to agree to a new destination for one's credential. The owner changes a connector with a direct write.
 
 ## Consequences
 
