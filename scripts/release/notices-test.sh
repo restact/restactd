@@ -12,7 +12,7 @@
 #                          toolchain section equals rust-toolchain.toml and release/versions.env WASI_SDK_VERSION, and
 #                          the js-runner build target (build-js-runner.sh, runners-inner.sh) is wasm32-wasip2
 #     --verify             regenerate into a temp dir and byte-compare with the committed files
-#     --fingerprint-check  cargo fetch + cargo metadata only (never cargo-about): recompute fingerprint.txt for the
+#     --fingerprint-check  rustc's sysroot, cargo fetch and cargo metadata only (never cargo-about): recompute fingerprint.txt for the
 #                          graphs of --target T and diff; also fails on a NOTICE file not listed in the base config
 #     --graph-check        cargo tree per graph of --target T; every crate must be in the file's index (names)
 #   Exit 0 ok, 1 refusal (`notices: <reason>` on stderr, naming the crate or file), 2 usage.
@@ -68,6 +68,10 @@ fresh() { # fresh NAME : a private fixture root with no generated files; sets R 
   cp -R "$FX/root/." "$R/"
   cp -R "$FX/." "$FXD/"
   cp -R "$FX/reg/." "$REG/"
+  local l t; for t in x86_64-unknown-linux-gnu wasm32-wasip2; do
+    mkdir -p "$FXD/sysroot/lib/rustlib/$t/lib"
+    for l in std core rustc_demangle memchr test; do : > "$FXD/sysroot/lib/rustlib/$t/lib/lib$l-0123456789abcdef.rlib"; done
+  done
   local f
   for f in notices.sh notices.py checksums.sh build-binaries.sh package.sh runners-inner.sh; do cp "$REPO/scripts/release/$f" "$R/scripts/release/"; done
   cp "$REPO/scripts/build-js-runner.sh" "$R/scripts/"
@@ -267,6 +271,14 @@ clone c13; lock rquickjs@0.15.0 rquickjs-core@0.14.0 rquickjs-sys@0.14.0 > "$R/e
 wantfail "vendored-text tie: an alias source crate whose version moved fails" 'rquickjs'
 clone c14; printf '[toolchain]\nchannel = "1.100.0"\n' > "$R/rust-toolchain.toml"; nt --check
 wantfail "toolchain tie: a Rust toolchain bump fails until the section is renewed" 'rust|1\.99\.1|1\.100\.0'
+clone c14b; python3 - "$R/release/notices/texts.toml" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+open(p, "w").write(re.sub(r"\[toolchain\.component\.crates\]\n(?:.+\n)+", "", s))
+PY
+nt --check
+wantfail "standard library crates: --check refuses a section that names none" 'names no crates'
 clone c15; printf 'WASI_SDK_VERSION=25.0\n' > "$R/release/versions.env"; nt --check
 wantfail "toolchain tie: a WASI SDK bump fails until the section is renewed" 'wasi|24\.0|25\.0'
 clone c16; edit "$R/scripts/build-js-runner.sh" 's/--target wasm32-wasip2/--target wasm32-unknown-unknown/'; nt --check
@@ -293,6 +305,15 @@ clone p0; nt --fingerprint-check --target $T
 wantok "fingerprint-check passes on unchanged inputs"
 { grep -q '^cargo fetch' "$O/calls.log" && grep -q '^cargo metadata' "$O/calls.log" && ! grep -q '^about' "$O/calls.log"; } \
   && ok "fingerprint-check uses cargo fetch and cargo metadata, never cargo-about" || bad "fingerprint-check tool use" "$(cut -c1-60 "$O/calls.log" | sort -u | head -n 4 | tr '\n' '|')"
+SYS=sysroot/lib/rustlib
+clone p0a; : > "$FXD/$SYS/$T/lib/libnewstd-0123456789abcdef.rlib"; nt --fingerprint-check --target $T
+wantfail "standard library crates: one the installed toolchain adds fails, naming it" 'newstd'
+clone p0b; : > "$FXD/$SYS/wasm32-wasip2/lib/libwasip2-0123456789abcdef.rlib"; nt --fingerprint-check --target $T
+wantfail "standard library crates: the runners' target is checked too" 'wasip2'
+for d in $T wasm32-wasip2; do
+  clone "p0c-$d"; rm -r "${FXD:?}/$SYS/$d"; nt --fingerprint-check --target $T
+  wantfail "standard library crates: a toolchain without the library of $d fails, it does not pass unchecked" 'lacks the Rust standard library'
+done
 clone p1; python3 "$MUT" "$FXD" "$REG" bump tokio 1.40.0 1.41.0; nt --fingerprint-check --target $T
 wantok "a version-only bump (same expression, same licence files) passes"
 clone p2; python3 "$MUT" "$FXD" "$REG" add newcrate 0.1.0 MIT; nt --fingerprint-check --target $T

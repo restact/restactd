@@ -18,6 +18,9 @@ BITFLAGS-MIT-FIXTURE
 TOOLCHAIN COMPONENTS
 
 Rust standard library (std, core, alloc) 1.99.1: MIT OR Apache-2.0
+The Rust standard library is built with these crates, and an artifact contains the ones its target
+uses: memchr (Unlicense OR MIT), rustc-demangle (MIT OR Apache-2.0). A crate that offers Apache-2.0
+as a choice is used under Apache-2.0.
 
 --------------------------------------------------------------------------------
 Rust standard library (std, core, alloc) 1.99.1

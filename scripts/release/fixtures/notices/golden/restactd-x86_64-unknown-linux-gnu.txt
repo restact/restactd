@@ -89,6 +89,9 @@ As an exception, if you create a derivative work ...
 TOOLCHAIN COMPONENTS
 
 Rust standard library (std, core, alloc) 1.99.1: MIT OR Apache-2.0
+The Rust standard library is built with these crates, and an artifact contains the ones its target
+uses: memchr (Unlicense OR MIT), rustc-demangle (MIT OR Apache-2.0). A crate that offers Apache-2.0
+as a choice is used under Apache-2.0.
 wasi-libc (WASI SDK) 24.0: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 compiler-rt (WASI SDK) 24.0: Apache-2.0 WITH LLVM-exception
 
