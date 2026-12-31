@@ -32,10 +32,10 @@
 //! adr0100_logbridge_credential_leak`.
 
 use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
+use crate::localhost_upstream::LocalhostUpstream;
 use crate::private_tempdir;
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,48 +77,11 @@ fn mint_hs256(header_json: &str, payload_json: &str, secret: &[u8]) -> String {
 // ── A minimal loopback "upstream" the mediated call reaches for real. The
 // connector's `destination.host` must be a DNS name (ADR-0094 D1 — an address
 // literal is refused), and `RESTACT_EGRESS_ALLOW`'s loopback recognition
-// (D5.5) is keyed on the literal spelling `localhost`, which this box's
-// resolver returns as `::1` first — so the stub binds `[::1]`, not
-// `127.0.0.1`, or the mediated call never reaches it at all. ──────────────────
+// (D5.5) is keyed on the literal spelling `localhost`, so the stub is
+// `LocalhostUpstream`, which listens on both loopback addresses. ─────────────
 
-fn free_ipv6_loopback_port() -> u16 {
-    let l = TcpListener::bind("[::1]:0").expect("bind an ephemeral ::1 port for the stub upstream");
-    l.local_addr().expect("local_addr").port()
-}
-
-/// Accepts exactly one connection, captures the raw request text (headers
-/// included) into `seen`, and answers `200 ok`. The mediated call this test
-/// drives is synchronous end-to-end (the test's own request to `/demo/egress`
-/// blocks until the host's outbound call to this stub has completed), so the
-/// caller can read `seen` immediately after that response comes back.
-fn spawn_stub_upstream(port: u16, seen: Arc<Mutex<Option<String>>>) {
-    std::thread::spawn(move || {
-        let listener = TcpListener::bind(("::1", port)).expect("rebind the reserved stub port");
-        if let Ok((mut conn, _)) = listener.accept() {
-            let mut data = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match conn.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        data.extend_from_slice(&buf[..n]);
-                        if data.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                }
-            }
-            *seen.lock().expect("seen mutex") = Some(String::from_utf8_lossy(&data).into_owned());
-            let body = b"ok";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = conn.write_all(resp.as_bytes());
-            let _ = conn.write_all(body);
-        }
-    });
-}
+const STUB_REPLY: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
 // ── Spawn the real restactd binary, capture its stderr (mirrors
 // adr0100_telemetry_boot.rs's `HostProc`, copied rather than shared) ────────
@@ -280,9 +243,8 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
     let jwt_secret = "logbridge-poc-jwt-secret-do-not-reuse";
     let canary = "CANARY-4f27b3e6c1a94d9db0a5e3a8b1c2d7f0-DO-NOT-LEAK";
 
-    let stub_port = free_ipv6_loopback_port();
-    let stub_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    spawn_stub_upstream(stub_port, stub_seen.clone());
+    let stub = LocalhostUpstream::start(STUB_REPLY.into());
+    let stub_port = stub.port;
 
     let host = HostProc::start(&[
         ("RESTACT_JWT_SECRET", jwt_secret),
@@ -326,8 +288,8 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
     // Positive control: the canary DID travel — the whole point of the
     // feature under test, and proof this reproduction actually exercises the
     // real splice-and-send path rather than failing before it.
-    let seen = stub_seen.lock().expect("seen mutex").clone();
-    let seen = seen.unwrap_or_else(|| panic!("the stub upstream never received a request"));
+    let seen =
+        stub.requests().into_iter().next().unwrap_or_else(|| panic!("the stub upstream never received a request"));
     assert!(
         seen.contains(canary),
         "positive control failed: the stub upstream never saw the spliced canary header; \

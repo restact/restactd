@@ -127,7 +127,9 @@ repo = "https://github.com/astral-sh/ruff"
 commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
 path = "LICENSE"
 
-# Code that is in no Cargo.lock. The Rust standard library is in every binary, version-tied to rust-toolchain.toml. The
+# Code that is in no Cargo.lock. The Rust standard library is in every binary, version-tied to rust-toolchain.toml. Its
+# crates come from library/Cargo.lock at the Rust tag and their licences from each crate's Cargo.toml; the texts cover the ones not used under
+# Apache-2.0, and notices-fingerprint-check compares the names with the installed toolchain. The
 # runners also carry wasi-libc and compiler-rt from the WASI SDK pinned in release/versions.env; the SDK tarball ships no
 # licence files, so the texts come from the source commits of its submodules (wasi-sdk-24: wasi-libc b9ef79d7dbd4,
 # llvm-project 26a1d6601d72). check-notices fails when either version moves until the texts are renewed.
@@ -137,11 +139,27 @@ wasi-sdk = "24.0"
 
 [[toolchain.component]]
 name = "Rust standard library (std, core, alloc)"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 tie = "rust"
 file = "texts/rust-std.txt"
-sha256 = "1e879a87f7dba678f980f38d2d0792689939613c079e34fa17666db978058a46"
-source = "https://github.com/rust-lang/rust/tree/1.100.1: COPYRIGHT, LICENSE-MIT, LICENSE-APACHE"
+sha256 = "cb58b0c74a7aafa0ce44725de3c9c92e28083a8b75d5ca552142d1600ea1c5bd"
+source = "https://github.com/rust-lang/rust/tree/1.100.1: COPYRIGHT, LICENSE-MIT, LICENSE-APACHE, LICENSES/Unicode-3.0.txt, library/compiler-builtins/LICENSE.txt, library/compiler-builtins/libm/LICENSE.txt; https://crates.io/crates/memchr/2.8.3: LICENSE-MIT"
+
+[toolchain.component.crates]
+addr2line = "Apache-2.0 OR MIT"
+adler2 = "0BSD OR MIT OR Apache-2.0"
+cfg-if = "MIT OR Apache-2.0"
+compiler_builtins = "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)"
+gimli = "MIT OR Apache-2.0"
+hashbrown = "MIT OR Apache-2.0"
+libc = "MIT OR Apache-2.0"
+memchr = "Unlicense OR MIT"
+miniz_oxide = "MIT OR Zlib OR Apache-2.0"
+object = "Apache-2.0 OR MIT"
+rustc-demangle = "MIT OR Apache-2.0"
+wasip1 = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+wasip2 = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+wit-bindgen = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
 
 [[toolchain.component]]
 name = "wasi-libc (WASI SDK)"

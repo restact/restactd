@@ -161,7 +161,8 @@ expect pass "scripts/ci/lanes.txt + lanes.sh" scripts/ci/lanes.txt scripts/ci/la
 
 # --- synthetic known-good manifest, then one mutation per negative case ---
 T="$(mktemp -d "${TMPDIR:-/tmp}/test-lanes.XXXXXX")" || exit 2
-trap 'rm -rf "$T"' EXIT
+HOLDER=""
+trap '[ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null; rm -rf "$T"' EXIT
 good="$T/good.txt"
 {
   echo "warmup|spike-smoke|./scripts/spike-smoke.sh"
@@ -222,12 +223,29 @@ echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=18150"' >"$T/ports-mcp.sh"
 expect fail "negative: a block on the fixed mcp ports" "$good" "$T/ports-mcp.sh"
 
 # --- the runner fails closed (RESTACT_LANES_MANIFEST + RUNNER_TEMP point it at temp state; no host starts) ---
+# pick_lane_ports: set RUNNER_PORTS to four lane blocks on which nothing listens. A listener on a lane's port adds a
+# note to each entry's log, which breaks the exact line counts below. The bases stay under 32768, where Linux starts
+# handing out ports by itself, and above the fixed 18080-18196 mcp ports. The search starts at a block taken from this
+# script's pid, so two runs at once rarely pick the same one.
+RUNNER_PORTS=""
+pick_lane_ports() {
+  local b i
+  for ((i=0; i<100; i++)); do
+    b=$((21001 + ($$ + i) % 100 * 100))
+    if ( . scripts/lib/test-host.sh
+         for l in 0 10 20 30; do for p in 0 1 2 3; do ! test_host_port_in_use $((b+l+p)) || exit 1; done; done ); then
+      RUNNER_PORTS="warmup=$b A=$((b+10)) B=$((b+20)) C=$((b+30))"; return 0
+    fi
+  done
+  echo "FAIL runner: no free block of lane ports between 21001 and 31000"; exit 1
+}
 runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-output] [ENV=VAL ...]
   local desc="$1" want="$2" content="$3" pat="${4:-}" out rc
   shift 4
   printf '%s\n' "$content" >"$T/rm.txt"
+  pick_lane_ports
   # to a file, not $(...): a leaked background child would hold a command substitution's pipe open
-  env -u GITHUB_ACTIONS RUNNER_TEMP="$T/rt" RESTACT_LANES_PORTS="warmup=39171 A=39181 B=39191 C=39201" RESTACT_LANES_MANIFEST="$T/rm.txt" "$@" bash scripts/ci/lanes.sh >"$T/out.txt" 2>&1; rc=$?
+  env -u GITHUB_ACTIONS RUNNER_TEMP="$T/rt" RESTACT_LANES_PORTS="$RUNNER_PORTS" RESTACT_LANES_MANIFEST="$T/rm.txt" "$@" bash scripts/ci/lanes.sh >"$T/out.txt" 2>&1; rc=$?
   out="$(cat "$T/out.txt")"
   if [ "$want" = pass ] && [ "$rc" -ne 0 ]; then echo "FAIL runner: $desc (want exit 0, got $rc)"; printf '%s\n' "$out" | tail -8; fail=1
   elif [ "$want" = fail ] && [ "$rc" -eq 0 ]; then echo "FAIL runner: $desc (want non-zero, got 0)"; fail=1
@@ -360,6 +378,21 @@ for n in 1 200 202 2201; do has_line "line-$n" || { echo "FAIL over: line-$n is 
 has_line "line-201" && { echo "FAIL over: line-201 (the elided line) was printed"; cap_ok=0; }
 grep -qxF "$(marker 1 over)" "$T/out.txt" || { echo "FAIL over: no marker '$(marker 1 over)'"; cap_ok=0; }
 [ "$cap_ok" = 1 ] && echo "ok   replay: one line over the cap elides exactly one" || fail=1
+
+# Another process on a lane's port: the runner cases move to a free block, so the exact count holds.
+if command -v python3 >/dev/null 2>&1; then
+  pick_lane_ports; before="$RUNNER_PORTS"; held="${before#*A=}"; held="${held%% *}"
+  python3 -I -c 'import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(1)
+print("listening", flush=True); time.sleep(120)' "$held" >"$T/holder.out" 2>&1 & HOLDER=$!
+  for _ in $(seq 100); do grep -q listening "$T/holder.out" && break; sleep 0.1; done
+  runner "a suite log of 2200 lines while another process holds :$held" pass 'A|held|seq -f line-%g 1 2200' 'held PASS' RESTACT_LANES=3
+  if ! grep -q listening "$T/holder.out" || ! kill -0 "$HOLDER" 2>/dev/null; then echo "FAIL held port: nothing held :$held"; cat "$T/holder.out"; fail=1
+  elif [ "$RUNNER_PORTS" = "$before" ]; then echo "FAIL held port: the lanes still use the block of :$held"; fail=1
+  elif [ "$(wc -l <"$T/rt/lanes/A/held.log")" != 2200 ] || grep -q 'elided' "$T/out.txt"; then echo "FAIL held port: the log is not 2200 lines"; tail -3 "$T/rt/lanes/A/held.log"; fail=1
+  else echo "ok   held port: the lanes use another block and the log is exactly 2200 lines"; fi
+  kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null; HOLDER=""
+else echo "skip held port: no python3 here"; fi
 
 # --- the summary shows steal, never cgroup throttling: a hosted VM has no quota ---
 # The entry rewrites the fake counters, so the delta over its run is known: steal 100 of 1000 jiffies.

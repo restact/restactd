@@ -31,6 +31,10 @@ tie = "rust"
 file = "texts/rust-std.txt"
 sha256 = "b7840af4876d01777ec927e06db56678e3b00fd4c961167cac5fdca593af14cd"
 
+[toolchain.component.crates]
+memchr = "Unlicense OR MIT"
+rustc-demangle = "MIT OR Apache-2.0"
+
 [[toolchain.component]]
 name = "wasi-libc (WASI SDK)"
 license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"

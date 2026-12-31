@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Test stub for rustc (scripts/release/notices-test.sh): only the sysroot query of the standard library check.
+set -u
+[ "$*" = "--print sysroot" ] || { echo "rustc stub: unsupported $*" >&2; exit 2; }
+printf '%s\n' "${NOTICES_FIXTURES:?}/sysroot"
