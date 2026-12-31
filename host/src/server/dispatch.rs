@@ -1,5 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
+use crate::ancestry_guard::AccessorChoice;
 use crate::query_params::{builtin_refusal, property_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
 
@@ -403,6 +404,12 @@ async fn handle_act_inner(
             if let Some(signed_in) = object_read {
                 *signed_in = principal.subject.is_some();
             }
+            // Read and logged before any later refusal, so every operator request that carries a choice is on record.
+            let operator = ancestry_guard::is_operator_request(&state, &principal, deleg.is_some());
+            let choice = AccessorChoice::from_headers(&headers);
+            if operator && choice != AccessorChoice::None {
+                log_accessor_choice(choice, &method, &path, principal.label());
+            }
             // ADR-0100 C.8 (D8 (iii)): the data plane's own deciding
             // resolution.
             telemetry::decide_graft(
@@ -476,6 +483,10 @@ async fn handle_act_inner(
             if let Some(r) = bad_cascade.or_else(|| object_query_refusal(wants_sse, facet.map(String::as_str), &query))
             {
                 let resp = http_util::query_param_problem(&path, &r);
+                access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
+                return resp;
+            }
+            if let Some(resp) = accessor_choice_refusal(operator, choice, &method, &path) {
                 access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
                 return resp;
             }
@@ -581,7 +592,8 @@ async fn handle_act_inner(
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
-            if state.accessor_dispatch && principal.sub_scope.is_none() {
+            // An operator's `skip-accessor` goes to the stored engine without looking for one.
+            if state.accessor_dispatch && principal.sub_scope.is_none() && choice != AccessorChoice::Skip {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
@@ -604,6 +616,21 @@ async fn handle_act_inner(
                         }
                     }
                     if let Some((_, route)) = resolved {
+                        // An operator asks before writing through another's accessor. Unread facts ask too. The
+                        // answer is only early: the frame asks again on the definition it runs.
+                        let unchosen = operator && choice != AccessorChoice::Run && method != Method::GET;
+                        let marks = crate::request::EdgeMarks { operator_unchosen: unchosen, bare_read: false };
+                        if unchosen {
+                            let trusted = state.exec.trusted_authors();
+                            let ask = state.exec.verb_info(&route).is_none_or(|vi| {
+                                crate::policy::operator_must_choose(trusted, &principal, &vi.author_facts())
+                            });
+                            if ask {
+                                let resp = accessor_choice_required(&route);
+                                access_log(method.as_str(), &format!("/act/{path}"), &who, resp.status());
+                                return resp;
+                            }
+                        }
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
@@ -659,7 +686,7 @@ async fn handle_act_inner(
                                             write_scope.clone(),
                                             deadline.map(|d| d.0),
                                             query.clone(),
-                                            true,
+                                            crate::request::EdgeMarks { bare_read: true, ..marks },
                                         )
                                         .await
                                     }
@@ -680,7 +707,8 @@ async fn handle_act_inner(
                                             &state,
                                             &route,
                                             crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                                .with_query(query.clone()),
+                                                .with_query(query.clone())
+                                                .with_operator_unchosen(unchosen),
                                             principal,
                                             idem,
                                             body,
@@ -703,6 +731,7 @@ async fn handle_act_inner(
                                             write_scope.clone(),
                                             deadline.map(|d| d.0),
                                             query.clone(),
+                                            marks,
                                         )
                                         .await
                                     }
@@ -1039,7 +1068,7 @@ async fn handle_act_inner(
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                         query.clone(),
-                        false,
+                        Default::default(),
                     )
                     .await
                 };
@@ -1159,6 +1188,7 @@ async fn handle_act_inner(
                     write_scope.clone(),
                     deadline.map(|d| d.0),
                     query.clone(),
+                    Default::default(),
                 )
                 .await;
                 log_invocation_access("POST", &route, &who, resp.status());
@@ -1188,6 +1218,40 @@ async fn handle_act_inner(
         },
     };
     with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
+}
+
+/// An operator request that names a choice, whatever becomes of it (ADR-0031).
+fn log_accessor_choice(choice: AccessorChoice, method: &Method, path: &str, who: &str) {
+    tracing::info!(
+        target: telemetry::facade::TARGET_MGMT,
+        "operator accessor choice: {} by {} on {method} '{}'",
+        choice.entries(),
+        crate::egress::escape_field(who),
+        crate::egress::escape_field(path)
+    );
+}
+
+/// The refusal an accessor choice earns on its own, decided before anything runs (ADR-0031): `skip-accessor` from
+/// anyone but an operator, both values, or `skip-accessor` where there is no plain operation to go to.
+fn accessor_choice_refusal(operator: bool, choice: AccessorChoice, method: &Method, path: &str) -> Option<Response> {
+    let skips = matches!(choice, AccessorChoice::Skip | AccessorChoice::Both);
+    if !operator {
+        let detail = "skip-accessor is for an operator's own request";
+        return skips.then(|| problem(StatusCode::FORBIDDEN, "forbidden", detail.to_string(), path));
+    }
+    let detail = match choice {
+        AccessorChoice::Both => "send run-accessor or skip-accessor, not both",
+        AccessorChoice::Skip if !matches!(*method, Method::PUT | Method::DELETE) => {
+            "skip-accessor applies to PUT and DELETE only"
+        }
+        _ => return None,
+    };
+    Some(problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), path))
+}
+
+/// `403 forbidden` for an operator's object write that would run an accessor another owns or wrote. It names neither.
+fn accessor_choice_required(route: &str) -> Response {
+    problem(StatusCode::FORBIDDEN, "forbidden", crate::policy::accessor_choice_detail(route), route)
 }
 
 /// `400 invalid-input` for an `If-Match` / `If-None-Match` on a request whose

@@ -63,6 +63,8 @@ pub(crate) struct HttpEntry {
     target: String,
     /// Who sent a verified delivery. Only site checks see it; the delivery runs as anonymous (ADR-0221 D5).
     sender: Option<std::sync::Arc<crate::Principal>>,
+    /// An operator's own write that an accessor was handed without `run-accessor` (ADR-0031).
+    operator_unchosen: bool,
 }
 
 impl HttpEntry {
@@ -78,6 +80,7 @@ impl HttpEntry {
             verified: false,
             target: String::new(),
             sender: None,
+            operator_unchosen: false,
         }
     }
 
@@ -146,6 +149,12 @@ impl HttpEntry {
         Self { kind: EntryKind::Accessor, ..Self::new(method) }
     }
 
+    /// Mark an accessor entry as an operator's own write with no choice made (ADR-0031).
+    pub(crate) fn with_operator_unchosen(mut self, unchosen: bool) -> Self {
+        self.operator_unchosen = unchosen;
+        self
+    }
+
     /// The MCP facet's entry: the kind's method and no header fields, whatever a caller passes.
     pub(crate) fn facet(method: &str) -> Self {
         Self { kind: EntryKind::Facet, ..Self::new(method) }
@@ -210,13 +219,17 @@ impl HttpEntry {
             verified: self.verified,
             target: self.target.clone(),
             sender: self.sender.clone(),
+            operator_unchosen: self.operator_unchosen,
         }
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
     /// header fields, any other entry none.
     pub(crate) fn request_context(&self, headers: Vec<(String, String)>) -> RequestContext {
-        RequestContext::new(&self.method, if self.kind == EntryKind::Route { headers } else { Vec::new() })
+        let mut ctx =
+            RequestContext::new(&self.method, if self.kind == EntryKind::Route { headers } else { Vec::new() });
+        ctx.operator_unchosen = self.operator_unchosen;
+        ctx
     }
 
     /// The request's raw header fields, for a route entry that still holds them: what the verifier's
@@ -260,6 +273,11 @@ impl HttpEntry {
     /// An accessor answering a `GET` of a bare object path.
     pub(crate) fn is_bare_read(&self) -> bool {
         self.kind == EntryKind::Accessor && self.method == "GET"
+    }
+
+    /// An operator's own write that accessor dispatch handed over with no choice made.
+    pub(crate) fn is_operator_unchosen(&self) -> bool {
+        self.operator_unchosen
     }
 
     /// The entry's account, if the edge set one.

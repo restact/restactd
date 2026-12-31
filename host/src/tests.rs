@@ -417,6 +417,9 @@ mod handed_down_delete_tests;
 /// The matcher `inherited` in an object's own `read` list (ADR-0062).
 #[cfg(test)]
 mod inherited_matcher_tests;
+/// An operator's object write asks before it runs another's accessor (ADR-0031).
+#[cfg(test)]
+mod operator_accessor_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
@@ -640,6 +643,9 @@ pub(crate) mod blob_write_tests;
 /// ADR-0119 D1-D6: the verified compile cache (in-process).
 #[cfg(test)]
 pub(crate) mod compile_cache_tests;
+/// A conditional read of a binary value loads the bytes only for an answer that needs them.
+#[cfg(test)]
+mod conditional_binary_read_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 pub(crate) mod invocation_memory_tests;

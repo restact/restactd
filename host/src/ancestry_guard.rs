@@ -1,5 +1,5 @@
 //! The ancestor-creation guard's shared vocabulary (restact#292): the switch, the origin of a
-//! creating write, the operator-exemption signal and the one refusal text. The decision
+//! creating write, the operator header and the one refusal text. The decision
 //! itself is `ExecCtx::guard_creation` (`wasm_exec/ancestry.rs`).
 
 use crate::store::AttrsExt;
@@ -11,9 +11,12 @@ use crate::auth::Principal;
 /// The `restact_code` of every refusal.
 pub(crate) const CLAIM_CODE: &str = "ancestor-claim";
 
-/// The request header a direct operator request carries to be exempt, and its only value.
+/// The header of an operator's own request, a comma-separated list (ADR-0118), and its entry that exempts from this
+/// guard.
 pub(crate) const SIGNAL_HEADER: &str = "x-restact-operator-exempt";
 pub(crate) const SIGNAL_VALUE: &str = "ancestor-claim";
+const RUN_ACCESSOR: &str = "run-accessor";
+const SKIP_ACCESSOR: &str = "skip-accessor";
 
 /// Whether the guard applies, and whether it also counts verb definitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,21 +94,65 @@ impl CreateOrigin {
     }
 }
 
-/// The origin of a direct request's creating writes: exempt when the caller is one of the
-/// `RESTACT_ADMIN_REOWN` subjects, is neither sub-scoped nor under delegation, and the request
-/// carries the signal.
+/// Whether a request is an operator's own: one of the `RESTACT_ADMIN_REOWN` subjects, neither sub-scoped nor under
+/// delegation.
+pub(crate) fn is_operator_request(state: &AppState, principal: &Principal, delegated: bool) -> bool {
+    state.reown_policy.as_ref().is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
+        && principal.sub_scope.is_none()
+        && !delegated
+}
+
+/// Whether any field line of the operator header lists `entry`. Entries nobody asks for are ignored.
+fn signalled(headers: &HeaderMap, entry: &str) -> bool {
+    headers
+        .get_all(SIGNAL_HEADER)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|b| *b == b','))
+        .any(|e| e.trim_ascii() == entry.as_bytes())
+}
+
+/// What the operator header says about accessor dispatch (ADR-0031).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessorChoice {
+    None,
+    Run,
+    Skip,
+    Both,
+}
+
+impl AccessorChoice {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> AccessorChoice {
+        match (signalled(headers, RUN_ACCESSOR), signalled(headers, SKIP_ACCESSOR)) {
+            (false, false) => AccessorChoice::None,
+            (true, false) => AccessorChoice::Run,
+            (false, true) => AccessorChoice::Skip,
+            (true, true) => AccessorChoice::Both,
+        }
+    }
+
+    /// The header entries the choice stands for.
+    pub(crate) fn entries(self) -> &'static str {
+        match self {
+            AccessorChoice::None => "",
+            AccessorChoice::Run => RUN_ACCESSOR,
+            AccessorChoice::Skip => SKIP_ACCESSOR,
+            AccessorChoice::Both => "run-accessor, skip-accessor",
+        }
+    }
+}
+
+/// The origin of a direct request's creating writes: exempt when an operator's own request carries the signal.
 pub(crate) fn operator_origin(
     state: &AppState,
     headers: &HeaderMap,
     principal: &Principal,
     delegated: bool,
 ) -> CreateOrigin {
-    let Some(subs) = state.reown_policy.as_ref() else { return CreateOrigin::REQUEST };
-    if !subs.iter().any(|s| s.matches(principal, "")) || principal.sub_scope.is_some() || delegated {
+    if !is_operator_request(state, principal, delegated) {
         return CreateOrigin::REQUEST;
     }
-    let signalled = headers.get(SIGNAL_HEADER).and_then(|v| v.to_str().ok()) == Some(SIGNAL_VALUE);
-    CreateOrigin::Request { operator_exempt: signalled, signal_absent: !signalled }
+    let exempt = signalled(headers, SIGNAL_VALUE);
+    CreateOrigin::Request { operator_exempt: exempt, signal_absent: !exempt }
 }
 
 /// Whether an anchor object's stored attributes name `def_owner` as its owner. An absent object has

@@ -542,8 +542,8 @@ fn c1_data_sites_read_with_the_data_ceiling() {
     exec.object_put_blob("media/c1", &who, "image/png", body.clone(), None).unwrap();
     let sha = sha256_hex(&body);
     rec.reset();
-    match exec.object_get_repr("media/c1", &who) {
-        crate::executors::ObjectRepr::Binary { bytes, .. } => assert_eq!(bytes, body),
+    match exec.object_get_repr("media/c1", &who, None) {
+        crate::executors::ObjectRepr::Binary { bytes, .. } => assert_eq!(bytes, Some(body)),
         _ => panic!("the data-plane GET must serve the value"),
     }
     assert_eq!(rec.maxes_of(&sha), vec![data_ceiling()], "the data-plane GET reads with RESTACT_MAX_BLOB_BYTES");
@@ -573,7 +573,7 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
     planted.insert("$blob-size".to_string(), serde_json::Value::from("5"));
     mem.put_attrs("media/big", &planted).unwrap();
     assert!(
-        matches!(exec.object_get_repr("media/big", &who), crate::executors::ObjectRepr::Integrity),
+        matches!(exec.object_get_repr("media/big", &who, None), crate::executors::ObjectRepr::Integrity),
         "the data-plane GET of an oversize blob is the integrity answer (500 damaged), not the bytes"
     );
     match exec.object_get_blob_checked("media/big", &who) {

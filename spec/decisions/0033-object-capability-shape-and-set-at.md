@@ -54,8 +54,9 @@ shared by the data plane (`WasmtimeExecutor::object_put` delegates) and `set-at`
 write is gated **exactly as a data-plane `PUT /act/<path>` by the same caller** — the cross-object
 write-policy intersection. A verb is never a confused deputy: it can only write what its
 runs-as-caller principal could write directly. `set-at` additionally rejects the reserved `@`/`$`
-namespaces (a verb may not set another object's `$policy`/`$owner` or forge `@shared` state) and
-`shared`-scoped declared properties (write those through a bound verb's `set`). The runs-as-caller
+namespaces (a verb may not set another object's `$policy`/`$owner` or forge `@shared` state),
+`shared`-scoped declared properties (write those through a bound verb's `set`) and every path under the
+connector prefix ([ADR-0094](0094-mediated-outbound-call.md) D1). The runs-as-caller
 principal must hold the target object's `write` grant (first-writer-owns and the creation gate
 unchanged) **and** the property's ACL — the ACL only narrows (ADR-0112). The `shared` arm of `get-at`
 is likewise read-gated by the object's `read`.

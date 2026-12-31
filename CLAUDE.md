@@ -185,7 +185,7 @@ below are the ones a session can break by not knowing them:
 - **The bridge scopes other principals' actions (ADR-0190).** With a bearer, `restact mcp`'s default `RESTACT_MCP_FOREIGN_ACTIONS=read-only` sends another principal's actions with `Restact-Write-Scope: none`, and refuses them on a host that lacks `invocation-write-scope` or the ownership marker. A fixture that tests the host's own answers through the bridge sets `allow`.
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without `RESTACT_SECRETS_URL`
   (or an embedder's `HostBuilder::secret_lookup`), or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
-  entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
+  entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`. A verb's write under the prefix is `422` `connector-birth-ungoverned`, whoever it runs as, so a fixture creates and changes a connector with a direct `PUT`.
 - **External subjects are restricted.** A subject from OIDC or the trusted identity header is
   refused `401` when it starts with a `RESTACT_RESERVED_SUBJECT_PREFIXES` / `reserve_subject_prefix`
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`

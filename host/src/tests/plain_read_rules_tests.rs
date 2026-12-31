@@ -143,7 +143,7 @@ pub(super) fn reader(s: &Set) -> Box<dyn FnOnce() -> Got + Send> {
                 Ok(found) => got(found.as_ref().and_then(|(a, _)| a.get(MEMBER))),
                 Err(e) => refusal(&e),
             },
-            Place::Repr => match ctx.object_get_repr(&asked, &bob) {
+            Place::Repr => match ctx.object_get_repr(&asked, &bob, None) {
                 ObjectRepr::Json(a, _) => got(a.get(MEMBER)),
                 ObjectRepr::Absent => Got::Nothing,
                 ObjectRepr::Fault => Got::Other,

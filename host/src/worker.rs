@@ -124,10 +124,11 @@ fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, Invoke
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
-/// reply can tell the parent (ADR-0161 D21). `bare_read` is the parent's: a check that skips object reads skips this.
-pub(crate) fn run_with_request_marks<R>(bare_read: bool, f: impl FnOnce() -> R) -> (R, RequestMarks) {
+/// reply can tell the parent (ADR-0161 D21). `edge` is the parent's: what only its HTTP edge knows.
+pub(crate) fn run_with_request_marks<R>(edge: request::EdgeMarks, f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let mut ctx = request::RequestContext::new("", Vec::new());
-    ctx.bare_read = bare_read;
+    ctx.bare_read = edge.bare_read;
+    ctx.operator_unchosen = edge.operator_unchosen;
     let ctx = Arc::new(ctx);
     let r = request::with_request(ctx.clone(), f);
     let marks = RequestMarks {
@@ -141,7 +142,7 @@ pub(crate) fn run_with_request_marks<R>(bare_read: bool, f: impl FnOnce() -> R) 
 /// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
 #[cfg(test)]
 pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let (r, marks) = run_with_request_marks(false, f);
+    let (r, marks) = run_with_request_marks(Default::default(), f);
     (r, marks.unknown_outcome)
 }
 
@@ -570,8 +571,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
         };
         let scope_refusal = required_refusal.or(scope_refusal);
+        let edge = request::EdgeMarks { bare_read: req.bare_read, operator_unchosen: req.operator_unchosen };
         let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) =
-            run_with_request_marks(req.bare_read, || {
+            run_with_request_marks(edge, || {
                 delegation::with_invoke_actor(req.actor, || {
                     delegation::with_firing(req.firing, || {
                         delegation::with_firing_target_owner(req.firing_target_owner, || {

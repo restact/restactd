@@ -64,7 +64,7 @@ const VIEW: &str =
 const SELF_JUDGED: &str = "`readers_can_read` judges its own read, which WRAPPED asserts";
 
 const REVIEWED: &[Reviewed] = &[
-    Reviewed { file: "wasm_exec.rs", function: "bound_write_target", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "bound_target_refusal", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "copy_value", calls: &["rules_if_shared_at"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "is_shared_now", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
