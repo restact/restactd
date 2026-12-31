@@ -43,7 +43,7 @@ pub enum Seg {
 }
 
 /// Test-only work counters: how many `Seg` equality checks, `pattern_matches` calls, entry visits
-/// (`Entries::iter`, `Entries::indexed`) and trie nodes met by a look-up of a concrete path the current thread made.
+/// (`Entries::iter`, `iter_all`, `indexed`) and trie nodes met by a look-up of a concrete path the current thread made.
 /// They count comparisons, never time, so a test pins a cost shape without a clock.
 #[cfg(test)]
 pub(crate) mod work {
@@ -73,7 +73,7 @@ pub(crate) mod work {
         PATTERN_MATCH.with(Cell::get)
     }
 
-    /// Entries read since the last reset: each one of a scan, and each one an index names.
+    /// Entries counted since the last reset: each step of `iter` and `iter_all`, and each `indexed` call.
     pub(crate) fn entry_visit() -> u64 {
         ENTRY_VISIT.with(Cell::get)
     }
@@ -556,7 +556,8 @@ impl<S: Held + Default> Node<S> {
         }
     }
 
-    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it.
+    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it, a literal child before the
+    /// wildcard: `Entries::walk` depends on that order.
     fn covering<'a>(&'a self, concrete: &[&str], depth: usize, each: &mut impl FnMut(usize, &'a S)) {
         #[cfg(test)]
         work::NODE_VISIT.with(|c| c.set(c.get() + 1));
@@ -574,21 +575,6 @@ impl<S: Held + Default> Node<S> {
     fn all<'a>(&'a self, each: &mut impl FnMut(&'a S)) {
         each(&self.slots);
         self.lits.values().chain(self.wild.as_deref()).for_each(|c| c.all(each));
-    }
-}
-
-impl Node {
-    /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
-    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); a native
-    /// outranks an upload at one pattern (ADR-0052).
-    fn best(&self, concrete: &[&str]) -> Option<u64> {
-        #[cfg(test)]
-        work::NODE_VISIT.with(|c| c.set(c.get() + 1));
-        let Some((head, rest)) = concrete.split_first() else { return self.slots[1].or(self.slots[0]) };
-        if let Some(s) = self.lits.get(*head).and_then(|c| c.best(rest)) {
-            return Some(s);
-        }
-        self.wild.as_ref()?.best(rest)
     }
 }
 
@@ -703,12 +689,6 @@ impl Entries {
         self.by_stamp.get(&stamp)
     }
 
-    /// The entry that resolves `verb` at exactly the concrete `concrete` (one ancestor level).
-    fn best(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        let stamp = self.roots.get(verb)?.best(concrete)?;
-        self.by_stamp.get(&stamp)
-    }
-
     fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
         let root = self.roots.get_mut(verb)?;
         let sibling = root.at(path).and_then(|n| n.slots[usize::from(!native)]);
@@ -747,9 +727,19 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`, walking up the ancestry.
+    /// The definition that answers `verb` on `concrete`: the deepest one. At one depth `covering` meets the literal
+    /// child before the wildcard at each segment, so the first met wins (the leftmost-literal rule, see `rank`); a
+    /// native outranks an upload at one pattern (ADR-0052). One pass, however deep the path is.
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        (0..=concrete.len()).rev().find_map(|anc_len| self.best(&concrete[..anc_len], verb))
+        let mut won: Option<(usize, u64)> = None;
+        self.roots.get(verb)?.covering(concrete, 0, &mut |depth, [uploaded, native]| {
+            if let Some(stamp) = native.or(*uploaded) {
+                if won.is_none_or(|(d, _)| depth > d) {
+                    won = Some((depth, stamp));
+                }
+            }
+        });
+        self.by_stamp.get(&won?.1)
     }
 
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
@@ -2996,6 +2986,13 @@ mod tests {
         let (met, most) = (work::node_visit(), (NAMES * DEPTH + 3) as u64);
         assert!(met >= DEPTH as u64, "control: the nodes are counted, {met}");
         assert!(met <= most, "{met} nodes met, at most {most}");
+
+        // A definition far above the path, under a name that also has a deep pattern.
+        r.insert("", "v0", dv(VerbKind::Action));
+        work::reset();
+        assert!(r.resolve(&format!("{above}/mine"), "v0").is_some());
+        let met = work::node_visit();
+        assert!((1..=DEPTH as u64).contains(&met), "resolve met {met} nodes, at most {DEPTH}");
     }
 
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
