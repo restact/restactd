@@ -4,7 +4,7 @@
 //! Two writers share one property, `totals`, on `<b>/state`: this module (the
 //! host, via [`ExecCtx::write_host_row`]'s `If-Match`) and an embedder's
 //! own CAS'd writer (a data-plane `If-Match` `PUT`, or a verb-tier `set-at-if`,
-//! [`ExecCtx::object_set_at_if`]) — both use the same write
+//! [`ExecCtx::object_set_at_if_since`]) — both use the same write
 //! core and so serialize on the SAME per-object write lock
 //! (ADR-0061). Every function here reads the object fresh, mutates only the
 //! sub-members ADR-0095 D6 enumerates, carries every other sub-member (and every

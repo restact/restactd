@@ -114,6 +114,10 @@ Design points:
 - **State whose verb is already gone.** The delete also clears `@shared` state stored at the object's own
   path, or at a pattern anchored at it, when its verb is already gone. State stays where a native verb at
   that path declares a `shared` property.
+  A commit stores a `shared` value only while a definition at that path still declares the name `shared`.
+  Without one the call is refused: with the refusal of the rule that covers the name now, if that rule refuses
+  the caller, else `unavailable`. Under `RESTACT_ISOLATION=process` on the filesystem store, the worker checks
+  the declarations it loaded at its start.
 - **A path that holds no object.** In a coupled mode, a DELETE of it removes the verbs still anchored there when
   the caller may manage every one of them; otherwise it answers `404`. It is refused `409` where the DELETE of
   an object there would be (ADR-0217, [ADR-0222](0222-a-closed-data-property-is-kept.md)). That DELETE also
