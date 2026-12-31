@@ -642,3 +642,85 @@ async fn pg_bytes_of_another_name_replace_no_data_blob() {
     }
     s.release_blob_pins(&sc::scope(&t), None).unwrap();
 }
+
+// ---- a write set of several rows --------------------------------------------------------------
+
+/// A store whose statements are counted.
+fn tapped(url: &str) -> (super::test_support::StatementTap, Arc<dyn Store>) {
+    let tap = super::test_support::StatementTap::new(url);
+    let s = node(&tap.url, None);
+    (tap, s)
+}
+
+const UPSERT: &str = "INSERT INTO object_attrs";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_batch_writes_its_rows_in_one_statement() {
+    let Some(url) = url("pg_a_batch_writes_its_rows_in_one_statement") else { return };
+    let _scope = scope(1);
+    let t = tag("onestatement");
+    let (tap, s) = tapped(&url);
+    let paths: Vec<String> = (0..6).map(|i| sc::p(&t, &format!("p{i}"))).collect();
+    let row = |i: usize, round: i64| {
+        let mut row = sc::plain();
+        row.insert("n".to_string(), (i as i64 + round).into());
+        row
+    };
+    for round in [0, 100] {
+        let rows: Batch = paths.iter().enumerate().map(|(i, p)| (p.clone(), row(i, round))).collect();
+        tap.take("");
+        s.put_attrs_batch(&rows).unwrap();
+        let sent = tap.take(UPSERT);
+        assert_eq!(sent.len(), 1, "six rows took {sent:#?}");
+        for (path, row) in &rows {
+            assert_eq!(&s.get_attrs(path).unwrap(), row, "{path}");
+        }
+    }
+    let (kept, gone) = paths.split_at(3);
+    let rows: Batch = kept.iter().map(|p| (p.clone(), row(7, 0))).collect();
+    tap.take("");
+    s.put_delete_batch(&rows, gone).unwrap();
+    assert_eq!(tap.take(UPSERT).len(), 1, "with deletions");
+    assert!(gone.iter().all(|p| s.get_attrs(p).unwrap().is_empty()));
+    assert!(rows.iter().all(|(p, row)| &s.get_attrs(p).unwrap() == row));
+    sc::finish(&*s, &t, &paths);
+}
+
+/// A path written twice in one set ends as its last write, and the blob its first write named is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_batch_that_repeats_a_path_applies_its_writes_in_order() {
+    let Some(url) = url("pg_a_batch_that_repeats_a_path_applies_its_writes_in_order") else { return };
+    let _scope = scope(1);
+    let t = tag("repeats");
+    let (tap, s) = tapped(&url);
+    let (h1, h2) = (sc::blob(&t, "h1"), sc::blob(&t, "h2"));
+    let (p, q, r) = (sc::p(&t, "p"), sc::p(&t, "q"), sc::p(&t, "r"));
+    for h in [&h1, &h2] {
+        s.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "hold")).unwrap();
+    }
+    let rows =
+        [(p.clone(), sc::row(&h1)), (q.clone(), sc::plain()), (p.clone(), sc::row(&h2)), (r.clone(), sc::plain())];
+    tap.take("");
+    s.put_attrs_batch(&rows).unwrap();
+    assert_eq!(tap.take(UPSERT).len(), 2, "one statement up to the repeated path and one from it");
+    assert_eq!(s.get_attrs(&p).unwrap(), sc::row(&h2));
+    assert_eq!((s.get_attrs(&q).unwrap(), s.get_attrs(&r).unwrap()), (sc::plain(), sc::plain()));
+    s.release_blob_pins(&sc::scope(&t), None).unwrap();
+    sc::assert_gone(&*s, &h1, "no row names it");
+    sc::assert_kept(&*s, &h2, "the last write names it");
+    sc::finish(&*s, &t, &[p, q, r]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_batch_that_names_an_absent_blob_is_refused_whole() {
+    let Some(url) = url("pg_a_batch_that_names_an_absent_blob_is_refused_whole") else { return };
+    let _scope = scope(1);
+    let t = tag("absentblob");
+    let s = node(&url, None);
+    let absent = sc::blob(&t, "never stored");
+    let paths = [sc::p(&t, "p"), sc::p(&t, "q"), sc::p(&t, "r")];
+    let rows = [(paths[0].clone(), sc::plain()), (paths[1].clone(), sc::row(&absent)), (paths[2].clone(), sc::plain())];
+    let e = s.put_attrs_batch(&rows).expect_err("a row names a blob that is not stored");
+    assert!(crate::store::is_blob_gone_fault(&e) && e.to_string().contains(&absent.sha), "{e}");
+    assert!(paths.iter().all(|p| s.get_attrs(p).unwrap().is_empty()), "a row of the refused set was written");
+}
