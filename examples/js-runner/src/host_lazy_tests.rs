@@ -1,4 +1,4 @@
-//! The host-capability globals are lazy (restactd#2863): each is built on the first read, after script code has run, so a cell
+//! The host-capability globals are lazy: each is built on the first read, after script code has run, so a cell
 //! here either pins what a script can observe of them or proves that a build consults nothing the script can replace.
 use super::console_tests::take;
 use super::web_text_tests::{js, js_heap};
@@ -52,7 +52,7 @@ fn answer(top: &str, body: &str) -> String {
 /// The host globals built by a run of `body`, in the order they were built.
 fn built_by(body: &str) -> String {
     lazy::take_built();
-    let _ = js(body);
+    js(body);
     let host: Vec<&str> = lazy::take_built().into_iter().filter(|n| NAMES.split(',').any(|h| h == *n)).collect();
     host.join(",")
 }
@@ -130,6 +130,7 @@ fn a_frozen_sealed_or_closed_global_object_keeps_every_host_global() {
     // `invoke` is defined by the script itself, so it exists before the object is closed.
     assert_eq!(answer("Object.preventExtensions(globalThis);", state), want("wec"));
     assert_eq!(answer("Object.seal(globalThis);", state), want("we-"));
+    assert_eq!(answer("Object.freeze(globalThis);", state), want("-e-"));
     let frozen = "Object.defineProperty(globalThis, 'log', { writable: false, configurable: false });";
     let one = "var d = Object.getOwnPropertyDescriptor(globalThis, 'log'); return [typeof d.value, d.writable, d.enumerable, d.configurable].join();";
     assert_eq!(answer(frozen, one), "function,false,true,false");
@@ -222,40 +223,86 @@ fn a_read_builds_that_global_once_and_no_other() {
 }
 
 /// A build that meets the end of the heap ends the call as any other refusal does: no catch clause runs, and no half-built
-/// namespace is seen.
+/// namespace is seen. The catch clause would read `publish`, which records a build.
 #[test]
 fn a_build_that_runs_out_of_heap_ends_the_call() {
     const HEAP: usize = 2 * 1024 * 1024;
     let call = |filler: usize, read: &str| {
-        js_heap(&format!("var f = 'x'.repeat({filler}); try {{ {read} }} catch (e) {{ return 'caught'; }}"), HEAP)
+        lazy::take_built();
+        let r = js_heap(
+            &format!("var f = 'x'.repeat({filler}); try {{ {read} }} catch (e) {{ publish; return 'caught'; }}"),
+            HEAP,
+        );
+        assert!(!lazy::take_built().contains(&"publish"), "a catch clause ran: {filler} {read}");
+        r
     };
-    // The largest filler that still fits when the call builds nothing.
-    let (mut fits, mut over) = (0, HEAP);
-    while over - fits > 64 {
+    for (name, last, members) in [("obj", "shapeAt", 22), ("caller", "subjectKind", 9), ("console", "error", 5)] {
+        // The largest filler that still fits when the call builds nothing.
+        let (mut fits, mut over) = (0, HEAP);
+        while over - fits > 64 {
+            let mid = (fits + over) / 2;
+            if call(mid, "return 'x';").is_ok() {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        // From there down, each step leaves the build a little more room, until all of it fits.
+        let (mut stopped, mut built) = (0, 0);
+        for spare in (0..32 * 1024).step_by(256) {
+            match call(
+                fits - spare,
+                &format!("return typeof {name} + Object.keys({name}).length + typeof {name}.{last};"),
+            ) {
+                Ok(v) => {
+                    assert_eq!(v, format!("object{members}function"), "{name}: {spare} bytes to spare");
+                    built += 1;
+                }
+                Err((code, message)) => {
+                    assert_eq!(
+                        (code.as_str(), message.as_str()),
+                        ("memory-limit", "script heap limit exceeded"),
+                        "{name}: {spare} bytes to spare"
+                    );
+                    stopped += 1;
+                }
+            }
+        }
+        assert!(stopped > 2 && built > 2, "{name}: the sweep must cross the build: {stopped} stopped, {built} built");
+    }
+}
+
+/// At the last frames the script stack allows, a build gives the whole namespace or the call ends as an overflow does.
+#[test]
+fn a_build_at_the_end_of_the_stack_is_whole_or_ends_the_call() {
+    let call = |depth: usize, leaf: &str| {
+        run(
+            script(&format!("function r(n) {{ return n ? r(n - 1) : {leaf}; }}"), &format!("return '' + r({depth});"))
+                .as_bytes(),
+            b"",
+        )
+        .map(|v| String::from_utf8(v).unwrap())
+        .map_err(|e| (e.code, e.message))
+    };
+    let (mut fits, mut over) = (0, 1 << 20);
+    while over - fits > 1 {
         let mid = (fits + over) / 2;
-        if call(mid, "return 'x';").is_ok() {
+        if call(mid, "0").is_ok() {
             fits = mid;
         } else {
             over = mid;
         }
     }
-    // From there down, each step leaves the build a little more room, until all of it fits.
-    let (mut stopped, mut built) = (0, 0);
-    for spare in (0..32 * 1024).step_by(256) {
-        match call(fits - spare, "return typeof obj + Object.keys(obj).length + typeof obj.shapeAt;") {
+    let overflow = call(over, "0").unwrap_err();
+    let mut whole = 0;
+    for spare in 0..16 {
+        match call(fits - spare, "typeof obj + Object.keys(obj).length + typeof obj.shapeAt") {
             Ok(v) => {
-                assert_eq!(v, "object22function", "{spare} bytes to spare");
-                built += 1;
+                assert_eq!(v, "object22function", "{spare} frames to spare");
+                whole += 1;
             }
-            Err((code, message)) => {
-                assert_eq!(
-                    (code.as_str(), message.as_str()),
-                    ("memory-limit", "script heap limit exceeded"),
-                    "{spare} bytes to spare"
-                );
-                stopped += 1;
-            }
+            Err(e) => assert_eq!(e, overflow, "{spare} frames to spare"),
         }
     }
-    assert!(stopped > 2 && built > 2, "the sweep must cross the build: {stopped} stopped, {built} built");
+    assert!(whole > 2, "{whole} built");
 }

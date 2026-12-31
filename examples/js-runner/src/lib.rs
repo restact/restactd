@@ -214,7 +214,7 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
-/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
+/// script with every global defined, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
 /// cap at a size where a trivial script still runs.
 const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
@@ -1303,23 +1303,11 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     Ok(obj.into_value())
 }
 
-/// llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
-/// ONE bounded, synchronous, text-only model completion through a
-/// governed connector object, named by `req.connector`. Present in every
-/// runner build from the `llm` import on (the runner's world is the SUPERSET
-/// `plugin-object-compose-event-llm-http-handler`), exactly like `publish`/`obj.*` — a
-/// script on an OLDER runner build (bound to a verb deployed before this
-/// change) sees no `llm` global at all, since that runner's own compiled
-/// code never installs one; presence tracks the RUNNER a verb is bound to,
-/// not a per-script declaration. Actual authority is still the host's:
-/// `llm::Host::complete` (host/src/wasm_exec.rs) additionally refuses an
-/// ungranted verb (`forbidden`), a `function` frame (`forbidden-side-
-/// effect`, D4), and a process-isolation worker (`typed-call-unavailable-
-/// under-isolation`, D7) before ever reaching the connector. Every refusal
-/// throws with the SAME `HOST_ERR_TAG`-tagged code+detail shape every other
-/// host-capability error here does (D3's own js-runner-binding note: "a
-/// refusal throws with `.message` carrying the stable code prefix exactly
-/// as `obj.setAtIf`'s `precondition-failed` does").
+/// llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3): one bounded, synchronous, text-only
+/// model completion through the governed connector object `req.connector` names. The global is always there; the authority is
+/// the host's. `llm::Host::complete` refuses an ungranted verb (`forbidden`), a `function` frame (`forbidden-side-effect`, D4)
+/// and a process-isolation worker (`typed-call-unavailable-under-isolation`, D7) before it reaches the connector, and each
+/// refusal throws with the same tagged code and detail as every other host error here.
 fn llm_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let llm_obj = Object::new(ctx.clone())?;
     member(
