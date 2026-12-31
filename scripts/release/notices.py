@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 try:
     import tomllib
@@ -30,6 +31,11 @@ ELECTION_PRODUCTS = ("restactd", "restactd-full", "restact", "restact-conformanc
 LICENSEISH = ("license", "licence", "copying", "notice", "unlicense", "copyright")
 LLVM_MARK = "LLVM Exceptions to the Apache 2.0 License"
 JS_TARGET = "wasm32-wasip2"
+# Libraries of a Rust toolchain that need no name in the notices: the standard library's own crates (rust-std.txt covers
+# them), and those that only tests, proc macros and profiling builds link.
+STD_OWN = {"alloc", "core", "panic_abort", "panic_unwind", "rustc_std_workspace_alloc", "rustc_std_workspace_core",
+           "rustc_std_workspace_std", "std", "std_detect", "sysroot", "unwind"}
+STD_NOT_SHIPPED = {"getopts", "proc_macro", "profiler_builtins", "rustc_literal_escaper", "test"}
 
 
 class Refusal(Exception):
@@ -209,7 +215,22 @@ def load_texts(ctx):
             for k in ("repo", "commit", "path"):
                 if not e.get(k):
                     die("texts.toml [[text]] for %s records no %s of the vendored file" % (e["crate"], k))
+    for c in t.get("toolchain", {}).get("component", []):
+        if c.get("tie") == "rust" and not c.get("crates"):
+            die("texts.toml: the Rust standard library section names no crates: list the ones it is built with")
     return t
+
+
+def std_crates(texts):
+    return {n: lic for c in texts.get("toolchain", {}).get("component", []) for n, lic in c.get("crates", {}).items()}
+
+
+def std_sentence(crates):
+    return textwrap.fill(
+        "The Rust standard library is built with these crates, and an artifact contains the ones its target uses: %s. "
+        "A crate that offers Apache-2.0 as a choice is used under Apache-2.0."
+        % ", ".join("%s (%s)" % (n, crates[n]) for n in sorted(crates)),
+        width=100, break_long_words=False, break_on_hyphens=False)
 
 
 def toml_key(k):
@@ -665,6 +686,8 @@ def render(art, gdatas, texts, base, ctx, tcache, llvm_text):
     out += ["TOOLCHAIN COMPONENTS", ""]
     for c in comps:
         out.append("%s %s: %s" % (c["name"], ver[c["tie"]], c["license"]))
+        if c.get("crates"):
+            out.append(std_sentence(c["crates"]))
     for c in comps:
         out += ["", RULE, "%s %s" % (c["name"], ver[c["tie"]]), RULE, clean(read_text(ctx.n(c["file"]))).rstrip("\n")]
     return "\n".join(out) + "\n"
@@ -919,9 +942,30 @@ def check_mode(ctx):
 
 # ---- fingerprint-check and graph-check ---------------------------------------------------------------------------------
 
+def check_std_crates(ctx, texts):
+    """The notices name every crate in the installed toolchain's standard library, for each installed target we ship."""
+    named = {n.replace("-", "_") for n in std_crates(texts)} | STD_OWN | STD_NOT_SHIPPED
+    libs = os.path.join(run(["rustc", "--print", "sysroot"], cwd=ctx.root).decode().strip(), "lib", "rustlib")
+    seen = set()
+    for t in TARGETS + ["wasm32-wasip1", JS_TARGET]:
+        d = os.path.join(libs, t, "lib")
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            m = re.match(r"^lib(.+)-[0-9a-f]+\.rlib$", f)
+            if not m:
+                continue
+            seen.add(t)
+            if m.group(1) not in named:
+                err("the Rust standard library for %s contains crate %s, which texts.toml does not name: add it with its licence "
+                    "and text, then run make notices" % (t, m.group(1)))
+    if JS_TARGET not in seen or not seen & set(TARGETS):
+        err("%s lacks the Rust standard library of %s or of every release target: its crates cannot be checked against texts.toml"
+            % (libs, JS_TARGET))
+
+
 def fingerprint_check(ctx, target):
     deny = load_deny(ctx)
     base = load_base(ctx, deny)
+    check_std_crates(ctx, load_texts(ctx))
     fpp = ctx.n("fingerprint.txt")
     if not os.path.isfile(fpp):
         die("release/notices/fingerprint.txt is missing: run make notices")
