@@ -27,7 +27,7 @@ pub(crate) const PAIRWISE_QUERY_CAP: usize = 256;
 /// Covers a legal call tree (compose depth 8 times fan-out 16, wasm_exec.rs) plus the two runners;
 /// the one deadline bounds the rest. One answer is in flight at a time.
 pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
-/// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
+/// The first step in which a payload that is not an answer is read; each later step is at most what has arrived.
 const READ_CHUNK: usize = 64 * 1024;
 
 /// How far a granted `commit` request moves the kill deadline past its arrival (ADR-0185): long enough for a slow disk to
@@ -165,20 +165,32 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
     if payload_len > cap {
         return Err(FrameError::TooLarge { ty, len: payload_len, cap });
     }
-    // Grow by what is about to be read, never by the claimed length: a peer that claims a large frame
-    // and sends little costs one chunk, not the claim.
     let mut payload = Vec::new();
-    let mut chunk = vec![0u8; payload_len.min(READ_CHUNK)];
-    while payload.len() < payload_len {
-        let want = (payload_len - payload.len()).min(READ_CHUNK);
-        match r.read(&mut chunk[..want]) {
-            Ok(0) => return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into())),
-            Ok(n) => payload.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
+    read_payload(r, ty, payload_len, &mut payload)?;
+    Ok(Frame { ty, payload })
+}
+
+/// Reads `len` bytes, already checked against the cap, into `payload`.
+pub(crate) fn read_payload<R: Read>(
+    r: &mut R,
+    ty: FrameType,
+    len: usize,
+    payload: &mut Vec<u8>,
+) -> Result<(), FrameError> {
+    while payload.len() < len {
+        let left = len - payload.len();
+        // Only the server writes an answer, so its length is trusted and taken at once. Any other frame grows by at
+        // most what has arrived: a peer that claims a large frame and sends little costs one chunk, not the claim.
+        let step = match ty {
+            FrameType::Answer => left,
+            _ => left.min(payload.len().max(READ_CHUNK)),
+        };
+        payload.try_reserve_exact(step).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        if r.by_ref().take(step as u64).read_to_end(payload)? < step {
+            return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
         }
     }
-    Ok(Frame { ty, payload })
+    Ok(())
 }
 
 /// A reply frame as a worker writes it, for tests that stand in for a worker.
@@ -307,10 +319,40 @@ impl Answer {
     }
 }
 
-/// What the worker reads: the same answer with the tail as the buffer it arrived in.
+/// An answer's tail, read in place: the buffer that arrived and where the tail starts in it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tail {
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Tail {
+    /// The tail alone; this moves its bytes to the front of the buffer.
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        self.buf.drain(..self.at);
+        self.buf
+    }
+}
+
+impl std::ops::Deref for Tail {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.at..]
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<u8>> for Tail {
+    fn from(buf: Vec<u8>) -> Self {
+        Tail { buf, at: 0 }
+    }
+}
+
+/// What the worker reads: the same answer with the tail in the buffer it arrived in.
 #[derive(Debug)]
 pub(crate) enum DecodedAnswer {
-    Ok { id: u64, fields: Value, tail: Vec<u8> },
+    Ok { id: u64, fields: Value, tail: Tail },
     Err { id: u64, code: String },
 }
 
@@ -368,9 +410,9 @@ pub(crate) fn encode_answer(a: Answer, cap: usize) -> Result<EncodedAnswer, Fram
     Ok(EncodedAnswer { prefix, tail })
 }
 
-/// Splits the payload in place: the JSON is parsed off its front and the tail stays in the buffer
-/// that arrived, never copied out.
-pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameError> {
+/// Splits the payload in place: the JSON is parsed off its front and the tail stays where it arrived,
+/// neither copied nor moved.
+pub(crate) fn decode_answer(raw: Vec<u8>) -> Result<DecodedAnswer, FrameError> {
     let json_len = raw
         .first_chunk::<4>()
         .map(|b| u32::from_be_bytes(*b) as usize)
@@ -384,8 +426,7 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
     let id = v.get("id").and_then(Value::as_u64).ok_or(FrameError::Malformed("answer has no integer id"))?;
     let ok = v.get("ok").and_then(Value::as_bool).ok_or(FrameError::Malformed("answer has no ok flag"))?;
     if ok {
-        raw.drain(..json_end);
-        return Ok(DecodedAnswer::Ok { id, fields: v, tail: raw });
+        return Ok(DecodedAnswer::Ok { id, fields: v, tail: Tail { buf: raw, at: json_end } });
     }
     let code =
         v.get("code").and_then(Value::as_str).ok_or(FrameError::Malformed("ok:false answer has no code"))?.to_string();
@@ -700,7 +741,7 @@ pub(crate) mod site {
     }
 
     impl VerdictFields {
-        fn read(answer: DecodedAnswer) -> Result<(Self, Vec<u8>), FrameError> {
+        fn read(answer: DecodedAnswer) -> Result<(Self, super::Tail), FrameError> {
             let DecodedAnswer::Ok { fields, tail, .. } = answer else {
                 return Err(FrameError::Malformed("a verdict is never an error answer"));
             };
@@ -771,7 +812,7 @@ pub(crate) mod site {
                 }
                 within(FrameType::Answer, tail.len(), MAX_REQUEST_BODY_BYTES)?;
                 Ok(PrepareVerdict::Accepted {
-                    input: fields.input.then_some(tail),
+                    input: fields.input.then(|| tail.into_vec()),
                     max_bytes: fields.max_bytes,
                     ticket,
                 })

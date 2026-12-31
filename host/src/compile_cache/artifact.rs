@@ -4,21 +4,22 @@
 //! A hit reads the entry and `reseal`s a copy K -> K_b, which verifies the tag under K first, so bytes that
 //! did not carry a valid K tag are never re-tagged. The first hit of a digest is also opened here, because a worker
 //! has no instance pool to refuse what the server's would. A miss compiles through the parent's own scheduler and
-//! compile child, stores under K, then serves a K_b copy of what it stored. One flight per sha for a first ask;
+//! compile child, stores under K, then serves a K_b copy of what it stored. The K_b copies of entries read from
+//! disk are kept, up to a number of bytes, each only while its file is unchanged. One flight per sha for a first ask;
 //! reloads share the scheduler's ring item instead, so askers of one sha share a compile either way.
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use restact_cwasm::CacheKey;
 
 use super::lazy::{
     verified, Flights, LazyCompiler, LazyFailure, Lead, Prepared, ReadFault, Reloaded, Role, Shared, Unbuilt,
 };
-use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
+use super::{open_entry, read_entry, CompileCache, Stamp, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
 
@@ -49,6 +50,7 @@ pub(crate) struct ArtifactStats {
     pub file_reads: u64,
     pub entries_checked: u64,
     pub memo_hits: u64,
+    pub hot_bytes: usize,
     pub opens: u64,
 }
 
@@ -74,6 +76,17 @@ pub(crate) const ANSWER_HEAD_MAX: usize = 8 * 1024;
 /// records pinned, so the memo does not grow with the pins.
 pub(crate) const MEMO_MAX_ENTRIES: usize = 4;
 
+/// The most bytes of ordinary components' K_b entries kept in memory: a few hundred small ones, or several of a
+/// few megabytes.
+pub(crate) const HOT_MAX_BYTES: usize = 64 << 20;
+
+/// One entry may take this fraction of the bound, so that one large component cannot push out every other.
+const HOT_ENTRY_SHARE: usize = 2;
+
+/// How long before the read a file must have changed for its entry to be kept: file times are coarse, and a second
+/// change within one tick would leave the same stamp.
+pub(crate) const SETTLED_AFTER: Duration = Duration::from_millis(100);
+
 /// The most digests whose open is remembered. Past it those not in use are forgotten, which costs each one more open.
 const VETTED_MAX: usize = 65_536;
 
@@ -82,6 +95,76 @@ const VETTED_MAX: usize = 65_536;
 /// keep the parent compiling and verifying for an ask with no deadline: past it the worker is told to retry.
 /// Waiting on another flight, which does no work for the asker, is not counted.
 pub(crate) const AGAIN_MAX: usize = 3;
+
+/// K_b entries of ordinary components, least recently used out first. Every one was read from its file, verified
+/// under K and taken by this server's engine, and is served only while that file still has the stamp it had then.
+struct Hot {
+    held: HashMap<[u8; 32], HotEntry>,
+    bytes: usize,
+    bound: usize,
+    uses: u64,
+    settled_after: Duration,
+}
+
+struct HotEntry {
+    entry: Arc<[u8]>,
+    stamp: Stamp,
+    used: u64,
+}
+
+impl Hot {
+    fn new() -> Self {
+        Hot { held: HashMap::new(), bytes: 0, bound: HOT_MAX_BYTES, uses: 0, settled_after: SETTLED_AFTER }
+    }
+
+    fn holds(&self, digest: &[u8; 32]) -> bool {
+        self.held.contains_key(digest)
+    }
+
+    /// The entry if it was read from a file with this stamp. Any other is let go and returned as the error, so that
+    /// the caller frees it after the lock.
+    fn get(&mut self, digest: &[u8; 32], stamp: Option<&Stamp>) -> Result<Arc<[u8]>, Option<Arc<[u8]>>> {
+        let Some(e) = self.held.get_mut(digest) else { return Err(None) };
+        if Some(&e.stamp) != stamp {
+            return Err(self.remove(digest));
+        }
+        self.uses += 1;
+        e.used = self.uses;
+        Ok(e.entry.clone())
+    }
+
+    fn remove(&mut self, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
+        let e = self.held.remove(digest)?;
+        self.bytes -= e.entry.len();
+        Some(e.entry)
+    }
+
+    /// Whether an entry of this size read at `read_at` may be kept.
+    fn takes(&self, len: usize, stamp: &Stamp, read_at: SystemTime) -> bool {
+        len <= self.bound / HOT_ENTRY_SHARE
+            && read_at.duration_since(stamp.changed()).is_ok_and(|age| age >= self.settled_after)
+    }
+
+    /// Returns what was let go, so that the caller frees it after the lock.
+    #[must_use]
+    fn keep(&mut self, digest: &[u8; 32], entry: &Arc<[u8]>, stamp: Stamp) -> Vec<Arc<[u8]>> {
+        let mut gone: Vec<_> = self.remove(digest).into_iter().collect();
+        if self.bytes + entry.len() > self.bound {
+            let mut by_use: Vec<_> = self.held.iter().map(|(d, e)| (e.used, *d)).collect();
+            by_use.sort_unstable();
+            for (_, oldest) in by_use {
+                gone.extend(self.remove(&oldest));
+                if self.bytes + entry.len() <= self.bound {
+                    break;
+                }
+            }
+        }
+        self.uses += 1;
+        self.bytes += entry.len();
+        self.held.insert(*digest, HotEntry { entry: entry.clone(), stamp, used: self.uses });
+        gone
+    }
+}
 
 /// One digest's verdict: whether this server's own engine took its artifact, `None` before it was asked. Held
 /// locked while the engine opens it.
@@ -95,6 +178,8 @@ pub(crate) struct ArtifactServer {
     /// K_b entries of pinned runners, which every worker asks for, at most `MEMO_MAX_ENTRIES`. Shared, so a
     /// lookup clones a pointer under the lock and copies the bytes outside it.
     memo: Mutex<HashMap<String, Arc<[u8]>>>,
+    /// The other entries in use, bounded in bytes. They are tied to this server's K, K_b and engine by living in it.
+    hot: Mutex<Hot>,
     /// The verdict on each digest asked for. An entry can be older than the engine's limits
     /// (stored under another memory ceiling, or while the pool could not be reserved), and the fingerprint does
     /// not cover them.
@@ -158,6 +243,7 @@ impl ArtifactServer {
             boot,
             flights: Arc::default(),
             memo: Mutex::new(HashMap::new()),
+            hot: Mutex::new(Hot::new()),
             vetted: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             warned_no_cache: AtomicBool::new(false),
@@ -204,8 +290,28 @@ impl ArtifactServer {
             file_reads: c.file_reads.load(Ordering::Relaxed),
             entries_checked: c.entries_checked.load(Ordering::Relaxed),
             memo_hits: c.memo_hits.load(Ordering::Relaxed),
+            hot_bytes: self.hot.lock_safe().bytes,
             opens: c.opens.load(Ordering::Relaxed),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hot_bound(&self, bytes: usize) {
+        self.hot.lock_safe().bound = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_settled_after(&self, after: Duration) {
+        self.hot.lock_safe().settled_after = after;
+    }
+
+    /// Runs `change` on an entry's file as if the entry had been read after it.
+    #[cfg(test)]
+    pub(crate) fn age_hot(&self, sha: &str, change: impl FnOnce()) {
+        change();
+        let file = open_entry(&self.entry_path(self.lazy.cache.as_deref().unwrap(), sha)).unwrap().unwrap();
+        let stamp = Stamp::of(&file.metadata().unwrap());
+        self.hot.lock_safe().held.get_mut(&parse_digest(sha).unwrap()).expect("held").stamp = stamp;
     }
 
     /// Serve `sha`. Blocking: run it on a blocking thread. `ring_key` is the parent's own principal's ring key
@@ -236,7 +342,7 @@ impl ArtifactServer {
                 return Answer::Entry(e);
             }
             if let Some(e) = self.cached(cache, sha, &digest) {
-                break Answer::Entry(e.into());
+                break Answer::Entry(e);
             }
             match self.flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
@@ -307,13 +413,14 @@ impl ArtifactServer {
         let path = self.entry_path(cache, sha);
         let mut found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
         bump(&self.counters.file_reads);
-        bump(&self.counters.entries_checked);
         if !self.vet(cache, &path, digest, &found.bytes) {
             return None;
         }
         // Verified under K before it carries a K_b tag: bytes an attacker wrote are never re-tagged.
         let mut copy = std::mem::take(&mut found.bytes);
-        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy).ok()?;
+        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy)
+            .map(|()| bump(&self.counters.entries_checked))
+            .ok()?;
         Some((copy, found))
     }
 
@@ -349,13 +456,49 @@ impl ArtifactServer {
         vetted.entry(*digest).or_default().clone()
     }
 
-    /// The disk hit: the entry file re-tagged. A tag failure is ADR-0119 D5, so it is no hit and the miss path
-    /// overwrites the entry.
-    fn cached(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    /// The disk hit: the entry kept from an earlier ask, else the entry file re-tagged. A tag failure is ADR-0119 D5,
+    /// so it is no hit and the miss path overwrites the entry.
+    fn cached(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
+        if let Some(entry) = self.hot(cache, sha, digest) {
+            return Some(entry);
+        }
         let (entry, found) = self.tagged(cache, sha, digest)?;
         bump(&self.counters.hits);
         cache.hits.fetch_add(1, Ordering::Relaxed);
-        cache.refresh_loaded(&found.file, found.mtime, digest);
+        let entry: Arc<[u8]> = entry.into();
+        // Recording the use changes the file's times, so its stamp is already out of date.
+        let recorded = cache.refresh_loaded(&found.file, found.mtime, digest);
+        if !recorded && !cache.is_pinned(sha) {
+            let mut hot = self.hot.lock_safe();
+            let gone =
+                hot.takes(entry.len(), &found.stamp, found.read_at).then(|| hot.keep(digest, &entry, found.stamp));
+            drop(hot);
+            drop(gone);
+        }
+        Some(entry)
+    }
+
+    /// The entry kept in memory, if its file is still the one it was read from. A file that is gone, replaced or
+    /// changed in any way takes the ordinary path, so an eviction or damage on disk has the effect it has without it.
+    fn hot(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<Arc<[u8]>> {
+        #[cfg(test)]
+        if self.hide_entries.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !self.hot.lock_safe().holds(digest) {
+            return None;
+        }
+        let now = open_entry(&self.entry_path(cache, sha)).ok().flatten().and_then(|f| Some((f.metadata().ok()?, f)));
+        let stamp = now.as_ref().map(|(md, _)| Stamp::of(md));
+        let kept = self.hot.lock_safe().get(digest, stamp.as_ref());
+        let entry = kept.ok()?;
+        bump(&self.counters.memo_hits);
+        cache.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some((md, file)) = &now {
+            // The bound removes the entries used longest ago, so this use counts too. It changes the stamp, so an
+            // entry in use is read and verified again after each recorded use.
+            cache.refresh_loaded(file, md.modified().unwrap_or(SystemTime::UNIX_EPOCH), digest);
+        }
         Some(entry)
     }
 
@@ -381,7 +524,7 @@ impl ArtifactServer {
     ) -> Led {
         // A flight that ended between this caller's miss and its election has stored the entry.
         if let Some(e) = self.cached(cache, sha, digest) {
-            return Led::Done(Answer::Entry(e.into()), Some(Shared::Built));
+            return Led::Done(Answer::Entry(e), Some(Shared::Built));
         }
         if let Some(f) = self.lazy.remembered(digest) {
             return Led::Done(Answer::Failed(f.clone()), Shared::of_failure(&f));
@@ -421,7 +564,7 @@ impl ArtifactServer {
             Reloaded::Shared(Shared::Failed(f)) => (Answer::Failed(f), None),
             Reloaded::Shared(Shared::Unread(fault)) => (unread(&fault), Some(Shared::Unread(fault))),
             Reloaded::Shared(_) => match self.cached(cache, sha, digest) {
-                Some(e) => (Answer::Entry(e.into()), Some(Shared::Built)),
+                Some(e) => (Answer::Entry(e), Some(Shared::Built)),
                 None => return Self::again(run),
             },
             Reloaded::Built(b) => {
@@ -438,7 +581,7 @@ impl ArtifactServer {
                     None if opened => {
                         drop(lease);
                         match self.cached(cache, sha, digest) {
-                            Some(e) => (Answer::Entry(e.into()), Some(Shared::Built)),
+                            Some(e) => (Answer::Entry(e), Some(Shared::Built)),
                             None => return Self::again(run),
                         }
                     }

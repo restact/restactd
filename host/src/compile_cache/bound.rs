@@ -937,17 +937,18 @@ impl CompileCache {
     // ----------------------------------------------------------------------------------- recency
 
     /// A verified load from `file` at `mtime`: record the use in the entry's time when it is ten
-    /// seconds or more away (in either direction, so a clock step cannot invert the order).
-    pub(super) fn refresh_loaded(&self, file: &std::fs::File, mtime: SystemTime, digest: &[u8; 32]) {
+    /// seconds or more away (in either direction, so a clock step cannot invert the order). Whether it was recorded.
+    pub(super) fn refresh_loaded(&self, file: &std::fs::File, mtime: SystemTime, digest: &[u8; 32]) -> bool {
         if self.read_only() {
-            return;
+            return false;
         }
         let apart = SystemTime::now().duration_since(mtime).unwrap_or_else(|e| e.duration());
         if apart < REFRESH_EVERY {
-            return;
+            return false;
         }
-        let _ = rustix::fs::futimens(file, &touch_now());
+        let touched = rustix::fs::futimens(file, &touch_now()).is_ok();
         self.record_use(digest);
+        touched
     }
 
     fn record_use(&self, digest: &[u8; 32]) {

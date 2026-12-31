@@ -405,7 +405,7 @@ fn default_key(root: &Path) -> Result<CacheKey, String> {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompileCacheStats {
-    /// A verified entry was loaded.
+    /// A verified entry was loaded, or served from the copy kept in memory.
     pub hits: u64,
     /// No entry existed; the component was compiled.
     pub misses: u64,
@@ -929,19 +929,56 @@ struct Found {
     bytes: Vec<u8>,
     file: std::fs::File,
     mtime: SystemTime,
+    /// The file as it was before the read, and when that was.
+    stamp: Stamp,
+    read_at: SystemTime,
 }
 
-/// `Ok(None)`: no entry. `Err`: an entry exists but cannot be used.
-fn read_entry(path: &Path, cap: u64) -> Result<Option<Found>, String> {
-    let file = match std::fs::OpenOptions::new()
+/// What tells one state of an entry file from another without reading it. The kernel sets the change time on every
+/// write, rename and time change, and no call sets it to a chosen value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(md: &std::fs::Metadata) -> Self {
+        Stamp {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            modified: (md.mtime(), md.mtime_nsec()),
+            changed: (md.ctime(), md.ctime_nsec()),
+        }
+    }
+
+    fn changed(&self) -> SystemTime {
+        let (secs, nanos) = self.changed;
+        SystemTime::UNIX_EPOCH + Duration::new(secs.try_into().unwrap_or(0), nanos.try_into().unwrap_or(0))
+    }
+}
+
+/// `Ok(None)`: no entry. The final component is never followed, and a pipe never blocks.
+fn open_entry(path: &Path) -> Result<Option<std::fs::File>, String> {
+    match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(path)
     {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("unreadable: {e}")),
-    };
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("unreadable: {e}")),
+    }
+}
+
+/// `Ok(None)`: no entry. `Err`: an entry exists but cannot be used.
+fn read_entry(path: &Path, cap: u64) -> Result<Option<Found>, String> {
+    let Some(file) = open_entry(path)? else { return Ok(None) };
+    let read_at = SystemTime::now();
     let md = file.metadata().map_err(|e| format!("unreadable: {e}"))?;
     if !md.is_file() {
         return Err("not a regular file".to_string());
@@ -952,7 +989,7 @@ fn read_entry(path: &Path, cap: u64) -> Result<Option<Found>, String> {
     let mut buf = Vec::with_capacity(md.len() as usize);
     (&file).take(cap + 1).read_to_end(&mut buf).map_err(|e| format!("unreadable: {e}"))?;
     let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    Ok(Some(Found { bytes: buf, file, mtime }))
+    Ok(Some(Found { bytes: buf, file, mtime, stamp: Stamp::of(&md), read_at }))
 }
 
 /// Create (if absent) and open the private subdirectory `name` of `parent` without following a

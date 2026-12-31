@@ -17,9 +17,9 @@ use crate::frames::site::{
     SCOPES_HEAD_CAP, SITE_FRAME_CAP, SITE_HEAD_CAP,
 };
 use crate::frames::{
-    answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, serve_exchange, write_frame,
-    Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query, QueryBudget, QueryKind,
-    ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
+    answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, read_payload, serve_exchange,
+    write_frame, Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query,
+    QueryBudget, QueryKind, ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
 use crate::http_verb::response::MAX_HEADER_BYTES;
 use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_REQUEST_CAP};
@@ -339,7 +339,7 @@ fn answer_ok_round_trips_json_and_raw_tail() {
     assert_eq!(&bytes[4 + jl..], &[0, 255, 1]);
     match decode_answer(bytes).unwrap() {
         DecodedAnswer::Ok { id, fields, tail } => {
-            assert_eq!((id, tail), (9, vec![0, 255, 1]));
+            assert_eq!((id, &tail[..]), (9, &[0u8, 255, 1][..]));
             assert_eq!(fields["len"], 3);
         }
         other => panic!("{other:?}"),
@@ -420,11 +420,13 @@ fn an_answer_tail_is_shared_not_copied() {
 fn decode_answer_leaves_the_tail_in_the_buffer_it_arrived_in() {
     let tail = vec![9u8; 4096];
     let raw = wire(Answer::Ok { id: 1, fields: json!({}), tail: tail.clone().into() });
-    let cap_before = raw.capacity();
+    let arrived = raw.as_ptr_range();
     match decode_answer(raw).unwrap() {
         DecodedAnswer::Ok { tail: got, .. } => {
-            assert_eq!(got, tail);
-            assert_eq!(got.capacity(), cap_before, "split in place, no second buffer");
+            assert_eq!(&got[..], &tail[..]);
+            // The end of the tail is the end of the buffer: a tail moved to the front would end earlier.
+            assert_eq!(got.as_ptr_range().end, arrived.end, "the tail was moved or copied");
+            assert_eq!(got.into_vec(), tail, "taken as a vector it is the same bytes");
         }
         other => panic!("{other:?}"),
     }
@@ -500,7 +502,7 @@ fn queries_are_answered_in_order_then_the_reply_ends_the_exchange() {
             let f = read_frame(&mut stdin_r, cap(1 << 20)).unwrap();
             assert_eq!(f.ty, FrameType::Answer);
             match decode_answer(f.payload).unwrap() {
-                DecodedAnswer::Ok { id: got, tail, .. } => assert_eq!((got, tail), (id, vec![id as u8; 3])),
+                DecodedAnswer::Ok { id: got, tail, .. } => assert_eq!((got, &tail[..]), (id, &[id as u8; 3][..])),
                 other => panic!("{other:?}"),
             }
         }
@@ -1091,6 +1093,63 @@ fn a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer() {
     assert!(*widest.lock().unwrap() <= 64 * 1024, "asked to fill {} bytes", widest.lock().unwrap());
 }
 
+fn a_frame_from_the_worker_is_never_given_more_room_than_has_arrived() {
+    // Every type a worker may send: the room offered to a read is at most what already came, or one chunk.
+    struct Watch {
+        inner: Cursor<Vec<u8>>,
+        over: Option<(usize, usize)>,
+    }
+    impl Read for Watch {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let came = (self.inner.position() as usize).saturating_sub(5);
+            if buf.len() > came.max(64 * 1024) {
+                self.over = Some((buf.len(), came));
+            }
+            self.inner.read(buf)
+        }
+    }
+    let body = vec![3u8; 1 << 20];
+    for ty in ALL_TYPES.into_iter().filter(|t| *t != FrameType::Answer) {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, ty, &body).unwrap();
+        let mut r = Watch { inner: Cursor::new(wire), over: None };
+        assert_eq!(read_frame(&mut r, cap(1 << 20)).unwrap().payload, body, "{ty:?}");
+        assert_eq!(r.over, None, "{ty:?}: (offered, arrived)");
+    }
+}
+
+fn a_claimed_length_reserves_no_memory_for_what_never_arrives() {
+    let worker = [FrameType::Forfeit, FrameType::Mark];
+    for ty in ALL_TYPES.into_iter().chain(worker).filter(|t| *t != FrameType::Answer) {
+        for sent in [0, 10, 64 * 1024, 200 * 1024] {
+            let mut got = Vec::new();
+            let err = read_payload(&mut Cursor::new(vec![1u8; sent]), ty, 64 << 20, &mut got).unwrap_err();
+            assert!(matches!(&err, FrameError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof), "{err:?}");
+            let most = (2 * sent).max(64 * 1024);
+            assert!(got.capacity() <= most, "{ty:?}: {sent} bytes came, {} reserved", got.capacity());
+        }
+    }
+}
+
+fn an_answer_is_read_into_one_buffer_of_its_own_size() {
+    // Only the server writes an answer, so its length, once under the cap, is the buffer's size: no regrowth.
+    let body = vec![5u8; (1 << 20) + 17];
+    let mut wire = Vec::new();
+    write_frame(&mut wire, FrameType::Answer, &body).unwrap();
+    let widest = Arc::new(Mutex::new(0usize));
+    let mut r = WidestRead { inner: Cursor::new(wire.clone()), widest: widest.clone() };
+    let f = read_frame(&mut r, cap(2 << 20)).unwrap();
+    assert_eq!(f.payload.capacity(), body.len());
+    // Reads wider than one chunk: the buffer was not grown chunk by chunk.
+    assert!(*widest.lock().unwrap() > 64 * 1024, "widest read: {}", widest.lock().unwrap());
+    assert_eq!(f.payload, body);
+    // Over the cap it is refused from the header, and cut short it is an end of file, as for any type.
+    assert!(matches!(read_frame(&mut Cursor::new(wire.clone()), cap(1 << 20)), Err(FrameError::TooLarge { .. })));
+    wire.pop();
+    let err = read_frame(&mut Cursor::new(wire), cap(2 << 20)).unwrap_err();
+    assert!(matches!(&err, FrameError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof), "{err:?}");
+}
+
 fn an_interrupted_read_is_retried_and_the_frame_still_arrives() {
     struct InterruptOnce {
         inner: Cursor<Vec<u8>>,
@@ -1181,6 +1240,9 @@ fn the_reader_runs_claiming_read_frame_cases() {
     crate::tests::test_support::run_cases!(
         the_reader_runs_a_bounded_number_of_frames_ahead,
         a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer,
+        a_frame_from_the_worker_is_never_given_more_room_than_has_arrived,
+        a_claimed_length_reserves_no_memory_for_what_never_arrives,
+        an_answer_is_read_into_one_buffer_of_its_own_size,
         an_interrupted_read_is_retried_and_the_frame_still_arrives,
         a_large_frame_arrives_whole_through_small_reads,
         a_worker_that_stalls_before_replying_ends_at_the_deadline,
@@ -1307,7 +1369,7 @@ fn an_ask_writes_one_query_and_returns_the_answer_with_its_id_and_tail() {
     let DecodedAnswer::Ok { fields, tail, .. } = got else { panic!("expected ok:true: {got:?}") };
     assert_eq!(fields["outcome"], "entry");
     assert_eq!(fields["sha"], sha_body(1)["sha"], "the answer is the one to this query");
-    assert_eq!(tail, b"ENTRY-BYTES", "the tail comes back intact");
+    assert_eq!(&tail[..], b"ENTRY-BYTES", "the tail comes back intact");
     let written = wire.0.lock().unwrap().clone();
     let mut r = Cursor::new(&written);
     let f = read_frame(&mut r, cap(1 << 20)).unwrap();
@@ -2280,7 +2342,7 @@ fn an_answer_of_another_shape_is_refused() {
     let ok = |mut fields: serde_json::Value, tail: &[u8]| {
         fields["id"] = json!(1);
         fields["ok"] = json!(true);
-        DecodedAnswer::Ok { id: 1, fields, tail: tail.to_vec() }
+        DecodedAnswer::Ok { id: 1, fields, tail: tail.to_vec().into() }
     };
     let refused = || DecodedAnswer::Err { id: 1, code: "internal".into() };
     for bad in [

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use restact_cwasm::{open, reseal, CacheKey, Error, Fingerprint};
 use sha2::{Digest, Sha256};
 
-use crate::compile_cache::artifact::{Answer, ArtifactServer, AskClass};
+use crate::compile_cache::artifact::{Answer, ArtifactServer, AskClass, SETTLED_AFTER};
 use crate::compile_cache::lazy::{LazyCompiler, Negative};
 use crate::compile_cache::sched::{LazyNegativeCache, Lease, Scheduler};
 use crate::compile_cache::CompileCache;
@@ -382,21 +382,248 @@ fn the_pinned_runner_is_served_from_the_memo() {
     assert_eq!(r.spawned(), 1, "only the seed compiled");
 }
 
-fn an_unpinned_sha_is_never_memoized() {
+/// Asks for `bytes` once and returns the entry, which must open under this boot's key.
+fn ask_ok(r: &Rig, s: &ArtifactServer, bytes: &[u8]) -> Vec<u8> {
+    let (blob, _) = blob_of(bytes);
+    let e = entry(s.answer(&hex_of(bytes), AskClass::First, "alice", soon(), &blob));
+    assert_eq!(r.opens(s.boot_key(), bytes, &e), Ok(()));
+    e
+}
+
+/// Makes the entry of `bytes` one the server keeps: changed long enough ago, and with no use to record for 19 s.
+fn settle(r: &Rig, bytes: &[u8]) {
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(9);
+    std::fs::File::open(r.entry_path(bytes)).unwrap().set_modified(ahead).unwrap();
+    std::thread::sleep(SETTLED_AFTER + Duration::from_millis(50));
+}
+
+/// Reads, checked entries and memo answers so far.
+fn counts(s: &ArtifactServer) -> (u64, u64, u64) {
+    let st = s.stats();
+    assert_eq!(st.file_reads, st.entries_checked, "every entry read passed its check: {st:?}");
+    (st.file_reads, st.entries_checked, st.memo_hits)
+}
+
+fn a_second_ask_of_an_ordinary_sha_reads_and_verifies_nothing() {
     let r = rig(2);
     let bytes = wat_unique(11);
-    let sha = hex_of(&bytes);
     r.seed(&bytes);
+    settle(&r, &bytes);
     let s = r.server();
+    let first = ask_ok(&r, &s, &bytes);
     let (blob, _) = blob_of(&bytes);
-    let _ = entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
-    let _ = entry(s.answer(&sha, AskClass::Reload, "alice", soon(), &blob));
+    let second = entry(s.answer(&hex_of(&bytes), AskClass::Reload, "bob", soon(), &blob));
+    assert_eq!(first, second);
+    assert_eq!(counts(&s), (1, 1, 1));
+    assert_eq!(s.stats().hot_bytes, first.len());
+    let other = r.server();
+    let theirs = ask_ok(&r, &other, &bytes);
+    assert_eq!(r.opens(s.boot_key(), &bytes, &theirs), Err(Error::Tag), "one boot's entry is no other boot's");
+    assert_eq!(counts(&other), (1, 1, 0));
+}
+
+fn a_hot_entry_whose_file_is_gone_is_not_served() {
+    let r = rig(2);
+    let bytes = wat_unique(12);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    std::fs::remove_file(r.entry_path(&bytes)).unwrap();
+    let a = s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &|_| Ok(None));
+    assert!(matches!(a, Answer::Missing), "a deleted component whose entry was evicted: {a:?}");
+    assert_eq!(s.stats().hot_bytes, 0, "and its bytes are let go");
+    let before = r.spawned();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(r.spawned(), before + 1, "with the component back it is compiled again");
+}
+
+fn a_hot_entry_damaged_on_disk_is_recompiled_and_overwritten() {
+    let r = rig(2);
+    let bytes = wat_unique(13);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    let path = r.entry_path(&bytes);
+    // Same file, same length, one bit: only the times tell.
+    let mut bad = std::fs::read(&path).unwrap();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    let before = r.spawned();
+    let (blob, _) = blob_of(&bytes);
+    let again = entry(s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &blob));
     let st = s.stats();
-    assert_eq!(
-        (st.file_reads, st.entries_checked, st.memo_hits),
-        (2, 2, 0),
-        "each ask of an ordinary sha reads and checks the entry: {st:?}"
-    );
+    assert!(st.file_reads > 1 && st.entries_checked == 1, "the damaged file is read and passes no check: {st:?}");
+    assert_eq!(r.opens(s.boot_key(), &bytes, &again), Ok(()));
+    assert_eq!(r.spawned(), before + 1, "the damage is found on the next ask");
+    assert_eq!(r.opens(r.k(), &bytes, &std::fs::read(&path).unwrap()), Ok(()), "and the entry is written again");
+    assert_eq!(s.stats().memo_hits, 0);
+}
+
+fn a_change_that_puts_the_modification_time_back_is_still_seen() {
+    let r = rig(2);
+    let bytes = wat_unique(14);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    let path = r.entry_path(&bytes);
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bad = std::fs::read(&path).unwrap();
+    bad[0] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    let before = r.spawned();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((r.spawned(), s.stats().memo_hits), (before + 1, 0));
+}
+
+fn a_replaced_file_is_read_and_verified_again() {
+    let r = rig(2);
+    let bytes = wat_unique(15);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    let path = r.entry_path(&bytes);
+    let copy = path.with_extension("copy");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    let before = r.spawned();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((counts(&s), r.spawned()), ((2, 2, 0), before), "the good copy is a disk hit, not a memo answer");
+}
+
+fn a_file_written_just_now_is_served_but_not_kept() {
+    let r = rig(2);
+    let bytes = wat_unique(16);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    s.set_settled_after(Duration::from_secs(3600));
+    let _ = ask_ok(&r, &s, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(counts(&s), (2, 2, 0), "a second change could carry the same time");
+    assert_eq!(s.stats().hot_bytes, 0);
+    s.set_settled_after(SETTLED_AFTER);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert!(s.stats().hot_bytes > 0);
+}
+
+fn a_use_that_is_recorded_makes_the_next_ask_verify_again() {
+    let r = rig(2);
+    let bytes = wat_unique(17);
+    r.seed(&bytes);
+    let path = r.entry_path(&bytes);
+    let old = std::time::SystemTime::now() - Duration::from_secs(11);
+    let age = || std::fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    let mtime = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    age();
+    std::thread::sleep(SETTLED_AFTER + Duration::from_millis(50));
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert!(mtime() > old, "the use is recorded in the entry's time");
+    assert_eq!(s.stats().hot_bytes, 0, "the file changed after it was read");
+    settle(&r, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(counts(&s), (2, 2, 1));
+    // A memo answer records the use too, or the bound would remove the busiest entries first.
+    s.age_hot(&hex_of(&bytes), age);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(counts(&s), (2, 2, 2));
+    assert!(mtime() > old, "a memo answer counts as a use of the entry");
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(counts(&s), (3, 3, 2));
+}
+
+fn the_hot_entries_stay_within_their_bound_and_the_least_used_goes_first() {
+    let r = rig(2);
+    let all: Vec<Vec<u8>> = (0..5).map(|i| wat_unique(220 + i)).collect();
+    all.iter().for_each(|b| r.seed(b));
+    all.iter().for_each(|b| settle(&r, b));
+    let largest = all.iter().map(|b| ask_ok(&r, &r.server(), b).len()).max().unwrap();
+    let small = r.server();
+    small.set_hot_bound(largest * 2 - 1);
+    let whole = all.iter().find(|b| ask_ok(&r, &r.server(), b).len() == largest).unwrap();
+    let _ = ask_ok(&r, &small, whole);
+    assert_eq!(small.stats().hot_bytes, 0, "an entry over half of the bound is served, not kept");
+
+    // Room for four of the five. A read-only cache records no use, so the time this takes changes nothing.
+    r.cache.set_read_only();
+    let s = r.server();
+    let bound = largest * 4;
+    s.set_hot_bound(bound);
+    let mut asked = 0;
+    for b in &all[..4] {
+        asked += ask_ok(&r, &s, b).len();
+        assert_eq!(s.stats().hot_bytes, asked);
+    }
+    // The first is used again, so the second is the least recently used when room is needed.
+    let _ = ask_ok(&r, &s, &all[0]);
+    let _ = ask_ok(&r, &s, &all[4]);
+    assert_eq!(counts(&s), (5, 5, 1));
+    assert!(s.stats().hot_bytes <= bound, "{:?}", s.stats());
+    let _ = ask_ok(&r, &s, &all[0]);
+    assert_eq!(counts(&s), (5, 5, 2), "the one used again is still kept");
+    let _ = ask_ok(&r, &s, &all[1]);
+    assert_eq!(counts(&s), (6, 6, 2), "the least recently used was let go");
+    assert!(s.stats().hot_bytes <= bound, "{:?}", s.stats());
+}
+
+fn concurrent_asks_while_the_file_changes_keep_the_byte_count_right() {
+    let r = rig(2);
+    let bytes = wat_unique(19);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let len = ask_ok(&r, &s, &bytes).len();
+    std::thread::scope(|t| {
+        for _ in 0..4 {
+            t.spawn(|| (0..50).for_each(|_| drop(ask_ok(&r, &s, &bytes))));
+        }
+        t.spawn(|| {
+            for _ in 0..5 {
+                settle(&r, &bytes);
+            }
+        });
+    });
+    settle(&r, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(s.stats().hot_bytes, len);
+    let before = s.stats().memo_hits;
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!(s.stats().memo_hits, before + 1);
+    assert_eq!(s.stats().compiles, 0);
+}
+
+fn an_unchanged_entry_of_a_read_only_cache_stays_in_memory() {
+    let r = rig(2);
+    let bytes = wat_unique(21);
+    r.seed(&bytes);
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::open(r.entry_path(&bytes)).unwrap().set_modified(old).unwrap();
+    std::thread::sleep(SETTLED_AFTER + Duration::from_millis(50));
+    r.cache.set_read_only();
+    let s = r.server();
+    for _ in 0..3 {
+        let _ = ask_ok(&r, &s, &bytes);
+    }
+    assert_eq!(counts(&s), (1, 1, 2), "no use is recorded, so the file does not change");
+}
+
+fn a_hidden_entry_file_hides_its_hot_entry_too() {
+    let r = rig(2);
+    let bytes = wat_unique(18);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    s.hide_entry_files(true);
+    let a = s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &|_| Ok(None));
+    assert!(matches!(a, Answer::Missing), "{a:?}");
 }
 
 fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
@@ -1133,6 +1360,48 @@ fn an_entry_the_servers_pool_refuses_never_reaches_a_worker() {
     }
 }
 
+/// An entry the server's pool refuses is neither kept nor sent from memory, however often it is asked for.
+fn an_entry_the_servers_pool_refuses_is_never_kept_in_memory() {
+    let wat = "(component (core module $m (table 1 funcref) (table 1 funcref)) (core instance (instantiate $m)))";
+    let bytes = wat::parse_str(wat).unwrap();
+    let mut r = rig(2);
+    r.seed(&bytes);
+    // Settled, so that only the refusal can keep it out of memory.
+    settle(&r, &bytes);
+    let on_demand = r.server();
+    let _ = ask_ok(&r, &on_demand, &bytes);
+    assert!(on_demand.stats().hot_bytes > 0, "without a pool this entry is kept");
+
+    r.lazy.engine = crate::wasm_exec::WasmtimeExecutor::small_pool_engine(512 * 1024 * 1024);
+    let (blob, _) = blob_of(&bytes);
+    let s = r.server();
+    for class in [AskClass::First, AskClass::Reload, AskClass::First] {
+        let a = s.answer(&hex_of(&bytes), class, "alice", soon(), &blob);
+        let st = s.stats();
+        assert_eq!((st.hot_bytes, st.memo_hits), (0, 0), "{class:?}: {st:?}");
+        assert!(matches!(a, Answer::Failed(_)), "{class:?}: {a:?}");
+        assert_eq!(st.opens, 1, "{class:?}: {st:?}");
+    }
+}
+
+/// An accepted entry is not opened again when it is answered from memory or read again.
+fn an_entry_kept_in_memory_is_opened_once() {
+    let r = rig(2);
+    let bytes = wat_unique(42);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((counts(&s), s.stats().opens), ((1, 1, 1), 1));
+    let path = r.entry_path(&bytes);
+    let copy = path.with_extension("copy");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((counts(&s), s.stats().opens), ((2, 2, 1), 1));
+}
+
 /// The server opens a digest's entry once, not at every hit, and not once for each asker of a burst.
 fn a_digest_is_opened_by_the_server_once() {
     let mut r = rig(2);
@@ -1153,7 +1422,8 @@ fn a_digest_is_opened_by_the_server_once() {
     });
     entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
     let st = s.stats();
-    assert_eq!((st.hits, st.compiles, st.opens), (N as u64 + 1, 0, 1), "{st:?}");
+    // An ask can be answered from the file or from the entry kept in memory.
+    assert_eq!((st.hits + st.memo_hits, st.compiles, st.opens), (N as u64 + 1, 0, 1), "{st:?}");
 }
 
 #[test]
@@ -1167,6 +1437,8 @@ fn artifact_accessor_hit_miss_boot_key_and_errors() {
         a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing,
         a_busy_compile_is_failed_busy_with_retry_after,
         an_entry_the_servers_pool_refuses_never_reaches_a_worker,
+        an_entry_the_servers_pool_refuses_is_never_kept_in_memory,
+        an_entry_kept_in_memory_is_opened_once,
         a_digest_is_opened_by_the_server_once,
     );
 }
@@ -1185,7 +1457,6 @@ fn artifact_accessor_tampering_and_concurrency() {
 #[test]
 fn artifact_accessor_memo_bounds_and_validation() {
     crate::tests::test_support::run_cases!(
-        an_unpinned_sha_is_never_memoized,
         a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key,
         a_tampered_entry_is_recompiled_on_a_reload_ask_too,
         a_first_ask_does_not_wait_behind_another_principals_reload_turn,
@@ -1195,6 +1466,23 @@ fn artifact_accessor_memo_bounds_and_validation() {
         a_malformed_sha_reads_nothing_and_compiles_nothing,
         a_sha_pinned_after_the_server_is_built_is_memoized,
         a_blob_whose_hash_differs_from_the_asked_sha_is_missing,
+    );
+}
+
+#[test]
+fn artifact_accessor_hot_entries() {
+    crate::tests::test_support::run_cases!(
+        a_second_ask_of_an_ordinary_sha_reads_and_verifies_nothing,
+        a_hot_entry_whose_file_is_gone_is_not_served,
+        a_hot_entry_damaged_on_disk_is_recompiled_and_overwritten,
+        a_change_that_puts_the_modification_time_back_is_still_seen,
+        a_replaced_file_is_read_and_verified_again,
+        a_file_written_just_now_is_served_but_not_kept,
+        a_use_that_is_recorded_makes_the_next_ask_verify_again,
+        the_hot_entries_stay_within_their_bound_and_the_least_used_goes_first,
+        concurrent_asks_while_the_file_changes_keep_the_byte_count_right,
+        an_unchanged_entry_of_a_read_only_cache_stays_in_memory,
+        a_hidden_entry_file_hides_its_hot_entry_too,
     );
 }
 

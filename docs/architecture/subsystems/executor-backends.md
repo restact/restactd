@@ -151,7 +151,7 @@ implementations must give clients the same observable behavior.
   frame. It grants a commit only before that deadline and with a full 5 s grace left, and a grant moves the deadline
   to the request plus the grace, never past the original plus 10 s. A refusal, or any fault on the channel, makes the
   worker discard the batch before writing; a worker killed at the moved deadline is logged as a commit overrun. Frame lengths are checked against a per-type cap from the five-byte header before anything is
-  allocated. The only query kind served is `artifact`, `{sha, fp, left_ms}` (`left_ms` is the time the worker's call tree has left): the parent returns the component's cache entry
+  allocated. An answer, which only the parent writes, is read into one buffer of its length; any other frame's buffer grows by at most what has arrived. The only query kind served is `artifact`, `{sha, fp, left_ms}` (`left_ms` is the time the worker's call tree has left): the parent returns the component's cache entry
   re-tagged under K_b, or a compile outcome the worker maps to the error the in-process path would give; a bad sha or a
   different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. Before it stores a `pending` mark it writes a `Mark` frame (the object's path, once per object, at most 1024 of them) with no reply either; the parent keeps at most 1024 and reads them only when it has no usable reply, once the worker is gone and the reader has read what the pipe still held. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the
@@ -180,7 +180,7 @@ implementations must give clients the same observable behavior.
   boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`
   (512 MiB when the field is absent); the worker's environment allowlist does not name the variable, so a value the parent holds never reaches it. The worker
   builds its cache from the wired value without the floor check, with one key (the request's principal), so the same
-  charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
+  charge rule bounds what one request's tree keeps loaded. The parent itself keeps loaded only the pinned runners and the
   data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
   upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
 
