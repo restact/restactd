@@ -254,7 +254,8 @@ signal or failed exit could have interrupted a write, the parent also removes th
   path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
-  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order. It then writes the rows of
+  the set in one upsert, or in several where a path repeats or the rows are large (`upsert_runs`).
   A release or the leader's pin prune deletes the pins and reclaims in one transaction, locking the
   `blob_refs` rows first as a pin writer does, so a process killed part-way leaves its pins, never an
   unpinned blob nothing visits again.

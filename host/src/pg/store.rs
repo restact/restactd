@@ -799,13 +799,14 @@ impl PgStore {
                 .await
                 .map_err(to_io)?;
             }
-            for (key, _, _, value) in &rows {
+            for (paths, values) in upsert_runs(rows.into_iter().map(|(k, _, _, v)| (k, v)), MAX_UPSERT_BYTES) {
                 sqlx::query(
-                    "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
+                    "INSERT INTO object_attrs (object_path, attrs) \
+                     SELECT k, v FROM unnest($1::text[], $2::jsonb[]) WITH ORDINALITY AS t(k, v, n) ORDER BY n \
                      ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
                 )
-                .bind(key)
-                .bind(value)
+                .bind(paths)
+                .bind(values)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_blob_write_err)?;
@@ -826,6 +827,35 @@ impl PgStore {
         }
         Ok(())
     }
+}
+
+/// The estimated size past which the rows of a write set go in a further statement: PostgreSQL takes at most 1 GiB in one message.
+const MAX_UPSERT_BYTES: usize = 8 * 1024 * 1024;
+
+/// `rows` cut into what one upsert each can take, in order. An upsert cannot touch a row twice, so a path that comes again
+/// starts the next one, as does a row that would take the estimate past `max`.
+fn upsert_runs(
+    rows: impl Iterator<Item = (String, serde_json::Value)>,
+    max: usize,
+) -> Vec<(Vec<String>, Vec<serde_json::Value>)> {
+    let mut runs: Vec<(Vec<String>, Vec<serde_json::Value>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0usize;
+    for (path, value) in rows {
+        let size = path.len().saturating_add(crate::strict_json::parsed_size(&value));
+        bytes = bytes.saturating_add(size);
+        if runs.is_empty() || bytes > max || seen.contains(&path) {
+            runs.push(Default::default());
+            seen.clear();
+            bytes = size;
+        }
+        seen.insert(path.clone());
+        if let Some((paths, values)) = runs.last_mut() {
+            paths.push(path);
+            values.push(value);
+        }
+    }
+    runs
 }
 
 /// A write error, with the trigger's refusal of a row that names an absent blob (SQLSTATE `RB722`)
@@ -4158,6 +4188,32 @@ mod tests {
         for p in &paths {
             assert!(s.get_attrs(p).unwrap().is_empty(), "{p} is gone");
         }
+    }
+
+    #[test]
+    fn upsert_runs_cut_at_a_repeated_path_and_at_the_size_and_keep_the_order() {
+        let cut = |rows: &[(&str, usize)], max: usize| -> Vec<Vec<String>> {
+            let rows = rows.iter().map(|(p, n)| ((*p).to_string(), serde_json::json!("x".repeat(*n))));
+            super::upsert_runs(rows, max)
+                .into_iter()
+                .map(|(paths, values)| {
+                    assert_eq!(paths.len(), values.len());
+                    paths
+                })
+                .collect()
+        };
+        assert!(cut(&[], 10_000).is_empty());
+        assert_eq!(cut(&[("a", 1), ("b", 1), ("c", 1)], 10_000), [vec!["a", "b", "c"]]);
+        assert_eq!(
+            cut(&[("a", 1), ("b", 1), ("a", 1), ("c", 1), ("b", 1)], 10_000),
+            [vec!["a", "b"], vec!["a", "c", "b"]]
+        );
+        assert_eq!(cut(&[("a", 1), ("a", 1), ("a", 1)], 10_000), [vec!["a"], vec!["a"], vec!["a"]]);
+        // A row over the size goes alone, and those after it start afresh.
+        assert_eq!(
+            cut(&[("a", 4_000), ("b", 4_000), ("c", 4_000), ("d", 20_000), ("e", 1), ("f", 1)], 10_000),
+            [vec!["a", "b"], vec!["c"], vec!["d"], vec!["e", "f"]]
+        );
     }
 
     /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.
