@@ -497,7 +497,7 @@ impl Client {
             }
         }
         let req = self.request(method, path, headers);
-        // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
+        // `None` runs as `()`, an empty chunked body on a method that takes one; `Some`, even empty, keeps its content-length.
         let sent = match body {
             Some(b) => req.body(b).map(|r| self.agent.run(r)),
             None => req.body(()).map(|r| self.agent.run(r)),
@@ -529,7 +529,10 @@ impl Client {
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
+        let body_bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("transport: the body of the {status} answer could not be read: {e}"))?;
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
         Ok(Resp {
             status,
@@ -572,8 +575,10 @@ impl Client {
         let mut resp = agent.run(req).map_err(|e| format!("transport: {e}"))?;
         if resp.status().as_u16() != 200 {
             let status = resp.status().as_u16();
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(format!("event stream answered {status}; body={body}"));
+            return Err(match resp.body_mut().read_to_string() {
+                Ok(body) => format!("event stream answered {status}; body={body}"),
+                Err(e) => format!("event stream answered {status}; its body could not be read: {e}"),
+            });
         }
         on_open();
         let mut reader = resp.body_mut().as_reader();
@@ -1062,5 +1067,23 @@ pub(crate) mod tests {
         };
         assert!(e.starts_with("transport"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(20), "{e}");
+    }
+
+    #[test]
+    fn an_answer_cut_off_in_its_body_is_a_transport_error() {
+        for sent in ["", "caught:"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 16\r\n\r\n{sent}");
+            let c = Client::new(early_responder(raw.leak()), None);
+            let e = match c.send("GET", "/act/a", &[], None) {
+                Ok(r) => panic!("{sent:?}: a cut-off body was read as {:?}", r.body),
+                Err(e) => e,
+            };
+            assert!(e.starts_with("transport: ") && e.contains("200"), "{sent:?}: {e}");
+        }
+
+        let raw = "HTTP/1.1 503 X\r\nconnection: close\r\ncontent-length: 16\r\n\r\nbusy";
+        let c = Client::new(early_responder(raw), None);
+        let e = c.sse_frames("/act/a", &[], Duration::from_secs(20), || {}, |_| true).expect_err("a 503 is an error");
+        assert!(e.starts_with("event stream answered 503; its body could not be read: "), "{e}");
     }
 }

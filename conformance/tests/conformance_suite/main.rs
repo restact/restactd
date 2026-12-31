@@ -19,5 +19,6 @@ mod runner_contract;
 mod secrets_checks;
 mod setup_fixtures;
 mod src_layout;
+mod stub_contract;
 mod success_statuses;
 mod wscope_fixtures;
