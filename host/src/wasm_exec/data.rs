@@ -224,8 +224,13 @@ impl WasmtimeExecutor {
     }
 
     /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
-    pub fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
-        self.ctx.object_get_repr(path, principal)
+    pub fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
+        self.ctx.object_get_repr(path, principal, pre)
     }
 
     /// Merge `incoming` into a bare object's instance-scoped data, honoring each
@@ -4200,8 +4205,14 @@ impl ExecCtx {
     }
 
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
-    /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6).
-    pub(crate) fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
+    /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6). `pre` is asked after
+    /// the gate and before the blob read, so a caller who may not read learns nothing from a tag.
+    pub(crate) fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
         use crate::executors::ObjectRepr;
         self.registry
             .judged(|| {
@@ -4267,8 +4278,11 @@ impl ExecCtx {
                             .str_of("$blob-type")
                             .map(String::from)
                             .unwrap_or_else(|| "application/octet-stream".to_string());
+                        if pre.is_some_and(|p| p.evaluate_read(Some(&etag)).is_err()) {
+                            return ObjectRepr::Binary { content_type, bytes: None, etag };
+                        }
                         return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
-                            Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
+                            Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes: Some(bytes), etag },
                             // A miss with changed attributes is an overwrite and a reclaim that ran after the
                             // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
                             // (ADR-0151 D4). Unchanged attributes are a ref the store cannot serve: a fault, never
@@ -9815,7 +9829,7 @@ mod tests {
             m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
             exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
             let (_, tag) = exec.ctx().read_object_tagged_checked("bl/1", &anon).expect("no fault").expect("readable");
-            match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
+            match crate::Executor::object_get_repr(&exec, "bl/1", &anon, None) {
                 crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
                 _ => panic!("expected the binary representation"),
             }

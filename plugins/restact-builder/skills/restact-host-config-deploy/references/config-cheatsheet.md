@@ -109,7 +109,7 @@ cached keys can still verify tokens. A token that needs a missing key gets `401`
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
 | `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to (`mem_mb` bounds the total across a verb's linear memories); overflow → `400`. Also sizes the memory pool's per-slot reservation (virtual, not resident); an unreservable ceiling falls back to on-demand allocation with a warning. |
 | `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real CPU bound; the root verb's limit bounds its whole call tree. Starts when the root verb runs, after compile, snapshot load and (under process isolation) worker start-up; the parent kills a worker past `RESTACT_WORKER_TIMEOUT_MS`. A stopping host starts no waiting asynchronous operation later than this long before the end of its wait. |
-| `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; a larger `PUT` → `413`, and a stored value over it is read as damaged (`500`). |
+| `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; a larger `PUT` → `413`, and a stored value over it is damaged to a request that needs its bytes (`500`). |
 
 ## Eventing, lifecycle & object features
 

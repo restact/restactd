@@ -637,6 +637,9 @@ pub(crate) mod blob_write_tests;
 /// ADR-0119 D1-D6: the verified compile cache (in-process).
 #[cfg(test)]
 pub(crate) mod compile_cache_tests;
+/// A conditional read of a binary value loads the bytes only for an answer that needs them.
+#[cfg(test)]
+mod conditional_binary_read_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 pub(crate) mod invocation_memory_tests;

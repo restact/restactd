@@ -3,7 +3,7 @@
 access-recipes-test.sh 38 1
 accessor-test.sh 541 10
 auth-test.sh 360 5
-binary-test.sh 488 13
+binary-test.sh 491 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
 cas-test.sh 1301 12

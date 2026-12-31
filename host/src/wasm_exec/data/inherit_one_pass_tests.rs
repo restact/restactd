@@ -205,7 +205,7 @@ fn mem() -> Arc<dyn Store> {
 type Call = fn(&Rig, &str);
 
 fn call_repr(r: &Rig, leaf: &str) {
-    let got = r.exec.ctx.object_get_repr(leaf, &bob());
+    let got = r.exec.ctx.object_get_repr(leaf, &bob(), None);
     assert!(matches!(got, crate::executors::ObjectRepr::Json(..)), "the leaf is readable");
 }
 
@@ -326,7 +326,7 @@ fn one_read_and_parse_per_ancestor(store: &dyn Fn() -> Arc<dyn Store>) {
     const DEPTH: usize = 16;
     let calls: [(&str, Call); 4] = [
         ("read", |r, l| drop(r.read(l, &bob()))),
-        ("repr", |r, l| drop(r.exec.ctx.object_get_repr(l, &bob()))),
+        ("repr", |r, l| drop(r.exec.ctx.object_get_repr(l, &bob(), None))),
         ("snapshot", call_snapshot),
         ("get-at", |r, l| drop(r.get_at(l, "p", Held::NOTHING))),
     ];
@@ -381,7 +381,7 @@ fn values_over_the_bound_are_refused(store: &dyn Fn() -> Arc<dyn Store>) {
     assert_too_large("If-Match", r.if_match(&leaf, &who("alice")));
     let loaded = r.snapshot(&leaf, &bob()).expect("a bound load is not refused");
     assert!(loaded.inherited.is_empty(), "nothing is seeded past the bound");
-    let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+    let repr = r.exec.ctx.object_get_repr(&leaf, &bob(), None);
     use crate::executors::ObjectRepr;
     assert!(
         !matches!(repr, ObjectRepr::Json(..) | ObjectRepr::Binary { .. } | ObjectRepr::Absent),
@@ -476,7 +476,7 @@ fn a_denied_caller_sees_absence(store: &dyn Fn() -> Arc<dyn Store>) {
         let leaf = r.at(5);
         r.put(&leaf, &[("note", "n")]);
         assert!(r.read(&leaf, &bob()).expect("no error").is_none(), "{bytes}");
-        let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+        let repr = r.exec.ctx.object_get_repr(&leaf, &bob(), None);
         assert!(matches!(repr, crate::executors::ObjectRepr::Absent), "{bytes}");
         let tag = r.if_match(&leaf, &bob());
         assert!(matches!(tag, Err(InvokeError::PreconditionFailed(_))), "{bytes}: got {tag:?}");
@@ -674,7 +674,7 @@ impl Hidden {
     fn answers(&self, who: &Principal) -> Vec<String> {
         use crate::executors::ObjectRepr;
         let (ctx, leaf) = (&self.r.exec.ctx, self.leaf.as_str());
-        let repr = match ctx.object_get_repr(leaf, who) {
+        let repr = match ctx.object_get_repr(leaf, who, None) {
             ObjectRepr::Json(attrs, etag) => format!("{etag} {attrs:?}"),
             ObjectRepr::Absent => "absent".into(),
             ObjectRepr::Refused(e) => format!("refused {:?}", served(e)),
@@ -1591,7 +1591,7 @@ fn surfaces(r: &Rig, leaf: &str, name: &'static str) -> Vec<(&'static str, Optio
     use crate::executors::ObjectRepr;
     use crate::page_token::TokenPlane;
     let ctx = &r.exec.ctx;
-    let ObjectRepr::Json(repr, _) = ctx.object_get_repr(leaf, &bob()) else { panic!("the object is readable") };
+    let ObjectRepr::Json(repr, _) = ctx.object_get_repr(leaf, &bob(), None) else { panic!("the object is readable") };
     let prefix = format!("{}/", r.root);
     let (rows, _) =
         ctx.query_objects(TokenPlane::Listing, &prefix, Some(name), false, None, 10, None, &bob()).expect("listing");
