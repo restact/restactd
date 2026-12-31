@@ -497,7 +497,7 @@ impl Client {
             }
         }
         let req = self.request(method, path, headers);
-        // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
+        // `None` runs as `()`, an empty chunked body on a method that takes one; `Some`, even empty, keeps its content-length.
         let sent = match body {
             Some(b) => req.body(b).map(|r| self.agent.run(r)),
             None => req.body(()).map(|r| self.agent.run(r)),
