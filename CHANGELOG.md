@@ -15,6 +15,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - On PostgreSQL, a write set of several objects sends its rows in one statement, where it sent one for each object.
 - With delegation on, the server checks the signature of an ordinary HS256 token at most twice per request, where it was up to four times. What a token may do is unchanged.
 - A listing of all objects (`GET /act` without `prefix`) no longer reads the records the host keeps about deleted objects. They counted towards the 10,000 entries one page looks at, so after many deletions a listing was slow and its first page could be empty with a `nextPageToken`.
+- Under `RESTACT_ISOLATION=process` the server keeps the compiled components in use in memory, up to 64 MiB besides the script runners, so a repeated call no longer reads and verifies the cache entry each time. An entry whose cache file was removed or changed is not served from memory.
 
 ### Changed since v0.1.0-rc.3
 
