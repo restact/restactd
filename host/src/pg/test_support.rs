@@ -316,7 +316,8 @@ pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>
 /// A worker's backends on an address where nothing listens. Its pools connect on first use, so a test that never uses
 /// them opens no connection and needs no budget.
 pub(crate) fn unconnected_worker() -> super::PgWorkerBackends {
-    // Any valid value will do, since the URL asks for TLS; only a value another test parks is waited out.
+    // Any valid value will do, since the URL asks for TLS; a value that is no switch, as another test
+    // parks, is waited out.
     let _env = env_when("unset or a switch", |v| v != Some(Err(())));
     super::connect_worker("postgres://nobody@127.0.0.1:1/none?sslmode=require", None, None)
         .expect("a lazy pool opens nothing")
