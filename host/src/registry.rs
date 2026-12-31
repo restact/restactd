@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropScope, PropertyDef};
@@ -556,19 +557,25 @@ impl<S: Held + Default> Node<S> {
         }
     }
 
-    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it, a literal child before the
-    /// wildcard: `Entries::walk` depends on that order.
-    fn covering<'a>(&'a self, concrete: &[&str], depth: usize, each: &mut impl FnMut(usize, &'a S)) {
+    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it, until `each` breaks. A literal
+    /// child comes before the wildcard: `Entries::walk` depends on that order.
+    fn covering<'a>(
+        &'a self,
+        concrete: &[&str],
+        depth: usize,
+        each: &mut impl FnMut(usize, &'a S) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         #[cfg(test)]
         work::NODE_VISIT.with(|c| c.set(c.get() + 1));
-        each(depth, &self.slots);
-        let Some((head, rest)) = concrete.split_first() else { return };
+        each(depth, &self.slots)?;
+        let Some((head, rest)) = concrete.split_first() else { return ControlFlow::Continue(()) };
         if let Some(c) = self.lits.get(*head) {
-            c.covering(rest, depth + 1, each);
+            c.covering(rest, depth + 1, each)?;
         }
         if let Some(c) = &self.wild {
-            c.covering(rest, depth + 1, each);
+            c.covering(rest, depth + 1, each)?;
         }
+        ControlFlow::Continue(())
     }
 
     /// `each` path of the trie.
@@ -646,8 +653,9 @@ impl Entries {
     fn declaring_over(&self, object_path: &str) -> Vec<(Reverse<usize>, u64)> {
         let mut found = Vec::new();
         if !self.declaring.is_empty() {
-            self.declaring.covering(&split_segments(object_path), 0, &mut |depth, stamps| {
+            let _ = self.declaring.covering(&split_segments(object_path), 0, &mut |depth, stamps| {
                 found.extend(stamps.iter().map(|s| (Reverse(depth), *s)));
+                ControlFlow::Continue(())
             });
             found.sort_unstable();
         }
@@ -728,17 +736,20 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`: the deepest one. At one depth `covering` meets the literal
-    /// child before the wildcard at each segment, so the first met wins (the leftmost-literal rule, see `rank`); a
-    /// native outranks an upload at one pattern (ADR-0052). One pass, however deep the path is.
+    /// The definition that answers `verb` on `concrete`: the deepest, then the leftmost literal (the order of
+    /// `covering`, see `rank`), then the native (ADR-0052).
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
         let mut won: Option<(usize, u64)> = None;
-        self.roots.get(verb)?.covering(concrete, 0, &mut |depth, [uploaded, native]| {
+        let _ = self.roots.get(verb)?.covering(concrete, 0, &mut |depth, [uploaded, native]| {
             if let Some(stamp) = native.or(*uploaded) {
                 if won.is_none_or(|(d, _)| depth > d) {
                     won = Some((depth, stamp));
                 }
+                if depth == concrete.len() {
+                    return ControlFlow::Break(());
+                }
             }
+            ControlFlow::Continue(())
         });
         self.by_stamp.get(&won?.1)
     }
@@ -1243,7 +1254,7 @@ impl Registry {
     /// up the hierarchy (target object → ancestors → root); the most-specific
     /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
-        // Deepest path first, down to the root; within a level the leftmost literal-versus-wildcard
+        // The deepest definition wins; within a level the leftmost literal-versus-wildcard
         // difference decides, so `counters/2` overrides `counters/{id}` (see `rank`).
         self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| e.dv.clone())
     }
@@ -1486,11 +1497,12 @@ impl Registry {
         let r = self.inner.read_safe();
         let Some(root) = r.roots.get(verb) else { return Vec::new() };
         let mut stamps = Vec::new();
-        root.covering(&concrete, 0, &mut |_, slots| {
+        let _ = root.covering(&concrete, 0, &mut |_, slots| {
             // Under a native the upload is dormant.
             if let [Some(uploaded), None] = slots {
                 stamps.push(*uploaded);
             }
+            ControlFlow::Continue(())
         });
         stamps.sort_unstable();
         stamps.into_iter().map(|s| r.indexed(s)).map(|e| render_route(&e.path, &e.verb)).collect()
@@ -2988,6 +3000,21 @@ mod tests {
         assert!(r.resolve(&format!("{above}/mine"), "v0").is_some());
         let met = work::node_visit();
         assert!((1..=DEPTH as u64).contains(&met), "resolve met {met} nodes, at most {DEPTH}");
+    }
+
+    /// Patterns that cross below one folder must not slow a call of the definition at the object's own path.
+    #[test]
+    fn a_definition_at_the_objects_own_path_ends_the_walk() {
+        const DEPTH: usize = 6;
+        let r = Registry::new();
+        for mask in 0..1u32 << DEPTH {
+            let segs: Vec<&str> = (0..DEPTH).map(|i| if mask >> i & 1 == 0 { "a" } else { "{x}" }).collect();
+            r.insert(&segs.join("/"), "v", dv(VerbKind::Action));
+        }
+        let path = ["a"; DEPTH].join("/");
+        work::reset();
+        assert_eq!(r.resolve_def(&path, "v").map(|(_, p)| p), Some(path));
+        assert_eq!(work::node_visit(), DEPTH as u64 + 1);
     }
 
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
