@@ -19,6 +19,7 @@ use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 const FIELDS: usize = 20;
 const OTHERS: usize = 1000;
+const DECLARING: [&str; 2] = ["ws/{id}:decl", "ws/o1:decl2"];
 const OWN: &str = "cost-owner";
 const OBJECT: &str = "ws/o1";
 
@@ -46,15 +47,15 @@ fn register(exec: &WasmtimeExecutor, route: &str, names: usize) {
     exec.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
 }
 
-/// `OTHERS` verbs that declare nothing, and `declarations` verbs that each declare every field at the
+/// `others` verbs that declare nothing, and `declarations` verbs that each declare every field at the
 /// object's own level. The object holds every field.
-fn world(declarations: usize) -> (Arc<dyn Store>, Arc<WasmtimeExecutor>) {
+fn world(others: usize, declarations: usize) -> (Arc<dyn Store>, Arc<WasmtimeExecutor>) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
-    for i in 0..OTHERS {
+    for i in 0..others {
         register(&exec, &format!("other{i}/{{id}}:v"), 0);
     }
-    for route in ["ws/{id}:decl", "ws/o1:decl2"].into_iter().take(declarations) {
+    for route in DECLARING.into_iter().take(declarations) {
         register(&exec, route, FIELDS);
     }
     let mut attrs = values("v");
@@ -65,7 +66,7 @@ fn world(declarations: usize) -> (Arc<dyn Store>, Arc<WasmtimeExecutor>) {
 
 #[test]
 fn a_read_of_many_declared_fields_visits_the_declaring_verb_alone() {
-    let (_store, exec) = world(1);
+    let (_store, exec) = world(OTHERS, 1);
     let entries = (OTHERS + 1) as u64;
     assert_eq!(exec.descriptors().len() as u64, entries, "control: the entry count");
 
@@ -124,7 +125,7 @@ async fn timed(st: &Arc<AppState>, label: &str, method: &str, uri: &str, ct: &st
     times.sort();
     let us = |q: usize| times[(times.len() - 1) * q / 100].as_secs_f64() * 1e6;
     eprintln!(
-        "BENCH {label:<22} median {:>9.1} us  p10 {:>9.1}  p90 {:>9.1}  min {:>9.1}",
+        "BENCH {label:<36} median {:>9.1} us  p10 {:>9.1}  p90 {:>9.1}  min {:>9.1}",
         us(50),
         us(10),
         us(90),
@@ -139,8 +140,9 @@ async fn property_resolution_bench() {
     let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     assert!(runner.exists(), "no js-runner at {}", runner.display());
-    for declarations in [1, 2] {
-        let (store, exec) = world(declarations);
+    for (others, declarations) in [0, 100, OTHERS].into_iter().flat_map(|o| (0..=DECLARING.len()).map(move |d| (o, d)))
+    {
+        let (store, exec) = world(others, declarations);
         let st = crate::tests::http_tests::mk_state_bound(
             exec,
             Some(SECRET.to_vec()),
@@ -157,7 +159,7 @@ async fn property_resolution_bench() {
 
         let put = json!(values("v")).to_string();
         let object = format!("/act/{OBJECT}");
-        let n = format!("declarations={declarations}");
+        let n = format!("others={others} declarations={declarations}");
         timed(&st, &format!("{n} GET"), "GET", &object, "application/json", "").await;
         timed(&st, &format!("{n} PUT"), "PUT", &object, "application/json", &put).await;
         timed(&st, &format!("{n} verb"), "POST", &format!("{object}:rw"), "application/json", "{}").await;

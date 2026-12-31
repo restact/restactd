@@ -7,12 +7,13 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
-use crate::wasm_exec::{Limits, VerbKind};
+use crate::wasm_exec::{Limits, VerbKind, HOOK_ON_CHANGE, HOOK_ON_CREATE, HOOK_ON_DELETE};
 
 mod change_marks;
 mod property_rule;
@@ -470,22 +471,41 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// One node of a verb's path trie: a literal segment's child, the wildcard child, and the entries
-/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
-#[derive(Default)]
-struct Node {
-    lits: HashMap<String, Node>,
-    wild: Option<Box<Node>>,
-    /// Stamps of the entry at this path: `[uploaded, native default]`.
-    slots: [Option<u64>; 2],
+/// The stamps a verb's trie holds at one path: `[uploaded, native default]`.
+type Slots = [Option<u64>; 2];
+
+/// What a path trie holds at one path.
+trait Held {
+    fn is_none(&self) -> bool;
 }
 
-impl Node {
+impl Held for Slots {
+    fn is_none(&self) -> bool {
+        self.iter().all(Option::is_none)
+    }
+}
+
+impl Held for BTreeSet<u64> {
+    fn is_none(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+/// One node of a path trie: a literal segment's child, the wildcard child, and the stamps of the entries
+/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
+#[derive(Default)]
+struct Node<S = Slots> {
+    lits: HashMap<String, Node<S>>,
+    wild: Option<Box<Node<S>>>,
+    slots: S,
+}
+
+impl<S: Held + Default> Node<S> {
     fn is_empty(&self) -> bool {
-        self.lits.is_empty() && self.wild.is_none() && self.slots.iter().all(Option::is_none)
+        self.lits.is_empty() && self.wild.is_none() && self.slots.is_none()
     }
 
-    fn at(&self, path: &[Seg]) -> Option<&Node> {
+    fn at(&self, path: &[Seg]) -> Option<&Self> {
         let mut n = self;
         for s in path {
             n = match s {
@@ -496,7 +516,7 @@ impl Node {
         Some(n)
     }
 
-    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Node {
+    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Self {
         let mut n = self;
         for s in path {
             n = match s {
@@ -507,13 +527,13 @@ impl Node {
         n
     }
 
-    /// Clear `slot` at `path`, returning the stamp it held and dropping the nodes left empty.
-    fn unset(&mut self, path: &[Seg], slot: usize) -> Option<u64> {
-        let Some((head, rest)) = path.split_first() else { return self.slots[slot].take() };
+    /// `take` something from what is held at `path`, dropping the nodes left empty.
+    fn unset<T>(&mut self, path: &[Seg], take: impl FnOnce(&mut S) -> Option<T>) -> Option<T> {
+        let Some((head, rest)) = path.split_first() else { return take(&mut self.slots) };
         match head {
             Seg::Lit(l) => {
                 let c = self.lits.get_mut(l)?;
-                let taken = c.unset(rest, slot);
+                let taken = c.unset(rest, take);
                 if c.is_empty() {
                     self.lits.remove(l);
                 }
@@ -521,7 +541,7 @@ impl Node {
             }
             Seg::Wild => {
                 let c = self.wild.as_mut()?;
-                let taken = c.unset(rest, slot);
+                let taken = c.unset(rest, take);
                 if c.is_empty() {
                     self.wild = None;
                 }
@@ -530,6 +550,26 @@ impl Node {
         }
     }
 
+    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it.
+    fn covering<'a>(&'a self, concrete: &[&str], depth: usize, each: &mut impl FnMut(usize, &'a S)) {
+        each(depth, &self.slots);
+        let Some((head, rest)) = concrete.split_first() else { return };
+        if let Some(c) = self.lits.get(*head) {
+            c.covering(rest, depth + 1, each);
+        }
+        if let Some(c) = &self.wild {
+            c.covering(rest, depth + 1, each);
+        }
+    }
+
+    /// `each` path of the trie.
+    fn all<'a>(&'a self, each: &mut impl FnMut(&'a S)) {
+        each(&self.slots);
+        self.lits.values().chain(self.wild.as_deref()).for_each(|c| c.all(each));
+    }
+}
+
+impl Node {
     /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
     /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); a native
     /// outranks an upload at one pattern (ADR-0052).
@@ -559,6 +599,9 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
+    /// The entries that declare a property, of any verb name and a dormant upload included. A declaration missing
+    /// here is an access rule not applied, so only `put` and `take` change it, with the entry itself.
+    declaring: Node<BTreeSet<u64>>,
 }
 
 impl Entries {
@@ -585,14 +628,34 @@ impl Entries {
         it
     }
 
-    /// Every entry, a dormant upload included. Property declarations resolve over this: a dormant record's
-    /// declarations keep their ACLs after a native registers at its key, so registering a native never loosens
-    /// who may read or write a property.
+    /// Every entry, a dormant upload included.
     fn iter_all(&self) -> impl Iterator<Item = &Entry> {
         let it = self.by_stamp.values();
         #[cfg(test)]
         let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
         it
+    }
+
+    /// The entry an index names. Counted in tests like a step of [`Self::iter`].
+    fn indexed(&self, stamp: u64) -> &Entry {
+        #[cfg(test)]
+        work::ENTRY_VISIT.with(|c| c.set(c.get() + 1));
+        &self.by_stamp[&stamp]
+    }
+
+    /// Depth and stamp of the entries that declare a property on a pattern covering `object_path` or an ancestor:
+    /// the deepest patterns first, and in write order within a depth. A dormant upload is included: its declarations
+    /// keep their ACLs after a native registers at its key, so registering a native never loosens who may read or
+    /// write a property.
+    fn declaring_over(&self, object_path: &str) -> Vec<(Reverse<usize>, u64)> {
+        let mut found = Vec::new();
+        if !self.declaring.is_empty() {
+            self.declaring.covering(&split_segments(object_path), 0, &mut |depth, stamps| {
+                found.extend(stamps.iter().map(|s| (Reverse(depth), *s)));
+            });
+            found.sort_unstable();
+        }
+        found
     }
 
     /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
@@ -640,11 +703,14 @@ impl Entries {
     fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
         let root = self.roots.get_mut(verb)?;
         let sibling = root.at(path).and_then(|n| n.slots[usize::from(!native)]);
-        let stamp = root.unset(path, usize::from(native))?;
+        let stamp = root.unset(path, |slots| slots[usize::from(native)].take())?;
         if root.is_empty() {
             self.roots.remove(verb);
         }
         let e = self.by_stamp.remove(&stamp)?;
+        if !e.dv.data_properties.is_empty() {
+            self.declaring.unset(path, |stamps| stamps.take(&stamp));
+        }
         self.dormant.remove(&stamp);
         if e.is_native {
             // The upload under a removed native is live again.
@@ -692,6 +758,9 @@ impl Entries {
         }
         if !e.is_native {
             *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
+        }
+        if !e.dv.data_properties.is_empty() {
+            self.declaring.at_or_insert(&e.path).slots.insert(e.stamp);
         }
         self.by_stamp.insert(e.stamp, e);
     }
@@ -1212,17 +1281,13 @@ impl Registry {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return None;
         }
-        let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         let mut level = Level::new();
-        for e in r.iter_all() {
-            // Most entries declare nothing of this name, so that is the first and cheapest rejection.
-            if !e.dv.data_properties.iter().any(|p| p.name == name)
-                || level.closed_to(e.path.len())
-                || !pattern_could_resolve(&e.path, &concrete)
-            {
-                continue;
+        for (Reverse(depth), stamp) in r.declaring_over(object_path) {
+            if level.closed_to(depth) {
+                break;
             }
+            let e = r.indexed(stamp);
             for p in e.dv.data_properties.iter().filter(|p| p.name == name) {
                 level.add(e.candidate(p));
             }
@@ -1260,13 +1325,10 @@ impl Registry {
     /// The rule of every declared property in effect on `object_path`, sorted by name: a name is listed exactly when
     /// [`Self::resolve_property`] finds it.
     pub(crate) fn effective_properties(&self, object_path: &str) -> Vec<PropertyRule> {
-        let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
-        for e in r.iter_all() {
-            if e.dv.data_properties.is_empty() || !pattern_could_resolve(&e.path, &concrete) {
-                continue;
-            }
+        for (_, stamp) in r.declaring_over(object_path) {
+            let e = r.indexed(stamp);
             for p in &e.dv.data_properties {
                 if !crate::wasm_exec::props::is_reserved_property(&p.name) {
                     levels.entry(&p.name).or_insert_with(Level::new).add(e.candidate(p));
@@ -1375,15 +1437,7 @@ impl Registry {
     pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        let mut names: Vec<String> = Vec::new();
-        for e in r.iter() {
-            // The entry's pattern must match the concrete path at the entry's depth
-            // — i.e. it is deployed on an ancestor level this path resolves through.
-            let depth = e.path.len();
-            if depth <= concrete.len() && pattern_matches(&e.path, &concrete[..depth]) && !names.contains(&e.verb) {
-                names.push(e.verb.clone());
-            }
-        }
+        let mut names: Vec<String> = r.roots.keys().filter(|v| r.walk(&concrete, v).is_some()).cloned().collect();
         names.sort();
         names
     }
@@ -1429,10 +1483,16 @@ impl Registry {
     pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        r.iter()
-            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
-            .map(|e| render_route(&e.path, &e.verb))
-            .collect()
+        let Some(root) = r.roots.get(verb) else { return Vec::new() };
+        let mut stamps = Vec::new();
+        root.covering(&concrete, 0, &mut |_, slots| {
+            // Under a native the upload is dormant.
+            if let [Some(uploaded), None] = slots {
+                stamps.push(*uploaded);
+            }
+        });
+        stamps.sort_unstable();
+        stamps.into_iter().map(|s| r.indexed(s)).map(|e| render_route(&e.path, &e.verb)).collect()
     }
 
     /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
@@ -1500,12 +1560,14 @@ impl Registry {
 
     /// The registrants of every deployed lifecycle hook.
     pub fn hook_owners(&self) -> std::collections::HashSet<String> {
-        self.inner
-            .read_safe()
-            .iter()
-            .filter(|e| matches!(e.verb.as_str(), "onCreate" | "onChange" | "onDelete"))
-            .map(|e| e.dv.policy.owner.clone())
-            .collect()
+        let r = self.inner.read_safe();
+        let mut owners = HashSet::new();
+        for root in [HOOK_ON_CREATE, HOOK_ON_CHANGE, HOOK_ON_DELETE].iter().filter_map(|hook| r.roots.get(*hook)) {
+            root.all(&mut |[uploaded, native]| {
+                owners.extend(native.or(*uploaded).map(|s| r.indexed(s).dv.policy.owner.clone()));
+            });
+        }
+        owners
     }
 
     /// Verb descriptors for the discovery document, sorted by route. One per route: at a native's key
