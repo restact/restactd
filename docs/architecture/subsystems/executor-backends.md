@@ -269,6 +269,7 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
+With an empty prefix `page_keys` leaves out the host's own keys, which start with `@`, so they count towards no page.
 The caller says what it wants of each record: all of it, or every name, every `$` member and the values of the names it
 gives (`Want`). For any other member the row says that it is stored and whether its value names the caller's subject,
 which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values:

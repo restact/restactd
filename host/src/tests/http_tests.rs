@@ -7683,12 +7683,11 @@ fn query_scan_cap_cases() {
         assert_eq!(seen[0], "scan/0");
         assert!(pages >= 3, "a cap of 2 over 5 objects forces multiple short pages");
     }
-    /// (#458) The scan cap counts every row the store hands back, including the
-    /// host-reserved `@shared/*` rows that are not addressable. Skipping those before the
-    /// cap check would let a prefix scan over a store holding many of them walk the
-    /// whole reserved range for free: a cap of 5 over 30 reserved rows would return the 3
-    /// addressable rows behind them in one call. A correct cap is spent on the reserved
-    /// rows, returns a short (here empty) page with a continuation cursor, and pagination
+    /// (#458) The scan cap counts every row the store hands back, including those that are
+    /// not addressable. Skipping them before the cap check would let a scan over a store
+    /// holding many of them walk them all for free: a cap of 5 over 30 such rows would
+    /// return the 3 addressable rows behind them in one call. A correct cap is spent on
+    /// them, returns a short (here empty) page with a continuation cursor, and pagination
     /// still reaches every addressable object exactly once.
     fn query_scan_cap_counts_non_addressable_rows() {
         use crate::store::Store;
@@ -7696,7 +7695,7 @@ fn query_scan_cap_cases() {
         for i in 0..30 {
             let mut a = std::collections::BTreeMap::new();
             a.insert("n".to_string(), serde_json::Value::from(i.to_string()));
-            store.put_attrs(&format!("@shared/def{i:02}"), &a).unwrap();
+            store.put_attrs(&format!("a/@x/{i:02}"), &a).unwrap();
         }
         for i in 0..3 {
             let mut a = std::collections::BTreeMap::new();
@@ -7709,7 +7708,7 @@ fn query_scan_cap_cases() {
         let (rows, next) = exec.query_objects_capped("", None, false, None, 100, None, &anon, 5).expect("first page");
         assert!(
             rows.is_empty(),
-            "the 5-row cap is spent on the reserved @shared rows ahead of the addressable ones; got {:?}",
+            "the 5-row cap is spent on the unaddressable rows ahead of the addressable ones; got {:?}",
             rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
         );
         assert!(next.is_some(), "a cap hit before the data is exhausted must hand back a continuation cursor");

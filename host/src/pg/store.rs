@@ -318,7 +318,8 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
 }
 
 /// [`build_query`], or with `keys_of` the statement of [`PgStore::page_keys`] for a page of that many rows
-/// (`q.limit` being what to fetch): the same rows in the same order, as keys instead of records.
+/// (`q.limit` being what to fetch): its rows in its order, as keys instead of records. An empty prefix leaves out the
+/// host's own `@` keys.
 fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
     let mut binds: Vec<BindValue> = Vec::new();
     let ph = |binds: &mut Vec<BindValue>, v: BindValue| -> String {
@@ -402,17 +403,31 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
             sql.push_str(&format!(" AND object_path {gt} {cp}"));
         }
     }
+    // Keys of the whole store are its objects': the host's own, which start with `@`, are left out.
+    let own_left_out = keys_of.is_some() && q.prefix.is_empty();
+    let (own, rest) = crate::store::INTERNAL_KEYS;
+    let (below, above) = (format!("object_path ~<~ '{own}'"), format!("object_path ~>=~ '{rest}'"));
+    let mut order = String::new();
     if q.order_by.is_some() {
+        if own_left_out {
+            sql.push_str(&format!(" AND ({below} OR {above})"));
+        }
         let c = if q.descending { ">" } else { "<" };
-        sql.push_str(&format!(
+        order.push_str(&format!(
             " ORDER BY {rank} USING {c}, {txt} USING {lt}, {num} USING {c}, {bol} USING {c}, object_path USING {lt}"
         ));
     } else {
-        sql.push_str(&format!(" ORDER BY object_path USING {lt}"));
+        order.push_str(&format!(" ORDER BY object_path USING {lt}"));
     }
     if q.limit > 0 {
         let l = ph(&mut binds, BindValue::Int(q.limit as i64));
-        sql.push_str(&format!(" LIMIT {l}"));
+        order.push_str(&format!(" LIMIT {l}"));
+    }
+    if own_left_out && q.order_by.is_none() {
+        // A range of the index on each side of those keys. As one condition it would be a filter, which walks them.
+        let side = |range: &str| format!("(SELECT object_path FROM object_attrs WHERE true{sql} AND {range}{order})");
+        let sql = format!("SELECT object_path FROM ({} UNION ALL {}) k{order}", side(&below), side(&above));
+        return BuiltQuery { sql, binds };
     }
     let columns = match (keys_of, &ord_k) {
         (None, _) => "object_path, attrs".to_string(),
@@ -421,7 +436,7 @@ fn build_select(q: &Query, keys_of: Option<usize>) -> BuiltQuery {
             "object_path, {rank} AS r, {txt} AS t, (CASE WHEN jsonb_typeof({kj}) IN ('number', 'boolean') THEN {kj} END) AS v"
         ),
     };
-    let mut sql = format!("SELECT {columns} FROM object_attrs WHERE true{sql}");
+    let mut sql = format!("SELECT {columns} FROM object_attrs WHERE true{sql}{order}");
     if let (Some(page), Some(_)) = (keys_of, &ord_k) {
         // Cut after the sort and the limit. The whole string comes back for the page's last row only.
         let max = ORDER_KEY_PREFIX_BYTES;
@@ -2953,7 +2968,7 @@ mod tests {
 
     // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 L7) ----
 
-    use super::{build_query, prefix_upper_bound, BindValue};
+    use super::{build_query, build_select, prefix_upper_bound, BindValue, BuiltQuery};
     use crate::store::{Cursor, Query};
 
     #[test]
@@ -3105,7 +3120,7 @@ mod tests {
     async fn lp_plans(
         conn: &mut sqlx::PgConnection,
         tag: &str,
-        queries: &[Query],
+        queries: &[BuiltQuery],
     ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
         use sqlx::Row;
         sqlx::raw_sql("BEGIN").execute(&mut *conn).await?;
@@ -3113,15 +3128,16 @@ mod tests {
             "INSERT INTO object_attrs (object_path, attrs) \
                SELECT '{tag}/f/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n; \
              INSERT INTO object_attrs (object_path, attrs) \
-               SELECT '{tag}/ws/' || n, '{{}}'::jsonb FROM generate_series(1, 5) n"
+               SELECT '{tag}/ws/' || n, '{{}}'::jsonb FROM generate_series(1, 5) n; \
+             INSERT INTO object_attrs (object_path, attrs) \
+               SELECT '@replay-floor/{tag}/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n"
         );
         sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut *conn).await?;
         sqlx::raw_sql("ANALYZE object_attrs").execute(&mut *conn).await?;
         sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan").execute(&mut *conn).await?;
         sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut *conn).await?;
         let mut plans = Vec::new();
-        for (i, q) in queries.iter().enumerate() {
-            let built = build_query(q);
+        for (i, built) in queries.iter().enumerate() {
             let name = format!("lp_{}_{i}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
             let types: Vec<&str> = built.binds.iter().map(sql_type).collect();
             let lits: Vec<String> = built.binds.iter().map(sql_literal).collect();
@@ -3177,7 +3193,7 @@ mod tests {
             );
         }
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
-        let result = lp_plans(&mut conn, &tag, &[qa, qb, qc]).await;
+        let result = lp_plans(&mut conn, &tag, &[build_query(&qa), build_query(&qb), build_query(&qc)]).await;
         // Always roll back: the shared CI database must not keep these rows.
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
         let plans = result.expect("seed + explain");
@@ -3228,6 +3244,50 @@ mod tests {
                     }),
                     "({label}) the index must supply the order, no Sort: {plan}"
                 );
+            }
+        }
+    }
+
+    /// A page of keys of the whole store reads one index range on each side of the host's own `@` keys. As a
+    /// `Filter` the same condition gives the same page, after reading every one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_a_page_of_the_whole_store_reads_no_internal_key() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP pg_lp_a_page_of_the_whole_store_reads_no_internal_key: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let _lockers = with_lockers();
+        let _pg = lp_connect(&url);
+        let tag = format!("lw{}", std::process::id());
+        let mut cases = Vec::new();
+        for descending in [false, true] {
+            for from in [None, Some("0"), Some("@replay-floor/m"), Some("zz")] {
+                let cursor = from.map(|p| Cursor::new(p.to_string(), p.to_string()));
+                cases.push(Query { limit: 51, descending, cursor, ..Default::default() });
+            }
+        }
+        let built: Vec<BuiltQuery> = cases.iter().map(|q| build_select(q, Some(50))).collect();
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let result = lp_plans(&mut conn, &tag, &built).await;
+        // Always roll back: the shared CI database must not keep these rows.
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+
+        for (q, plan) in cases.iter().zip(result.expect("seed + explain")) {
+            let at = format!("desc={} from={:?}", q.descending, q.cursor.as_ref().map(|c| &c.path));
+            let mut nodes = Vec::new();
+            plan_nodes(&plan[0]["Plan"], &mut nodes);
+            let scans: Vec<_> = nodes.iter().filter(|n| n["Relation Name"] == "object_attrs").collect();
+            assert_eq!(scans.len(), 2, "{at}: one scan on each side: {plan}");
+            for (bound, side) in [("'@'", "below"), ("'A'", "above")] {
+                let scan = scans
+                    .iter()
+                    .find(|n| n["Index Cond"].as_str().is_some_and(|c| c.contains(bound)))
+                    .unwrap_or_else(|| panic!("{at}: no index range {side} the internal keys: {plan}"));
+                assert!(scan["Filter"].is_null(), "{at}: {side}: rows are read and dropped: {plan}");
             }
         }
     }
