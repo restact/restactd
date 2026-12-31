@@ -209,7 +209,7 @@ The project plans to let object owners grant a separate permission to create chi
 
 ## Anonymous callers
 
-Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read public data and invoke public actions. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /act/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it.
+Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read public data and invoke public actions. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /act/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it. Such a verb can change what `anonymous` owns, except [seeded objects](../seeding.md#what-the-host-does): in their `write` and `delete` lists `owner` does not match an anonymous caller.
 
 With no authentication configured, the deployment is open on purpose: every caller is anonymous and therefore the owner of anything anonymous created. Do not expose such a host beyond loopback.
 

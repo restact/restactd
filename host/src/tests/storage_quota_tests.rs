@@ -184,6 +184,7 @@ fn principal(sub: &str) -> Principal {
         groups: vec![],
         claims: BTreeMap::new(),
         sub_scope: None,
+        seeding: Default::default(),
     }
 }
 

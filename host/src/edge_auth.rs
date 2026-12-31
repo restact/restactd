@@ -318,6 +318,7 @@ async fn delegated_principal(
         groups: g.snapshot.groups.clone(),
         claims: g.snapshot.claims.clone(),
         sub_scope: None,
+        seeding: Default::default(),
     };
     let d = delegation::Delegation { actor: act, grant: g.id.clone(), read_only: g.read_only };
     Ok((principal, d))

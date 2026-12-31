@@ -45,7 +45,14 @@ pub struct Principal {
     /// enforced by `crate::sub_tokens`, not by this module. `None` for every
     /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer).
     pub sub_scope: Option<SubScope>,
+    /// Set on the server's own seeding alone; the default everywhere else.
+    pub seeding: Seeding,
 }
+
+/// Whether a principal is startup seeding, which is judged without the `$seeded` mark (ADR-0193). Only this crate can
+/// make one that is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seeding(bool);
 
 /// Path-scoped read-only confinement carried by a sub-token principal (ADR-0092
 /// D1). Minted by `POST /act/tokens/sub` ([`crate::sub_tokens`]) and recognized on
@@ -80,6 +87,14 @@ impl Principal {
     /// The unauthenticated caller: no subject, scopes, roles or groups.
     pub fn anonymous() -> Self {
         Self::default()
+    }
+    /// Startup seeding: the anonymous principal that may rewrite what it marked.
+    pub(crate) fn seeder() -> Self {
+        Self { seeding: Seeding(true), ..Self::anonymous() }
+    }
+    /// Whether this is [`Self::seeder`].
+    pub(crate) fn is_seeder(&self) -> bool {
+        self.seeding.0
     }
     /// True when the caller carries no subject.
     pub fn is_anonymous(&self) -> bool {
@@ -143,7 +158,15 @@ pub fn principal_from_trusted_headers(headers: &HeaderMap, cfg: &TrustedHeaders)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
-    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new(), sub_scope: None })
+    Some(Principal {
+        subject: Some(subject),
+        scopes,
+        roles,
+        groups,
+        claims: BTreeMap::new(),
+        sub_scope: None,
+        seeding: Default::default(),
+    })
 }
 
 #[derive(Debug)]
@@ -290,6 +313,7 @@ pub(crate) fn authenticate_bearer(
         groups: claims.groups.unwrap_or_default(),
         claims: scalar_claims(&payload),
         sub_scope: None,
+        seeding: Default::default(),
     }))
 }
 
@@ -391,6 +415,7 @@ fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
         // trusting a wire flag, since no write-capable sub-token exists to trust
         // it for.
         sub_scope: Some(SubScope { prefix, read_only: true }),
+        seeding: Default::default(),
     })
 }
 

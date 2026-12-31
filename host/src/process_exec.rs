@@ -3485,6 +3485,7 @@ mod tests {
                 groups: vec![],
                 claims: Default::default(),
                 sub_scope: None,
+                seeding: Default::default(),
             };
             let hook_opts = || crate::wasm_exec::DeployOptions {
                 deployed_by: Some("bob".to_string()),

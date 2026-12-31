@@ -82,6 +82,7 @@ const OWNER: &[&str] = &["registrations.rs::fire", "wasm_exec.rs::fire_hook", "w
 const BUILDER: &str = "builds the principal for its callers, and each call is a place of its own";
 const OIDC_STEP: &str = "a step of the OIDC verification, whose result the identity chain passes on";
 const ANONYMOUS: &str = "the anonymous principal, which no list can name";
+const SEEDER: &str = "startup seeding: no subject, no caller and no code";
 const BUDGET: &str =
     "reads or writes an `llm` budget row as the budget's owner: no code runs and the owner gets nothing";
 const WEBHOOK_KEY: &str =
@@ -100,6 +101,13 @@ const PLACES: &[Place] = &[
         holds: &[("Principal::default", 1)],
         class: NoAuthority,
         why: ANONYMOUS,
+    },
+    Place {
+        file: "auth.rs",
+        function: "seeder",
+        holds: &[("Principal {", 1), ("Principal::anonymous", 1)],
+        class: NoAuthority,
+        why: SEEDER,
     },
     Place {
         file: "auth.rs",
@@ -466,9 +474,9 @@ const PLACES: &[Place] = &[
     Place {
         file: "bootstrap.rs",
         function: "ensure_backing_object",
-        holds: &[("Principal::anonymous", 1)],
+        holds: &[("Principal::seeder", 1)],
         class: NoAuthority,
-        why: ANONYMOUS,
+        why: SEEDER,
     },
     Place {
         file: "demo.rs",
@@ -501,16 +509,16 @@ const PLACES: &[Place] = &[
     Place {
         file: "seed.rs",
         function: "apply_verb",
-        holds: &[("Principal::anonymous", 1)],
+        holds: &[("Principal::seeder", 1)],
         class: NoAuthority,
-        why: ANONYMOUS,
+        why: SEEDER,
     },
     Place {
         file: "seed.rs",
         function: "apply_object",
-        holds: &[("Principal::anonymous", 1)],
+        holds: &[("Principal::seeder", 1)],
         class: NoAuthority,
-        why: ANONYMOUS,
+        why: SEEDER,
     },
     Place {
         file: "wasm_exec/deploy.rs",

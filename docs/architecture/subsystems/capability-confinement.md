@@ -76,6 +76,7 @@ rule that binds a token to one actor still counts a refused grant as live.
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
 `read_object_checked` / `write_object_props_as`.
 An object with no `$policy` is its owner's alone, and public-read when `anonymous` owns it or nobody does (ADR-0226).
+On a server with authentication, startup seeding marks what it writes (`$seeded`, host-owned). `closed_by_seeding` in `host/src/policy.rs` then keeps `owner` from naming a caller without a subject in a write or delete decision, which `allows_write_ctx`, `allows_delete_ctx` and `owns` ask of the record that decides; only `Principal::seeder` is exempt.
 `walk_above` in `data.rs` is the one walk for what the ancestors give such an object: a marked anchor anywhere
 above, else the `read` list that the nearest ancestor with a `$policy` hands down with `inherit: ["read"]`. The read
 gate and the replay floor share it, `inherited` in a `read` list stands for what it finds (`lists_above`; it admits a
