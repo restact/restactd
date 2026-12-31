@@ -203,24 +203,26 @@ fn test_sizes() -> PoolSizes {
 /// parks its own value there (the connect-audit test) keeps it, and the caller waits that test out
 /// instead of overwriting it. Hold the guard across the connect.
 pub(crate) fn allow_plaintext() -> MutexGuard<'static, ()> {
+    let guard = env_when("unset or true", |v| v.is_none() || v == Some(Ok(true)));
+    if std::env::var_os(PLAINTEXT_VAR).is_none() {
+        std::env::set_var(PLAINTEXT_VAR, "1");
+    }
+    guard
+}
+
+/// The environment lock, taken once the opt-out variable (`None` when unset, else as parsed) is as `ready` wants it.
+fn env_when(want: &str, ready: impl Fn(Option<Result<bool, ()>>) -> bool) -> MutexGuard<'static, ()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match std::env::var_os(PLAINTEXT_VAR) {
-            None => {
-                std::env::set_var(PLAINTEXT_VAR, "1");
-                return guard;
-            }
-            Some(v) if v.to_str().is_some_and(|v| crate::parse_switch(PLAINTEXT_VAR, v) == Ok(true)) => return guard,
-            Some(v) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "{PLAINTEXT_VAR}={v:?} never became unset or true; a PG test needs the opt-out"
-                );
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        let v = std::env::var_os(PLAINTEXT_VAR);
+        let parsed = v.as_ref().map(|v| v.to_str().and_then(|v| crate::parse_switch(PLAINTEXT_VAR, v).ok()).ok_or(()));
+        if ready(parsed) {
+            return guard;
         }
+        assert!(Instant::now() < deadline, "{PLAINTEXT_VAR}={v:?} never became {want}, which a PG test needs");
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -314,8 +316,10 @@ pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>
 /// A worker's backends on an address where nothing listens. Its pools connect on first use, so a test that never uses
 /// them opens no connection and needs no budget.
 pub(crate) fn unconnected_worker() -> super::PgWorkerBackends {
-    let _env = allow_plaintext();
-    super::connect_worker("postgres://nobody@127.0.0.1:1/none", None, None).expect("a lazy pool opens nothing")
+    // Any valid value will do, since the URL asks for TLS; only a value another test parks is waited out.
+    let _env = env_when("unset or a switch", |v| v != Some(Err(())));
+    super::connect_worker("postgres://nobody@127.0.0.1:1/none?sslmode=require", None, None)
+        .expect("a lazy pool opens nothing")
 }
 
 /// A raw connection to `url`, counted against the thread's scope (a test's locker allowance). A connection

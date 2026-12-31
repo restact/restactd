@@ -148,9 +148,9 @@ mod tests {
     /// Whether this system gives the notice; a kernel or a sandbox may refuse it, which the other tests cover.
     #[cfg(target_os = "linux")]
     fn no_notice(child: &Child) -> bool {
-        let refused = Watch::open(child).err();
+        let refused = Watch::open(child).and_then(|w| w.ended_within(Duration::ZERO)).err();
         if let Some(e) = &refused {
-            eprintln!("  (skip) pidfd_open: {e}");
+            eprintln!("  (skip) pidfd_open or poll: {e}");
         }
         refused.is_some()
     }

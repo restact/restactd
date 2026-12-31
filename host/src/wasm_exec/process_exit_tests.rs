@@ -65,6 +65,28 @@ fn a_worker_about_to_end_drops_its_keys_and_leaves_what_is_only_memory() {
     }
 }
 
+/// A native handler is an embedder's closure: what it owns (a key, a temporary file) is dropped with the process's last
+/// worker step, although the registry itself is left.
+#[test]
+fn a_worker_about_to_end_drops_what_a_native_handler_owns() {
+    let exec = over(Arc::new(crate::store::MemStore::new()));
+    let owned = Arc::new(zeroize::Zeroizing::new([7u8; 32]));
+    let left = Arc::downgrade(&owned);
+    let builder = crate::HostBuilder::new().register_native_verb(
+        "exit/n:run",
+        NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous")),
+        Arc::new(move |_: &mut NativeCtx| Ok(vec![owned[0]])),
+    );
+    builder.apply(&exec);
+    exec.invoke("exit/n:run", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect("the verb runs");
+    drop(builder);
+    assert!(left.upgrade().is_some(), "the registry holds the handler until the worker ends");
+    let registry = Arc::downgrade(&exec.ctx.registry);
+    exec.leave_to_process_exit();
+    assert!(left.upgrade().is_none(), "the handler's value is still held");
+    assert!(registry.upgrade().is_some(), "the registry was freed");
+}
+
 /// A TLS connection to the database wipes its session secrets when it drops, so both holders of the connections must go.
 /// The pools are lazy: no server is needed.
 #[cfg(feature = "postgres")]

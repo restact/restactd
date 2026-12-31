@@ -168,8 +168,9 @@ implementations must give clients the same observable behavior.
   0.1 ms doubling to 5 ms. The deadline kill, the exit status behind the exit class and the `ReapGuard` are the
   caller's. The worker, for its part, does not free all of its executor: once it has replied,
   `leave_to_process_exit` leaves the registry, the engine with its instance pool and the filesystem store's index to the
-  kernel. The rest drops as usual, so the identity key, K_b and a database connection's session secrets are wiped
-  (`Store::must_drop_at_exit`). The worker then returns through `run`, so its last phase line and the telemetry guard
+  kernel. The rest drops as usual: the identity key and K_b are wiped, an embedder's native handlers run their `Drop`, and
+  the PostgreSQL store and coordinator release their connection pools (`Store::must_drop_at_exit`), whose runtime shuts
+  down in the background. The worker then returns through `run`, so its last phase line and the telemetry guard
   still run. A worker that panics or returns early, before that point, drops everything.
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
