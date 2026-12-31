@@ -779,6 +779,9 @@ pub(crate) mod object_log_tests;
 // `FsStore` on the object index log (#2357).
 #[cfg(test)]
 pub(crate) mod fs_object_log_tests;
+// The path set a listing holds (ADR-0218).
+#[cfg(test)]
+pub(crate) mod path_set_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;

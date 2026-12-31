@@ -10,7 +10,8 @@
 #   verbs    N routes sharing one component digest
 #   digests  N routes with N distinct digests (a custom section appended to one real component, so no
 #            build per digest); compare with the verbs point of the same N
-#   objects  N objects in the store, seeded as the store writes them (below)
+#   objects  N objects in the store, seeded as the store writes them (below); the default verb uses none, so its worker
+#            skips the object index (set BENCH_WASM to a component that imports the object interface to include it)
 #   corner   the largest verb count, digest count and object count together
 # on the filesystem store (backend fs) and, with BENCH_BACKENDS="fs pg", PostgreSQL (backend pg), so a
 # cost can be attributed to the filesystem store or to the isolation boundary.

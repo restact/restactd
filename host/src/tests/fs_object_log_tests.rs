@@ -1,14 +1,14 @@
 //! `FsStore` on the append-only object index log (#2357): cost, sharing, failed appends, snapshots and wipe.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use crate::object_log::{encode, encode_line, Change, OBJECT_LOG_FILE};
+use crate::object_log::{catch_up, encode, encode_line, set_after_append, Change, LogView, OBJECT_LOG_FILE};
+use crate::store::path_set::{copied_take, CHUNK};
 use crate::store::{is_batch_rolled_back, is_batch_torn, sync_trace, verify_snapshot, Attrs, FsStore, Store};
 use crate::telemetry::test_capture::CaptureLayer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -107,20 +107,302 @@ fn create_delete_and_batch_cost_does_not_grow() {
 fn a_create_updates_the_set_in_place() {
     let dir = seeded(&numbered(100));
     let s = open(dir.path());
-    let address = || Arc::as_ptr(&s.index_for_read().unwrap());
-    let before = address();
+    assert_eq!(s.index_for_read().unwrap().len(), 100);
+    copied_take();
     s.put_attrs("new/a", &row("new")).unwrap();
-    assert_eq!(address(), before, "a create with no listing held copied the set");
+    assert_eq!(copied_take(), 0, "a create with no listing held copied the set");
     s.delete_attrs("new/a").unwrap();
-    assert_eq!(address(), before, "a delete with no listing held copied the set");
+    assert_eq!(copied_take(), 0, "a delete with no listing held copied the set");
 
     let held = s.index_for_read().unwrap();
-    let was: BTreeSet<String> = (*held).clone();
+    let was: Vec<String> = held.iter().cloned().collect();
     s.put_attrs("new/b", &row("new")).unwrap();
     s.delete_attrs("obj/00000").unwrap();
-    assert_eq!(*held, was, "a held listing changed under its reader");
+    assert!(held.iter().eq(&was), "a held listing changed under its reader");
     let now = s.index_for_read().unwrap();
     assert!(now.contains("new/b") && !now.contains("obj/00000"));
+}
+
+/// The writes a listing may overlap, each with how many chunks it may change.
+type HeldWrite = (&'static str, usize, fn(&FsStore, &Path));
+
+#[test]
+fn a_write_under_a_held_listing_copies_no_more_than_its_chunks() {
+    let writes: [HeldWrite; 4] = [
+        ("create", 1, |s, _| s.put_attrs("obj/02500+", &row("new")).unwrap()),
+        ("delete", 1, |s, _| s.delete_attrs("obj/05000").unwrap()),
+        ("batch", 2, |s, _| s.put_attrs_batch(&batch(&["obj/07500+a", "obj/07500+b"])).unwrap()),
+        ("another handle's create", 1, |s, root| {
+            worker(root).put_attrs("obj/03500+", &row("new")).unwrap();
+            s.note_foreign_write();
+            s.index_for_read().unwrap();
+        }),
+    ];
+    for n in [10_000, 100_000] {
+        let dir = seeded(&numbered(n));
+        // A row for the delete to remove.
+        open(dir.path()).put_attrs("obj/05000", &row("old")).unwrap();
+        let s = open(dir.path());
+        for (what, chunks, write) in writes {
+            let held = s.index_for_read().unwrap();
+            let was: Vec<String> = held.iter().cloned().collect();
+            copied_take();
+            write(&s, dir.path());
+            let copied = copied_take();
+            assert!(copied > 0, "{what}, {n} objects: nothing was copied, so the listing was not held");
+            // A quarter chunk over, for a neighbour merged into a small one.
+            let most = chunks * (CHUNK + CHUNK / 4);
+            assert!(copied <= most, "{what}, {n} objects: copied {copied} paths, at most {most}");
+            assert!(held.iter().eq(&was), "{what}: a held listing changed under its reader");
+            assert!(!s.index_for_read().unwrap().iter().eq(&was), "{what}: a new listing does not see the write");
+        }
+    }
+}
+
+#[test]
+fn listings_stay_whole_while_several_threads_create_and_delete() {
+    let fixed = numbered(3000);
+    let dir = seeded(&fixed);
+    let s = open(dir.path());
+    let writing = AtomicUsize::new(2);
+    let listings = AtomicUsize::new(0);
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for w in 0..2 {
+            let (s, writing, listings, start) = (&s, &writing, &listings, &start);
+            scope.spawn(move || {
+                start.wait();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // On until enough listings overlapped, however late a lister starts.
+                    for i in 0..2000 {
+                        if i >= 30 && listings.load(Ordering::SeqCst) >= 10 {
+                            break;
+                        }
+                        let tmp = format!("obj/{:05}+{w}", i % 30 * 90);
+                        s.put_attrs(&tmp, &row("1")).unwrap();
+                        s.delete_attrs(&tmp).unwrap();
+                    }
+                }));
+                // Counted down on a panic too, or the listers would never stop.
+                writing.fetch_sub(1, Ordering::SeqCst);
+                if let Err(panic) = result {
+                    std::panic::resume_unwind(panic);
+                }
+            });
+        }
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                while writing.load(Ordering::SeqCst) > 0 {
+                    let listed = s.index_for_read().expect("a listing during writes");
+                    let all: Vec<&String> = listed.iter().collect();
+                    assert!(all.windows(2).all(|p| p[0] < p[1]), "not a sorted set");
+                    assert_eq!(all.len(), listed.len());
+                    assert!(all.into_iter().filter(|p| !p.contains('+')).eq(&fixed), "a standing row is missing");
+                    listings.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert!(listings.load(Ordering::SeqCst) >= 10, "too few listings overlapped the writers");
+    assert_view_is_the_file(&s, dir.path(), "at the end");
+}
+
+type AppendCase = (&'static str, fn(&FsStore));
+
+/// What a catch-up of a current view reads: the header probe, and the last appended line.
+fn idle_read(root: &Path) -> u64 {
+    let bytes = log_bytes(root);
+    let last = bytes.split_inclusive(|b| *b == b'\n').next_back().unwrap().len();
+    (bytes.len().min(128) + last) as u64
+}
+
+#[test]
+fn an_append_is_not_read_back() {
+    let writes: [AppendCase; 4] = [
+        ("create", |s| s.put_attrs("new/a", &row("new")).unwrap()),
+        ("delete", |s| s.delete_attrs("new/a").unwrap()),
+        ("batch", |s| s.put_attrs_batch(&batch(&["new/b", "new/c"])).unwrap()),
+        ("put and delete", |s| s.put_delete_batch(&batch(&["new/d"]), &gone(&["new/b"])).unwrap()),
+    ];
+    let dir = seeded(&numbered(100));
+    let s = open(dir.path());
+    // From here the log ends in an appended line.
+    s.put_attrs("first", &row("new")).unwrap();
+    for (what, write) in writes {
+        // The catch-up before the append, and nothing after it.
+        let want = idle_read(dir.path());
+        let (read, written) = s.index_bytes();
+        write(&s);
+        assert!(s.index_bytes().1 > written, "{what}: nothing was appended");
+        assert_eq!(s.index_bytes().0 - read, want, "{what}: index bytes read");
+    }
+}
+
+/// The view as it stands holds what a load of the file holds, and a catch-up continues from it.
+#[track_caller]
+fn assert_view_is_the_file(s: &FsStore, root: &Path, what: &str) {
+    let mut view = s.index_view();
+    let path = root.join(OBJECT_LOG_FILE);
+    let mut loaded = LogView::default();
+    catch_up(&path, &mut loaded).unwrap();
+    assert_eq!(view.paths, loaded.paths, "{what}: paths");
+    assert_eq!(view.marks(), loaded.marks(), "{what}: live, grown_above and seen");
+    let done = catch_up(&path, &mut view).unwrap();
+    assert!(!done.reloaded, "{what}: the view does not continue into the file");
+    assert_eq!(view.marks(), loaded.marks(), "{what}: after a catch-up in place");
+}
+
+#[test]
+fn the_view_after_an_append_equals_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    let check = |what: &str| {
+        assert_view_is_the_file(&s, dir.path(), what);
+        let parses = s.index_parses();
+        s.list_objects().unwrap();
+        assert_eq!(s.index_parses(), parses, "{what}: the next listing read the file again");
+    };
+    s.put_attrs("a", &row("1")).unwrap();
+    check("the first create, which writes the file whole");
+    s.put_attrs("b", &row("1")).unwrap();
+    check("a create");
+    s.delete_attrs("a").unwrap();
+    check("a delete");
+    s.put_delete_batch(&batch(&["c", "d"]), &gone(&["b"])).unwrap();
+    check("a put and delete batch");
+    push_half_line(dir.path(), "torn");
+    s.put_attrs("e", &row("1")).unwrap();
+    check("a create over a torn line");
+    assert_lists(&s, &["c", "d", "e"], "at the end");
+}
+
+/// A listing takes no lock, so it can apply the writer's line before the writer updates the view.
+#[test]
+fn a_listing_that_reads_the_line_first_leaves_the_view_right() {
+    let dir = seeded(&numbered(10));
+    let s = Arc::new(open(dir.path()));
+    s.put_attrs("first", &row("new")).unwrap();
+    for (what, delete) in [("create", false), ("delete", true)] {
+        let fired = Arc::new(AtomicBool::new(false));
+        let (reader, seen) = (s.clone(), fired.clone());
+        set_after_append(Box::new(move || {
+            reader.note_foreign_write();
+            let listed = reader.list_objects().unwrap().contains(&"new/a".to_string());
+            assert_eq!(listed, !delete, "the listing missed the line");
+            seen.store(true, Ordering::SeqCst);
+        }));
+        match delete {
+            true => s.delete_attrs("new/a").unwrap(),
+            false => s.put_attrs("new/a", &row("new")).unwrap(),
+        }
+        assert!(fired.load(Ordering::SeqCst), "{what}: nothing ran between the append and the view update");
+        assert_view_is_the_file(&s, dir.path(), what);
+    }
+}
+
+#[test]
+fn another_handles_appends_around_ours_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = open(dir.path());
+    parent.put_attrs("p/0", &row("1")).unwrap();
+    let w = worker(dir.path());
+    // Unannounced: only the catch-up before the append can see it.
+    w.put_attrs("w/before", &row("1")).unwrap();
+    parent.put_attrs("p/1", &row("1")).unwrap();
+    assert_view_is_the_file(&parent, dir.path(), "after ours");
+    w.put_attrs("w/after", &row("1")).unwrap();
+    w.delete_attrs("p/1").unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["p/0", "w/after", "w/before"], "after theirs");
+    assert_view_is_the_file(&parent, dir.path(), "after theirs");
+    // And an append of ours onto theirs.
+    w.put_attrs("w/last", &row("1")).unwrap();
+    parent.delete_attrs("w/before").unwrap();
+    assert_view_is_the_file(&parent, dir.path(), "ours onto theirs");
+    let want = ["p/0", "w/after", "w/last"];
+    assert_lists(&parent, &want, "at the end");
+    assert_lists(&open(dir.path()), &want, "reopened");
+}
+
+/// Change one byte inside the path `name` in the log, leaving every line its length.
+fn damage(root: &Path, name: &str) {
+    let mut bytes = log_bytes(root);
+    let at = bytes.windows(name.len()).position(|w| w == name.as_bytes()).expect("the path is in the log");
+    bytes[at] ^= 1;
+    fs::write(root.join(OBJECT_LOG_FILE), bytes).unwrap();
+}
+
+#[test]
+fn damage_to_our_own_line_is_noticed() {
+    for appended_after in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        s.put_attrs("a", &row("1")).unwrap();
+        s.put_attrs("earlier", &row("1")).unwrap();
+        s.put_attrs("ours", &row("1")).unwrap();
+        damage(dir.path(), "ours");
+        if appended_after {
+            let line = encode_line(&Change::add(&["later"])).unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(dir.path().join(OBJECT_LOG_FILE)).unwrap();
+            file.write_all(&line).unwrap();
+        }
+        let left = log_bytes(dir.path());
+        s.note_foreign_write();
+        if appended_after {
+            // A bad line with a whole one after it is damage.
+            let e = s.list_objects().expect_err("a damaged line was served");
+            assert!(crate::store::is_object_index_fault(&e), "{e}");
+            assert!(s.put_attrs("refused", &row("1")).is_err(), "written over damage");
+            assert!(s.get_attrs("refused").unwrap().is_empty());
+            assert_eq!(log_bytes(dir.path()), left, "the damaged file was changed");
+        } else {
+            // A bad last line is torn: left out, and written over.
+            assert_lists(&s, &["a", "earlier"], "a damaged last line");
+            assert_eq!(s.torn_warnings(), 0, "a listing does not warn");
+            s.put_attrs("next", &row("1")).unwrap();
+            assert_eq!(s.torn_warnings(), 1);
+            assert_lists(&open(dir.path()), &["a", "earlier", "next"], "written over it");
+        }
+    }
+}
+
+/// A catch-up reads the header and the last line only, so earlier damage is for the next whole read.
+#[test]
+fn damage_to_an_earlier_line_is_refused_by_the_next_whole_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.put_attrs("earlier", &row("1")).unwrap();
+    s.put_attrs("ours", &row("1")).unwrap();
+    damage(dir.path(), "earlier");
+    let left = log_bytes(dir.path());
+    s.note_foreign_write();
+    assert_lists(&s, &["a", "earlier", "ours"], "a catch-up in place");
+    assert!(FsStore::open(dir.path()).is_err(), "a whole read accepted the damage");
+    assert_eq!(log_bytes(dir.path()), left, "the damaged file was changed");
+}
+
+#[test]
+fn a_write_that_crosses_the_fold_threshold_folds() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let mut bytes = encode(&["a"]).unwrap();
+    let path = dir.path().join(OBJECT_LOG_FILE);
+    fs::write(&path, &bytes).unwrap();
+    let mut view = LogView::default();
+    catch_up(&path, &mut view).unwrap();
+    let pair = [encode_line(&Change::add(&["x"])).unwrap(), encode_line(&Change::del(&["x"])).unwrap()].concat();
+    while ((bytes.len() + pair.len()) as u64) < view.fold_above() {
+        bytes.extend_from_slice(&pair);
+    }
+    fs::write(&path, &bytes).unwrap();
+    let s = open(dir.path());
+    s.list_objects().unwrap();
+    let header = first_line(dir.path());
+    assert_eq!(log_bytes(dir.path()), bytes, "setup: not yet due");
+    s.put_attrs(&"n".repeat(400), &row("new")).unwrap();
+    assert!(first_line(dir.path()) != header, "the write that crossed the threshold did not fold");
 }
 
 #[test]
@@ -1364,4 +1646,159 @@ fn a_fold_check_does_not_wait_for_a_held_index_lock() {
     lock.unlock().unwrap();
     reap(&s);
     assert!(first_line(dir.path()) != header, "not folded once the lock was free");
+}
+
+/// The damaged-index warning of a worker, as captured.
+fn hint_warnings(layer: &CaptureLayer) -> usize {
+    logged(layer, "WARN").iter().filter(|m| m.contains("this worker starts with an empty object hint")).count()
+}
+
+fn index_lock_file(root: &Path) -> fs::File {
+    let path = root.join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock");
+    fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap()
+}
+
+/// What each operation that needs the index does with it, on a handle of its own.
+type IndexUse = (&'static str, fn(&FsStore) -> std::io::Result<()>);
+const INDEX_USES: &[IndexUse] = &[
+    ("list", |s| s.list_objects().map(drop)),
+    ("query", |s| s.query(&crate::store::Query::default()).map(drop)),
+    ("children", |s| s.object_children("obj", None, 10).map(drop)),
+    ("probe", |s| s.probe_foreign_descendant("obj/", None, 10).map(drop)),
+    ("create", |s| s.put_attrs("new/a", &row("new"))),
+    ("rewrite", |s| s.put_attrs("p", &row("new"))),
+    ("batch", |s| s.put_attrs_batch(&batch(&["new/b", "p"]))),
+    ("delete", |s| s.delete_attrs("p")),
+];
+
+/// A store of `n` listed paths and one stored row, `p`.
+fn with_a_row(n: usize) -> tempfile::TempDir {
+    let mut paths = numbered(n);
+    paths.push("p".to_string());
+    let dir = seeded(&paths);
+    open(dir.path()).put_attrs("p", &row("old")).unwrap();
+    dir
+}
+
+#[test]
+fn a_worker_that_needs_no_index_reads_none_of_it() {
+    for n in [10, 5000] {
+        let dir = with_a_row(n);
+        let w = worker(dir.path());
+        assert_eq!(w.index_bytes().0, 0, "{n} objects: opening read the index");
+        assert_eq!(w.get_attrs("p").unwrap(), row("old"));
+        assert!(w.get_attrs("absent").unwrap().is_empty());
+        assert_eq!(w.index_bytes().0, 0, "{n} objects: a plain read read the index");
+    }
+}
+
+#[test]
+fn a_worker_reads_the_index_once_for_the_operations_that_need_it() {
+    for (what, op) in INDEX_USES {
+        let dir = with_a_row(2000);
+        let whole = log_bytes(dir.path()).len() as u64;
+        let w = worker(dir.path());
+        op(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let read = w.index_bytes().0;
+        assert!((whole..whole + whole / 2).contains(&read), "{what}: {read} bytes of {whole}");
+        for (_, again) in INDEX_USES {
+            again(&w).unwrap();
+        }
+        let more = w.index_bytes().0 - read;
+        assert!(more < whole / 2, "{what}: the operations after it read {more} bytes more");
+    }
+}
+
+/// Loading grows with the store, so it must not hold up every other writer.
+#[test]
+fn a_worker_reads_the_whole_index_before_it_waits_for_the_lock() {
+    for (what, op) in INDEX_USES.iter().filter(|(what, _)| ["create", "batch", "delete"].contains(what)) {
+        let dir = with_a_row(2000);
+        let whole = log_bytes(dir.path()).len() as u64;
+        let w = worker(dir.path());
+        let lock = index_lock_file(dir.path());
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| op(&w));
+            let end = Instant::now() + Duration::from_secs(30);
+            while w.index_bytes().0 < whole && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (read, finished) = (w.index_bytes().0, write.is_finished());
+            lock.unlock().unwrap();
+            write.join().unwrap().unwrap();
+            assert_eq!(read, whole, "{what}: read while another writer held the lock");
+            assert!(!finished, "{what}: written without the lock");
+        });
+    }
+}
+
+#[test]
+fn a_workers_first_rewrite_of_a_listed_row_needs_no_exclusive_lock() {
+    let rewrites: [IndexUse; 2] =
+        [("rewrite", |s| s.put_attrs("p", &row("new"))), ("batch", |s| s.put_attrs_batch(&batch(&["p"])))];
+    for (what, op) in rewrites {
+        let dir = with_a_row(10);
+        let w = Arc::new(worker(dir.path()));
+        let lock = index_lock_file(dir.path());
+        lock.lock_shared().unwrap();
+        let (done, returned) = std::sync::mpsc::channel();
+        let writer = w.clone();
+        // Not joined: a write that waits for the exclusive lock would never return while it is held shared.
+        std::thread::spawn(move || done.send(op(&writer)));
+        let wrote = returned.recv_timeout(Duration::from_secs(30));
+        wrote.unwrap_or_else(|_| panic!("{what}: waited for the exclusive lock")).unwrap();
+        assert_eq!(w.get_attrs("p").unwrap(), row("new"), "{what}");
+    }
+}
+
+#[test]
+fn a_worker_refuses_what_needs_a_damaged_index_and_answers_the_rest() {
+    for (what, op) in INDEX_USES {
+        let dir = with_a_row(10);
+        fs::write(dir.path().join(OBJECT_LOG_FILE), b"not a log").unwrap();
+        let (layer, _guard) = capture();
+        let w = worker(dir.path());
+        assert_eq!(w.get_attrs("p").unwrap(), row("old"), "{what}");
+        assert_eq!(hint_warnings(&layer), 0, "{what}: warned before anything needed the index");
+        for _ in 0..2 {
+            let e = op(&w).expect_err(what);
+            assert!(crate::store::is_object_index_fault(&e), "{what}: {e}");
+        }
+        assert_eq!(hint_warnings(&layer), 1, "{what}");
+        assert_eq!(w.get_attrs("p").unwrap(), row("old"), "{what}: written");
+        assert!(w.get_attrs("new/a").unwrap().is_empty() && w.get_attrs("new/b").unwrap().is_empty(), "{what}");
+        assert_eq!(log_bytes(dir.path()), b"not a log", "{what}: the damaged index was changed");
+    }
+}
+
+/// The load at first use is a safety net: it says so once, and never after `prepare_index`.
+#[test]
+fn a_worker_warns_once_when_the_index_was_not_prepared() {
+    for (what, op) in INDEX_USES {
+        for prepared in [true, false] {
+            let dir = with_a_row(10);
+            let (layer, _guard) = capture();
+            let w = worker(dir.path());
+            if prepared {
+                w.prepare_index();
+            }
+            for _ in 0..2 {
+                op(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let warned =
+                logged(&layer, "WARN").iter().filter(|m| m.contains("read the object index at its first use")).count();
+            assert_eq!(warned, usize::from(!prepared), "{what}, prepared={prepared}");
+        }
+    }
+}
+
+#[test]
+fn a_worker_sees_what_was_written_between_its_open_and_its_first_use_of_the_index() {
+    let dir = with_a_row(3);
+    let w = worker(dir.path());
+    let s = open(dir.path());
+    s.put_attrs("late", &row("1")).unwrap();
+    s.delete_attrs("p").unwrap();
+    assert_lists(&w, &["late", "obj/00000", "obj/00001", "obj/00002"], "the first listing");
 }

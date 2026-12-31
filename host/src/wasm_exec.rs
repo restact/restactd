@@ -7842,6 +7842,12 @@ fn invoke_core(
     gate_guest_codes(result, delegation_refusal)
 }
 
+/// Whether a call tree with this root can reach the store's path index. A frame below the root holds no capability the
+/// root lacks, but a native's `query` asks for none, and a model call writes its budget's rows.
+fn tree_may_use_index(root: CapSet, declares_calls: bool, native: bool) -> bool {
+    root.data || root.llm || (root.compose && declares_calls) || native
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_core_resolved(
     ctx: &ExecCtx,
@@ -8119,6 +8125,11 @@ fn invoke_core_resolved(
         return Err(crate::site_checks::judge::refused());
     }
     let covered = judge.as_ref().map(|_| CoveredRecord::mark(delegation_refusal));
+
+    // Before the tree's clock starts, and before any lock a write takes.
+    if is_root && tree_may_use_index(effective, !dv.allowed_calls.is_empty(), dv.native.is_some()) {
+        ctx.store.prepare_index();
+    }
 
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
@@ -11551,6 +11562,9 @@ pub(crate) mod loaded_cache_tests;
 
 #[cfg(test)]
 mod trap_fuel_refund_tests;
+
+#[cfg(test)]
+mod worker_index_tests;
 
 #[cfg(test)]
 mod compose_limits_tests;
