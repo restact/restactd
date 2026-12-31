@@ -454,6 +454,12 @@ pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Signature checks on this thread, so a test can assert how many one request costs.
+    pub(crate) static HMAC_CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Verify an HS256 token. Every refusal below comes after the HMAC check, so a forger
 /// learns nothing beyond "signature mismatch". A token must carry `exp` (a leaked token
 /// with none is a permanent credential), and with `max_ttl` set its remaining lifetime
@@ -474,6 +480,8 @@ fn verify_hs256(
     // header's declared alg, so an RS256/`none` token simply fails here.
     let signing_input = format!("{h}.{p}");
     let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| bad("bad signature encoding"))?;
+    #[cfg(test)]
+    HMAC_CHECKS.with(|c| c.set(c.get() + 1));
     let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| bad("bad key"))?;
     mac.update(signing_input.as_bytes());
     mac.verify_slice(&sig).map_err(|_| bad("signature mismatch"))?;

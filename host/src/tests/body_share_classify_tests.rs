@@ -428,3 +428,111 @@ async fn k11_a_delegated_token_the_chain_accepts_classifies_as_the_same_subject_
     let deleg = deleg.expect("a delegation");
     assert_eq!(who(&class), Some((p.subject.expect("subject"), Some(deleg.actor))));
 }
+
+/// HMAC checks `f` makes. The runtime must be single-threaded: the counter is this thread's.
+async fn hmacs<T>(f: impl std::future::Future<Output = T>) -> (T, u32) {
+    let count = || crate::auth::HMAC_CHECKS.with(|c| c.get());
+    let before = count();
+    let out = f.await;
+    (out, count() - before)
+}
+
+/// The chain and the classifier each check an HS256 signature once, whatever the token turns out to be.
+#[tokio::test]
+async fn v1_one_pass_checks_an_hs256_signature_once() {
+    let st = state(Cfg::default());
+    let sub_token = json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "ws/1", "exp": FAR});
+    for (name, tok) in [
+        ("ordinary", token("alice")),
+        ("sub-token", hs(sub_token)),
+        ("delegated", delegated("alice", "client:abc", FAR)),
+        ("expired", hs(json!({"sub": "alice", "exp": 1000}))),
+        ("forged", crate::auth::mint_hs256(&json!({"sub": "alice", "exp": FAR}), b"another-secret-0123456789abcdef")),
+    ] {
+        let h = bearer(&tok);
+        for recognised in [false, true] {
+            let chain = crate::with_delegation_recognised(recognised, crate::authenticate_request_inner(&st, &h));
+            assert_eq!(hmacs(chain).await.1, 1, "the chain: {name}, recognised={recognised}");
+            assert_eq!(
+                hmacs(classify(&st, recognised, &h)).await.1,
+                1,
+                "the classifier: {name}, recognised={recognised}"
+            );
+        }
+    }
+}
+
+/// Signed payloads at the edges of the claims parser and of the audience order, each with the answer of the chain:
+/// the subject, whether it is confined, or the refusal's detail.
+#[tokio::test]
+async fn v2_odd_signed_payloads_keep_their_answers() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let sign = |payload: &str| {
+        let input = format!("{}.{}", URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#), URL_SAFE_NO_PAD.encode(payload));
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET).unwrap();
+        mac.update(input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+    };
+    const BAD: &str = "invalid bearer token: bad claims";
+    const NOT_HERE: &str = "invalid bearer token: delegated tokens are not accepted by this server";
+    const NO_GRANT: &str = "invalid bearer token: the delegation is not valid";
+    let both = r#""aud":["restact-delegated","restact-subtoken"],"prefix":"ws/1","act":{"sub":"c"},"grant":"g-none""#;
+    assert!(both.contains(crate::auth::DELEGATED_AUD) && both.contains(crate::auth::SUBTOKEN_AUD));
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+    let st = state(Cfg::default());
+    type Answer = Result<(&'static str, bool), &'static str>;
+    let rows: Vec<(&str, String, Answer, Answer)> = vec![
+        ("a repeated sub", format!(r#"{{"sub":"alice","sub":"bob","exp":{FAR}}}"#), Err(BAD), Err(BAD)),
+        (
+            "a repeated other member",
+            format!(r#"{{"sub":"alice","x":"1","x":"2","exp":{FAR}}}"#),
+            Ok(("alice", false)),
+            Ok(("alice", false)),
+        ),
+        (
+            "a deep other member",
+            format!(r#"{{"sub":"alice","x":{deep},"exp":{FAR}}}"#),
+            Ok(("alice", false)),
+            Ok(("alice", false)),
+        ),
+        ("a fractional exp", r#"{"sub":"alice","exp":9999999999.5}"#.to_string(), Err(BAD), Err(BAD)),
+        ("a text exp", r#"{"sub":"alice","exp":"9999999999"}"#.to_string(), Err(BAD), Err(BAD)),
+        (
+            "a raw-value sub",
+            format!(r#"{{"sub":{{"$serde_json::private::RawValue":"\"alice\""}},"exp":{FAR}}}"#),
+            Err(BAD),
+            Err(BAD),
+        ),
+        ("both audiences", format!(r#"{{"sub":"alice",{both},"exp":{FAR}}}"#), Ok(("alice", true)), Err(NO_GRANT)),
+        (
+            "the delegated audience",
+            format!(r#"{{"sub":"alice","aud":"{}","exp":{FAR}}}"#, crate::auth::DELEGATED_AUD),
+            Err(NOT_HERE),
+            Err(NO_GRANT),
+        ),
+    ];
+    for (name, payload, unrecognised, recognised) in rows {
+        let h = bearer(&sign(&payload));
+        for (rec, want) in [(false, unrecognised), (true, recognised)] {
+            let got = crate::with_delegation_recognised(rec, crate::authenticate_request_inner(&st, &h)).await;
+            match (got, want) {
+                (Ok((p, mechanism, d)), Ok((sub, confined))) => {
+                    assert_eq!(
+                        (p.subject.as_deref(), p.sub_scope.is_some()),
+                        (Some(sub), confined),
+                        "{name}, recognised={rec}"
+                    );
+                    assert!(mechanism == Some("hs256") && d.is_none(), "{name}, recognised={rec}");
+                }
+                (Err(resp), Err(detail)) => {
+                    assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED, "{name}, recognised={rec}");
+                    let body = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["detail"], detail, "{name}, recognised={rec}");
+                }
+                (got, _) => panic!("{name}, recognised={rec}: accepted={}", got.is_ok()),
+            }
+        }
+    }
+}
