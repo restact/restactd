@@ -114,7 +114,9 @@ HostBuilder::new()
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
-register from code or from allowlisted variables, and never from a random seed or the wall-clock.
+register from code or from allowlisted variables, and never from a random seed or the wall-clock. A worker that has
+replied ends without freeing its native handlers, so do not count on the `Drop` of a value they hold there (a buffered
+writer, for example): finish the work before the handler returns.
 
 Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
 `RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that

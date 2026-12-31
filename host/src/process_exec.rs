@@ -817,9 +817,6 @@ fn worker_inherited_vars(
     .collect()
 }
 
-/// Poll interval while waiting for the worker to exit.
-const WORKER_POLL_MS: u64 = 5;
-
 /// The largest request frame a worker reads: the verb input at the host's body limit, base64 encoded, and a
 /// fixed allowance for the rest of the envelope (principal, claims, hook allowances, an HTTP entry). Both sides
 /// compute it from this constant, so a request over it is refused before a worker spawns and an oversize
@@ -1706,27 +1703,20 @@ impl ProcessExecutor {
                 // The reply is complete. The worker may still be tearing down, so wait for it to exit within the
                 // deadline: a kill that lands now still finds the whole reply, which is used.
                 let exit_wait = phase_timing::parent(worker_pid, "exit_wait");
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_status = Some(status);
-                            break;
-                        }
-                        Ok(None) if Instant::now() >= kill_at.at() => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            timed_out = true;
-                            break;
-                        }
-                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
-                        Err(e) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            reap.fire();
-                            self.replace_named_marks(&kill_at);
-                            crate::request::mark_unknown_outcome();
-                            return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
-                        }
+                match crate::child_wait::wait_until(&mut child, || kill_at.at()) {
+                    Ok(Some(status)) => exit_status = Some(status),
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        timed_out = true;
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        reap.fire();
+                        self.replace_named_marks(&kill_at);
+                        crate::request::mark_unknown_outcome();
+                        return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                     }
                 }
                 drop(exit_wait);
@@ -1739,27 +1729,20 @@ impl ProcessExecutor {
                 // before it finishes; anything else is a protocol fault and is killed now.
                 let eof = matches!(&e, ExchangeError::Frame(FrameError::Io(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof);
                 let mut cut_at_deadline = false;
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_status = Some(status);
-                            break;
+                let until = || if eof { kill_at.at() } else { Instant::now() };
+                match crate::child_wait::wait_until(&mut child, until) {
+                    Ok(Some(status)) => exit_status = Some(status),
+                    Ok(None) => {
+                        cut_at_deadline = eof;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if eof {
+                            log_commit_overrun(worker_pid, &kill_at);
                         }
-                        Ok(None) if !eof || Instant::now() >= kill_at.at() => {
-                            cut_at_deadline = eof;
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            if eof {
-                                log_commit_overrun(worker_pid, &kill_at);
-                            }
-                            break;
-                        }
-                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
                     }
                 }
                 // A worker that had ended by itself before a hook's time ran out failed; the call is not late.
@@ -6305,6 +6288,39 @@ mod tests {
         pe.set_confinement(None);
         pe.set_exe(script);
         (pe, dir)
+    }
+
+    /// A complete reply is used however its worker then ends. Only an exit with success skips the scan for the temp
+    /// files a cut write leaves, and a worker that never exits is killed at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_complete_reply_is_used_however_the_worker_ends() {
+        for (tail, scanned, killed) in [
+            ("exit 0", false, false),
+            ("exit 3", true, false),
+            ("kill -9 $$", true, false),
+            ("exec sleep 60", true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let body = dir.path().join("reply.json");
+            write_framed(&body, br#"{"ok":true,"output_b64":"aGk=","consumed_fuel":0}"#);
+            let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
+            let stem = format!("{}.wasm", "a".repeat(64));
+            // The shell writes the file under its own pid, which is the worker's.
+            let script = format!("echo half > '{}'/{stem}.$$.0.tmp\ncat '{}'\n{tail}", blobs.display(), body.display());
+            let (mut pe, _dir) = stub_worker_sh(dir, &script);
+            pe.set_worker_timeout_ms(if killed { 3_000 } else { 60_000 });
+            let start = Instant::now();
+            let out = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(out.expect(tail), b"hi", "{tail}");
+            if killed {
+                let took = start.elapsed();
+                assert!((3..30).contains(&took.as_secs()), "cut at the deadline, not after {took:?}");
+            }
+            let pid = *pe.spawned_pids().lock().unwrap().last().unwrap();
+            let tmp = blobs.join(crate::store::temp_file_name(&stem, pid, 0));
+            assert_eq!(tmp.exists(), !scanned, "{tail}: the worker's temp file");
+        }
     }
 
     #[cfg(unix)]

@@ -5,6 +5,7 @@ sources:
   - path: host/src/executors.rs
   - path: host/src/query_params.rs
   - path: host/src/process_exec.rs
+  - path: host/src/child_wait.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
   - path: host/src/phase_timing.rs
@@ -160,6 +161,15 @@ implementations must give clients the same observable behavior.
   the worker at once and answers `internal`; an oversize reply is refused from its header and answers the
   over-limit error. The parent's own compiles draw from its `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4;
   `compile_cache/{instance,slots}.rs`), which no worker touches.
+
+  **The end of a call.** Once the parent has the reply it waits for the worker to exit, since that exit proves the
+  worker's store writes are complete (ADR-0077), up to the deadline. `child_wait.rs` holds the wait: `pidfd_open` and
+  `poll` on Linux, so it ends as the worker does, and where those are refused or missing a `try_wait` after pauses of
+  0.1 ms doubling to 5 ms. The deadline kill, the exit status behind the exit class and the `ReapGuard` are the
+  caller's. The worker, for its part, does not free its executor: after the reply `leave_to_process_exit` wipes the
+  identity key and K_b and leaves the registry, the object index and the instance pool to the kernel. It then
+  returns through `run`, so its last phase line and the telemetry guard still run. A verb that panicked, or a worker
+  that refused its request, still drops everything.
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
   boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`

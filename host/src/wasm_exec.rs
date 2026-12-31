@@ -9371,6 +9371,17 @@ impl WasmtimeExecutor {
         self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
     }
 
+    /// Ends an isolation worker's executor when the process is about to end: its keys are wiped, and the rest is left
+    /// for the kernel to reclaim. Freeing the registry, the object index and the instance pool takes tens of
+    /// milliseconds at a large deployment, and the caller waits for it. A field whose `Drop` wipes a secret or acts
+    /// outside this process must be released here.
+    pub(crate) fn leave_to_process_exit(self) {
+        let mut left = std::mem::ManuallyDrop::new(self);
+        left.ctx.artifact = None;
+        left.ctx.identity =
+            Arc::new(crate::identity::IdentityConfig { key: None, disclose_real: false, claims: Vec::new() });
+    }
+
     /// This is an isolation worker: its loads use the artifact channel or fail `internal`, never a compile here (ADR-0180 D5).
     pub(crate) fn require_artifact_channel(&mut self) {
         self.ctx.artifact_only = true;
@@ -11517,6 +11528,9 @@ mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;
+
+#[cfg(test)]
+mod process_exit_tests;
 
 #[cfg(test)]
 pub(crate) mod loaded_cache_tests;
