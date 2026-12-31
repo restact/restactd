@@ -115,7 +115,9 @@ fn an_artifact_of_either_engine_opens_in_the_other() {
     let production = WasmtimeExecutor::new_fresh_engine(Arc::new(MemStore::new())).expect("executor");
     let engines = [&production.ctx.engine, &server.ctx.engine, &worker.ctx.engine];
     let fp = Fingerprint::of(engines[0]);
-    let (key, digest) = (CacheKey::from_bytes(&[7; 32]).expect("key"), [1; 32]);
+    let mut raw = [0; 32];
+    getrandom::fill(&mut raw).expect("random source");
+    let (key, digest) = (CacheKey::from_bytes(&raw).expect("key"), [1; 32]);
     let wasm = instances_verb(3);
     for from in engines {
         assert_eq!(Fingerprint::of(from), fp);
