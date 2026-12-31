@@ -4941,9 +4941,10 @@ impl FsStore {
         Self::open_inner(root.into(), None, None, false, false)
     }
 
-    /// `open_with_object_cap` for an isolation worker, which reads `objects.log`, `registrations.json` and
-    /// `grants.json` only for a call that can need them ([`Store::prepare_index`]), so that no other call pays for
-    /// their size; a verb saved under a delegation needs the grants, so where one is deployed they are read here. The boot refusal on a damaged one belongs to the server alone ([`Self::load_worker_index`]).
+    /// `open_with_object_cap` for an isolation worker, which reads `objects.log` and `registrations.json` only for a
+    /// call that needs them ([`Store::prepare_index`]), so that no other call pays for their size. A verb saved under
+    /// a delegation needs its grant, so `grants.json` is read, and refused if damaged, where one is deployed. Damage to
+    /// `objects.log` keeps the server from starting, never a worker ([`Self::load_worker_index`]).
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
         Self::open_inner(root.into(), objects, storage, true, false)
     }
