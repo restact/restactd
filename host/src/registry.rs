@@ -795,6 +795,12 @@ impl Registry {
         Self::default()
     }
 
+    /// Drops every native verb with its handler, for a process that is about to end without dropping the registry: a
+    /// handler is an embedder's closure and may own a secret or a file. Nothing may resolve a verb afterwards.
+    pub(crate) fn drop_native_verbs(&self) {
+        self.inner.write_safe().by_stamp.retain(|_, e| !e.is_native);
+    }
+
     /// Run `read`, which judges stored objects against the registry. It is refused when the registry is not
     /// ready before it, or changed while it ran.
     pub(crate) fn judged<T>(&self, read: impl FnOnce() -> T) -> Result<T, Unready> {
