@@ -351,14 +351,13 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     unreachable!()
 }
 
+/// `what` for a failed test's message, without the fixture credentials.
+fn shown(what: impl std::fmt::Debug) -> String {
+    format!("{what:?}").replace(EXPLICIT, "***").replace("pw-secret", "***")
+}
+
 fn assert_refused(label: &str, r: &(Option<i32>, String, String)) {
-    assert!(
-        r.0 == Some(2) && r.2.contains("chmod") && r.1.is_empty(),
-        "{label}: code={:?} out={:?} err={}",
-        r.0,
-        r.1,
-        r.2
-    );
+    assert!(r.0 == Some(2) && r.2.contains("chmod") && r.1.is_empty(), "{label}: {}", shown(r));
 }
 
 fn assert_plaintext_refused(label: &str, r: &(Option<i32>, String, String), host: &str) {
@@ -369,7 +368,8 @@ fn assert_plaintext_refused(label: &str, r: &(Option<i32>, String, String), host
             && r.2.contains(host)
             && r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT")
             && !r.2.contains(EXPLICIT),
-        "{label}: {r:?}"
+        "{label}: {}",
+        shown(r)
     );
 }
 
@@ -380,7 +380,8 @@ fn assert_started(label: &str, r: &(Option<i32>, String, String)) {
             && !r.2.contains("plain http")
             && !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT")
             && (r.0.is_none() || r.2.contains("bridging [")),
-        "{label}: {r:?}"
+        "{label}: {}",
+        shown(r)
     );
 }
 
@@ -391,11 +392,11 @@ fn assert_url_refused(label: &str, r: &(Option<i32>, String, String), names: &st
             && r.2.contains(names)
             && r.2.contains("invalid server URL")
             && !r.2.contains("plain http"),
-        "{label}: exit {:?}, not the refusal of an invalid server URL that names {names}",
-        r.0
+        "{label}: {}",
+        shown(r)
     );
     if !secret.is_empty() {
-        assert!(!r.2.contains(secret), "{label}: echoed the credential");
+        assert!(!r.2.contains(secret), "{label}: echoed the credential: {}", shown(r));
     }
 }
 
@@ -702,7 +703,9 @@ fn invalid_and_malformed_target_urls_and_config_errors() {
         let r = probe(&[("RESTACT_MCP_HOSTS", raw)], false);
         assert!(
             r.0 == Some(2) && r.1.is_empty() && r.2.contains("RESTACT_MCP_HOSTS") && !r.2.contains("pw-secret"),
-            "{raw}: {r:?}"
+            "{}: {}",
+            shown(raw),
+            shown(&r)
         );
     }
     let r = probe(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,https://u:pw-secret@x.example")], false);
@@ -751,8 +754,9 @@ fn openapi_local_files_and_credentialed_error_redaction() {
             r.0 == Some(2)
                 && !r.2.contains("pw-secret")
                 && r.2.contains("the OpenAPI file named by RESTACT_MCP_OPENAPI"),
-            "{value}: {}",
-            r.2
+            "{}: {}",
+            shown(value),
+            shown(&r)
         );
     }
 
@@ -811,8 +815,9 @@ fn openapi_credentialed_url_classification_and_redaction() {
                 && !r.2.contains("OpenAPI file")
                 && !r.2.contains("pw-secret")
                 && !r.1.contains("pw-secret"),
-            "{value:?}: {}",
-            r.2
+            "{}: {}",
+            shown(value),
+            shown(&r)
         );
     }
     let r = probe(

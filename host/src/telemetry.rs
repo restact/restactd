@@ -3043,6 +3043,7 @@ mod otlp {
             }
             // N2 (PR #161 review): the client-TLS variables are never read, so
             // a non-empty one is refused rather than silently ignored.
+            // Not a direct call of the variant: code scanning takes its name for certificate data.
             let set = CERTIFICATE_VARS.into_iter().find(|var| super::env_nonempty(var).is_some());
             if let Some(refusal) = set.map(TelemetryError::CertificateVarSet) {
                 return Err(refusal);
