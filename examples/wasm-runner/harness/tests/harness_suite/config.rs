@@ -114,7 +114,8 @@ fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
 
     let s = &l["store"];
     assert_eq!(s["table_elements"], restactd_default_table_elements());
-    // `total_component_instances` has no counterpart: a store holds one component, on either side.
+    // restactd has no counterpart to hold this to: a store holds one component, and only its pool counts them.
+    assert_eq!(s["total_component_instances"], 1000);
     for (key, method, konst) in [
         ("total_core_instances", "instances", "STORE_CORE_INSTANCES"),
         ("total_memories", "memories", "STORE_MEMORIES"),
