@@ -606,7 +606,8 @@ impl ExecCtx {
                                 principal,
                             )?;
                         let admitted = admitted.then_some(principal);
-                        let answers = buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted)?;
+                        let answers =
+                            buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted, None)?;
                         // What this pass read before a first difference was found is not answered from.
                         if !differed && buf.found_different() {
                             return Ok(None);

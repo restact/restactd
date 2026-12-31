@@ -2805,6 +2805,9 @@ impl BlobGcHooks {
 /// The default `bound` of the foreign-descendant probe.
 pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 
+/// What [`Store::get_rules_beside`] answers: the rules by path, and the whole record asked for with them.
+pub type RulesBeside = (BTreeMap<String, io::Result<Attrs>>, Option<io::Result<Attrs>>);
+
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
@@ -2991,6 +2994,13 @@ pub trait Store: Send + Sync {
     fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
         let _ = paths;
         Ok(BTreeMap::new())
+    }
+    /// [`get_rules`](Self::get_rules) with what [`get_attrs`](Self::get_attrs) answers for `row` as of the same moment.
+    /// `None` where the two are not one request: the caller then reads the row after the rules. A failure of the whole
+    /// request is one of the rules; a row that came but cannot be read is an error of its own.
+    fn get_rules_beside(&self, paths: &mut dyn Iterator<Item = String>, row: &str) -> io::Result<RulesBeside> {
+        let _ = row;
+        Ok((self.get_rules(paths)?, None))
     }
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;

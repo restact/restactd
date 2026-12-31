@@ -2591,16 +2591,24 @@ impl ExecCtx {
             return Ok(found);
         }
         let whole = need.of_whole() || ANCESTOR_MEMO.with(|m| m.borrow().as_ref().is_some_and(|m| m.held_whole(path)));
+        #[cfg(test)]
+        if whole || !ahead.contains_key(path) {
+            inherit_test_hooks::reached(inherit_test_hooks::Point::AskAbove, path, if whole { "whole" } else { "" });
+        }
         let record = if whole {
             // A walk may not judge a record read before the one below it.
             ahead.clear();
+            RowBeside::forget();
             self.store.get_attrs(path)?
         } else {
             if !ahead.contains_key(path) {
                 let asked = std::iter::once_with(|| path.to_string());
-                *ahead = self.store.get_rules(&mut asked.chain(std::iter::once_with(rest).flatten()))?;
+                *ahead = RowBeside::ask(&*self.store, &mut asked.chain(std::iter::once_with(rest).flatten()))?;
             }
-            ahead.remove(path).unwrap_or_else(|| self.store.get_rule(path))?
+            ahead.remove(path).unwrap_or_else(|| {
+                RowBeside::forget();
+                self.store.get_rule(path)
+            })?
         };
         let record = std::rc::Rc::new(record);
         let (governance, parsed) = Governance::of(&record, self.policy_inheritance);
@@ -4772,14 +4780,15 @@ impl ExecCtx {
         }
     }
 
-    /// Compares `copy`, an object as a frame loaded it, with the stored row. Asked after the object's policy let the
-    /// caller read.
+    /// Compares `copy`, an object as a frame loaded it, with the stored row: `beside`, where the rules the caller was
+    /// judged by came with it, else read now. Asked after the object's policy let the caller read.
     pub(super) fn compare_stored(
         &self,
         path: &str,
         copy: &crate::store::Attrs,
+        beside: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<Compared, InvokeError> {
-        let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        let row = beside.unwrap_or_else(|| self.store.get_attrs(path)).map_err(|e| store_fault(path, "read", &e))?;
         Ok(Compared::of(copy, &row))
     }
 
@@ -4828,6 +4837,21 @@ impl ExecCtx {
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
         let judged = as_created(instance_attrs, pending_create.then(|| principal.label()));
         self.object_read_allowed_checked(object_path, &judged, principal)
+    }
+
+    /// [`bound_read_allowed`](Self::bound_read_allowed), and the object's row where the store gave it with the last rule
+    /// that decision asked for. The caller drops the row once it reads anything else it answers from.
+    pub(super) fn bound_read_beside(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+    ) -> std::result::Result<(bool, Option<std::io::Result<crate::store::Attrs>>), InvokeError> {
+        let judge = || self.bound_read_allowed(object_path, instance_attrs, principal, name, pending_create);
+        let (allowed, row) = RowBeside::during(object_path, judge);
+        Ok((allowed?, row))
     }
 
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
@@ -7571,6 +7595,60 @@ impl Need<'_> {
 /// Rules read in one store request with that of a record farther down, for the walk that asked.
 type Ahead = BTreeMap<String, std::io::Result<crate::store::Attrs>>;
 
+/// The row of one object, wanted with the rules above it while the policy of a bound `get` is judged. Every request for
+/// a rule brings it again and any other read above the object drops it, so it is never older than a rule it is judged
+/// by.
+struct RowBeside {
+    path: String,
+    row: Option<std::io::Result<crate::store::Attrs>>,
+}
+
+thread_local! {
+    static ROW_BESIDE: std::cell::RefCell<Option<RowBeside>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the want also where the judgement panics.
+struct RowWanted;
+
+impl Drop for RowWanted {
+    fn drop(&mut self) {
+        ROW_BESIDE.with(|b| *b.borrow_mut() = None);
+    }
+}
+
+impl RowBeside {
+    /// What `judge` answers, with the row of `path` if the last request for a rule brought it.
+    fn during<T>(path: &str, judge: impl FnOnce() -> T) -> (T, Option<std::io::Result<crate::store::Attrs>>) {
+        ROW_BESIDE.with(|b| *b.borrow_mut() = Some(RowBeside { path: path.to_string(), row: None }));
+        let _wanted = RowWanted;
+        let answer = judge();
+        (answer, ROW_BESIDE.with(|b| b.borrow_mut().take()).and_then(|b| b.row))
+    }
+
+    fn forget() {
+        ROW_BESIDE.with(|b| {
+            if let Some(b) = b.borrow_mut().as_mut() {
+                b.row = None;
+            }
+        });
+    }
+
+    /// The rules of `paths`, with the row where one is wanted.
+    fn ask(store: &dyn crate::store::Store, paths: &mut dyn Iterator<Item = String>) -> std::io::Result<Ahead> {
+        RowBeside::forget();
+        let Some(path) = ROW_BESIDE.with(|b| b.borrow().as_ref().map(|b| b.path.clone())) else {
+            return store.get_rules(paths);
+        };
+        let (rules, row) = store.get_rules_beside(paths, &path)?;
+        ROW_BESIDE.with(|b| {
+            if let Some(b) = b.borrow_mut().as_mut() {
+                b.row = row;
+            }
+        });
+        Ok(rules)
+    }
+}
+
 /// The stamps of the record a walk has judged so far: of its real read, and of the read the ancestor-read bound
 /// counts.
 #[derive(Clone, Copy, Default)]
@@ -8656,6 +8734,9 @@ mod page_limit_tests;
 
 #[cfg(test)]
 mod rule_read_tests;
+
+#[cfg(test)]
+mod row_beside_tests;
 
 #[cfg(test)]
 mod query_select_tests;

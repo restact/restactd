@@ -14,22 +14,22 @@ const FOLDER_MEMBERS: usize = 500;
 const OBJECTS: usize = 40;
 const READS: [&str; 4] = ["title", "parent", "n", "gone"];
 
-fn bob() -> Principal {
+pub(super) fn bob() -> Principal {
     Principal { subject: Some("bob".into()), ..Default::default() }
 }
 
-fn executor(store: Arc<dyn Store>, inheritance: bool) -> WasmtimeExecutor {
+pub(super) fn executor(store: Arc<dyn Store>, inheritance: bool) -> WasmtimeExecutor {
     let mut exec = WasmtimeExecutor::new(store).expect("executor");
     exec.set_policy_inheritance(inheritance);
     exec
 }
 
-fn put(exec: &WasmtimeExecutor, path: &str, members: &[(&str, Value)]) {
+pub(super) fn put(exec: &WasmtimeExecutor, path: &str, members: &[(&str, Value)]) {
     let record: Attrs = members.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     exec.ctx.store.put_attrs(path, &record).expect("seed");
 }
 
-fn large_folder(exec: &WasmtimeExecutor, path: &str, rule: Option<&Value>) {
+pub(super) fn large_folder(exec: &WasmtimeExecutor, path: &str, rule: Option<&Value>) {
     let mut record: Attrs = (0..FOLDER_MEMBERS).map(|i| (format!("m{i}"), json!(i))).collect();
     record.insert("$owner".into(), json!("alice"));
     record.insert("team".into(), json!(["bob"]));
@@ -39,12 +39,12 @@ fn large_folder(exec: &WasmtimeExecutor, path: &str, rule: Option<&Value>) {
     exec.ctx.store.put_attrs(path, &record).expect("seed the folder");
 }
 
-fn object(exec: &WasmtimeExecutor, path: &str) {
+pub(super) fn object(exec: &WasmtimeExecutor, path: &str) {
     put(exec, path, &[("$owner", json!("anonymous")), ("title", json!("t")), ("parent", json!("f")), ("n", json!(1))]);
 }
 
 /// The rules a large folder can hold with bob still a reader of what is below it.
-fn rules() -> Vec<Option<Value>> {
+pub(super) fn rules() -> Vec<Option<Value>> {
     vec![
         None,
         Some(json!({"read": ["owner"]})),

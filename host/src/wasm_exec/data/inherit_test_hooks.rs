@@ -15,6 +15,9 @@ pub(crate) enum Point {
     /// In a `get` of a `shared` name, after the store said nothing is at the path and before the shared value is
     /// read.
     AbsentShared,
+    /// In a walk, before it asks the store for the ancestor at `path` (`name` is `whole` where it asks for more than
+    /// the rule).
+    AskAbove,
     /// Between the read of an object's row and the read of a `shared` value judged by it (`name` is empty where
     /// a call loads both).
     BetweenRowAndShared,
