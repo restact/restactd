@@ -154,6 +154,22 @@ composition, shared budget, cycle/depth bounds, idempotency and async — and it
 response. If none resolves, the request falls through to the stored-data engine unchanged, so "on by
 default" is safe: dispatch activates only once an accessor is *deployed*.
 
+**An operator's own request.** When a `PUT`, `PATCH`, `POST` or `DELETE` on an object by a `RESTACT_ADMIN_REOWN`
+subject would dispatch to an accessor that somebody else owns or wrote, the host answers `403` `forbidden`, runs
+nothing and names the accessor. A native verb and one that `RESTACT_TRUSTED_AUTHORS` trusts (a listed author's, or a
+seeded one where `seeded` is listed; ADR-0227) run as for any caller. The operator repeats the request with
+`X-Restact-Operator-Exempt` and one of two values:
+
+- `run-accessor` runs the accessor, as for any caller.
+- `skip-accessor`, on `PUT` and `DELETE`, goes to the stored-data engine without looking for an accessor. Only the
+  dispatch is skipped: `$policy`, property ACLs, `final`, the write scope, preconditions and the `strict` delete
+  cascade decide as they do on an object without an accessor. On another method it is refused `400` `invalid-input`.
+
+From any other caller, a delegated or sub-scoped token included, `skip-accessor` is refused and nothing runs:
+`403` `forbidden`, unless an earlier check already refused the request. Both values together are refused `400` `invalid-input`. Every operator request that carries one of them
+is logged. A delegated token
+of that subject is not its own request: it dispatches as any caller's does, within its grant. An owner or a writer has no such request, since an application may validate in its accessor.
+
 The layering closes here: object-level authorization is the baseline `$policy` with no code, **or**
 the accessor verb's own `execute` policy with code — when a CRUD request dispatches to an accessor,
 that verb's policy governs, overriding the baseline gate.
