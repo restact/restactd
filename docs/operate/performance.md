@@ -81,7 +81,7 @@ This is the smallest point on the filesystem store (one route, no objects): 12.5
 | Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
 | Build the executor | 3.29 ms | Partly, as below |
 | &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.28 ms | The store's contents |
-| &nbsp;&nbsp;Wasmtime engine and instance pool set-up, the rest of the executor build | 2.97 ms | Nothing |
+| &nbsp;&nbsp;Wasmtime engine and instance pool set-up (a worker no longer builds a pool, see below), the rest of the executor build | 2.97 ms | Nothing |
 | &nbsp;&nbsp;Registry restore (list deployments) | 0.03 ms | The deployment set |
 | Invoke | 1.45 ms | The request |
 | &nbsp;&nbsp;Check that the verb's stored code is a component (one blob read, kept for the call) | 0.08 ms | The verb called |
@@ -91,6 +91,17 @@ This is the smallest point on the filesystem store (one route, no objects): 12.5
 | Parent waits for the worker to exit, after the reply | 5.07 ms | How long the worker takes to exit, checked every 5 ms; longer at large deployments (below) |
 
 The work that depends on neither the request nor the deployment is spawn, start-up, confinement and the Wasmtime engine and pool set-up: about 4.5 ms, a third of the 12.5 ms call. The store open, the registry restore and the component read depend on what is stored and deployed, and the exit wait is the other large piece at this size.
+
+These figures were measured when a worker still built the server's instance pool. A worker now has none. Measured before and after that change on another, slower machine (Intel i7-6700T, 4 cores, 8 threads, 16 GB RAM, ext4, medians of three alternating runs of each build while another build used about two cores), so compare these figures only with each other:
+
+| | Routes | Before | After |
+|---|---|---|---|
+| Engine set-up (`worker.engine_init`), p50 | 1 | 6.0 ms | 0.8 ms |
+| Worker total, p50 | 1 | 21.3 ms | 13.8 ms |
+| Call, p50 | 1 | 28.3 ms | 22.2 ms |
+| Call, p50 | 100 | 31.9 ms | 24.6 ms |
+| Calls a second | 1 | 140 | 178 |
+| Calls a second | 100 | 123 | 161 |
 
 #### What grows with what
 

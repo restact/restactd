@@ -9087,7 +9087,7 @@ mod tests {
             // and ONE linear memory (`new_single_slot_pool`), so every instantiation, tenant B's
             // included, runs on the slot tenant A just released; after the run that memory sits
             // warm in the pool, which is asserted. Process leg: each invocation is its own worker
-            // process with a fresh pool, so it proves cross-process zeroing (B reads zero), not
+            // process with no pool, so it proves cross-process zeroing (B reads zero), not
             // slot reuse.
             let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i"))).expect("poke/peek is valid WAT");
             let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
@@ -9973,6 +9973,7 @@ mod tests {
         ("RESTACT_JWT_MAX_TTL_SECS", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
         ("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "the parent resolves the bound at boot; a worker takes it from its request"),
+        ("RESTACT_MAX_WASM_INFLIGHT", "sizes the server's instance pool; a worker has no pool"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
         ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_ISSUER", "authentication settings; only the parent verifies tokens"),
