@@ -5442,6 +5442,12 @@ impl FsStore {
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
     }
 
+    /// The index view as it stands, without catching it up.
+    #[cfg(test)]
+    pub(crate) fn index_view(&self) -> object_log::LogView {
+        self.index.lock_safe().log.clone()
+    }
+
     /// Make the write of the counts file fail (or work again).
     #[cfg(test)]
     pub(crate) fn set_fail_counts_write(&self, on: bool) {

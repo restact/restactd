@@ -106,7 +106,17 @@ pub(crate) struct LogView {
     grown_above: u64,
 }
 
+/// What a view knows beside its paths: `live`, `grown_above`, and the epoch, end and last line read.
+#[cfg(test)]
+pub(crate) type ViewMarks = (u64, u64, Option<(String, u64, Option<(u64, [u8; 32])>)>);
+
 impl LogView {
+    #[cfg(test)]
+    pub(crate) fn marks(&self) -> ViewMarks {
+        let seen = self.seen.as_ref().map(|s| (s.epoch.clone(), s.end, s.last));
+        (self.live, self.grown_above, seen)
+    }
+
     pub(crate) fn tail(&self) -> LogTail {
         LogTail { exists: self.seen.is_some(), end: self.seen.as_ref().map_or(0, |s| s.end) }
     }
@@ -438,6 +448,20 @@ fn cut_back(file: &fs::File, end: u64) -> io::Result<()> {
     file.sync_data()
 }
 
+#[cfg(test)]
+type Hook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_APPEND: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `hook` once this thread's next appended line is in the file, before the writer goes on.
+#[cfg(test)]
+pub(crate) fn set_after_append(hook: Hook) {
+    AFTER_APPEND.set(Some(hook));
+}
+
 /// Write one change at `tail` and sync it, returning the bytes written. The caller holds the exclusive
 /// lock and has just caught up; the view is not touched.
 pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Result<u64> {
@@ -478,6 +502,10 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
                 AppendInDoubt(format!("appending to {} failed ({e}), and so did undoing it ({cut})", path.display())),
             ),
         });
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_APPEND.take() {
+        hook();
     }
     Ok(line.len() as u64)
 }

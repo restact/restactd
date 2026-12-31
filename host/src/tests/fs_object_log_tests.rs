@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use crate::object_log::{encode, encode_line, Change, OBJECT_LOG_FILE};
+use crate::object_log::{catch_up, encode, encode_line, set_after_append, Change, LogView, OBJECT_LOG_FILE};
 use crate::store::{is_batch_rolled_back, is_batch_torn, sync_trace, verify_snapshot, Attrs, FsStore, Store};
 use crate::telemetry::test_capture::CaptureLayer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -121,6 +121,201 @@ fn a_create_updates_the_set_in_place() {
     assert_eq!(*held, was, "a held listing changed under its reader");
     let now = s.index_for_read().unwrap();
     assert!(now.contains("new/b") && !now.contains("obj/00000"));
+}
+
+/// What a catch-up of a current view reads: the header probe, and the last appended line.
+fn idle_read(root: &Path) -> u64 {
+    let bytes = log_bytes(root);
+    let last = bytes.split_inclusive(|b| *b == b'\n').next_back().unwrap().len();
+    (bytes.len().min(128) + last) as u64
+}
+
+#[test]
+fn an_append_is_not_read_back() {
+    let writes: [(&str, fn(&FsStore)); 4] = [
+        ("create", |s| s.put_attrs("new/a", &row("new")).unwrap()),
+        ("delete", |s| s.delete_attrs("new/a").unwrap()),
+        ("batch", |s| s.put_attrs_batch(&batch(&["new/b", "new/c"])).unwrap()),
+        ("put and delete", |s| s.put_delete_batch(&batch(&["new/d"]), &gone(&["new/b"])).unwrap()),
+    ];
+    let dir = seeded(&numbered(100));
+    let s = open(dir.path());
+    // From here the log ends in an appended line.
+    s.put_attrs("first", &row("new")).unwrap();
+    for (what, write) in writes {
+        // The catch-up before the append, and nothing after it.
+        let want = idle_read(dir.path());
+        let (read, written) = s.index_bytes();
+        write(&s);
+        assert!(s.index_bytes().1 > written, "{what}: nothing was appended");
+        assert_eq!(s.index_bytes().0 - read, want, "{what}: index bytes read");
+    }
+}
+
+/// The view as it stands holds what a load of the file holds, and a catch-up continues from it.
+#[track_caller]
+fn assert_view_is_the_file(s: &FsStore, root: &Path, what: &str) {
+    let mut view = s.index_view();
+    let path = root.join(OBJECT_LOG_FILE);
+    let mut loaded = LogView::default();
+    catch_up(&path, &mut loaded).unwrap();
+    assert_eq!(view.paths, loaded.paths, "{what}: paths");
+    assert_eq!(view.marks(), loaded.marks(), "{what}: live, grown_above and seen");
+    let done = catch_up(&path, &mut view).unwrap();
+    assert!(!done.reloaded, "{what}: the view does not continue into the file");
+    assert_eq!(view.marks(), loaded.marks(), "{what}: after a catch-up in place");
+}
+
+#[test]
+fn the_view_after_an_append_equals_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    let check = |what: &str| {
+        assert_view_is_the_file(&s, dir.path(), what);
+        let parses = s.index_parses();
+        s.list_objects().unwrap();
+        assert_eq!(s.index_parses(), parses, "{what}: the next listing read the file again");
+    };
+    s.put_attrs("a", &row("1")).unwrap();
+    check("the first create, which writes the file whole");
+    s.put_attrs("b", &row("1")).unwrap();
+    check("a create");
+    s.delete_attrs("a").unwrap();
+    check("a delete");
+    s.put_delete_batch(&batch(&["c", "d"]), &gone(&["b"])).unwrap();
+    check("a put and delete batch");
+    push_half_line(dir.path(), "torn");
+    s.put_attrs("e", &row("1")).unwrap();
+    check("a create over a torn line");
+    assert_lists(&s, &["c", "d", "e"], "at the end");
+}
+
+/// A listing takes no lock, so it can apply the writer's line before the writer updates the view.
+#[test]
+fn a_listing_that_reads_the_line_first_leaves_the_view_right() {
+    let dir = seeded(&numbered(10));
+    let s = Arc::new(open(dir.path()));
+    s.put_attrs("first", &row("new")).unwrap();
+    for (what, delete) in [("create", false), ("delete", true)] {
+        let fired = Arc::new(AtomicBool::new(false));
+        let (reader, seen) = (s.clone(), fired.clone());
+        set_after_append(Box::new(move || {
+            reader.note_foreign_write();
+            let listed = reader.list_objects().unwrap().contains(&"new/a".to_string());
+            assert_eq!(listed, !delete, "the listing missed the line");
+            seen.store(true, Ordering::SeqCst);
+        }));
+        match delete {
+            true => s.delete_attrs("new/a").unwrap(),
+            false => s.put_attrs("new/a", &row("new")).unwrap(),
+        }
+        assert!(fired.load(Ordering::SeqCst), "{what}: nothing ran between the append and the view update");
+        assert_view_is_the_file(&s, dir.path(), what);
+    }
+}
+
+#[test]
+fn another_handles_appends_around_ours_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = open(dir.path());
+    parent.put_attrs("p/0", &row("1")).unwrap();
+    let w = worker(dir.path());
+    // Unannounced: only the catch-up before the append can see it.
+    w.put_attrs("w/before", &row("1")).unwrap();
+    parent.put_attrs("p/1", &row("1")).unwrap();
+    assert_view_is_the_file(&parent, dir.path(), "after ours");
+    w.put_attrs("w/after", &row("1")).unwrap();
+    w.delete_attrs("p/1").unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["p/0", "w/after", "w/before"], "after theirs");
+    assert_view_is_the_file(&parent, dir.path(), "after theirs");
+    // And an append of ours onto theirs.
+    w.put_attrs("w/last", &row("1")).unwrap();
+    parent.delete_attrs("w/before").unwrap();
+    assert_view_is_the_file(&parent, dir.path(), "ours onto theirs");
+    let want = ["p/0", "w/after", "w/last"];
+    assert_lists(&parent, &want, "at the end");
+    assert_lists(&open(dir.path()), &want, "reopened");
+}
+
+/// Change one byte inside the path `name` in the log, leaving every line its length.
+fn damage(root: &Path, name: &str) {
+    let mut bytes = log_bytes(root);
+    let at = bytes.windows(name.len()).position(|w| w == name.as_bytes()).expect("the path is in the log");
+    bytes[at] ^= 1;
+    fs::write(root.join(OBJECT_LOG_FILE), bytes).unwrap();
+}
+
+#[test]
+fn damage_to_our_own_line_is_noticed() {
+    for appended_after in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        s.put_attrs("a", &row("1")).unwrap();
+        s.put_attrs("earlier", &row("1")).unwrap();
+        s.put_attrs("ours", &row("1")).unwrap();
+        damage(dir.path(), "ours");
+        if appended_after {
+            let line = encode_line(&Change::add(&["later"])).unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(dir.path().join(OBJECT_LOG_FILE)).unwrap();
+            file.write_all(&line).unwrap();
+        }
+        let left = log_bytes(dir.path());
+        s.note_foreign_write();
+        if appended_after {
+            // A bad line with a whole one after it is damage.
+            let e = s.list_objects().expect_err("a damaged line was served");
+            assert!(crate::store::is_object_index_fault(&e), "{e}");
+            assert!(s.put_attrs("refused", &row("1")).is_err(), "written over damage");
+            assert!(s.get_attrs("refused").unwrap().is_empty());
+            assert_eq!(log_bytes(dir.path()), left, "the damaged file was changed");
+        } else {
+            // A bad last line is torn: left out, and written over.
+            assert_lists(&s, &["a", "earlier"], "a damaged last line");
+            assert_eq!(s.torn_warnings(), 0, "a listing does not warn");
+            s.put_attrs("next", &row("1")).unwrap();
+            assert_eq!(s.torn_warnings(), 1);
+            assert_lists(&open(dir.path()), &["a", "earlier", "next"], "written over it");
+        }
+    }
+}
+
+/// A catch-up reads the header and the last line only, so earlier damage is for the next whole read.
+#[test]
+fn damage_to_an_earlier_line_is_refused_by_the_next_whole_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.put_attrs("earlier", &row("1")).unwrap();
+    s.put_attrs("ours", &row("1")).unwrap();
+    damage(dir.path(), "earlier");
+    let left = log_bytes(dir.path());
+    s.note_foreign_write();
+    assert_lists(&s, &["a", "earlier", "ours"], "a catch-up in place");
+    assert!(FsStore::open(dir.path()).is_err(), "a whole read accepted the damage");
+    assert_eq!(log_bytes(dir.path()), left, "the damaged file was changed");
+}
+
+#[test]
+fn a_write_that_crosses_the_fold_threshold_folds() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let mut bytes = encode(&["a"]).unwrap();
+    let path = dir.path().join(OBJECT_LOG_FILE);
+    fs::write(&path, &bytes).unwrap();
+    let mut view = LogView::default();
+    catch_up(&path, &mut view).unwrap();
+    let pair = [encode_line(&Change::add(&["x"])).unwrap(), encode_line(&Change::del(&["x"])).unwrap()].concat();
+    while ((bytes.len() + pair.len()) as u64) < view.fold_above() {
+        bytes.extend_from_slice(&pair);
+    }
+    fs::write(&path, &bytes).unwrap();
+    let s = open(dir.path());
+    s.list_objects().unwrap();
+    let header = first_line(dir.path());
+    assert_eq!(log_bytes(dir.path()), bytes, "setup: not yet due");
+    s.put_attrs(&"n".repeat(400), &row("new")).unwrap();
+    assert!(first_line(dir.path()) != header, "the write that crossed the threshold did not fold");
 }
 
 #[test]
