@@ -25,6 +25,39 @@ pub(crate) struct Label {
     values: &'static [&'static str],
 }
 
+/// A label value as a call site hands it over. No variant owns its text, so a recording that goes nowhere
+/// copies nothing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LabelValue<'a> {
+    /// The label is left off this recording.
+    Absent,
+    Static(&'static str),
+    Borrowed(&'a str),
+}
+
+impl<'a> LabelValue<'a> {
+    pub(crate) fn as_str(self) -> Option<&'a str> {
+        match self {
+            LabelValue::Absent => None,
+            LabelValue::Static(s) | LabelValue::Borrowed(s) => Some(s),
+        }
+    }
+}
+
+impl From<&'static str> for LabelValue<'_> {
+    fn from(s: &'static str) -> Self {
+        LabelValue::Static(s)
+    }
+}
+
+impl From<Option<&'static str>> for LabelValue<'_> {
+    fn from(s: Option<&'static str>) -> Self {
+        s.map_or(LabelValue::Absent, LabelValue::Static)
+    }
+}
+
+pub(crate) type Labels<'a> = [(&'static str, LabelValue<'a>)];
+
 #[derive(Debug)]
 pub(crate) struct Instrument {
     name: &'static str,
@@ -33,6 +66,9 @@ pub(crate) struct Instrument {
     /// What the instrument is for, as the generated list and docs table print it.
     #[cfg_attr(not(test), allow(dead_code))]
     description: &'static str,
+    /// The exporter's instrument, built at the first recording.
+    #[cfg(feature = "otel")]
+    pub(super) minted: super::metrics::Minted,
 }
 
 impl Instrument {
@@ -78,20 +114,21 @@ impl Label {
 }
 
 /// Whether a recording of `kind` with `attrs` is one the table declares.
-pub(crate) fn check(instrument: &Instrument, kind: Kind, attrs: &[(&'static str, String)]) -> Result<(), String> {
+pub(crate) fn check(instrument: &Instrument, kind: Kind, attrs: &Labels<'_>) -> Result<(), String> {
     let name = instrument.name;
     if instrument.kind != kind {
         return Err(format!("{name} is a {:?}, recorded as a {kind:?}", instrument.kind));
     }
-    for (key, value) in attrs {
-        let Some(label) = instrument.labels.iter().find(|l| l.key == *key) else {
+    let sent = || attrs.iter().filter_map(|(key, value)| Some((*key, value.as_str()?)));
+    for (key, value) in sent() {
+        let Some(label) = instrument.labels.iter().find(|l| l.key == key) else {
             return Err(format!("{name} declares no label {key}"));
         };
-        if !label.values.is_empty() && !label.values.contains(&value.as_str()) {
+        if !label.values.is_empty() && !label.values.contains(&value) {
             return Err(format!("{name} label {key} has no value {value:?}"));
         }
     }
-    match instrument.labels.iter().find(|l| l.always && !attrs.iter().any(|(k, _)| *k == l.key)) {
+    match instrument.labels.iter().find(|l| l.always && !sent().any(|(k, _)| k == l.key)) {
         Some(missing) => Err(format!("{name} is recorded without its label {}", missing.key)),
         None => Ok(()),
     }
@@ -172,6 +209,8 @@ macro_rules! instruments {
             kind: Kind::$kind,
             labels: &[$($label),*],
             description: $description,
+            #[cfg(feature = "otel")]
+            minted: super::metrics::Minted::new(),
         };)+
         /// Every instrument, in the order the generated list and docs table print them.
         #[cfg(test)]
