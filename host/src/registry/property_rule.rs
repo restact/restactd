@@ -9,6 +9,7 @@ use crate::policy::{PropScope, PropertyDef, Subject};
 use crate::store::Attrs;
 
 /// The rule in effect for one property name at one object: the declarations at the nearest level that declares it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct PropertyRule {
     /// The most specific declaration of the winning scope.
     chosen: Arc<PropertyDef>,
@@ -20,6 +21,7 @@ pub(crate) struct PropertyRule {
 }
 
 /// Where a shared value lives, and the verb owner behind each list.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct SharedHome {
     def_path: String,
     /// `owners[0]` is the chosen declaration's, then one per entry of `others`.

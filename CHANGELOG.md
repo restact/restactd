@@ -18,6 +18,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - On PostgreSQL, a write asks for all the locks of one pass in one query, where it sent one query for each lock. `RESTACT_PG_STATEMENT_TIMEOUT_MS` bounds the waits of the whole pass.
 - On PostgreSQL, a write set of several objects sends its rows in one statement, where it sent one for each object.
 - With delegation on, the server checks the signature of an ordinary HS256 token at most twice per request, where it was up to four times. What a token may do is unchanged.
+- Writing an object, and a verb that reads or writes properties, is faster on a host with many verbs deployed: finding an object's property rules no longer reads every other verb. The rules in effect are unchanged.
 - A listing of all objects (`GET /act` without `prefix`) no longer reads the records the host keeps about deleted objects. They counted towards the 10,000 entries one page looks at, so after many deletions a listing was slow and its first page could be empty with a `nextPageToken`.
 - Under `RESTACT_ISOLATION=process` the server keeps the compiled components in use in memory, up to 64 MiB besides the script runners, so a repeated call no longer reads and verifies the cache entry each time. An entry whose cache file was removed or changed is not served from memory.
 - A JavaScript verb starts faster: the runner builds `obj`, `caller`, `console` and the other host globals when a script first uses them. In a test, a small verb that uses none took about 7 % less time per call in process.

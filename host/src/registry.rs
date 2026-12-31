@@ -7,12 +7,14 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
-use crate::wasm_exec::{Limits, VerbKind};
+use crate::wasm_exec::{Limits, VerbKind, HOOK_ON_CHANGE, HOOK_ON_CREATE, HOOK_ON_DELETE};
 
 mod change_marks;
 mod property_rule;
@@ -41,8 +43,8 @@ pub enum Seg {
     Wild,
 }
 
-/// Test-only work counters: how many `Seg` equality checks, `pattern_matches` calls and whole-entry walk
-/// steps (`Entries::iter`) the current thread made.
+/// Test-only work counters: how many `Seg` equality checks, `pattern_matches` calls, entry visits
+/// (`Entries::iter`, `iter_all`, `indexed`) and trie nodes met by a look-up of a concrete path the current thread made.
 /// They count comparisons, never time, so a test pins a cost shape without a clock.
 #[cfg(test)]
 pub(crate) mod work {
@@ -52,12 +54,14 @@ pub(crate) mod work {
         pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
         pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
         pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
+        pub(super) static NODE_VISIT: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         SEG_EQ.with(|c| c.set(0));
         PATTERN_MATCH.with(|c| c.set(0));
         ENTRY_VISIT.with(|c| c.set(0));
+        NODE_VISIT.with(|c| c.set(0));
     }
 
     /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
@@ -70,10 +74,14 @@ pub(crate) mod work {
         PATTERN_MATCH.with(Cell::get)
     }
 
-    /// Entries visited by a walk over all of them since the last reset: the per-entry cost of a scan
-    /// that selects by something other than `(verb, path)`, such as a sha.
+    /// Entries counted since the last reset: each step of `iter` and `iter_all`, and each `indexed` call.
     pub(crate) fn entry_visit() -> u64 {
         ENTRY_VISIT.with(Cell::get)
+    }
+
+    /// Trie nodes met since the last reset by look-ups of a concrete path.
+    pub(crate) fn node_visit() -> u64 {
+        NODE_VISIT.with(Cell::get)
     }
 }
 
@@ -470,22 +478,41 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// One node of a verb's path trie: a literal segment's child, the wildcard child, and the entries
-/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
-#[derive(Default)]
-struct Node {
-    lits: HashMap<String, Node>,
-    wild: Option<Box<Node>>,
-    /// Stamps of the entry at this path: `[uploaded, native default]`.
-    slots: [Option<u64>; 2],
+/// The stamps a verb's trie holds at one path: `[uploaded, native default]`.
+type Slots = [Option<u64>; 2];
+
+/// What a path trie holds at one path.
+trait Held {
+    fn is_none(&self) -> bool;
 }
 
-impl Node {
+impl Held for Slots {
+    fn is_none(&self) -> bool {
+        self.iter().all(Option::is_none)
+    }
+}
+
+impl Held for BTreeSet<u64> {
+    fn is_none(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+/// One node of a path trie: a literal segment's child, the wildcard child, and the stamps of the entries
+/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
+#[derive(Default)]
+struct Node<S = Slots> {
+    lits: HashMap<String, Node<S>>,
+    wild: Option<Box<Node<S>>>,
+    slots: S,
+}
+
+impl<S: Held + Default> Node<S> {
     fn is_empty(&self) -> bool {
-        self.lits.is_empty() && self.wild.is_none() && self.slots.iter().all(Option::is_none)
+        self.lits.is_empty() && self.wild.is_none() && self.slots.is_none()
     }
 
-    fn at(&self, path: &[Seg]) -> Option<&Node> {
+    fn at(&self, path: &[Seg]) -> Option<&Self> {
         let mut n = self;
         for s in path {
             n = match s {
@@ -496,7 +523,7 @@ impl Node {
         Some(n)
     }
 
-    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Node {
+    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Self {
         let mut n = self;
         for s in path {
             n = match s {
@@ -507,13 +534,13 @@ impl Node {
         n
     }
 
-    /// Clear `slot` at `path`, returning the stamp it held and dropping the nodes left empty.
-    fn unset(&mut self, path: &[Seg], slot: usize) -> Option<u64> {
-        let Some((head, rest)) = path.split_first() else { return self.slots[slot].take() };
+    /// `take` something from what is held at `path`, dropping the nodes left empty.
+    fn unset<T>(&mut self, path: &[Seg], take: impl FnOnce(&mut S) -> Option<T>) -> Option<T> {
+        let Some((head, rest)) = path.split_first() else { return take(&mut self.slots) };
         match head {
             Seg::Lit(l) => {
                 let c = self.lits.get_mut(l)?;
-                let taken = c.unset(rest, slot);
+                let taken = c.unset(rest, take);
                 if c.is_empty() {
                     self.lits.remove(l);
                 }
@@ -521,7 +548,7 @@ impl Node {
             }
             Seg::Wild => {
                 let c = self.wild.as_mut()?;
-                let taken = c.unset(rest, slot);
+                let taken = c.unset(rest, take);
                 if c.is_empty() {
                     self.wild = None;
                 }
@@ -530,21 +557,38 @@ impl Node {
         }
     }
 
-    /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
-    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); a native
-    /// outranks an upload at one pattern (ADR-0052).
-    fn best(&self, concrete: &[&str]) -> Option<u64> {
-        let Some((head, rest)) = concrete.split_first() else { return self.slots[1].or(self.slots[0]) };
-        if let Some(s) = self.lits.get(*head).and_then(|c| c.best(rest)) {
-            return Some(s);
+    /// `each` pattern, with its depth, that covers `concrete` or an ancestor of it, until `each` breaks. A literal
+    /// child comes before the wildcard: `Entries::walk` depends on that order.
+    fn covering<'a>(
+        &'a self,
+        concrete: &[&str],
+        depth: usize,
+        each: &mut impl FnMut(usize, &'a S) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        #[cfg(test)]
+        work::NODE_VISIT.with(|c| c.set(c.get() + 1));
+        each(depth, &self.slots)?;
+        let Some((head, rest)) = concrete.split_first() else { return ControlFlow::Continue(()) };
+        if let Some(c) = self.lits.get(*head) {
+            c.covering(rest, depth + 1, each)?;
         }
-        self.wild.as_ref()?.best(rest)
+        if let Some(c) = &self.wild {
+            c.covering(rest, depth + 1, each)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// `each` path of the trie.
+    fn all<'a>(&'a self, each: &mut impl FnMut(&'a S)) {
+        each(&self.slots);
+        self.lits.values().chain(self.wild.as_deref()).for_each(|c| c.all(each));
     }
 }
 
 /// The registered entries, kept in write order, with the indexes that keep an insert, an exact lookup
 /// and a resolution from scanning them (restactd#1787). Each entry costs one extra trie path (shared
-/// among entries with a common prefix) and an 8-byte stamp slot; a restore of N records is O(N).
+/// among entries with a common prefix) and an 8-byte stamp slot, twice if it declares a property; a restore of N
+/// records is O(N).
 #[derive(Default)]
 struct Entries {
     /// Write order: a replace moves an entry to the end, as a push after a removal would.
@@ -559,6 +603,9 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
+    /// The entries that declare a property, of any verb name and a dormant upload included. A declaration missing
+    /// here is an access rule not applied, so it changes with the entry itself: in `put`, `take` and `clear` alone.
+    declaring: Node<BTreeSet<u64>>,
 }
 
 impl Entries {
@@ -585,14 +632,34 @@ impl Entries {
         it
     }
 
-    /// Every entry, a dormant upload included. Property declarations resolve over this: a dormant record's
-    /// declarations keep their ACLs after a native registers at its key, so registering a native never loosens
-    /// who may read or write a property.
+    /// Every entry, a dormant upload included.
     fn iter_all(&self) -> impl Iterator<Item = &Entry> {
         let it = self.by_stamp.values();
         #[cfg(test)]
         let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
         it
+    }
+
+    /// The entry an index names. Counted in tests like a step of [`Self::iter`].
+    fn indexed(&self, stamp: u64) -> &Entry {
+        #[cfg(test)]
+        work::ENTRY_VISIT.with(|c| c.set(c.get() + 1));
+        &self.by_stamp[&stamp]
+    }
+
+    /// Depth and stamp of the entries that declare a property on a pattern covering `object_path` or an ancestor:
+    /// the deepest patterns first, and in write order within a depth. A dormant upload counts, so registering a
+    /// native never loosens who may read or write a property (ADR-0052).
+    fn declaring_over(&self, object_path: &str) -> Vec<(Reverse<usize>, u64)> {
+        let mut found = Vec::new();
+        if !self.declaring.is_empty() {
+            let _ = self.declaring.covering(&split_segments(object_path), 0, &mut |depth, stamps| {
+                found.extend(stamps.iter().map(|s| (Reverse(depth), *s)));
+                ControlFlow::Continue(())
+            });
+            found.sort_unstable();
+        }
+        found
     }
 
     /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
@@ -631,20 +698,18 @@ impl Entries {
         self.by_stamp.get(&stamp)
     }
 
-    /// The entry that resolves `verb` at exactly the concrete `concrete` (one ancestor level).
-    fn best(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        let stamp = self.roots.get(verb)?.best(concrete)?;
-        self.by_stamp.get(&stamp)
-    }
-
     fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
         let root = self.roots.get_mut(verb)?;
         let sibling = root.at(path).and_then(|n| n.slots[usize::from(!native)]);
-        let stamp = root.unset(path, usize::from(native))?;
+        let stamp = root.unset(path, |slots| slots[usize::from(native)].take())?;
         if root.is_empty() {
             self.roots.remove(verb);
         }
         let e = self.by_stamp.remove(&stamp)?;
+        if !e.dv.data_properties.is_empty() {
+            let indexed = self.declaring.unset(path, |stamps| stamps.take(&stamp));
+            debug_assert!(indexed.is_some(), "a declaring entry was not in the index");
+        }
         self.dormant.remove(&stamp);
         if e.is_native {
             // The upload under a removed native is live again.
@@ -671,9 +736,22 @@ impl Entries {
         Some(e)
     }
 
-    /// The definition that answers `verb` on `concrete`, walking up the ancestry.
+    /// The definition that answers `verb` on `concrete`: the deepest, then the leftmost literal (the order of
+    /// `covering`, see `rank`), then the native (ADR-0052).
     fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
-        (0..=concrete.len()).rev().find_map(|anc_len| self.best(&concrete[..anc_len], verb))
+        let mut won: Option<(usize, u64)> = None;
+        let _ = self.roots.get(verb)?.covering(concrete, 0, &mut |depth, [uploaded, native]| {
+            if let Some(stamp) = native.or(*uploaded) {
+                if won.is_none_or(|(d, _)| depth > d) {
+                    won = Some((depth, stamp));
+                }
+                if depth == concrete.len() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        self.by_stamp.get(&won?.1)
     }
 
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
@@ -692,6 +770,9 @@ impl Entries {
         }
         if !e.is_native {
             *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
+        }
+        if !e.dv.data_properties.is_empty() {
+            self.declaring.at_or_insert(&e.path).slots.insert(e.stamp);
         }
         self.by_stamp.insert(e.stamp, e);
     }
@@ -1179,7 +1260,7 @@ impl Registry {
     /// up the hierarchy (target object → ancestors → root); the most-specific
     /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
-        // Deepest path first, down to the root; within a level the leftmost literal-versus-wildcard
+        // The deepest definition wins; within a level the leftmost literal-versus-wildcard
         // difference decides, so `counters/2` overrides `counters/{id}` (see `rank`).
         self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| e.dv.clone())
     }
@@ -1218,17 +1299,13 @@ impl Registry {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return None;
         }
-        let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         let mut level = Level::new();
-        for e in r.iter_all() {
-            // Most entries declare nothing of this name, so that is the first and cheapest rejection.
-            if !e.dv.data_properties.iter().any(|p| p.name == name)
-                || level.closed_to(e.path.len())
-                || !pattern_could_resolve(&e.path, &concrete)
-            {
-                continue;
+        for (Reverse(depth), stamp) in r.declaring_over(object_path) {
+            if level.closed_to(depth) {
+                break;
             }
+            let e = r.indexed(stamp);
             for p in e.dv.data_properties.iter().filter(|p| p.name == name) {
                 level.add(e.candidate(p));
             }
@@ -1266,13 +1343,10 @@ impl Registry {
     /// The rule of every declared property in effect on `object_path`, sorted by name: a name is listed exactly when
     /// [`Self::resolve_property`] finds it.
     pub(crate) fn effective_properties(&self, object_path: &str) -> Vec<PropertyRule> {
-        let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
-        for e in r.iter_all() {
-            if e.dv.data_properties.is_empty() || !pattern_could_resolve(&e.path, &concrete) {
-                continue;
-            }
+        for (_, stamp) in r.declaring_over(object_path) {
+            let e = r.indexed(stamp);
             for p in &e.dv.data_properties {
                 if !crate::wasm_exec::props::is_reserved_property(&p.name) {
                     levels.entry(&p.name).or_insert_with(Level::new).add(e.candidate(p));
@@ -1381,15 +1455,7 @@ impl Registry {
     pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        let mut names: Vec<String> = Vec::new();
-        for e in r.iter() {
-            // The entry's pattern must match the concrete path at the entry's depth
-            // — i.e. it is deployed on an ancestor level this path resolves through.
-            let depth = e.path.len();
-            if depth <= concrete.len() && pattern_matches(&e.path, &concrete[..depth]) && !names.contains(&e.verb) {
-                names.push(e.verb.clone());
-            }
-        }
+        let mut names: Vec<String> = r.roots.keys().filter(|v| r.walk(&concrete, v).is_some()).cloned().collect();
         names.sort();
         names
     }
@@ -1435,10 +1501,17 @@ impl Registry {
     pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        r.iter()
-            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
-            .map(|e| render_route(&e.path, &e.verb))
-            .collect()
+        let Some(root) = r.roots.get(verb) else { return Vec::new() };
+        let mut stamps = Vec::new();
+        let _ = root.covering(&concrete, 0, &mut |_, slots| {
+            // Under a native the upload is dormant.
+            if let [Some(uploaded), None] = slots {
+                stamps.push(*uploaded);
+            }
+            ControlFlow::Continue(())
+        });
+        stamps.sort_unstable();
+        stamps.into_iter().map(|s| r.indexed(s)).map(|e| render_route(&e.path, &e.verb)).collect()
     }
 
     /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
@@ -1506,12 +1579,14 @@ impl Registry {
 
     /// The registrants of every deployed lifecycle hook.
     pub fn hook_owners(&self) -> std::collections::HashSet<String> {
-        self.inner
-            .read_safe()
-            .iter()
-            .filter(|e| matches!(e.verb.as_str(), "onCreate" | "onChange" | "onDelete"))
-            .map(|e| e.dv.policy.owner.clone())
-            .collect()
+        let r = self.inner.read_safe();
+        let mut owners = HashSet::new();
+        for root in [HOOK_ON_CREATE, HOOK_ON_CHANGE, HOOK_ON_DELETE].iter().filter_map(|hook| r.roots.get(*hook)) {
+            root.all(&mut |[uploaded, native]| {
+                owners.extend(native.or(*uploaded).map(|s| r.indexed(s).dv.policy.owner.clone()));
+            });
+        }
+        owners
     }
 
     /// Verb descriptors for the discovery document, sorted by route. One per route: at a native's key
@@ -2859,26 +2934,93 @@ mod tests {
         assert_eq!(names(&r, "d/1", "d/{id}"), Some(1), "an upload dormant under a native still declares");
     }
 
-    /// Reading every declared name walks the entries once, however many names are declared.
+    /// A property look-up reads the definitions that declare something on a pattern covering the object, and no other.
     #[test]
-    fn effective_properties_visits_each_entry_once() {
-        const OTHERS: usize = 1000;
+    fn a_property_look_up_visits_only_the_declarations_over_its_object() {
         const FIELDS: usize = 20;
-        let r = Registry::new();
-        for i in 0..OTHERS {
-            r.insert(&format!("items/i{i:05}"), "run", dv(VerbKind::Action));
+        let visits = |f: &dyn Fn() -> usize, found: usize| {
+            work::reset();
+            assert_eq!(f(), found, "control: what the look-up found");
+            work::entry_visit()
+        };
+        let r = filled(MANY);
+        assert_eq!(visits(&|| r.effective_properties("items/i00001").len(), 0), 0, "nothing declares");
+        assert_eq!(visits(&|| r.resolve_property("items/i00001", "f00").iter().count(), 0), 0, "nothing declares");
+
+        let fields = || (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
+        for i in 0..MANY {
+            r.insert(&format!("other/o{i:05}"), "decl", dv_with_props(VerbKind::Action, fields()));
         }
-        let props = (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
-        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, props));
-        let entries = (OTHERS + 1) as u64;
+        r.insert("ws", "decl", dv_with_props(VerbKind::Action, vec![pdef("f00"), pdef("top")]));
+        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, fields()));
+        r.insert("ws/{id}", "run", dv(VerbKind::Action));
+        assert_eq!(visits(&|| r.effective_properties("ws/o1").len(), FIELDS + 1), 2);
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "f00").iter().count(), 1), 1, "the nearest level settles it");
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "top").iter().count(), 1), 2);
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "none").iter().count(), 0), 2);
+        assert_eq!(visits(&|| r.effective_properties("items/i00001").len(), 0), 0);
+    }
 
+    /// The look-ups by verb name read that name's own definitions.
+    #[test]
+    fn look_ups_by_verb_name_visit_only_that_names_definitions() {
+        let r = filled(MANY);
+        r.insert("items/{id}", "run", dv(VerbKind::Action));
+        for (path, hook) in [("a", "onCreate"), ("b/{id}", "onChange"), ("", "onDelete")] {
+            let mut d = dv(VerbKind::Action);
+            d.policy.owner = hook.to_string();
+            r.insert(path, hook, d);
+        }
         work::reset();
-        let found = r.effective_properties("ws/o1").len();
-        let visits = work::entry_visit();
+        assert_eq!(r.hook_owners().len(), 3);
+        assert_eq!(work::entry_visit(), 3, "hook_owners");
+        work::reset();
+        assert_eq!(r.matching_routes("items/i00001/x", "run"), ["items/i00001:run", "items/{id}:run"]);
+        assert_eq!(work::entry_visit(), 2, "matching_routes");
+        work::reset();
+        assert_eq!(r.resolvable_verbs("items/i00001"), ["onDelete", "run"]);
+        assert_eq!(work::entry_visit(), 0, "resolvable_verbs asks each name's trie");
+    }
 
-        assert_eq!(found, FIELDS, "control: every declared name is in effect");
-        assert!(visits > 0, "control: the walk is counted");
-        assert!(visits <= entries, "{FIELDS} declared names: {visits} entry visits over {entries} entries");
+    /// A definition's pattern may be as deep as the object path, so a walk that starts again at every ancestor
+    /// level would cost their product.
+    #[test]
+    fn listing_the_resolvable_verbs_of_a_deep_path_meets_each_node_once() {
+        const DEPTH: usize = 200;
+        const NAMES: usize = 20;
+        let r = Registry::new();
+        let above = vec!["a"; DEPTH - 1].join("/");
+        for i in 0..NAMES {
+            r.insert(&format!("{above}/other"), &format!("v{i}"), dv(VerbKind::Action));
+        }
+        r.insert("a/{id}", "near", dv(VerbKind::Action));
+        work::reset();
+        assert_eq!(r.resolvable_verbs(&format!("{above}/mine")), ["near"]);
+        let (met, most) = (work::node_visit(), (NAMES * DEPTH + 3) as u64);
+        assert!(met >= DEPTH as u64, "control: the nodes are counted, {met}");
+        assert!(met <= most, "{met} nodes met, at most {most}");
+
+        // A definition far above the path, under a name that also has a deep pattern.
+        r.insert("", "v0", dv(VerbKind::Action));
+        work::reset();
+        assert!(r.resolve(&format!("{above}/mine"), "v0").is_some());
+        let met = work::node_visit();
+        assert!((1..=DEPTH as u64).contains(&met), "resolve met {met} nodes, at most {DEPTH}");
+    }
+
+    /// Patterns that cross below one folder must not slow a call of the definition at the object's own path.
+    #[test]
+    fn a_definition_at_the_objects_own_path_ends_the_walk() {
+        const DEPTH: usize = 6;
+        let r = Registry::new();
+        for mask in 0..1u32 << DEPTH {
+            let segs: Vec<&str> = (0..DEPTH).map(|i| if mask >> i & 1 == 0 { "a" } else { "{x}" }).collect();
+            r.insert(&segs.join("/"), "v", dv(VerbKind::Action));
+        }
+        let path = ["a"; DEPTH].join("/");
+        work::reset();
+        assert_eq!(r.resolve_def(&path, "v").map(|(_, p)| p), Some(path));
+        assert_eq!(work::node_visit(), DEPTH as u64 + 1);
     }
 
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
@@ -3069,7 +3211,8 @@ mod tests {
         }
 
         const LITS: [&str; 3] = ["a", "b", "c"];
-        const VERBS: [&str; 3] = ["get", "run", "list"];
+        const VERBS: [&str; 3] = ["get", "run", "onChange"];
+        const PROPS: [&str; 4] = ["p", "q", "r", "$x"];
         const SHAS: [&str; 5] = ["s0", "s1", "s2", "s3", "s4"];
 
         #[derive(Clone)]
@@ -3081,6 +3224,23 @@ mod tests {
             native: bool,
             fenced: bool,
             stamp: u64,
+            owner: String,
+            props: Vec<Arc<PropertyDef>>,
+        }
+
+        /// None in half the definitions, else one to three, a name sometimes twice. The default names the definition,
+        /// so two rules are equal only when the same declarations made them.
+        fn some_props(rng: &mut Lcg, id: &str) -> Vec<Arc<PropertyDef>> {
+            let n = [0, 0, 0, 1, 2, 3][rng.below(6)];
+            (0..n)
+                .map(|i| {
+                    let mut p = pdef(PROPS[rng.below(4)]);
+                    p.scope = if rng.below(3) == 0 { PropScope::Shared } else { PropScope::Instance };
+                    p.final_ = rng.below(4) == 0;
+                    p.default = Some(format!("{id}.{i}").into());
+                    Arc::new(p)
+                })
+                .collect()
         }
 
         #[derive(Default)]
@@ -3165,6 +3325,26 @@ mod tests {
                 (0..=concrete.len()).rev().find_map(|n| self.best(&concrete[..n], verb))
             }
 
+            /// Every entry in write order, a dormant one included, as a registry without an index reads them.
+            fn rules(&self, concrete: &[&str]) -> Vec<PropertyRule> {
+                let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
+                for e in &self.entries {
+                    if e.path.len() > concrete.len() || !matches(&e.path, &concrete[..e.path.len()]) {
+                        continue;
+                    }
+                    for def in e.props.iter().filter(|p| !p.name.starts_with('$')) {
+                        levels.entry(&def.name).or_insert_with(Level::new).add(Candidate {
+                            def,
+                            path: &e.path,
+                            verb: &e.verb,
+                            owner: &e.owner,
+                            is_native: e.native,
+                        });
+                    }
+                }
+                levels.into_values().filter_map(Level::finish).collect()
+            }
+
             fn exact(&self, path: &[Seg], verb: &str, native: bool) -> Option<&OEntry> {
                 self.entries.iter().find(|e| e.verb == verb && e.path == path && e.native == native)
             }
@@ -3209,12 +3389,28 @@ mod tests {
 
         fn concrete_text(rng: &mut Lcg) -> String {
             let depth = rng.below(6);
-            let segs: Vec<&str> = (0..depth).map(|_| ["a", "b", "c", "z"][rng.below(4)]).collect();
+            // An empty segment is a leading, doubled or trailing slash; `{id}` is an ordinary name in an object's path.
+            let segs: Vec<&str> = (0..depth)
+                .map(|_| match rng.below(16) {
+                    0 => "",
+                    1 => "{id}",
+                    n => ["a", "b", "c", "z"][n % 4],
+                })
+                .collect();
             segs.join("/")
         }
 
         fn compare_state(ctx: &Ctx, reg: &Registry, o: &Oracle, rng: &mut Lcg) {
             ctx.check("mark", "", reg.mark(), o.seq);
+            {
+                let held = reg.inner.read_safe();
+                let mut indexed = Vec::new();
+                held.declaring.all(&mut |stamps| indexed.extend(stamps.iter().copied()));
+                indexed.sort_unstable();
+                let declares = |e: &&Entry| !e.dv.data_properties.is_empty();
+                let want: Vec<u64> = held.by_stamp.values().filter(declares).map(|e| e.stamp).collect();
+                ctx.check("the index of declaring entries", "", indexed, want);
+            }
             for _ in 0..8 {
                 let path = concrete_text(rng);
                 let concrete = split_segments(&path);
@@ -3239,7 +3435,20 @@ mod tests {
                     reg.info(&path, verb).map(|i| (i.route, i.description.unwrap())),
                     want.map(|e| (render_route(&e.path, &e.verb), e.id.clone())),
                 );
+                let rules = o.rules(&concrete);
+                for name in PROPS {
+                    let one = reg.resolve_property(&path, name);
+                    ctx.check("resolve_property", &format!("{path} {name}"), one.as_ref(), rule_named(&rules, name));
+                }
+                ctx.check("effective_properties", &path, reg.effective_properties(&path), rules);
             }
+            let hooks: HashSet<String> = o
+                .entries
+                .iter()
+                .filter(|e| e.verb == "onChange" && (e.native || o.exact(&e.path, &e.verb, true).is_none()))
+                .map(|e| e.owner.clone())
+                .collect();
+            ctx.check("hook_owners", "", reg.hook_owners(), hooks);
             // Exact lookups over every spelling the registry could hold, found or not.
             for _ in 0..8 {
                 let text = pattern_text(rng);
@@ -3322,8 +3531,12 @@ mod tests {
                     next_id += 1;
                     let fenced = !native && rng.below(5) == 0;
                     let id = format!("v{next_id}");
-                    let base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let mut base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let owner = ["alice", "bob", "carol"][rng.below(3)].to_string();
+                    let props = some_props(rng, &id);
+                    base.policy.owner = owner.clone();
                     let d = DeployedVerb {
+                        data_properties: props.clone(),
                         sha256: sha.to_string(),
                         description: Some(id.clone()),
                         code_fault: fenced.then_some(CodeFault::Missing),
@@ -3337,6 +3550,8 @@ mod tests {
                         native,
                         fenced,
                         stamp: 0,
+                        owner,
+                        props,
                     };
                     (d, e)
                 };
