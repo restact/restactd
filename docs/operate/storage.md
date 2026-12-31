@@ -115,7 +115,7 @@ Tuning variables, with defaults:
 |---|---|---|
 | `RESTACT_PG_POOL_SIZE` | 16 | Query connections per node. |
 | `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold write locks; the ceiling on concurrent object writes and verb-management writes per node. |
-| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a hot-key lock wait. |
+| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a lock wait. A write takes its locks in one pass, or in two where the first finds more to lock. Each pass is one statement, so the bound is on its waits together, not on each lock. |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | 10000 | How long a writer waits for a pooled connection before failing. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys, settled operations and expired blob pins, and clears old `onDelete` read sets. The event log's rows are bounded on insert instead. Expired idempotency keys and operations are deleted 1000 at a time, at most a million per table per tick; a larger backlog drains over later ticks. |
 | `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which idempotency keys and settled async operations are pruned. A key with no recorded outcome is also kept until it is older than any request could hold it (see [Idempotency](../http-api.md#idempotency)). Also the age after which the stored read set of an `onDelete` event is cleared (see [PostgreSQL active-active](#postgresql-active-active)). Also the age after which a blob pin expires: it must exceed your longest invocation's wall time, or binary commits in long trees answer `503`; pins older than this are dropped by the leader's prune, and their unreferenced binary values are deleted (see [Binary values](#binary-values-and-reclamation)). Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. The prune and that deletion skip rows the other holds, so neither waits on the other. A pin's age is its writer's clock against the leader's, so keep node clocks within a small fraction of the retention. |
@@ -179,7 +179,7 @@ Details of process isolation:
 
 | Variable | Default | What it bounds |
 |---|---|---|
-| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: the `GET` answers `500` and the log names its size. |
+| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: a `GET` that needs its bytes answers `500` and the log names its size. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |

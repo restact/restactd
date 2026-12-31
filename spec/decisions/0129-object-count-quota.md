@@ -171,7 +171,8 @@ the owner at `cap - 1`, one create commits and the other is refused.
 ### D4. Where the check runs
 
 A creating site checks, in order: authorization, preconditions, the connector birth rule, the size
-limit, the count, the ancestry probe, then the store write.
+limit, the count, the ancestry probe, then the store write. A verb meets the connector rule before
+authorization, from the path alone ([ADR-0094](0094-mediated-outbound-call.md) D1).
 
 - **The advisory check.** The count check before the store write is a cheap read of the owner's
   count, made only when a cap is set. It runs inside `admit_creation`, the admission function every creating site already calls,

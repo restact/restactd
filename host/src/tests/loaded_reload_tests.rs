@@ -461,6 +461,7 @@ fn principal(sub: &str) -> Principal {
         groups: vec![],
         claims: Default::default(),
         sub_scope: None,
+        seeding: Default::default(),
     }
 }
 

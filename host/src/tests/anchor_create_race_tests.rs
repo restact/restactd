@@ -635,6 +635,7 @@ impl Fx {
             groups: vec![],
             claims: std::collections::BTreeMap::new(),
             sub_scope: None,
+            seeding: Default::default(),
         };
         self.exec.invoke(&format!("{path}:run"), Some(VerbKind::Action), &principal, ops.as_bytes().to_vec())
     }

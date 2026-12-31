@@ -745,7 +745,7 @@ pub(crate) async fn serve(
         match policy::parse_reown_matchers(raw.as_deref(), auth_configured) {
             Ok(subs) => {
                 println!(
-                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
+                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates and accessor writes)",
                     policy::render_subjects(&subs).join(", ")
                 );
                 Some(subs)

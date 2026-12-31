@@ -263,8 +263,8 @@ fn anonymous(owner: Option<&serde_json::Value>) -> bool {
 }
 
 /// Does the stored object equal what the seed writes at `path`: anonymous, the expected members and no system key beyond
-/// the owner, the provenance and a `$policy` equal to the seed's (stored canonical, as the data plane stores it), with the
-/// replay-floor mark a policy write stamps (ADR-0158)?
+/// the owner, the provenance, the `$seeded` mark and a `$policy` equal to the seed's (stored canonical, as the data
+/// plane stores it), with the replay-floor mark a policy write stamps (ADR-0158)?
 fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &crate::store::Attrs) -> bool {
     let Some(want) = seeds.objects.get(path) else { return false };
     if !anonymous(attrs.get("$owner")) {
@@ -272,7 +272,11 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &crate::store::Attrs) -
     }
     let mut matched = 0;
     for (k, v) in attrs {
-        if k == "$owner" || k == "$provenance" || (k == crate::replay_floor::ATTR && want.contains_key("$policy")) {
+        if k == "$owner"
+            || k == "$provenance"
+            || k == crate::policy::SEEDED_ATTR
+            || (k == crate::replay_floor::ATTR && want.contains_key("$policy"))
+        {
             continue;
         }
         // A seed names no other `$` member, so only `$policy` can be in `want`.

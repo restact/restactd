@@ -143,8 +143,9 @@ pub(crate) fn data_plane_op(
                 let covering = checks.covering(route, false)?;
                 Some(Judge { covering, route, caller: principal, sender: None, asking: None })
             });
-            // Each value is judged before its tag is compared, so a refused read is never a 304 or a 412.
-            match state.exec.object_get_repr(object_path, principal) {
+            // Each value is judged before its tag is compared, so a refused read is never a 304 or a 412. A covered
+            // value is therefore always loaded; any other is loaded only when the preconditions pass.
+            match state.exec.object_get_repr(object_path, principal, judge.is_none().then_some(&pre)) {
                 ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
                     // (browser) cache may hold them; the ETag revalidates after
@@ -155,8 +156,14 @@ pub(crate) fn data_plane_op(
                         Some(_) => "private, no-cache",
                         None => "private, max-age=3600",
                     });
-                    if let Some(Err(e)) = judge.as_ref().map(|j| j.stored_read(&bytes, &ct)) {
-                        return invoke_error_to_problem(object_path, e);
+                    if let Some(j) = &judge {
+                        // A covered read is asked for with its bytes; without them there is nothing to judge.
+                        let Some(bytes) = &bytes else {
+                            return store_fault_problem(object_path);
+                        };
+                        if let Err(e) = j.stored_read(bytes, &ct) {
+                            return invoke_error_to_problem(object_path, e);
+                        }
                     }
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
@@ -174,6 +181,10 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
+                    // Bytes are left out only when a precondition failed, which was answered above.
+                    let Some(bytes) = bytes else {
+                        return store_fault_problem(object_path);
+                    };
                     let mut resp = octet_response(StatusCode::OK, bytes);
                     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
                     if let Ok(hv) = HeaderValue::from_str(&ct) {

@@ -71,8 +71,8 @@ dedup'd), and the object's attrs hold a small reserved reference (`$blob` / `$bl
 not the media. A `GET` on such an object serves the bytes with the stored `Content-Type`, a content-
 hash `ETag`, and `nosniff`. Gated by the object-level write/read policy (`$policy`, first-writer-owns)
 under the object's write lock; size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`).
-The cap bounds a read as well as a write (restactd#1690): a stored value over it is not read, it answers the
-damaged-value `500` and the log names its size. Lowering the cap makes values stored above it unreadable until
+The cap bounds a read as well as a write (restactd#1690): a stored value over it is not read, a request that needs
+its bytes answers the damaged-value `500` and the log names its size. Lowering the cap makes values stored above it unreadable until
 the cap is raised; nothing is deleted. Every blob read (`get_blob_bounded`) is bounded by its class, a verb
 component or runner at 10 MiB, a script source at 256 KiB, and a binary value at this cap, and a stored blob
 over its bound is treated as a corrupt one.

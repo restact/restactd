@@ -7,7 +7,8 @@
 # manifest says; an Fs restart that reapplies without duplicating; a tenant's route, anchor and object
 # refused (required entries refuse the boot, optional ones warn); a sample of the plan errors (exit 1,
 # nothing written); optional entries that skip; POST /admin/reset re-seeding and its two failure modes;
-# and the repository's own bundles compared with their files. The exhaustive plan-error list is
+# a signed-out caller changing no seeded object through a public verb (JS runner); and the repository's own bundles
+# compared with their files. The exhaustive plan-error list is
 # host/tests/seed_dirs.rs.
 set -u
 
@@ -213,6 +214,95 @@ cells() {
   if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] a repository bundle failed under RESTACT_DEMO_NATIVE=1: $(grep '^seed: ' "$LOG" | tr '\n' '|')"; else ok "[$p] the repository bundles seed with no failure beside the demo natives"; fi
 }
 
+# A signed-out caller and seeded content: `anonymous` owns the record, yet `owner` in it is nobody without a credential.
+# signed_out LABEL PREFIX [KEY=VAL...]
+signed_out() {
+  local p="$1" x="$2" d="$W/$1-signed-out" path op; shift 2
+  local own='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  # The first verb's backing object is '$x', which nobody may create above entries that already stand.
+  local seededjson='{"restact_seed":1,"entries":[{"verb":"'"$x"'/{id}:near","module":"near.js","object":"allow","wall_ms":30000},{"object":"'"$x"'/plain","members":{"m":"orig"}},{"object":"'"$x"'/ruled","members":{"m":"orig",'"$own"'}},{"object":"'"$x"'/dir","members":{"m":"orig","$policy":{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}}},{"object":"'"$x"'/dir/item","members":{"m":"orig"}},{"object":"'"$x"'/open","members":{"m":"orig","$policy":{"read":["public"],"write":["public"]}}},{"verb":"'"$x"'/room:hi","module":"ok.js"}]}'
+  local far='function invoke(i){ var o=JSON.parse(i), p=o.p; try {
+    if(o.op==="set") obj.setAt(p,"m","changed"); else if(o.op==="cas") obj.setAtIf(p,"m","changed","orig"); else if(o.op==="remove") obj.removeAt(p,"m");
+    else if(o.op==="rmbytes") obj.removeBytesAt(p); else if(o.op==="delete") obj.deleteAt(p);
+    else if(o.op==="mark") obj.setAt(p,"$seeded","1"); else return "no such op";
+    return "went through"; } catch(e) { return "refused:"+String(e&&e.message); } }'
+  local near='function invoke(i){ var op=JSON.parse(i).op; if(op==="set") obj.set("m","changed"); else if(op==="remove") obj.remove("m"); else obj.delete(); return "went through"; }'
+  local opts=(RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_POLICY_INHERITANCE=1)
+  local ops="set remove rmbytes delete"
+  case " $* " in *atomic-invocation*) ;; *) ops="$ops cas";; esac
+
+  say "[$p] a signed-out caller changes no seeded object through a public verb"
+  mkbundle "$d" "$seededjson"; printf '%s' "$near" >"$d/near.js"
+  start_host "$d" "${opts[@]}" "$@" || return 0
+  local tok; tok="$(mint alice)"; local AH=(-H "Authorization: Bearer $tok")
+  local JS=(-X POST -H 'Content-Type: text/javascript')
+  curl -gs -o /dev/null "${AH[@]}" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$x-tools"
+  code "[$p] alice deploys a public action that writes elsewhere" 201 "${AH[@]}" "${JS[@]}" --data-binary "$far" "$B/act/modules?verb=$x-tools:far&kind=action&exec=public&lang=text/javascript&object=allow&$WALL"
+  far() { curl -gs -X POST -d '{"op":"'"$1"'","p":"'"$2"'"}' "$B/act/$x-tools:far"; }
+  local before after got
+  for path in $x/plain $x/ruled $x/dir $x/dir/item $x/room; do
+    before="$(curl -gsi "$B/act/$path" | grep -vi '^date:')"
+    case "$before" in *200*) ;; *) bad "[$p] control: $path is readable - got '${before:0:200}'";; esac
+    for op in $ops; do
+      got="$(far "$op" "$path")"
+      case "$got" in refused:*forbidden*) ok "[$p] $op at $path is refused";; *) bad "[$p] $op at $path - got '${got:0:200}'";; esac
+    done
+    after="$(curl -gsi "$B/act/$path" | grep -vi '^date:')"
+    [ "$before" = "$after" ] && ok "[$p] $path is unchanged" || bad "[$p] $path changed: '${after:0:300}'"
+  done
+  got="$(far set "$x/dir/new")"
+  case "$got" in refused:*forbidden*) ok "[$p] nothing is created below the seeded folder";; *) bad "[$p] a creation below the seeded folder - got '${got:0:200}'";; esac
+  code "[$p] ... and nothing is there" 404 "${AH[@]}" "$B/act/$x/dir/new"
+  for path in plain ruled; do
+    for op in set remove delete; do
+      code "[$p] a call on $x/$path that would $op it" 403 -X POST -d '{"op":"'"$op"'"}' "$B/act/$x/$path:near"
+    done
+    body "[$p] $x/$path is unchanged" '"m":"orig"' "$B/act/$x/$path"
+  done
+  code "[$p] a call on a seeded object that only answers still runs" 200 -X POST -d '{}' "$B/act/$x/room:hi"
+
+  say "[$p] what stays open to a signed-out caller"
+  body "[$p] a seeded object that says write public takes the write" 'went through' -X POST -d '{"op":"set","p":"'"$x"'/open"}' "$B/act/$x-tools:far"
+  body "[$p] ... and holds it" '"m":"changed"' "$B/act/$x/open"
+  for op in set set remove delete; do
+    body "[$p] $op on an object the caller made itself" 'went through' -X POST -d '{"op":"'"$op"'","p":"'"$x"'-own"}' "$B/act/$x-tools:far"
+  done
+
+  say "[$p] the mark is the host's own"
+  for path in plain ruled dir open room; do
+    nbody "[$p] $path: no mark in the object" '$seeded' "${AH[@]}" "$B/act/$x/$path"
+    nbody "[$p] $path: no mark in its description" '$seeded' "${AH[@]}" "$B/act/$x/$path?meta=policy"
+  done
+  notinlog "[$p] no mark in the log" '[$]seeded'
+  code "[$p] a client may not send it" 400 "${AH[@]}" -X PUT -H "$JA" -d '{"k":"v","$seeded":"1"}' "$B/act/$x-mine"
+  body "[$p] a verb may not set it" 'refused:' -X POST -d '{"op":"mark","p":"'"$x"'-mine"}' "$B/act/$x-tools:far"
+
+  say "[$p] a restart seeds again, changed content too"
+  mkbundle "$d" "${seededjson//orig/second}"
+  start_host_same "$d" "${opts[@]}" "$@" || return 0
+  for path in plain ruled dir dir/item open; do body "[$p] $path holds the new content" '"m":"second"' "$B/act/$x/$path"; done
+  if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] an entry failed: $(grep '^seed: ' "$LOG")"; else ok "[$p] no entry failed"; fi
+  code "[$p] the seeded verb on an object of the first boot still runs" 200 -X POST -d '{}' "$B/act/$x/room:hi"
+
+  say "[$p] without authentication the caller is the owner, and the mark follows"
+  start_host_same "$d" "${opts[@]:2}" "$@" || return 0   # neither authentication nor a binding mode
+  for path in $x/plain $x/room; do body "[$p] an open server's caller writes $path through the verb" 'went through' -X POST -d '{"op":"set","p":"'"$path"'"}' "$B/act/$x-tools:far"; done
+  code "[$p] ... and directly" 204 -X PUT -H "$JA" -d '{"m":"mine"}' "$B/act/$x/plain"
+  start_host_same "$d" "${opts[@]}" "$@" || return 0
+  for path in $x/plain $x/room; do body "[$p] with authentication back, $path is closed again" 'forbidden' -X POST -d '{"op":"set","p":"'"$path"'"}' "$B/act/$x-tools:far"; done
+
+  say "[$p] the mark is stored: a restored checkpoint keeps it, with nothing seeded again"
+  local snap
+  start_host_same "$d" "${opts[@]}" RESTACT_ADMIN_CHECKPOINT=sub:alice "$@" || return 0
+  body "[$p] alice takes a checkpoint" '"checkpoint":true' -X POST "${AH[@]}" "$B/admin/checkpoint"
+  stop_host
+  snap="$(ls "$DATA/snapshots")"
+  [ -n "$snap" ] && [ -d "$DATA/snapshots/$snap/store" ] || { bad "[$p] no snapshot was written"; return 0; }
+  rm -rf "$DATA/store"; cp -R "$DATA/snapshots/$snap/." "$DATA/"; rm -f "$DATA/CHECKPOINT.json"
+  start_host_same - "${opts[@]}" "$@" || return 0
+  for path in $x/plain $x/room; do body "[$p] $path is still closed after the restore" 'forbidden' -X POST -d '{"op":"delete","p":"'"$path"'"}' "$B/act/$x-tools:far"; done
+}
+
 # The repository's own bundles: every record and docs object compared with its manifest entry and file.
 CHECK="$RUN_DIR/check-bundles.py"
 cat >"$CHECK" <<'PY'
@@ -319,9 +409,17 @@ repo_bundles() {
 # The isolation pass matters: a worker reads the seeded records and runs the tenant's verb after a refused seed.
 say "In-process"
 cells inproc
+if [ "$HAVE_JS" = 1 ]; then
+  signed_out inproc sowna
+  signed_out inproc-atomic sownb RESTACT_CONSISTENCY=atomic-invocation
+fi
 repo_bundles inproc
 say "Under process isolation"
 cells isolation RESTACT_ISOLATION=process
+if [ "$HAVE_JS" = 1 ]; then
+  signed_out isolation sownc RESTACT_ISOLATION=process
+  signed_out isolation-atomic sownd RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
+fi
 repo_bundles isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"

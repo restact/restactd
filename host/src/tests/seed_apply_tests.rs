@@ -493,8 +493,8 @@ impl Executor for SpyExec {
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)
     }
-    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
-        self.inner.object_get_repr(p, who)
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal, pre: Option<&crate::Preconditions>) -> ObjectRepr {
+        self.inner.object_get_repr(p, who, pre)
     }
     fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> {
         self.inner.object_owner(p)

@@ -27,8 +27,9 @@
 #       (I2) — the positive-control pair, `$MARKER` absent + `[redacted:secret]`
 #       present, so the assertion dies with the mechanism;
 #   (4b) a verb's own writes meet the same rules inside a worker: a create under the connector prefix is
-#       refused born-governed, on both backends (the parent hands a worker the resolved prefix, never the
-#       setting), and nothing a verb writes or reads reaches a secret;
+#       refused, and so are a change and a delete of a connector the caller owns, on both backends (the parent hands a
+#       worker the resolved prefix, never the setting) and at the atomic level, and nothing a verb writes or reads
+#       reaches a secret;
 #   (4c) a secret's own `write` grant lets a caller store a value and a list without `read`, under a marked anchor
 #       too; no grant, and an anchor's inherited grant alone, answer as at a name nobody uses;
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
@@ -217,6 +218,22 @@ deploy() { # ROUTE JS-STATEMENTS
   case "$r" in *HTTP:201) ;; *) bad "$LABEL: deploy of $1: $r" ;; esac
 }
 
+# Alice runs verbs that change and delete her connector ws/1/connectors/api: each is refused by code and the record stays.
+verbs_leave_the_connector() {
+  local v resp before after api="http://$B/act/ws/1/connectors/api"
+  deploy ws/1/vp:rewrite 'obj.setAt("ws/1/connectors/api","pathPrefixes","[\"/other\"]")'
+  deploy ws/1/vp:drop 'obj.deleteAt("ws/1/connectors/api")'
+  before=$(curl -si "$api" -H "Authorization: Bearer $ALICE" | tr -d '\r' | grep -i '^etag:')
+  has "$LABEL: control: the connector has an ETag" "$before" '"'
+  for v in rewrite drop; do
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:$v" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's $v of its caller's connector is refused" "$resp" '"restact_code":"connector-birth-ungoverned"'
+    has "$LABEL: ... with status 422 ($v)" "$resp" "HTTP:422"
+    after=$(curl -si "$api" -H "Authorization: Bearer $ALICE" | tr -d '\r' | grep -i '^etag:')
+    chk "$LABEL: ... and the connector is unchanged ($v)" "$after" "$before"
+  done
+}
+
 for ISO in "" "process"; do
   LABEL="in-process"; [ -n "$ISO" ] && LABEL="process-isolation"
   echo "--- $LABEL ---"
@@ -325,10 +342,11 @@ JSON
     vp() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/1/vp:$1" -H "Authorization: Bearer $ALICE"; }
     before=$(secret ws/1/key "$ALICE")
     resp=$(vp birth)
-    has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
+    has "$LABEL: a verb's create under the connector prefix is refused" "$resp" "connector-birth-ungoverned"
     has "$LABEL: ... with status 422" "$resp" "HTTP:422"
     code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
     chk "$LABEL: ... and the object stays absent" "$code" "404"
+    verbs_leave_the_connector
     has "$LABEL: a verb's write to the object at the secret's name is ordinary" "$(vp twin)" "HTTP:200"
     has "$LABEL: a verb's write to the secret's record is refused" "$(vp record)" '"restact_code"'
     resp=$(vp peek)
@@ -544,6 +562,16 @@ JSON
     echo "  (skip) $LABEL: the JavaScript runner is not built"
   fi
   stop_host
+
+  # ---- (4b) again where a call's writes commit together --------------------
+  if [ -f "$JS_RUNNER" ]; then
+    start_host "$EGRESS_ENV RESTACT_CONSISTENCY=atomic-invocation" "$ISO" || { bad "$LABEL: atomic host failed to start"; continue; }
+    LABEL="$LABEL, atomic"
+    has "$LABEL: the connector is created" "$(put ws/1/connectors/api "$ALICE" "$conn")" "HTTP:201"
+    put ws/1/vp "$ALICE" '{"k":"v"}' >/dev/null
+    verbs_leave_the_connector
+    stop_host
+  fi
 done
 
 echo

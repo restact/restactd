@@ -1,9 +1,9 @@
 # Per black-box suite: assertion sites, then RESTACT_ISOLATION=process occurrences (scripts/ci/check-suite-floors.sh); a suite may not hold fewer.
 # Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers or drops); lower a line only on purpose.
 access-recipes-test.sh 38 1
-accessor-test.sh 541 10
+accessor-test.sh 585 11
 auth-test.sh 360 5
-binary-test.sh 488 13
+binary-test.sh 491 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
 cas-test.sh 1301 12
@@ -26,7 +26,7 @@ object-delete-test.sh 167 8
 oidc-test.sh 36 0
 pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
-postgres-test.sh 791 9
+postgres-test.sh 802 9
 publish-policy-test.sh 351 2
 py-parity-test.sh 348 2
 query-test.sh 360 5

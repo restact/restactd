@@ -40,7 +40,7 @@ has the test, `If-Match: *` (ADR-0061).
   only for an object that exists.
 - **D6. Shared state.** A `shared`-scoped name of the bound object is written without the existence check.
 - **D7. Events.** An update publishes `onChange` and never `onCreate`. No creation gate runs. The write scope of
-  ADR-0187 bounds both functions.
+  ADR-0187 and the connector prefix (ADR-0094 D1) bound both functions.
 - **D8. Tiers.** Both script runners, `restact-sdk` and `NativeCtx` carry both functions. In a script they are
   functions of their own, not options of `setAt`: a script runs on the runner it was deployed with, and an older
   one ignores an option it does not know.
