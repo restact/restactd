@@ -400,7 +400,7 @@ fn settle(r: &Rig, bytes: &[u8]) {
 /// Reads, checked entries and memo answers so far.
 fn counts(s: &ArtifactServer) -> (u64, u64, u64) {
     let st = s.stats();
-    assert_eq!(st.file_reads, st.entries_checked, "every read is checked: {st:?}");
+    assert_eq!(st.file_reads, st.entries_checked, "every entry read passed its check: {st:?}");
     (st.file_reads, st.entries_checked, st.memo_hits)
 }
 
@@ -452,7 +452,11 @@ fn a_hot_entry_damaged_on_disk_is_recompiled_and_overwritten() {
     bad[mid] ^= 1;
     std::fs::write(&path, &bad).unwrap();
     let before = r.spawned();
-    let _ = ask_ok(&r, &s, &bytes);
+    let (blob, _) = blob_of(&bytes);
+    let again = entry(s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &blob));
+    let st = s.stats();
+    assert!(st.file_reads > 1 && st.entries_checked == 1, "the damaged file is read and passes no check: {st:?}");
+    assert_eq!(r.opens(s.boot_key(), &bytes, &again), Ok(()));
     assert_eq!(r.spawned(), before + 1, "the damage is found on the next ask");
     assert_eq!(r.opens(r.k(), &bytes, &std::fs::read(&path).unwrap()), Ok(()), "and the entry is written again");
     assert_eq!(s.stats().memo_hits, 0);
