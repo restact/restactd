@@ -123,7 +123,7 @@ fn a_create_updates_the_set_in_place() {
     assert!(now.contains("new/b") && !now.contains("obj/00000"));
 }
 
-type Write = (&'static str, fn(&FsStore));
+type AppendCase = (&'static str, fn(&FsStore));
 
 /// What a catch-up of a current view reads: the header probe, and the last appended line.
 fn idle_read(root: &Path) -> u64 {
@@ -134,7 +134,7 @@ fn idle_read(root: &Path) -> u64 {
 
 #[test]
 fn an_append_is_not_read_back() {
-    let writes: [Write; 4] = [
+    let writes: [AppendCase; 4] = [
         ("create", |s| s.put_attrs("new/a", &row("new")).unwrap()),
         ("delete", |s| s.delete_attrs("new/a").unwrap()),
         ("batch", |s| s.put_attrs_batch(&batch(&["new/b", "new/c"])).unwrap()),
