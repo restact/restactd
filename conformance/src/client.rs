@@ -1063,4 +1063,22 @@ pub(crate) mod tests {
         assert!(e.starts_with("transport"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(20), "{e}");
     }
+
+    #[test]
+    fn an_answer_cut_off_in_its_body_is_a_transport_error() {
+        for sent in ["", "caught:"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 16\r\n\r\n{sent}");
+            let c = Client::new(early_responder(raw.leak()), None);
+            let e = match c.send("GET", "/act/a", &[], None) {
+                Ok(r) => panic!("{sent:?}: a cut-off body was read as {:?}", r.body),
+                Err(e) => e,
+            };
+            assert!(e.starts_with("transport: ") && e.contains("200"), "{sent:?}: {e}");
+        }
+
+        let raw = "HTTP/1.1 503 X\r\nconnection: close\r\ncontent-length: 16\r\n\r\nbusy";
+        let c = Client::new(early_responder(raw), None);
+        let e = c.sse_frames("/act/a", &[], Duration::from_secs(20), || {}, |_| true).expect_err("a 503 is an error");
+        assert!(e.starts_with("event stream answered 503; its body could not be read: "), "{e}");
+    }
 }
