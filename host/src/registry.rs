@@ -580,7 +580,8 @@ impl<S: Held + Default> Node<S> {
 
 /// The registered entries, kept in write order, with the indexes that keep an insert, an exact lookup
 /// and a resolution from scanning them (restactd#1787). Each entry costs one extra trie path (shared
-/// among entries with a common prefix) and an 8-byte stamp slot, twice if it declares a property; a restore of N records is O(N).
+/// among entries with a common prefix) and an 8-byte stamp slot, twice if it declares a property; a restore of N
+/// records is O(N).
 #[derive(Default)]
 struct Entries {
     /// Write order: a replace moves an entry to the end, as a push after a removal would.
@@ -1437,13 +1438,7 @@ impl Registry {
     pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        // One pass per name: `walk` would start again at every ancestor level.
-        let resolves = |root: &Node| {
-            let mut found = false;
-            root.covering(&concrete, 0, &mut |_, slots| found |= !slots.is_none());
-            found
-        };
-        let mut names: Vec<String> = r.roots.iter().filter(|(_, n)| resolves(n)).map(|(v, _)| v.clone()).collect();
+        let mut names: Vec<String> = r.roots.keys().filter(|v| r.walk(&concrete, v).is_some()).cloned().collect();
         names.sort();
         names
     }
