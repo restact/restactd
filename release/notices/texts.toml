@@ -128,7 +128,7 @@ commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
 path = "LICENSE"
 
 # Code that is in no Cargo.lock. The Rust standard library is in every binary, version-tied to rust-toolchain.toml. Its
-# crates and their licences come from library/Cargo.lock at the Rust tag; the texts cover the ones not used under
+# crates come from library/Cargo.lock at the Rust tag and their licences from each crate's Cargo.toml; the texts cover the ones not used under
 # Apache-2.0, and notices-fingerprint-check compares the names with the installed toolchain. The
 # runners also carry wasi-libc and compiler-rt from the WASI SDK pinned in release/versions.env; the SDK tarball ships no
 # licence files, so the texts come from the source commits of its submodules (wasi-sdk-24: wasi-libc b9ef79d7dbd4,

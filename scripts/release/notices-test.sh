@@ -12,7 +12,7 @@
 #                          toolchain section equals rust-toolchain.toml and release/versions.env WASI_SDK_VERSION, and
 #                          the js-runner build target (build-js-runner.sh, runners-inner.sh) is wasm32-wasip2
 #     --verify             regenerate into a temp dir and byte-compare with the committed files
-#     --fingerprint-check  cargo fetch + cargo metadata only (never cargo-about): recompute fingerprint.txt for the
+#     --fingerprint-check  rustc's sysroot, cargo fetch and cargo metadata only (never cargo-about): recompute fingerprint.txt for the
 #                          graphs of --target T and diff; also fails on a NOTICE file not listed in the base config
 #     --graph-check        cargo tree per graph of --target T; every crate must be in the file's index (names)
 #   Exit 0 ok, 1 refusal (`notices: <reason>` on stderr, naming the crate or file), 2 usage.
@@ -68,8 +68,9 @@ fresh() { # fresh NAME : a private fixture root with no generated files; sets R 
   cp -R "$FX/root/." "$R/"
   cp -R "$FX/." "$FXD/"
   cp -R "$FX/reg/." "$REG/"
-  local l; for l in std core rustc_demangle memchr test; do
-    mkdir -p "$FXD/sysroot/lib/rustlib/x86_64-unknown-linux-gnu/lib"; : > "$FXD/sysroot/lib/rustlib/x86_64-unknown-linux-gnu/lib/lib$l-0123456789abcdef.rlib"
+  local l t; for t in x86_64-unknown-linux-gnu wasm32-wasip2; do
+    mkdir -p "$FXD/sysroot/lib/rustlib/$t/lib"
+    for l in std core rustc_demangle memchr test; do : > "$FXD/sysroot/lib/rustlib/$t/lib/lib$l-0123456789abcdef.rlib"; done
   done
   local f
   for f in notices.sh notices.py checksums.sh build-binaries.sh package.sh runners-inner.sh; do cp "$REPO/scripts/release/$f" "$R/scripts/release/"; done
@@ -307,10 +308,12 @@ wantok "fingerprint-check passes on unchanged inputs"
 SYS=sysroot/lib/rustlib
 clone p0a; : > "$FXD/$SYS/$T/lib/libnewstd-0123456789abcdef.rlib"; nt --fingerprint-check --target $T
 wantfail "standard library crates: one the installed toolchain adds fails, naming it" 'newstd'
-clone p0b; mkdir -p "$FXD/$SYS/wasm32-wasip2/lib"; : > "$FXD/$SYS/wasm32-wasip2/lib/libwasip2-0123456789abcdef.rlib"; nt --fingerprint-check --target $T
+clone p0b; : > "$FXD/$SYS/wasm32-wasip2/lib/libwasip2-0123456789abcdef.rlib"; nt --fingerprint-check --target $T
 wantfail "standard library crates: the runners' target is checked too" 'wasip2'
-clone p0c; rm -r "$FXD/sysroot"; nt --fingerprint-check --target $T
-wantfail "standard library crates: a toolchain with no readable library fails, it does not pass unchecked" 'standard library'
+for d in $T wasm32-wasip2; do
+  clone "p0c-$d"; rm -r "${FXD:?}/$SYS/$d"; nt --fingerprint-check --target $T
+  wantfail "standard library crates: a toolchain without the library of $d fails, it does not pass unchecked" 'lacks the Rust standard library'
+done
 clone p1; python3 "$MUT" "$FXD" "$REG" bump tokio 1.40.0 1.41.0; nt --fingerprint-check --target $T
 wantok "a version-only bump (same expression, same licence files) passes"
 clone p2; python3 "$MUT" "$FXD" "$REG" add newcrate 0.1.0 MIT; nt --fingerprint-check --target $T

@@ -946,19 +946,20 @@ def check_std_crates(ctx, texts):
     """The notices name every crate in the installed toolchain's standard library, for each installed target we ship."""
     named = {n.replace("-", "_") for n in std_crates(texts)} | STD_OWN | STD_NOT_SHIPPED
     libs = os.path.join(run(["rustc", "--print", "sysroot"], cwd=ctx.root).decode().strip(), "lib", "rustlib")
-    seen = False
-    for t in TARGETS + ["wasm32-wasip1", "wasm32-wasip2"]:
+    seen = set()
+    for t in TARGETS + ["wasm32-wasip1", JS_TARGET]:
         d = os.path.join(libs, t, "lib")
         for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
             m = re.match(r"^lib(.+)-[0-9a-f]+\.rlib$", f)
             if not m:
                 continue
-            seen = True
+            seen.add(t)
             if m.group(1) not in named:
                 err("the Rust standard library for %s contains crate %s, which texts.toml does not name: add it with its licence "
                     "and text, then run make notices" % (t, m.group(1)))
-    if not seen:
-        err("no Rust standard library found under %s: its crates cannot be checked against texts.toml" % libs)
+    if JS_TARGET not in seen or not seen & set(TARGETS):
+        err("%s lacks the Rust standard library of %s or of every release target: its crates cannot be checked against texts.toml"
+            % (libs, JS_TARGET))
 
 
 def fingerprint_check(ctx, target):
