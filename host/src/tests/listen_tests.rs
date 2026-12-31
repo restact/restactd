@@ -1488,6 +1488,24 @@ async fn l33_the_probe_listeners_limits_bound_its_drain() {
     ends_within(&mut srv, REAL_BOUND, "a partial head on the probe listener").await;
 }
 
+/// Read back in the accept loop, just before hyper takes the socket: a client cannot see the server's option.
+#[tokio::test]
+async fn l34_every_accepted_connection_has_nagle_off_on_both_listeners() {
+    let main = limits(Some(8), Some(REAL_BOUND), Some(REAL_BOUND));
+    for (which, l) in [
+        ("main", main),
+        ("main with a send buffer", ConnLimits { send_buffer: Some(65_536), ..main }),
+        ("probe", probe_limits(None)),
+    ] {
+        let srv = spawn_srv(l).await;
+        for n in 1..=2 {
+            let (head, _) = Conn::new(srv.addr).await.get("/ok").await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{which}: {head}");
+            assert_eq!(srv.stats.nodelay(), n, "{which}: connection {n} was served without TCP_NODELAY");
+        }
+    }
+}
+
 fn p9_the_drain_deadline_is_the_request_timeout_and_five_seconds() {
     assert_eq!(drain_deadline(60_000), Duration::from_secs(65));
     assert_eq!(drain_deadline(1_000), Duration::from_secs(6));

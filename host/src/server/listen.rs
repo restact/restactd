@@ -444,6 +444,11 @@ pub(crate) struct ConnStats {
     refusals: RefusalLog,
     /// Connections reset because the send buffer could not be set, throttled apart from the cap's refusals.
     send_buffer_refusals: RefusalLog,
+    /// Connections reset because `TCP_NODELAY` could not be set, throttled the same way.
+    nodelay_refusals: RefusalLog,
+    /// Accepted sockets that read back `TCP_NODELAY` on when hyper takes them.
+    #[cfg(test)]
+    nodelay: AtomicUsize,
     /// Connections reset by the per-source share, throttled apart from the global cap's line.
     share_refusals: RefusalLog,
 }
@@ -455,6 +460,10 @@ impl ConnStats {
     #[cfg(test)]
     pub(crate) fn refused(&self) -> usize {
         self.refused.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(crate) fn nodelay(&self) -> usize {
+        self.nodelay.load(Ordering::Acquire)
     }
     /// True once the loop has drained every connection and is about to return.
     #[cfg(test)]
@@ -749,6 +758,22 @@ pub(crate) async fn serve_with_limits(
                 );
             }
             continue;
+        }
+        // Nagle's algorithm would hold a small write (an event frame, a chunk) until the client's delayed ACK.
+        if let Err(e) = stream.set_nodelay(true) {
+            let _ = stream.set_zero_linger();
+            drop(stream);
+            if let Some(n) = stats.nodelay_refusals.note_now() {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_CONNECTIONS,
+                    "warning: could not set TCP_NODELAY on an accepted connection ({e}): refused {n} connection(s) since the last report"
+                );
+            }
+            continue;
+        }
+        #[cfg(test)]
+        if stream.nodelay().unwrap_or(false) {
+            stats.nodelay.fetch_add(1, Ordering::AcqRel);
         }
         let open = OpenGuard::new(&stats);
         // axum's per-connection service is always ready; the call only attaches the peer address.
