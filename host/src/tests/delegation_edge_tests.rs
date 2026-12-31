@@ -1768,7 +1768,7 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
 /// Green today; it is a tripwire, not a red test.
 #[test]
 fn d4_principal_carries_no_delegation_field() {
-    let crate::auth::Principal { subject: _, scopes: _, roles: _, groups: _, claims: _, sub_scope: _ } =
+    let crate::auth::Principal { subject: _, scopes: _, roles: _, groups: _, claims: _, sub_scope: _, seeding: _ } =
         crate::auth::Principal::anonymous();
 }
 

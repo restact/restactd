@@ -251,13 +251,14 @@ const LOAD_ONLY_SQL: &str = "SELECT k.object_path, \
     FROM jsonb_each(CASE WHEN jsonb_typeof(o.attrs) = 'object' THEN o.attrs ELSE '{}' END) e) m) r \
     ORDER BY k.n";
 
-/// The `$policy` and the `$owner` of each record of `$1`. The whole record comes in their place where that policy can hold a
-/// `prop:` matcher, whose property is then needed too, and where the record is no object, to fail its decode. That is for
+/// The `$policy`, the `$owner` and the seeding mark of each record of `$1`. The whole record comes in their place where
+/// that policy can hold a `prop:` matcher, whose property is then needed too, and where the record is no object, to fail its decode. That is for
 /// `$2` alone, which the walk judges next: another such record, or one with a rule over `$3` bytes, is only marked.
 const RULE_SQL: &str = "SELECT r.object_path, m.later, \
     CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$policy' END, \
     CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$owner' END, \
-    CASE WHEN NOT m.later AND w.whole THEN r.attrs END \
+    CASE WHEN NOT m.later AND w.whole THEN r.attrs END, \
+    CASE WHEN NOT m.later AND NOT w.whole THEN r.attrs->'$seeded' END \
     FROM (SELECT object_path, attrs #> '{}' AS attrs FROM object_attrs WHERE object_path = ANY($1::text[]) OFFSET 0) r \
     CROSS JOIN LATERAL (SELECT COALESCE(jsonb_typeof(r.attrs) <> 'object' OR strpos(r.attrs->>'$policy', 'prop:') > 0 \
     OR strpos(r.attrs->>'$policy', chr(92)) > 0, false) AS whole OFFSET 0) w \
@@ -270,7 +271,7 @@ const MAX_AHEAD_BYTES: i32 = 16 * 1024;
 /// The rule of a row of [`RULE_SQL`] that came without its whole record.
 fn rule_row(row: &sqlx::postgres::PgRow) -> io::Result<Attrs> {
     let mut rule = Attrs::new();
-    for (name, at) in [("$policy", 2), ("$owner", 3)] {
+    for (name, at) in [("$policy", 2), ("$owner", 3), (crate::policy::SEEDED_ATTR, 5)] {
         if let Some(value) = row.try_get(at).map_err(to_io)? {
             rule.insert(name.to_string(), value);
         }

@@ -63,7 +63,7 @@ An operator can limit whose code runs with a signed-in caller's authority. With 
 
 ### Anonymous mutation
 
-Once any authentication is configured, anonymous callers can read public data and invoke public actions. Deploys, management writes and direct data-plane `PUT`, `PATCH` and `DELETE` requests return `401`. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
+Once any authentication is configured, anonymous callers can read public data and invoke public actions. Deploys, management writes and direct data-plane `PUT`, `PATCH` and `DELETE` requests return `401`. A public verb can still change what `anonymous` owns for them, except the objects startup [seeding](../seeding.md#what-the-host-does) wrote, whose `owner` does not match an anonymous caller for a write or a delete. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
 
 ### Request admission
 

@@ -66,7 +66,8 @@ refused.
 | `optional` | See [failures](#failures). |
 
 A path declared twice is refused. A `text` member publishes the file's contents: `anonymous` owns a seeded object,
-so everyone may read it unless its entry sets `$policy`. Seed only what you would publish.
+so everyone may read it unless its entry sets `$policy`. Seed only what you would publish. Who may change it is under
+[what the host does](#what-the-host-does).
 
 ## What the host does
 
@@ -81,6 +82,14 @@ List a container before any objects its `$policy` covers. Likewise, list an acce
 During a reset or on another server sharing the store, an entry can be visible as soon as the host writes it.
 With policy inheritance on, the host warns if an object precedes its container. The container's `$policy` must
 allow the anonymous principal to write, as `owner` does, or the host refuses the objects below it.
+
+With authentication configured, the host marks every object it seeds, and only seeding then writes one as its `anonymous` owner. To
+a caller who is not signed in, `owner` in the object's `write` and `delete` lists, and the default policy, mean nobody. This holds
+inside a public verb, and for objects made or changed below a seeded folder whose `$policy` governs them (`"inherit": true`, with
+`RESTACT_POLICY_INHERITANCE=1`). If visitors are meant to change an object through a verb, say so in its entry:
+`"$policy": {"read": ["public"], "write": ["public"]}`, with `"delete": ["public"]` as well if they may delete it. No
+response, event or `?meta=` view shows the mark. A server without authentication marks nothing, and each boot sets or removes
+the marks on the objects it seeds.
 
 Nothing records a deployer for a seeded verb. A seeded verb belongs to the anonymous owner and shares its pairwise namespace.
 
@@ -119,7 +128,13 @@ are never logged.
   anyone who can write to the directory.
 - A bundle acts as the anonymous principal. It owns the verbs and hooks below the anchors it owns, and under `strict` binding it
   cannot bind to another owner's anchor. It cannot take an invoker grant, run as owner or declare an HTTP verb.
-- With no authentication configured every caller is anonymous, so a seeded verb runs for anyone its policy admits.
+- With no authentication configured every caller is anonymous, so a seeded verb runs for anyone its policy admits, and every caller
+  owns the objects that boot seeds.
+- An entry you take out of the manifest leaves its object and the object's mark in place, also on a server that later runs without
+  authentication, where nobody may then change it. A folder that `anonymous` owns without the mark and whose `$policy` governs
+  a seeded object decides for that object, so seed the folder too. An object that `anonymous` owns for
+  another reason, such as one written before you configured authentication, has no such protection: a caller who is not signed in
+  can change it through a public verb. Give it an owner with [`POST /admin/reown`](http-api.md#operator-ownership-recovery-post-adminreown).
 - A script is checked under a fixed 60 s window, not the upload window, because it is operator configuration. See
   `RESTACT_SOURCE_VALIDATE_WALL_MS` in [configuration](configuration.md).
 - There is no total size limit. Many large files make boot slow.
