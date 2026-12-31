@@ -57,7 +57,10 @@ mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
 #[cfg(test)]
+mod host_lazy_tests;
+#[cfg(test)]
 mod internal_error_tests;
+mod lazy;
 #[cfg(test)]
 mod memlimit_fork_tests;
 #[cfg(test)]
