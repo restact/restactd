@@ -34,42 +34,49 @@ mod instruments_tests;
 /// ADR-0100 D5 (C.9) — the metrics sink every call site records through.
 /// Names and labels are declared in [`instruments`], MINTING is only here (D1's
 /// single-accessor discipline, extended from spans to metrics): every function
-/// below takes a declared instrument, a numeric value and an already-built
-/// attribute list, never an OpenTelemetry type, and a debug build panics on a
+/// below takes a declared instrument, a numeric value and a list of borrowed
+/// labels, never an OpenTelemetry type, and a debug build panics on a
 /// recording the table does not declare. Compiled unconditionally so a
 /// call site never needs its own `#[cfg(feature = "otel")]`; the `otel`
-/// build mints a real instrument (memoized behind a `OnceLock`-guarded
-/// registry, one registry per instrument KIND, keyed by name) through the
-/// process-global meter — `opentelemetry::global::meter` is a documented
-/// no-op when no provider was ever installed (D2's "no endpoint, no
-/// exporter" already covers that case, so this module never re-checks it);
+/// build mints each instrument once, in the instrument's own `OnceLock`,
+/// through the process-global meter. Without an exporter (D2's "no endpoint,
+/// no exporter") a recording stops at [`enabled`], before a label is copied;
 /// the non-`otel` build is a set of empty no-ops with the same signatures.
 pub(crate) mod metrics {
     /// What recording costs, per thread, for the tests that hold it down.
     #[cfg(test)]
     pub(crate) mod work {
-        use std::cell::Cell;
+        use std::cell::RefCell;
 
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub(crate) struct Work {
-            pub(crate) recordings: usize,
+            /// The instrument of each recording.
+            pub(crate) recorded: Vec<&'static str>,
+            /// Label lists built for the exporter.
+            pub(crate) label_lists: usize,
             /// Label values copied to the heap.
             pub(crate) owned_labels: usize,
         }
 
-        thread_local!(static WORK: Cell<Work> = const { Cell::new(Work { recordings: 0, owned_labels: 0 }) });
+        thread_local!(static WORK: RefCell<Work> = RefCell::default());
 
-        pub(super) fn recording() {
-            WORK.with(|w| w.set(Work { recordings: w.get().recordings + 1, ..w.get() }));
+        pub(super) fn recording(i: &crate::telemetry::instruments::Instrument) {
+            WORK.with_borrow_mut(|w| w.recorded.push(i.name()));
         }
 
-        pub(super) fn owned_labels(n: usize) {
-            WORK.with(|w| w.set(Work { owned_labels: w.get().owned_labels + n, ..w.get() }));
+        #[cfg(feature = "otel")]
+        pub(super) fn label_list() {
+            WORK.with_borrow_mut(|w| w.label_lists += 1);
+        }
+
+        #[cfg(feature = "otel")]
+        pub(super) fn owned_label() {
+            WORK.with_borrow_mut(|w| w.owned_labels += 1);
         }
 
         /// The work since the last call.
         pub(crate) fn take() -> Work {
-            WORK.with(Cell::take)
+            WORK.take()
         }
     }
 
@@ -80,91 +87,127 @@ pub(crate) mod metrics {
 
     #[cfg(feature = "otel")]
     mod otel_impl {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::OnceLock;
 
         use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge, UpDownCounter};
         use opentelemetry::KeyValue;
 
-        use crate::telemetry::instruments::{check, Instrument, Kind};
+        use crate::telemetry::instruments::{check, Instrument, Kind, LabelValue, Labels};
+
+        static EXPORTING: AtomicBool = AtomicBool::new(false);
+
+        /// Recordings count from here on: the process-global meter provider is installed.
+        pub(crate) fn export_started() {
+            EXPORTING.store(true, Ordering::Release);
+        }
+
+        /// Whether a recording goes anywhere.
+        pub(crate) fn enabled() -> bool {
+            EXPORTING.load(Ordering::Acquire)
+        }
+
+        /// One [`Instrument`]'s own cell. A recording after the first reads it without a lock.
+        #[derive(Debug)]
+        pub(crate) struct Minted(OnceLock<Handle>);
+
+        #[derive(Debug)]
+        enum Handle {
+            Counter(Counter<u64>),
+            Histogram(Histogram<f64>),
+            UpDown(UpDownCounter<i64>),
+            /// Held only to keep the callback registered.
+            Gauge(#[allow(dead_code)] ObservableGauge<u64>),
+        }
+
+        impl Minted {
+            pub(crate) const fn new() -> Self {
+                Self(OnceLock::new())
+            }
+        }
 
         fn meter() -> &'static Meter {
             static METER: OnceLock<Meter> = OnceLock::new();
             METER.get_or_init(|| opentelemetry::global::meter("restactd"))
         }
 
-        fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
-            e.into_inner()
+        fn kvs(attrs: &Labels<'_>) -> Vec<KeyValue> {
+            #[cfg(test)]
+            super::work::label_list();
+            attrs
+                .iter()
+                .filter_map(|(k, v)| match *v {
+                    LabelValue::Absent => None,
+                    LabelValue::Static(s) => Some(KeyValue::new(*k, s)),
+                    LabelValue::Borrowed(s) => {
+                        #[cfg(test)]
+                        super::work::owned_label();
+                        Some(KeyValue::new(*k, s.to_string()))
+                    }
+                })
+                .collect()
         }
 
-        fn kvs(attrs: &[(&'static str, String)]) -> Vec<KeyValue> {
-            attrs.iter().map(|(k, v)| KeyValue::new(*k, v.clone())).collect()
-        }
-
-        pub(crate) fn add_counter(i: &'static Instrument, value: u64, attrs: &[(&'static str, String)]) {
-            add_counter_on(meter(), i, value, attrs);
-        }
-
-        pub(crate) fn add_counter_on(
-            meter: &Meter,
-            i: &'static Instrument,
-            value: u64,
-            attrs: &[(&'static str, String)],
-        ) {
+        pub(crate) fn add_counter(i: &'static Instrument, value: u64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
+            super::work::recording(i);
+            if enabled() {
+                add_counter_on(meter(), i, value, attrs);
             }
-            let name = i.name();
-            static REG: OnceLock<Mutex<HashMap<&'static str, Counter<u64>>>> = OnceLock::new();
-            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter.u64_counter(name).build()).add(value, &kvs(attrs));
         }
 
-        pub(crate) fn record_histogram(i: &'static Instrument, value: f64, attrs: &[(&'static str, String)]) {
+        /// [`add_counter`] against an explicit `meter`, for a test's own provider.
+        pub(crate) fn add_counter_on(meter: &Meter, i: &'static Instrument, value: u64, attrs: &Labels<'_>) {
+            let handle = i.minted.0.get_or_init(|| Handle::Counter(meter.u64_counter(i.name()).build()));
+            if let Handle::Counter(c) = handle {
+                c.add(value, &kvs(attrs));
+            }
+        }
+
+        pub(crate) fn record_histogram(i: &'static Instrument, value: f64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
+            super::work::recording(i);
+            if enabled() {
+                record_histogram_on(meter(), i, value, attrs);
             }
-            let name = i.name();
-            static REG: OnceLock<Mutex<HashMap<&'static str, Histogram<f64>>>> = OnceLock::new();
-            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter().f64_histogram(name).build()).record(value, &kvs(attrs));
         }
 
-        pub(crate) fn add_updown(i: &'static Instrument, value: i64, attrs: &[(&'static str, String)]) {
+        /// [`record_histogram`] against an explicit `meter`.
+        pub(crate) fn record_histogram_on(meter: &Meter, i: &'static Instrument, value: f64, attrs: &Labels<'_>) {
+            let handle = i.minted.0.get_or_init(|| Handle::Histogram(meter.f64_histogram(i.name()).build()));
+            if let Handle::Histogram(h) = handle {
+                h.record(value, &kvs(attrs));
+            }
+        }
+
+        pub(crate) fn add_updown(i: &'static Instrument, value: i64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
+            super::work::recording(i);
+            if enabled() {
+                add_updown_on(meter(), i, value, attrs);
             }
-            let name = i.name();
-            static REG: OnceLock<Mutex<HashMap<&'static str, UpDownCounter<i64>>>> = OnceLock::new();
-            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter().i64_up_down_counter(name).build()).add(value, &kvs(attrs));
+        }
+
+        /// [`add_updown`] against an explicit `meter`.
+        pub(crate) fn add_updown_on(meter: &Meter, i: &'static Instrument, value: i64, attrs: &Labels<'_>) {
+            let handle = i.minted.0.get_or_init(|| Handle::UpDown(meter.i64_up_down_counter(i.name()).build()));
+            if let Handle::UpDown(c) = handle {
+                c.add(value, &kvs(attrs));
+            }
         }
 
         /// Register a label-free OBSERVABLE (asynchronous) `u64` gauge whose
         /// value is `read()` at each collection. Idempotent per instrument (the
         /// instrument, and so its callback, is minted once and kept alive
-        /// in a registry). The exported value is whatever `read` returns at
+        /// in its cell). The exported value is whatever `read` returns at
         /// collection time, so there is no separate record step to race
         /// against the state it mirrors.
         pub(crate) fn observe_gauge(i: &'static Instrument, read: fn() -> u64) {
             debug_assert_eq!(check(i, Kind::Gauge, &[]), Ok(()));
-            let name = i.name();
-            static REG: OnceLock<Mutex<HashMap<&'static str, ObservableGauge<u64>>>> = OnceLock::new();
-            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| observe_gauge_on(meter(), name, read));
+            i.minted.0.get_or_init(|| Handle::Gauge(observe_gauge_on(meter(), i.name(), read)));
         }
 
         /// [`observe_gauge`]'s mint step against an explicit `meter` (a unit
@@ -176,31 +219,27 @@ pub(crate) mod metrics {
 
     #[cfg(not(feature = "otel"))]
     mod noop_impl {
-        use crate::telemetry::instruments::{check, Instrument, Kind};
+        use crate::telemetry::instruments::{check, Instrument, Kind, Labels};
 
-        pub(crate) fn add_counter(i: &'static Instrument, _value: u64, attrs: &[(&'static str, String)]) {
+        /// Whether a recording goes anywhere.
+        pub(crate) const fn enabled() -> bool {
+            false
+        }
+
+        pub(crate) fn add_counter(i: &'static Instrument, _value: u64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::Counter, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
-            }
+            super::work::recording(i);
         }
-        pub(crate) fn record_histogram(i: &'static Instrument, _value: f64, attrs: &[(&'static str, String)]) {
+        pub(crate) fn record_histogram(i: &'static Instrument, _value: f64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::Histogram, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
-            }
+            super::work::recording(i);
         }
-        pub(crate) fn add_updown(i: &'static Instrument, _value: i64, attrs: &[(&'static str, String)]) {
+        pub(crate) fn add_updown(i: &'static Instrument, _value: i64, attrs: &Labels<'_>) {
             debug_assert_eq!(check(i, Kind::UpDownCounter, attrs), Ok(()));
             #[cfg(test)]
-            {
-                super::work::recording();
-                super::work::owned_labels(attrs.len());
-            }
+            super::work::recording(i);
         }
         pub(crate) fn observe_gauge(i: &'static Instrument, _read: fn() -> u64) {
             debug_assert_eq!(check(i, Kind::Gauge, &[]), Ok(()));
@@ -211,15 +250,19 @@ pub(crate) mod metrics {
 /// Two recordings on one instrument are inside the exporter's instrument at the same time.
 #[cfg(all(test, feature = "otel"))]
 mod metric_lock_tests {
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::Duration;
 
-    use opentelemetry::metrics::{Counter, InstrumentBuilder, InstrumentProvider, Meter, SyncInstrument};
+    use opentelemetry::metrics::{
+        Counter, Histogram, HistogramBuilder, InstrumentBuilder, InstrumentProvider, Meter, SyncInstrument,
+        UpDownCounter,
+    };
     use opentelemetry::KeyValue;
 
-    use super::instruments::EVENTS_DROPPED;
-    use super::metrics::add_counter_on;
-    use crate::telemetry::facade::{EventsTopicClass, EVENTS_TOPIC_CLASS};
+    use super::instruments::{LabelValue, EVENTS_DROPPED, HTTP_ACTIVE, SCHEDULE_FIRED, STORE_OP_DURATION};
+    use super::metrics::work::{take, Work};
+    use super::metrics::{add_counter_on, add_updown_on, record_histogram_on};
 
     /// Each `measure` waits for the other one, and notes whether it came.
     #[derive(Default)]
@@ -229,13 +272,16 @@ mod metric_lock_tests {
         met: Mutex<Vec<bool>>,
     }
 
-    impl SyncInstrument<u64> for Rendezvous {
-        fn measure(&self, _: u64, _: &[KeyValue]) {
-            let mut inside = self.inside.lock().unwrap();
+    impl<T> SyncInstrument<T> for Rendezvous {
+        fn measure(&self, _: T, _: &[KeyValue]) {
+            let mut inside = self.inside.lock().unwrap_or_else(PoisonError::into_inner);
             *inside += 1;
             self.arrived.notify_all();
-            let (inside, _) = self.arrived.wait_timeout_while(inside, Duration::from_secs(20), |n| *n < 2).unwrap();
-            self.met.lock().unwrap().push(*inside == 2);
+            let (inside, _) = self
+                .arrived
+                .wait_timeout_while(inside, Duration::from_secs(20), |n| *n < 2)
+                .unwrap_or_else(PoisonError::into_inner);
+            self.met.lock().unwrap_or_else(PoisonError::into_inner).push(*inside == 2);
         }
     }
 
@@ -245,21 +291,62 @@ mod metric_lock_tests {
         fn u64_counter(&self, _: InstrumentBuilder<'_, Counter<u64>>) -> Counter<u64> {
             Counter::new(self.0.clone())
         }
+
+        fn f64_histogram(&self, _: HistogramBuilder<'_, Histogram<f64>>) -> Histogram<f64> {
+            Histogram::new(self.0.clone())
+        }
+
+        fn i64_up_down_counter(&self, _: InstrumentBuilder<'_, UpDownCounter<i64>>) -> UpDownCounter<i64> {
+            UpDownCounter::new(self.0.clone())
+        }
     }
 
-    #[test]
-    fn two_recordings_on_one_instrument_do_not_wait_for_each_other() {
+    /// Two threads record at once. True when each was inside the exporter's instrument with the other.
+    fn meet(record: impl Fn(&Meter) + Sync) -> bool {
         let seen = Arc::new(Rendezvous::default());
         let meter = Meter::new(Arc::new(Provider(seen.clone())));
         std::thread::scope(|s| {
             for _ in 0..2 {
-                s.spawn(|| {
-                    let labels = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().into())];
-                    add_counter_on(&meter, &EVENTS_DROPPED, 1, &labels);
-                });
+                s.spawn(|| record(&meter));
             }
         });
-        assert_eq!(*seen.met.lock().unwrap(), [true, true], "one recording waited for the other to finish");
+        let met = seen.met.lock().unwrap_or_else(PoisonError::into_inner);
+        *met == [true, true]
+    }
+
+    #[test]
+    fn two_recordings_on_one_counter_do_not_wait_for_each_other() {
+        assert!(meet(|m| add_counter_on(m, &EVENTS_DROPPED, 1, &[])));
+    }
+
+    #[test]
+    fn two_recordings_on_one_histogram_do_not_wait_for_each_other() {
+        assert!(meet(|m| record_histogram_on(m, &STORE_OP_DURATION, 1.0, &[])));
+    }
+
+    #[test]
+    fn two_recordings_on_one_up_down_counter_do_not_wait_for_each_other() {
+        assert!(meet(|m| add_updown_on(m, &HTTP_ACTIVE, 1, &[])));
+    }
+
+    /// The control of the count of copied labels: an exported recording copies the borrowed value alone,
+    /// and every label but an absent one arrives.
+    #[test]
+    fn an_exported_recording_copies_only_a_borrowed_label() {
+        let probe = super::metrics_probe::MetricsProbe::new();
+        let text = String::from("borrowed");
+        let labels = [
+            ("static", "fixed".into()),
+            ("borrowed", LabelValue::Borrowed(&text)),
+            ("absent", None::<&'static str>.into()),
+        ];
+        take();
+        add_counter_on(&probe.meter(), &SCHEDULE_FIRED, 1, &labels);
+        assert_eq!(take(), Work { recorded: Vec::new(), label_lists: 1, owned_labels: 1 });
+        let points = probe.collect();
+        assert_eq!(points.len(), 1, "{points:?}");
+        let sent = [("static", "fixed"), ("borrowed", "borrowed")].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(points[0].attrs, BTreeMap::from(sent));
     }
 }
 
@@ -3242,6 +3329,7 @@ mod otlp {
                         .with_resource(resource.clone())
                         .build();
                     opentelemetry::global::set_meter_provider(provider.clone());
+                    super::metrics::export_started();
                     Some(provider)
                 }
                 None => None,

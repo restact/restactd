@@ -10,6 +10,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 ### Changed since v0.1.0-rc.4
 
 - **Breaking:** an operator's (`RESTACT_ADMIN_REOWN`) own `PUT`, `PATCH`, `POST` or `DELETE` on an object that would run an accessor somebody else owns or wrote is refused `403` `forbidden`, unless the accessor is native or trusted by `RESTACT_TRUSTED_AUTHORS`. `X-Restact-Operator-Exempt` is now a comma-separated list: `run-accessor` runs the accessor, and `skip-accessor` (`PUT` and `DELETE`) acts on the stored object without it. `restact put` and `restact rm` take `--run-accessor` and `--skip-accessor`.
+- With OpenTelemetry metrics on, requests no longer queue on one lock shared by every metric of a kind. With metrics off, or in a build without the `otel` feature, recording one allocates no memory.
 
 ### Changed since v0.1.0-rc.3
 
