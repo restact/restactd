@@ -156,6 +156,13 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             },
             SitePin {
                 file: "src/server/listen.rs",
+                fragment: "warning: could not set TCP_NODELAY on an accepted connection ({e}): refused {n} connection(s) since the last report",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/listen.rs",
                 fragment: "warning: {why}: closing {open} connection(s) still open",
                 level: "warn",
                 target: "TARGET_CONNECTIONS",
