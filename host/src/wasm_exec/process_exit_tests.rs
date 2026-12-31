@@ -31,6 +31,12 @@ fn over(store: Arc<dyn VerbStore>) -> WasmtimeExecutor {
     WasmtimeExecutor::new(store).unwrap()
 }
 
+fn fresh_key() -> zeroize::Zeroizing<[u8; 32]> {
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut key[..]).unwrap();
+    key
+}
+
 /// The keys a worker is handed are wiped when their holder drops, so nothing may still hold one, also after a call that
 /// used the context. The registry stands for what is left to the kernel, and a store decides for itself.
 #[test]
@@ -41,12 +47,12 @@ fn a_worker_about_to_end_drops_its_keys_and_leaves_what_is_only_memory() {
         [("files", over(fs), true), ("any other store", over(Arc::new(crate::store::MemStore::new())), false)]
     {
         exec.ctx.identity = Arc::new(crate::identity::IdentityConfig {
-            key: Some(zeroize::Zeroizing::new([7; 32])),
+            key: Some(fresh_key()),
             disclose_real: false,
             claims: Vec::new(),
         });
         exec.deploy("exit/a:run", &crate::tests::compile_deploy_tests::wat_unique(2857), options()).expect("deploy");
-        let boot_key = restact_cwasm::CacheKey::from_bytes(&[9; 32]).unwrap();
+        let boot_key = restact_cwasm::CacheKey::from_bytes(&fresh_key()[..]).unwrap();
         exec.set_artifact_channel(boot_key, Arc::new(|_, _| Err(crate::frames::FrameError::Malformed("not asked"))));
         // The deploy left the component loaded, so the call asks the channel for nothing.
         exec.invoke("exit/a:run", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect("the verb runs");
@@ -70,7 +76,7 @@ fn a_worker_about_to_end_drops_its_keys_and_leaves_what_is_only_memory() {
 #[test]
 fn a_worker_about_to_end_drops_what_a_native_handler_owns() {
     let exec = over(Arc::new(crate::store::MemStore::new()));
-    let owned = Arc::new(zeroize::Zeroizing::new([7u8; 32]));
+    let owned = Arc::new(fresh_key());
     let left = Arc::downgrade(&owned);
     let builder = crate::HostBuilder::new().register_native_verb(
         "exit/n:run",
