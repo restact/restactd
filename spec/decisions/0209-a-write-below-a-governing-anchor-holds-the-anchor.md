@@ -177,9 +177,9 @@ the index file on the filesystem store (two for a buffered verb delete) and noth
 - The number 4 is fixed, not a setting.
 - A caller the anchor does not admit is refused before the anchor's lock or a parent's is requested, so the answer's
   timing tells it nothing about either.
-- A write still uses one connection of the PostgreSQL lock pool, with one statement and one lock-table entry for each
-  key. The lock table should have room for 166 entries for each lock-pool connection of every node
-  (`docs/operate/storage.md`).
+- A write still uses one connection of the PostgreSQL lock pool, with one statement for each pass and one
+  lock-table entry for each key. The lock table should have room for 166 entries for each lock-pool connection of every
+  node (`docs/operate/storage.md`).
 
 ## Channel reach (consumer ADR-0052)
 

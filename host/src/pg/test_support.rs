@@ -429,6 +429,114 @@ impl Drop for DropScratch {
     }
 }
 
+/// Passes connections through to a server and keeps the text of each statement run over them, so a test counts what
+/// was sent and not what the code says it sent. The server must not offer TLS: the relay reads the messages.
+pub(crate) struct StatementTap {
+    /// The server's URL with the relay's address in it.
+    pub(crate) url: String,
+    addr: std::net::SocketAddr,
+    ran: Arc<Mutex<Vec<String>>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StatementTap {
+    pub(crate) fn new(url: &str) -> Self {
+        let (scheme, rest) = url.split_once("://").expect("a database URL has a scheme");
+        let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (user, host) = authority.rsplit_once('@').map_or((String::new(), authority), |(u, h)| (format!("{u}@"), h));
+        let server = if host.contains(':') { host.to_string() } else { format!("{host}:5432") };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the relay");
+        let addr = listener.local_addr().expect("the relay's address");
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, stop) = (ran.clone(), done.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let (Ok(client), Ok(server)) = (client, std::net::TcpStream::connect(&server)) else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let _ = Self::relay(&client, &server, &log);
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        Self { url: format!("{scheme}://{user}{addr}{path}"), addr, ran, done }
+    }
+
+    /// The statements run since the last call whose text contains `part`.
+    pub(crate) fn take(&self, part: &str) -> Vec<String> {
+        let ran = std::mem::take(&mut *self.ran.lock().unwrap_or_else(|e| e.into_inner()));
+        ran.into_iter().filter(|sql| sql.contains(part)).collect()
+    }
+
+    fn relay(client: &std::net::TcpStream, server: &std::net::TcpStream, log: &Mutex<Vec<String>>) -> io::Result<()> {
+        use std::io::{Read, Write};
+        client.set_nodelay(true)?;
+        server.set_nodelay(true)?;
+        let (mut answers, mut back) = (server.try_clone()?, client.try_clone()?);
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut answers, &mut back);
+            let _ = back.shutdown(std::net::Shutdown::Both);
+        });
+        // A message is its kind, its length (which counts itself) and its body; the first ones have no kind.
+        let read = |kind: &[u8]| -> io::Result<(Vec<u8>, Vec<u8>)> {
+            let mut client = client;
+            let mut len = [0; 4];
+            client.read_exact(&mut len)?;
+            let mut body = vec![0; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            client.read_exact(&mut body)?;
+            Ok(([kind, &len, &body].concat(), body))
+        };
+        let forward = |message: &[u8]| {
+            let mut server = server;
+            server.write_all(message)
+        };
+        // A request for encryption is 4 bytes long and is followed by the real start.
+        loop {
+            let (message, body) = read(&[])?;
+            forward(&message)?;
+            if body.len() != 4 {
+                break;
+            }
+        }
+        let mut prepared = std::collections::HashMap::new();
+        let mut bound = std::collections::HashMap::new();
+        let text = |part: Option<&[u8]>| String::from_utf8_lossy(part.unwrap_or_default()).into_owned();
+        loop {
+            let mut kind = [0; 1];
+            { client }.read_exact(&mut kind)?;
+            // Noted before it is forwarded, so a caller that has the answer finds the statement here.
+            let note = |sql: String| log.lock().unwrap_or_else(|e| e.into_inner()).push(sql);
+            let (message, body) = read(&kind)?;
+            let mut parts = body.split(|b| *b == 0);
+            match kind[0] {
+                b'P' => {
+                    prepared.insert(text(parts.next()), text(parts.next()));
+                }
+                b'B' => {
+                    let portal = text(parts.next());
+                    bound.insert(portal, prepared.get(&text(parts.next())).cloned().unwrap_or_default());
+                }
+                b'E' => note(bound.get(&text(parts.next())).cloned().unwrap_or_default()),
+                b'Q' => note(text(parts.next())),
+                _ => {}
+            }
+            forward(&message)?;
+        }
+    }
+}
+
+impl Drop for StatementTap {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+    }
+}
+
 /// The bare backend under a connected set, for a test that needs the pool.
 pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()
