@@ -2,16 +2,16 @@
 //! naming the file's epoch and how many bytes were written with it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::store::path_set::PathSet;
 use crate::store::{object_index_error, sync_dir, write_atomic};
 
 pub(crate) const OBJECT_LOG_FILE: &str = "objects.log";
@@ -98,7 +98,7 @@ struct Seen {
 
 #[derive(Clone, Default)]
 pub(crate) struct LogView {
-    pub paths: Arc<BTreeSet<String>>,
+    pub paths: PathSet,
     seen: Option<Seen>,
     /// What the live paths would take as one `add` line each.
     live: u64,
@@ -293,7 +293,7 @@ fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Catc
         }
     }
     let grown_above = base_end.saturating_add(header.base).saturating_add(FOLD_SLACK);
-    *view = LogView { paths: Arc::new(paths.into_iter().collect()), seen: Some(seen), live, grown_above };
+    *view = LogView { paths: paths.into_iter().collect(), seen: Some(seen), live, grown_above };
     Ok(CatchUp {
         bytes_read: buf.len() as u64,
         #[cfg(test)]
@@ -328,7 +328,7 @@ fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Re
     let from = seen.end;
     let torn = scan(path, rest, from, 0, &mut seen, &mut ops)?;
     if !ops.is_empty() {
-        let paths = Arc::make_mut(&mut view.paths);
+        let paths = &mut view.paths;
         for (p, add) in ops {
             if !add {
                 if paths.remove(p.as_ref()) {
