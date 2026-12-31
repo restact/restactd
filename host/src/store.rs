@@ -4439,9 +4439,13 @@ pub struct FsStore {
     /// same whole-file pattern as the deployments manifest.
     regs_path: PathBuf,
     regs: Mutex<HashMap<String, RegistrationRecord>>,
+    /// Set while a worker has not read `registrations.json`; [`FsStore::loaded_regs`] reads it. Changed under `regs`.
+    regs_unread: std::sync::atomic::AtomicBool,
     /// Delegation grants (`grants.json`, ADR-0109) — the same whole-file pattern.
     grants_path: PathBuf,
     grants: Mutex<HashMap<String, GrantRecord>>,
+    /// As `regs_unread`, for `grants.json`.
+    grants_unread: std::sync::atomic::AtomicBool,
     /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
     /// is atomic (temp + rename) and each object maps to its own file, so a torn
     /// read/write is impossible; the read-modify-write *cycle* is serialized by
@@ -4491,6 +4495,8 @@ pub struct FsStore {
     index_gen: std::sync::atomic::AtomicU64,
     /// An isolation worker's handle: a torn last line may be another process's unfinished write.
     worker: bool,
+    /// The one load of the index a worker makes, at the first operation that needs it.
+    worker_index: std::sync::Once,
     /// Whether this handle may rewrite the log ([`FsStore::with_folding`]).
     folds: bool,
     /// Whether the view last read wants a fold, so that asking costs no lock.
@@ -4891,6 +4897,16 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
     }
 }
 
+fn read_regs(path: &Path) -> io::Result<HashMap<String, RegistrationRecord>> {
+    let records = read_manifest_or_refuse::<RegistrationRecord>(path, "registrations")?;
+    Ok(records.into_iter().map(|r| (r.id.clone(), r)).collect())
+}
+
+fn read_grants(path: &Path) -> io::Result<HashMap<String, GrantRecord>> {
+    let records = read_manifest_or_refuse::<GrantRecord>(path, "grants")?;
+    Ok(records.into_iter().map(|r| (r.id.clone(), r)).collect())
+}
+
 impl FsStore {
     /// Open (creating if needed) a store rooted at `root`, loading any existing
     /// manifest.
@@ -4914,10 +4930,9 @@ impl FsStore {
         Self::open_inner(root.into(), None, None, false, false)
     }
 
-    /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.log`
-    /// belongs to the server alone: a worker logs it once to stderr and starts with an empty view. Every
-    /// write then takes the slow path, which reads the log under the lock and refuses; list and query read
-    /// it too and error.
+    /// `open_with_object_cap` for an isolation worker, which reads `objects.log`, `registrations.json` and
+    /// `grants.json` when an operation first needs them, so that a call that needs none does not pay for their
+    /// size. The boot refusal on a damaged one belongs to the server alone ([`Self::load_index_in_worker`]).
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
         Self::open_inner(root.into(), objects, storage, true, false)
     }
@@ -4926,7 +4941,7 @@ impl FsStore {
         root: PathBuf,
         object_cap: Option<u64>,
         storage_cap: Option<u64>,
-        tolerate_damaged_index: bool,
+        worker: bool,
         finish_wipe: bool,
     ) -> io::Result<Self> {
         let blobs_dir = root.join("blobs");
@@ -4986,21 +5001,16 @@ impl FsStore {
         // at the dir exactly as `FsStore::open` first found it — creating
         // those side effects before the refusal would falsify that premise. A
         // missing manifest file is unchanged by this move: still "no records".
-        let mut manifests_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_manifests"));
+        let mut manifests_phase = worker.then(|| crate::phase_timing::worker("store_manifests"));
         let manifest: HashMap<String, DeploymentRecord> =
             read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
                 .into_iter()
                 .map(|r| (r.route.clone(), r))
                 .collect();
-        let regs: HashMap<String, RegistrationRecord> =
-            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-        let grants: HashMap<String, GrantRecord> = read_manifest_or_refuse::<GrantRecord>(&grants_path, "grants")?
-            .into_iter()
-            .map(|r| (r.id.clone(), r))
-            .collect();
+        let (regs, grants) = match worker {
+            true => Default::default(),
+            false => (read_regs(&regs_path)?, read_grants(&grants_path)?),
+        };
         if let Some(p) = manifests_phase.as_mut() {
             p.note(format_args!("deployments={}", manifest.len()));
         }
@@ -5037,8 +5047,10 @@ impl FsStore {
             manifest: Mutex::new(manifest),
             regs_path,
             regs: Mutex::new(regs),
+            regs_unread: std::sync::atomic::AtomicBool::new(worker),
             grants_path,
             grants: Mutex::new(grants),
+            grants_unread: std::sync::atomic::AtomicBool::new(worker),
             state_dir,
             rule_files: Default::default(),
             log_path,
@@ -5055,7 +5067,8 @@ impl FsStore {
             identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_gen: std::sync::atomic::AtomicU64::new(0),
-            worker: tolerate_damaged_index,
+            worker,
+            worker_index: std::sync::Once::new(),
             folds: false,
             fold_due: Default::default(),
             fold_above: Default::default(),
@@ -5101,7 +5114,9 @@ impl FsStore {
             #[cfg(test)]
             wipe_fault: Default::default(),
         };
-        store.load_index_at_open()?;
+        if !worker {
+            store.load_index_at_open()?;
+        }
         // Off for a worker, which may open beside a running wipe, and for a command that only reports.
         if finish_wipe {
             store.finish_interrupted_wipe()?;
@@ -5279,30 +5294,57 @@ impl FsStore {
 
     /// Read the log once at open, so a damaged one refuses the boot.
     fn load_index_at_open(&self) -> io::Result<()> {
-        let mut phase = self.worker.then(|| crate::phase_timing::worker("store_index"));
-        match self.catch_up_unlocked(true) {
-            Ok(paths) => {
-                if let Some(p) = phase.as_mut() {
-                    p.note(format_args!("objects={}", paths.len()));
-                }
-            }
-            Err(e) if self.worker => {
-                // A tracing event on stderr: a worker's stdout carries nothing but its response.
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
-                );
-            }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("refusing to open the store: {e}. Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
-                ));
-            }
-        }
+        self.catch_up_unlocked(true).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("refusing to open the store: {e}. Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
+            )
+        })?;
         // The first listing reads the file again: another handle may have written since.
         self.index.lock_safe().generation = None;
         Ok(())
+    }
+
+    /// In a worker, read the log once before the first operation that needs it; a server has read it at open. The
+    /// caller holds no index lock, because the first read grows with the store and would hold up every other
+    /// writer. Damage is logged here and leaves the view empty: every write then takes the slow path, which reads
+    /// the log under the lock and refuses, and a listing or a query reads it too and errors.
+    fn load_index_in_worker(&self) {
+        if !self.worker {
+            return;
+        }
+        self.worker_index.call_once(|| {
+            let mut phase = crate::phase_timing::worker("store_index");
+            match self.catch_up_unlocked(true) {
+                Ok(paths) => phase.note(format_args!("objects={}", paths.len())),
+                // A tracing event on stderr: a worker's stdout carries nothing but its response.
+                Err(e) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
+                ),
+            }
+            self.index.lock_safe().generation = None;
+        });
+    }
+
+    /// The registrations held in memory, read from disk first where a worker has not yet.
+    fn loaded_regs(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, RegistrationRecord>>> {
+        let mut map = self.regs.lock_safe();
+        if self.regs_unread.load(std::sync::atomic::Ordering::Relaxed) {
+            *map = read_regs(&self.regs_path)?;
+            self.regs_unread.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(map)
+    }
+
+    /// As [`Self::loaded_regs`], for the grants.
+    fn loaded_grants(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, GrantRecord>>> {
+        let mut map = self.grants.lock_safe();
+        if self.grants_unread.load(std::sync::atomic::Ordering::Relaxed) {
+            *map = read_grants(&self.grants_path)?;
+            self.grants_unread.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(map)
     }
 
     /// Let this handle rewrite the log. Only the server asks: a command beside it would take the file over.
@@ -5546,6 +5588,7 @@ impl FsStore {
 
     /// The object-path index for a listing: the view while its stamp holds, else caught up from disk.
     pub(crate) fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
+        self.load_index_in_worker();
         {
             let view = self.index.lock_safe();
             if view.generation == Some(self.index_gen.load(std::sync::atomic::Ordering::Acquire)) {
@@ -6186,6 +6229,7 @@ impl FsStore {
         // bytes (review M-perf4). The deployments manifest stays pretty.
         let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
         let new = RowKey::of(attrs);
+        self.load_index_in_worker();
         // A repeat write that moves no count, no blob and no charge, and adds no index entry, needs no
         // exclusive lock (the common case). It holds the lock shared so that no writer that does move
         // one is between its read of the row and its write.
@@ -6276,6 +6320,7 @@ impl FsStore {
         }
         let rows = final_rows(writes);
         let deletes = rows.iter().any(|(_, a)| a.is_none());
+        self.load_index_in_worker();
         // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
         // lock (as `put_row`).
         {
@@ -6851,7 +6896,7 @@ impl Store for FsStore {
         Ok(())
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
-        let mut map = self.regs.lock_safe();
+        let mut map = self.loaded_regs()?;
         // Same tripwire as `put_deployment` — `registrations.json` has the
         // identical whole-file-manifest shape and the identical risk (F-2).
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
@@ -6867,7 +6912,7 @@ impl Store for FsStore {
         self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
-        let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
+        let mut v: Vec<RegistrationRecord> = self.loaded_regs()?.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
@@ -6875,7 +6920,7 @@ impl Store for FsStore {
         Ok(None)
     }
     fn delete_registration(&self, id: &str) -> io::Result<()> {
-        let mut map = self.regs.lock_safe();
+        let mut map = self.loaded_regs()?;
         if !map.contains_key(id) {
             return Ok(());
         }
@@ -6887,7 +6932,7 @@ impl Store for FsStore {
         Ok(())
     }
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         // Same tripwire as `put_registration` — `grants.json` is the same
         // whole-file manifest shape.
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
@@ -6906,7 +6951,7 @@ impl Store for FsStore {
         prune_limit: usize,
         cap: usize,
     ) -> io::Result<Option<usize>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
         if live >= cap {
             return Ok(None);
@@ -6930,7 +6975,7 @@ impl Store for FsStore {
         rotation: Option<&SecretRotation>,
     ) -> io::Result<Option<GrantRecord>> {
         // The check and the write happen under the same lock `delete_grant` takes.
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(None);
         }
@@ -6948,7 +6993,7 @@ impl Store for FsStore {
         Ok(Some(out))
     }
     fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         let Some(id) =
             map.values().find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash)).map(|g| g.id.clone())
         else {
@@ -6966,7 +7011,7 @@ impl Store for FsStore {
         Ok(Some(before))
     }
     fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(false);
         }
@@ -6983,10 +7028,10 @@ impl Store for FsStore {
         Ok(true)
     }
     fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
-        Ok(self.grants.lock_safe().get(id).cloned())
+        Ok(self.loaded_grants()?.get(id).cloned())
     }
     fn delete_all_grants(&self) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
         let next = HashMap::new();
         self.write_grants(&next)?;
@@ -7000,7 +7045,7 @@ impl Store for FsStore {
         now: u64,
         patch: &GrantPatch,
     ) -> io::Result<Option<GrantRecord>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.get(id).is_some_and(|g| g.subject == subject && g.is_live(now)) {
             return Ok(None);
         }
@@ -7016,12 +7061,12 @@ impl Store for FsStore {
         Ok(Some(out))
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
-        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        let mut v: Vec<GrantRecord> = self.loaded_grants()?.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
     fn delete_grant(&self, id: &str) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(());
         }
@@ -7070,6 +7115,7 @@ impl Store for FsStore {
         self.batch_ops(&ops)
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        self.load_index_in_worker();
         let _guard = self.index_lock()?;
         self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
@@ -7201,6 +7247,7 @@ impl Store for FsStore {
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
+        self.load_index_in_worker();
         let index = self.catch_up_unlocked(false)?;
         self.maybe_fold();
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p).map(Record::from))
@@ -7256,11 +7303,11 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments") {
                 *manifest = v.into_iter().map(|r| (r.route.clone(), r)).collect();
             }
-            if let Ok(v) = read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations") {
-                *regs = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            if let Ok(v) = read_regs(&self.regs_path) {
+                *regs = v;
             }
-            if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
-                *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            if let Ok(v) = read_grants(&self.grants_path) {
+                *grants = v;
             }
             // The listing must not outlive rows that were set aside, by this call or an earlier one.
             if gone || had_mark {
@@ -10381,6 +10428,53 @@ mod tests {
             last_fired_unix: 0,
             grant: None,
             outcome: Default::default(),
+        }
+    }
+
+    /// An isolation worker uses neither file, so it opens without them; what does ask reads the file first, and
+    /// a write never puts an empty list over it.
+    #[test]
+    fn a_worker_leaves_registrations_and_grants_unread_until_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sch-1")).unwrap();
+        s.put_grant(&grant_fixture("g-1")).unwrap();
+        let worker = || FsStore::open_for_worker(dir.path(), None, None).unwrap();
+        let regs = |s: &FsStore| s.registrations().unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let grants = |s: &FsStore| s.grants().unwrap().into_iter().map(|g| g.id).collect::<Vec<_>>();
+
+        let w = worker();
+        w.put_registration(&sample_registration("sch-2")).unwrap();
+        w.put_grant(&grant_fixture("g-2")).unwrap();
+        let fresh = FsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            (regs(&fresh), grants(&fresh)),
+            (vec!["sch-1".into(), "sch-2".into()], vec!["g-1".into(), "g-2".into()])
+        );
+        let w = worker();
+        assert_eq!(regs(&w), ["sch-1", "sch-2"]);
+        assert_eq!(w.grant("g-1").unwrap().map(|g| g.id).as_deref(), Some("g-1"));
+        let w = worker();
+        w.delete_registration("sch-2").unwrap();
+        w.delete_grant("g-2").unwrap();
+        let fresh = FsStore::open(dir.path()).unwrap();
+        assert_eq!((regs(&fresh), grants(&fresh)), (vec!["sch-1".to_string()], vec!["g-1".to_string()]));
+
+        for file in ["registrations.json", "grants.json"] {
+            let path = dir.path().join(file);
+            let good = fs::read(&path).unwrap();
+            fs::write(&path, b"[{").unwrap();
+            assert!(FsStore::open(dir.path()).is_err(), "{file}: the server opened over a damaged file");
+            let w = worker();
+            let (reads, writes) = match file {
+                "grants.json" => (w.grants().err(), w.put_grant(&grant_fixture("g-3")).err()),
+                _ => (w.registrations().err(), w.put_registration(&sample_registration("sch-3")).err()),
+            };
+            for e in [reads, writes] {
+                assert!(e.is_some_and(|e| e.to_string().contains("is corrupt")), "{file}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"[{", "{file}: a damaged file was changed");
+            fs::write(&path, good).unwrap();
         }
     }
 

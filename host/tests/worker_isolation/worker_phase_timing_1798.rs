@@ -333,6 +333,8 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
             let n = mine.iter().filter(|l| l.side == side && l.phase == phase).count();
             assert_eq!(n, 1, "{side} {phase} appears {n} times for worker {pid}:\n{err}");
         }
+        // The verb touches no object, so its worker never loads the object index.
+        assert!(!mine.iter().any(|l| l.phase == "store_index"), "worker {pid} loaded the object index:\n{err}");
         let answer = mine.iter().find(|l| l.phase == "artifact_answer").unwrap();
         assert!(matches!(answer.extra.get("cache").map(String::as_str), Some("hit" | "miss")), "{:?}", answer.extra);
         let ask = mine.iter().find(|l| l.phase == "artifact_ask").unwrap();

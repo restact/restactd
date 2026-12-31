@@ -10,6 +10,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 ### Changed since v0.1.0-rc.4
 
 - **Breaking:** an operator's (`RESTACT_ADMIN_REOWN`) own `PUT`, `PATCH`, `POST` or `DELETE` on an object that would run an accessor somebody else owns or wrote is refused `403` `forbidden`, unless the accessor is native or trusted by `RESTACT_TRUSTED_AUTHORS`. `X-Restact-Operator-Exempt` is now a comma-separated list: `run-accessor` runs the accessor, and `skip-accessor` (`PUT` and `DELETE`) acts on the stored object without it. `restact put` and `restact rm` take `--run-accessor` and `--skip-accessor`.
+- Under `RESTACT_ISOLATION=process` with a data directory, a verb call that does not list, query, write or delete objects no longer gets slower with the number of stored objects.
 
 ### Changed since v0.1.0-rc.3
 
@@ -405,6 +406,7 @@ Other new limits and refusals are marked **Breaking**, above and below. Two entr
 - `PUT …:verb/props` refuses a declaration, or its `acl`, that is a JSON array with `400` `invalid-input` and stores nothing. It was read by position, so an `acl` of `[]` stored the default access rules.
 - A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 - Under `RESTACT_ISOLATION=process`, a call whose worker cannot open the store or build its executor answers `503` `unavailable` with `Retry-After: 1`, and its `Idempotency-Key` or webhook delivery can be sent again. It used to answer `500`, say the call may have run and keep the claim; a worker that cannot set up the write locks in `store/locks/` still does.
+- Under `RESTACT_ISOLATION=process` with a data directory, a worker reads the object index at the first listing, query, write or delete of its call, where it used to read it for every call. It does not read `registrations.json` and `grants.json`, so damage to one of them while the server runs does not fail verb calls. The time to read the index now counts toward the verb's `wall_ms`; with a million objects that is a few hundred milliseconds.
 - A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that is safe to repeat and that a retry can clear now sends `Retry-After: 1`.
 - Deleting a governing anchor under `RESTACT_POLICY_INHERITANCE` reads the objects below it a few megabytes at a time. The check could hold 500 whole objects at once.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.

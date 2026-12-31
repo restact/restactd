@@ -80,7 +80,7 @@ This is the smallest point on the filesystem store (one route, no objects): 12.5
 | Read the request | 0.07 ms | The request |
 | Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
 | Build the executor | 3.29 ms | Partly, as below |
-| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.28 ms | The store's contents |
+| &nbsp;&nbsp;Open the store (deployment manifest, page-token key) | 0.28 ms | The store's contents |
 | &nbsp;&nbsp;Wasmtime engine and instance pool set-up, the rest of the executor build | 2.97 ms | Nothing |
 | &nbsp;&nbsp;Registry restore (list deployments) | 0.03 ms | The deployment set |
 | Invoke | 1.45 ms | The request |
@@ -106,20 +106,20 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, or once creates have outgrown the part last rewritten, one request [rewrites the index](storage.md#the-object-index).
 
-The filesystem store loads that index on every isolated call, so the load grows with the number of stored objects. It was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with the earlier index format.
+An isolated call on the filesystem store loads that index when it first lists, queries, writes or deletes an object, and that load grows with the number of stored objects. Reading an object by its path does not need the index, so a call that only reads, or uses no objects, does not pay for it. When it happens while the verb runs, it counts toward the verb's `wall_ms`. It was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with every call loading the index, in an earlier format, so read them as the cost of a call that needs it.
 
 PostgreSQL loads no index. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 
 ##### The exit wait
 
-After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store, it measured between 25 and 81 ms.
+After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store and the index loaded, it measured between 25 and 81 ms.
 
 Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) or 230 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 47 and 72 MB and 23 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
 
 #### Sizing with process isolation
 
 - Count the deployed routes. The call cost follows them whether they share one component or each has its own.
-- On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
+- On the filesystem store, a large object count adds to every isolated call that lists, queries, writes or deletes objects. If many of your calls do and you store more than about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
 - With 100 routes or 100 components, a call stayed under about 22 ms at p50 (23 ms at p99) on either store. If you plan to deploy thousands of routes or components, benchmark your own verbs first.
 
 ### Cold start
