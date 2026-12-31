@@ -131,9 +131,9 @@ mod otel {
         let labels = delivery_labels("github", DeliveryOutcome::Refused, AuditReason::Mismatch);
         let keys: Vec<&str> = labels.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["scheme", "outcome", "reason"]);
-        assert_eq!(labels[0].1, "github");
-        assert_eq!(labels[1].1, "refused");
-        assert_eq!(labels[2].1, "mismatch");
+        assert_eq!(labels[0].1.as_str(), Some("github"));
+        assert_eq!(labels[1].1.as_str(), Some("refused"));
+        assert_eq!(labels[2].1.as_str(), Some("mismatch"));
     }
 
     /// Draft "Audit": the lines of steps 1 to 4 are limited per reason; a surplus is counted, not written, and
