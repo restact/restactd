@@ -80,7 +80,11 @@ An object with no `$policy` is its owner's alone, and public-read when `anonymou
 above, else the `read` list that the nearest ancestor with a `$policy` hands down with `inherit: ["read"]`. The read
 gate and the replay floor share it, `inherited` in a `read` list stands for what it finds (`lists_above`; it admits a
 reader, never the use of a connector or secret, `read_object_for_use`), and `wasm_exec/anchor_delete.rs` refuses a delete that would give a stored object
-below new readers. The write-authorization core is factored once:
+below new readers. The walk reads of each ancestor only what it judges by (`Store::get_rule`: the `$policy`, the `$owner`
+and the properties that policy names), so its cost seldom depends on what else the ancestor holds: PostgreSQL loads a
+record whole when its rule has a `prop:` matcher, and `FsStore` when it does not hold the rule. Outside a listing, whose
+rows share what was read, it reads the rule anew for every object it judges, so a changed rule decides the next read. A rule that begins to use another member of the
+record adds it to `rule_of` in `host/src/store.rs`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): where nothing is
