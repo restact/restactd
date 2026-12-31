@@ -5578,10 +5578,15 @@ impl FsStore {
         let done = object_log::catch_up(&self.log_path, &mut view.log)?;
         #[cfg(test)]
         self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
+        self.stamp_view(view, generation);
+        Ok(done)
+    }
+
+    /// Stamp a view just brought up to the file, and note whether it wants a fold.
+    fn stamp_view(&self, view: &mut IndexView, generation: u64) {
         view.generation = Some(generation);
         self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
         self.fold_above.store(view.log.fold_above(), std::sync::atomic::Ordering::Relaxed);
-        Ok(done)
     }
 
     /// Once per position: a write that appends nothing leaves the line in place.
@@ -5737,16 +5742,21 @@ impl FsStore {
             self.fail_index_cut.load(std::sync::atomic::Ordering::Relaxed),
             self.fail_index_whole.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let appended = object_log::append(&self.log_path, tail, &change);
+        let appended = object_log::append_line(&self.log_path, tail.clone(), &change);
         #[cfg(test)]
         object_log::set_append_fault(false, false, false);
         // Moved after a failure too: a listing may have applied a line that was then cut back.
         let generation = self.bump_index_gen();
-        let _written = appended?;
+        let appended = appended?;
         #[cfg(test)]
-        self.index_bytes.1.fetch_add(_written, std::sync::atomic::Ordering::Relaxed);
-        // The record is stored: if this read fails, the stale stamp makes the next one try again.
-        let _ = self.catch_up_view(&mut self.index.lock_safe(), generation);
+        self.index_bytes.1.fetch_add(appended.bytes, std::sync::atomic::Ordering::Relaxed);
+        let mut view = self.index.lock_safe();
+        if view.log.applied(&tail, &change, &appended) {
+            self.stamp_view(&mut view, generation);
+        } else {
+            // The record is stored: if this read fails, the stale stamp makes the next one try again.
+            let _ = self.catch_up_view(&mut view, generation);
+        }
         Ok(())
     }
 
