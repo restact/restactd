@@ -2,7 +2,8 @@
 //! cache entry re-tagged under a per-boot key K_b. The cache key K never leaves this process.
 //!
 //! A hit reads the entry and `reseal`s a copy K -> K_b, which verifies the tag under K first, so bytes that
-//! did not carry a valid K tag are never re-tagged. A miss compiles through the parent's own scheduler and
+//! did not carry a valid K tag are never re-tagged. The first hit of a digest is also opened here, because a worker
+//! has no instance pool to refuse what the server's would. A miss compiles through the parent's own scheduler and
 //! compile child, stores under K, then serves a K_b copy of what it stored. The K_b copies of entries read from
 //! disk are kept, up to a number of bytes, each only while its file is unchanged. One flight per sha for a first ask;
 //! reloads share the scheduler's ring item instead, so askers of one sha share a compile either way.
@@ -47,9 +48,10 @@ pub(crate) struct ArtifactStats {
     pub hits: u64,
     pub compiles: u64,
     pub file_reads: u64,
-    pub verifies: u64,
+    pub entries_checked: u64,
     pub memo_hits: u64,
     pub hot_bytes: usize,
+    pub opens: u64,
 }
 
 #[derive(Default)]
@@ -58,8 +60,9 @@ struct Counters {
     hits: AtomicU64,
     compiles: AtomicU64,
     file_reads: AtomicU64,
-    verifies: AtomicU64,
+    entries_checked: AtomicU64,
     memo_hits: AtomicU64,
+    opens: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -84,14 +87,17 @@ const HOT_ENTRY_SHARE: usize = 2;
 /// change within one tick would leave the same stamp.
 pub(crate) const SETTLED_AFTER: Duration = Duration::from_millis(100);
 
+/// The most digests whose open is remembered. Past it those not in use are forgotten, which costs each one more open.
+const VETTED_MAX: usize = 65_536;
+
 /// The most re-asks one ask makes after a build whose entry is not there to serve (a leader's, or one it waited
 /// on). A store that skips the write (the bound, a read-only cache) or an entry that changes under us must not
 /// keep the parent compiling and verifying for an ask with no deadline: past it the worker is told to retry.
 /// Waiting on another flight, which does no work for the asker, is not counted.
 pub(crate) const AGAIN_MAX: usize = 3;
 
-/// K_b entries of ordinary components, least recently used out first. Every one was read from its file and verified
-/// under K, and is served only while that file still has the stamp it had then.
+/// K_b entries of ordinary components, least recently used out first. Every one was read from its file, verified
+/// under K and taken by this server's engine, and is served only while that file still has the stamp it had then.
 struct Hot {
     held: HashMap<[u8; 32], HotEntry>,
     bytes: usize,
@@ -160,6 +166,10 @@ impl Hot {
     }
 }
 
+/// One digest's verdict: whether this server's own engine took its artifact, `None` before it was asked. Held
+/// locked while the engine opens it.
+type Verdict = Arc<Mutex<Option<bool>>>;
+
 pub(crate) struct ArtifactServer {
     lazy: LazyCompiler,
     /// K_b: random per boot, wiped on drop.
@@ -170,12 +180,19 @@ pub(crate) struct ArtifactServer {
     memo: Mutex<HashMap<String, Arc<[u8]>>>,
     /// The other entries in use, bounded in bytes. They are tied to this server's K, K_b and engine by living in it.
     hot: Mutex<Hot>,
+    /// The verdict on each digest asked for. An entry can be older than the engine's limits
+    /// (stored under another memory ceiling, or while the pool could not be reserved), and the fingerprint does
+    /// not cover them.
+    vetted: Mutex<HashMap<[u8; 32], Verdict>>,
     counters: Counters,
     /// The no-cache warning is logged once per server, not per ask.
     warned_no_cache: AtomicBool,
     /// While set, this server's own entry-file reads find nothing.
     #[cfg(test)]
     hide_entries: AtomicBool,
+    /// While set, an open takes long enough for every asker of a burst to arrive during it.
+    #[cfg(test)]
+    slow_opens: AtomicBool,
 }
 
 fn parse_digest(sha: &str) -> Option<[u8; 32]> {
@@ -227,10 +244,13 @@ impl ArtifactServer {
             flights: Arc::default(),
             memo: Mutex::new(HashMap::new()),
             hot: Mutex::new(Hot::new()),
+            vetted: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             warned_no_cache: AtomicBool::new(false),
             #[cfg(test)]
             hide_entries: AtomicBool::new(false),
+            #[cfg(test)]
+            slow_opens: AtomicBool::new(false),
         })
     }
 
@@ -257,15 +277,21 @@ impl ArtifactServer {
     }
 
     #[cfg(test)]
+    pub(crate) fn slow_opens(&self) {
+        self.slow_opens.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> ArtifactStats {
         let c = &self.counters;
         ArtifactStats {
             hits: c.hits.load(Ordering::Relaxed),
             compiles: c.compiles.load(Ordering::Relaxed),
             file_reads: c.file_reads.load(Ordering::Relaxed),
-            verifies: c.verifies.load(Ordering::Relaxed),
+            entries_checked: c.entries_checked.load(Ordering::Relaxed),
             memo_hits: c.memo_hits.load(Ordering::Relaxed),
             hot_bytes: self.hot.lock_safe().bytes,
+            opens: c.opens.load(Ordering::Relaxed),
         }
     }
 
@@ -387,11 +413,46 @@ impl ArtifactServer {
         let path = self.entry_path(cache, sha);
         let mut found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
         bump(&self.counters.file_reads);
-        bump(&self.counters.verifies);
+        bump(&self.counters.entries_checked);
+        if !self.vet(cache, &path, digest, &found.bytes) {
+            return None;
+        }
         // Verified under K before it carries a K_b tag: bytes an attacker wrote are never re-tagged.
         let mut copy = std::mem::take(&mut found.bytes);
         restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy).ok()?;
         Some((copy, found))
+    }
+
+    /// Whether this server's engine takes the entry, asked once per digest: askers of one digest wait for the first
+    /// one's open, so a burst never holds several copies of its code, and other digests are not held up. A refused
+    /// entry is no hit, as in `lookup_entry`, so both backends then compile it and refuse it alike. The refusal
+    /// stands until a compile here yields a component, so asking again costs no open.
+    fn vet(&self, cache: &CompileCache, path: &std::path::Path, digest: &[u8; 32], entry: &[u8]) -> bool {
+        let slot = self.vetted_slot(digest);
+        let mut verdict = slot.lock_safe();
+        if let Some(taken) = *verdict {
+            return taken;
+        }
+        bump(&self.counters.opens);
+        #[cfg(test)]
+        if self.slow_opens.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let admit = |c: &[u8], n: usize| self.lazy.policy.admit(c, n).map(|_| ());
+        let opened = restact_cwasm::open(&self.lazy.engine, &cache.cfg.key, &cache.fp, digest, entry, admit);
+        if let Err(e) = &opened {
+            cache.rejected.fetch_add(1, Ordering::Relaxed);
+            cache.warn_once(path, &format!("rejected ({e}); recompiling"));
+        }
+        *verdict.insert(opened.is_ok())
+    }
+
+    fn vetted_slot(&self, digest: &[u8; 32]) -> Verdict {
+        let mut vetted = self.vetted.lock_safe();
+        if vetted.len() >= VETTED_MAX && !vetted.contains_key(digest) {
+            vetted.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        vetted.entry(*digest).or_default().clone()
     }
 
     /// The disk hit: the entry kept from an earlier ask, else the entry file re-tagged. A tag failure is ADR-0119 D5,
@@ -506,6 +567,7 @@ impl ArtifactServer {
             },
             Reloaded::Built(b) => {
                 let (_component, _census, pending, opened, lease) = *b;
+                *self.vetted_slot(digest).lock_safe() = Some(true);
                 match pending {
                     Some(pending) => {
                         let sealed = pending.sealed.clone();

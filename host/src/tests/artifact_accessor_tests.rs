@@ -366,14 +366,14 @@ fn the_pinned_runner_is_served_from_the_memo() {
     let first = entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
     let a = s.stats();
     assert_eq!(a.file_reads, 1, "the first ask reads the entry file once: {a:?}");
-    assert_eq!(a.verifies, 1, "and verifies it under K once: {a:?}");
+    assert_eq!(a.entries_checked, 1, "and checks it once: {a:?}");
     // The memo must not depend on the file: removing it proves no later read.
     std::fs::remove_file(r.entry_path(&bytes)).unwrap();
     let second = entry(s.answer(&sha, AskClass::Reload, "bob", soon(), &blob));
     let b = s.stats();
     assert_eq!(
-        (b.file_reads, b.verifies),
-        (a.file_reads, a.verifies),
+        (b.file_reads, b.entries_checked),
+        (a.file_reads, a.entries_checked),
         "no file read and no K verify on the second ask: {b:?}"
     );
     assert_eq!(b.memo_hits, 1, "{b:?}");
@@ -397,11 +397,11 @@ fn settle(r: &Rig, bytes: &[u8]) {
     std::thread::sleep(SETTLED_AFTER + Duration::from_millis(50));
 }
 
-/// Reads, verifies and memo answers so far.
+/// Reads, checked entries and memo answers so far.
 fn counts(s: &ArtifactServer) -> (u64, u64, u64) {
     let st = s.stats();
-    assert_eq!(st.file_reads, st.verifies, "every read is verified: {st:?}");
-    (st.file_reads, st.verifies, st.memo_hits)
+    assert_eq!(st.file_reads, st.entries_checked, "every read is checked: {st:?}");
+    (st.file_reads, st.entries_checked, st.memo_hits)
 }
 
 fn a_second_ask_of_an_ordinary_sha_reads_and_verifies_nothing() {
@@ -983,7 +983,10 @@ fn the_memo_holds_a_bounded_number_of_runners() {
         end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64,
         "runners past the cap are read again: {mid:?} -> {end:?}"
     );
-    assert!(end.verifies - mid.verifies >= (n - MEMO_MAX_ENTRIES) as u64, "and verified again: {mid:?} -> {end:?}");
+    assert!(
+        end.entries_checked - mid.entries_checked >= (n - MEMO_MAX_ENTRIES) as u64,
+        "and checked again: {mid:?} -> {end:?}"
+    );
 }
 
 fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
@@ -1308,6 +1311,75 @@ fn two_reload_askers_share_one_compile_through_the_ring() {
     assert_eq!(r.opens(s.boot_key(), &bytes, &ea), Ok(()));
 }
 
+// ------------------------------------------------------------------------------- the server's own engine
+
+/// An entry stored while the pool could not be reserved, or under a higher memory ceiling, is one the pool
+/// refuses. A worker has no pool, so the server must refuse it, with the failure it gives in process.
+fn an_entry_the_servers_pool_refuses_never_reaches_a_worker() {
+    const MIB: usize = 1024 * 1024;
+    let shapes = [
+        ("two tables in one module", "(table 1 funcref) (table 1 funcref)", 512 * MIB),
+        ("a first memory over the ceiling", "(memory 32)", MIB),
+    ];
+    for (what, fields, ceiling) in shapes {
+        let wat = format!("(component (core module $m {fields}) (core instance (instantiate $m)))");
+        let bytes = wat::parse_str(wat).unwrap();
+        let mut r = rig(2);
+        r.seed(&bytes);
+        let (blob, _) = blob_of(&bytes);
+        let on_demand = r.server();
+        entry(on_demand.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &blob));
+
+        r.lazy.engine = crate::wasm_exec::WasmtimeExecutor::small_pool_engine(ceiling);
+        assert_eq!(Fingerprint::of(&r.lazy.engine), r.fp(), "{what}: the fingerprint does not tell the pool apart");
+        // Each side forgets the refusals before it, so each one compiles and refuses for itself.
+        let forget = |r: &mut Rig| r.lazy.negative = Negative(Arc::new(Mutex::new(LazyNegativeCache::new())));
+        let in_process = r.lazy.compile(&bytes, soon()).err().unwrap_or_else(|| panic!("{what}: in process: refused"));
+        for class in [AskClass::First, AskClass::Reload] {
+            forget(&mut r);
+            let before = r.spawned();
+            let s = r.server();
+            // The second round is answered from what the first one learned: no open and no compile.
+            for round in ["first", "again"] {
+                match s.answer(&hex_of(&bytes), class, "alice", soon(), &blob) {
+                    Answer::Failed(f) => assert_eq!(
+                        (f.class, &f.detail),
+                        (in_process.class, &in_process.detail),
+                        "{what}, {class:?}, {round}"
+                    ),
+                    other => panic!("{what}, {class:?}, {round}: must be refused, got {other:?}"),
+                }
+                assert_eq!(r.spawned(), before + 1, "{what}, {class:?}, {round}: one compile of its own refuses it");
+                assert_eq!(s.stats().opens, 1, "{what}, {class:?}, {round}: one open");
+            }
+        }
+    }
+}
+
+/// The server opens a digest's entry once, not at every hit, and not once for each asker of a burst.
+fn a_digest_is_opened_by_the_server_once() {
+    let mut r = rig(2);
+    let bytes = wat_unique(41);
+    r.seed(&bytes);
+    r.lazy.engine = crate::wasm_exec::WasmtimeExecutor::small_pool_engine(64 * 1024 * 1024);
+    let (blob, _) = blob_of(&bytes);
+    const N: usize = 16;
+    let (s, sha, barrier) = (r.server(), hex_of(&bytes), Barrier::new(N));
+    s.slow_opens();
+    std::thread::scope(|scope| {
+        for _ in 0..N {
+            scope.spawn(|| {
+                barrier.wait();
+                entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
+            });
+        }
+    });
+    entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
+    let st = s.stats();
+    // An ask can be answered from the file or from the entry kept in memory.
+    assert_eq!((st.hits + st.memo_hits, st.compiles, st.opens), (N as u64 + 1, 0, 1), "{st:?}");
+}
+
 #[test]
 fn artifact_accessor_hit_miss_boot_key_and_errors() {
     crate::tests::test_support::run_cases!(
@@ -1318,6 +1390,8 @@ fn artifact_accessor_hit_miss_boot_key_and_errors() {
         a_missing_blob_is_missing_not_failed_and_compiles_nothing,
         a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing,
         a_busy_compile_is_failed_busy_with_retry_after,
+        an_entry_the_servers_pool_refuses_never_reaches_a_worker,
+        a_digest_is_opened_by_the_server_once,
     );
 }
 

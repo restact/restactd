@@ -39,13 +39,15 @@ fn restactd_proposals() -> BTreeMap<String, bool> {
     engine_proposals("host/src/wasm_exec/lifecycle.rs", "config", None)
 }
 
-/// The `POOL_*` constant restactd's serving engine passes to `pool.<name>(..)`.
-fn restactd_pool(name: &str) -> u64 {
-    let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
-    let konst = format!("POOL_{}", name.trim_start_matches("total_").to_uppercase());
-    assert!(src.contains(&format!("pool.{name}({konst});")), "lifecycle.rs no longer sets pool.{name} from {konst}");
-    let needle = format!("const {konst}: u32 =");
-    let at = src.find(&needle).unwrap_or_else(|| panic!("lifecycle.rs no longer defines {konst}"));
+/// The constant restactd's store limiter returns from `ResourceLimiter::<method>`.
+fn restactd_store(method: &str, konst: &str) -> u64 {
+    let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec.rs")).expect("wasm_exec.rs");
+    let limiter = src.split_once("impl wasmtime::ResourceLimiter for HostState {").expect("HostState is a ResourceLimiter").1;
+    let limiter = limiter.split_once("\n}\n").expect("the impl ends").0;
+    let body: String = limiter.split_whitespace().collect();
+    assert!(body.contains(&format!("fn{method}(&self)->usize{{{konst}}}")), "HostState's {method}() no longer returns {konst}");
+    let needle = format!("const {konst}: usize =");
+    let at = src.find(&needle).unwrap_or_else(|| panic!("wasm_exec.rs no longer defines {konst}"));
     let rest = &src[at + needle.len()..];
     let lit = rest[..rest.find(';').expect("a semicolon")].trim().replace('_', "");
     lit.parse().unwrap_or_else(|_| panic!("{konst} is not a literal"))
@@ -112,13 +114,14 @@ fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
 
     let s = &l["store"];
     assert_eq!(s["table_elements"], restactd_default_table_elements());
-    for (key, pool) in [
-        ("total_component_instances", "total_component_instances"),
-        ("total_core_instances", "total_core_instances"),
-        ("total_memories", "total_memories"),
-        ("total_tables", "total_tables"),
+    // restactd has no counterpart to hold this to: a store holds one component, and only its pool counts them.
+    assert_eq!(s["total_component_instances"], 1000);
+    for (key, method, konst) in [
+        ("total_core_instances", "instances", "STORE_CORE_INSTANCES"),
+        ("total_memories", "memories", "STORE_MEMORIES"),
+        ("total_tables", "tables", "STORE_TABLES"),
     ] {
-        assert_eq!(s[key], restactd_pool(pool), "{key}");
+        assert_eq!(s[key], restactd_store(method, konst), "{key}");
     }
 }
 

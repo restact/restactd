@@ -96,7 +96,7 @@
 //! real worker under `RESTACT_ISOLATION=process` with the pooling fallback
 //! forced, and proves (a) the worker's own lines reach STDERR (the
 //! `restored` line prints only from the worker -- the parent booted with
-//! no verbs -- and the pooling warning prints twice, parent + worker), and
+//! no verbs -- and the pooling warning once, from the parent: a worker has no pool), and
 //! (b) the worker's STDOUT stayed a clean response: the invocation returns
 //! `200 "ok"`, which the parent can only produce by decoding the worker's
 //! stdout as a `WireResponse`. GREEN today, must stay GREEN.
@@ -914,10 +914,9 @@ fn b6c7b_worker_path_sites_never_reach_worker_stdout_and_do_reach_stderr() {
     // stdout as a clean WireResponse -- any diagnostic written to the
     // worker's stdout would corrupt it.
     assert_eq!(host.post_route_body("c7bworker:go"), (200, "ok".to_string()), "worker stdout must stay clean");
-    let stderr =
-        host.stderr_when(|s| has_line(s, RESTORED_LINE) && s.lines().filter(|l| *l == POOL_WARNING).count() >= 2);
+    let stderr = host.stderr_when(|s| has_line(s, RESTORED_LINE) && has_line(s, POOL_WARNING));
     assert_line_count(&stderr, RESTORED_LINE, 1); // the worker's own rehydration
-    assert_line_count(&stderr, POOL_WARNING, 2); // parent boot + the worker's engine
+    assert_line_count(&stderr, POOL_WARNING, 1); // parent boot; a worker reserves no pool (restactd#2856)
     let stdout = host.stdout_text();
     // n-7: THIS check sees only the PARENT's stdout --
     // `HostProc` never captures the worker child's own stdout stream
@@ -949,10 +948,10 @@ fn b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm() {
             .filter(|v| v["message"] == POOL_WARNING && v["target"] == "restact.wasm" && v["level"] == "WARN")
             .count()
     };
-    let stderr = host.stderr_when(|s| has_json_message(s, RESTORED_LINE) && pool_event_count(s) >= 2);
+    let stderr = host.stderr_when(|s| has_json_message(s, RESTORED_LINE) && pool_event_count(s) >= 1);
     assert_json_line(&stderr, RESTORED_LINE, "restact.wasm", "INFO");
     let pool_events = pool_event_count(&stderr);
-    assert_eq!(pool_events, 2, "both the parent's and the worker's pooling fallback are events; stderr:\n{stderr}");
+    assert_eq!(pool_events, 1, "only the parent builds a pool, so only its fallback is an event; stderr:\n{stderr}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════

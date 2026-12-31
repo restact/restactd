@@ -496,8 +496,9 @@ is no interim version that evicts without them.
 
 1. **Entries held by running calls outlive their eviction.** Their memory stays until the frame returns. The weak map
    keeps it to one copy per sha. The held total is bounded by the frames running at once, which the instance pool or,
-   on its on-demand fallback, the wasm permits bound, not by this bound. Past 1,024 held values, which only the
-   on-demand fallback can reach, a second copy of a sha becomes possible.
+   on its on-demand fallback, the wasm permits bound, not by this bound. Past 1,024 held values, which
+   takes more than 1,024 frames alive on that many evicted components (the pool holds 2,048 frames at the default
+   in-flight cap since restactd#2856), a second copy of a sha becomes possible.
 2. **Several credentials hold several shares.** Four principal keys, or two and the anonymous key under auth, can hold
    all of the bound and push others to reloads. Issuing credentials is the operator's or the IdP's control.
 3. **Reload opens are not charged.** A principal calling more than its share of its own verbs in rotation makes the host

@@ -840,7 +840,7 @@ pub(crate) async fn serve(
     };
     let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
     // 0 = unbounded; a cap of 0 or above u32::MAX makes `POST /admin/reset` refuse, since it cannot hold the budget.
-    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
+    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", wasm_exec::DEFAULT_MAX_WASM_INFLIGHT)?;
     let request_timeout_ms =
         env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS).map_err(boot_fatal)?;
     let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;

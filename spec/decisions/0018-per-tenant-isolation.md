@@ -71,6 +71,12 @@ not withheld.
 
 - `WasmtimeExecutor::new` configures the pooling allocator (generous, tunable limits) + bounded
   stack, with an on-demand fallback (`wasm_exec/lifecycle.rs`).
+- The pool holds a slot for every frame the in-flight cap admits: `RESTACT_MAX_WASM_INFLIGHT` calls (at least 256, at
+  most 1024) composed to `MAX_DEPTH`, since a caller keeps its instance while its callee runs. What one store may
+  create (1000 core instances, 256 memories, 256 tables) and the operator's memory ceiling are held by the store's own
+  limiter, so they are the same on the pool, on the fallback and in a worker (restactd#2856).
+- An isolation worker ([ADR-0019](0019-process-isolation-backend.md)) uses the on-demand allocator. It runs one call
+  tree and exits, so there are no neighbours for a pool to bound, and a pool of any size costs it milliseconds.
 - **The in-process default is not a Spectre mitigation:** in-process isolation does not fully
   defend against microarchitectural side channels, and the 1 ms clock floor above only raises the cost
   of a timing attack. High-sensitivity deployments MUST use the process or microVM Executor backend; the

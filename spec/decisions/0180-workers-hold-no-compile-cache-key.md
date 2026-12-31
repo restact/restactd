@@ -66,6 +66,10 @@ worker inside the request frame as `artifact_key_b64`, which replaces `compile_c
 census admit, so the single `unsafe` path of ADR-0119 D7 is unchanged. K_b seals nothing on disk and the server never
 opens an entry under it, so a forged K_b entry feeds only the process that forged it.
 
+A worker has no instance pool (restactd#2856), so it cannot refuse a component whose shape or size the server's pool refuses. The server
+opens an entry under K on its own engine at the first ask for each digest after a boot, and treats a refusal as no hit, as the
+in-process lookup does. Later hits are not opened again.
+
 **D4. Frames on stdin and stdout.** The server writes one `Request` frame and keeps stdin open. The worker reads one `Request` frame in
 place of reading stdin to the end, with a size bound both sides compute; a larger frame exits the worker non-zero before
 confinement. It sends queries only after the Landlock domain and the seccomp filter apply, one outstanding at a time, and ends with

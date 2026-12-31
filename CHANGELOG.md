@@ -47,6 +47,9 @@ This is what changed for users, operators and embedding programs since that cand
 - A verb can write a property only while the object still exists (`object.update-at`, `object.update-at-if`), call another verb within a fuel or time limit (`compose.invoke-limited`), and query only the properties it names (`query-select`). A stored JavaScript or Python verb gets these when it is deployed again.
 - `RESTACT_REQUIRE_SCRIPT_TIERS` makes the server refuse to start when the runner of a named script tier does not load.
 - `docs/operate/metrics.json` lists every metric the server can export.
+- The server holds enough instances for `RESTACT_MAX_WASM_INFLIGHT` calls to ordinary verbs that each compose to the depth limit, up to 1,024 calls. Before, more than about 128 calls at once, or fewer that composed, could fail although the server had let them in. It now reserves about 8 TiB of address space, which is not memory; [Configuration](docs/configuration.md) says what happens where a limit forbids that.
+- Under `RESTACT_ISOLATION=process`, a call starts and ends faster: a worker no longer builds the server's instance pool.
+- A verb deployed under a higher `RESTACT_MAX_VERB_MEMORY_MB` is held to the current one in total. Before, the current value held only each of its memories.
 - A listing loads or copies only the values it needs, so `GET /act` and a verb's `shape` are faster over large objects.
 - A verb that computes without a pause ends close to its wall-clock limit also where the system wakes the server's timer late, as macOS can.
 - An `object.remove` of a set `final` property answers `property-final`, not `not-found`, to a caller who may write the property and may not read the object.
