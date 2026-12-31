@@ -170,7 +170,13 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
     Ok(Frame { ty, payload })
 }
 
-fn read_payload<R: Read>(r: &mut R, ty: FrameType, len: usize, payload: &mut Vec<u8>) -> Result<(), FrameError> {
+/// Reads `len` bytes, already checked against the cap, into `payload`.
+pub(crate) fn read_payload<R: Read>(
+    r: &mut R,
+    ty: FrameType,
+    len: usize,
+    payload: &mut Vec<u8>,
+) -> Result<(), FrameError> {
     while payload.len() < len {
         let left = len - payload.len();
         // Only the server writes an answer, so its length is trusted and taken at once. Any other frame grows by at

@@ -17,9 +17,9 @@ use crate::frames::site::{
     SCOPES_HEAD_CAP, SITE_FRAME_CAP, SITE_HEAD_CAP,
 };
 use crate::frames::{
-    answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, serve_exchange, write_frame,
-    Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query, QueryBudget, QueryKind,
-    ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
+    answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, read_payload, serve_exchange,
+    write_frame, Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query,
+    QueryBudget, QueryKind, ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
 use crate::http_verb::response::MAX_HEADER_BYTES;
 use crate::process_exec::{WORKER_CODE_MAX_BYTES, WORKER_REQUEST_CAP};
