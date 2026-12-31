@@ -18,6 +18,7 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/store/path_set.rs
   - path: host/src/store/rule_files.rs
   - path: host/src/store/record_scan.rs
   - path: host/src/object_log.rs
@@ -173,7 +174,7 @@ implementations must give clients the same observable behavior.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/` (a reset renames it to `state.wiped/` in one step before it removes it, and an open by the server or by an offline command that writes removes what an interrupted one set aside), the
-`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
+`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock and applies it to the process's own set without reading it back, the set is kept in chunks (`host/src/store/path_set.rs`) so a write under a running listing copies only the chunks it changes, a parent reads only the new lines, a worker loads the log before its verb's clock starts, only for a tree that can reach it (`tree_may_use_index` in `wasm_exec.rs`, `Store::prepare_index`), leaves `registrations.json` unread, and reads `grants.json` only where a deployed verb was saved by a delegated agent to run as its owner or as a hook, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
