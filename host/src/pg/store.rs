@@ -206,6 +206,7 @@ thread_local! {
     static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WHOLE_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROWS_BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RULES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The requests for rules on this thread that asked for an object's row too.
@@ -218,6 +219,12 @@ pub(crate) fn rows_beside() -> usize {
 #[cfg(test)]
 pub(crate) fn whole_rules() -> usize {
     WHOLE_RULES.get()
+}
+
+/// How many paths this thread has asked for the access rules of.
+#[cfg(test)]
+pub(crate) fn rules_asked() -> usize {
+    RULES_ASKED.get()
 }
 
 /// The record and rule reads this thread has sent.
@@ -1189,6 +1196,7 @@ impl PgStore {
         {
             note_read_trip();
             ROWS_BESIDE.set(ROWS_BESIDE.get() + usize::from(beside.is_some()));
+            RULES_ASKED.set(RULES_ASKED.get() + keys.len());
         }
         let pool = self.backend.pool();
         let row_path = beside.map(String::from);

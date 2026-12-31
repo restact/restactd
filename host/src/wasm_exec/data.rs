@@ -7941,6 +7941,10 @@ fn ancestor_memo_floor(path: &str) -> Floor {
     })
 }
 
+fn ancestor_memo_open() -> bool {
+    ANCESTOR_MEMO.with(|m| m.borrow().is_some())
+}
+
 fn ancestor_memo_misses() -> usize {
     ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
 }

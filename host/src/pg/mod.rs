@@ -45,7 +45,7 @@ mod rt_claim_tests;
 mod shared;
 mod store;
 #[cfg(test)]
-pub(crate) use store::{read_trips, rows_beside, whole_rules};
+pub(crate) use store::{read_trips, rows_beside, rules_asked, whole_rules};
 #[cfg(test)]
 pub(crate) mod test_support;
 

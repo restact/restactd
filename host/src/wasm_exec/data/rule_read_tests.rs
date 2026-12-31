@@ -227,10 +227,11 @@ fn postgres_reads_all_the_folders_above_in_one_request() {
     }
 }
 
-/// So does the read of a whole object, and each row of a listing whose rows have a parent each.
+/// The read of a whole object asks for the nearest folder, then for the rest together. A listing asks for no folder
+/// before the walk is there: what its rows ask for is counted against the page.
 #[cfg(feature = "postgres")]
 #[test]
-fn postgres_a_whole_read_asks_for_the_folders_above_in_one_request() {
+fn postgres_a_whole_read_asks_for_the_folders_above_the_nearest_in_one_request() {
     let trips = |work: &dyn Fn()| {
         let before = crate::pg::read_trips();
         work();
@@ -247,11 +248,17 @@ fn postgres_a_whole_read_asks_for_the_folders_above_in_one_request() {
                 for rule in rules() {
                     large_folder(&exec, &top, rule.as_ref());
                     // A rule that names a property is not read before the walk is there.
-                    let again = depth > 0 && rule.as_ref().is_some_and(|r| r.to_string().contains("prop:"));
-                    let asked = 2 + usize::from(again);
+                    let again = depth > 1 && rule.as_ref().is_some_and(|r| r.to_string().contains("prop:"));
+                    let asked = 2 + usize::from(depth > 0) + usize::from(again);
                     assert_eq!(trips(&|| whole(&path)), asked, "depth {depth}, inheritance {inheritance}, {rule:?}");
                 }
             }
+
+            let near = json!({"inherit": true, "read": ["public"]}).to_string();
+            exec.ctx.store.put_attrs(&format!("{top}/a/b/c/d/e"), &ruled(Some(near))).unwrap();
+            let before = crate::pg::rules_asked();
+            whole(&format!("{top}/a/b/c/d/e/o"));
+            assert_eq!(crate::pg::rules_asked() - before, 1, "the nearest decides, inheritance {inheritance}");
 
             let rows = uniq("rule");
             put(&exec, &rows, &[("$owner", json!("alice")), ("$policy", json!(hands_down("sub:bob")))]);
@@ -261,7 +268,7 @@ fn postgres_a_whole_read_asks_for_the_folders_above_in_one_request() {
                 let page = exec.ctx.query_objects(TokenPlane::Listing, &prefix, None, false, None, 10, None, &bob());
                 assert_eq!(page.expect("page").0.len(), 5);
             });
-            assert_eq!(listed, 5, "one for each row of a listing, inheritance {inheritance}");
+            assert_eq!(listed, 15, "one for each folder above a row, inheritance {inheritance}");
         }
     }
 }
@@ -320,7 +327,7 @@ fn a_rule_changed_during_a_whole_read_decides_the_next_read_at_the_latest() {
             for (first, then) in [("sub:bob", "sub:eve"), ("sub:eve", "sub:bob")] {
                 let exec = executor(b.store.clone(), inheritance);
                 let top = uniq("rule");
-                let path = format!("{top}/a/b/o");
+                let path = format!("{top}/a/b/c/o");
                 object(&exec, &path);
                 exec.ctx.store.put_attrs(&top, &ruled(Some(hands_down(first)))).unwrap();
                 let (folder, rule) = (top.clone(), ruled(Some(hands_down(then))));
@@ -335,7 +342,7 @@ fn a_rule_changed_during_a_whole_read_decides_the_next_read_at_the_latest() {
     }
 }
 
-/// A rule that moves from the folder a read has yet to ask to one it has passed is not missed.
+/// A rule that moves down between folders asked for together is not missed.
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_a_rule_moved_down_during_a_whole_read_still_refuses_it() {
@@ -343,7 +350,7 @@ fn postgres_a_rule_moved_down_during_a_whole_read_still_refuses_it() {
         for inheritance in [false, true] {
             let exec = executor(b.store.clone(), inheritance);
             let top = uniq("rule");
-            let path = format!("{top}/a/b/o");
+            let path = format!("{top}/a/b/c/o");
             object(&exec, &path);
             exec.ctx.store.put_attrs(&top, &ruled(Some(hands_down("sub:eve")))).unwrap();
             let moved = vec![(format!("{top}/a/b"), ruled(Some(hands_down("sub:eve")))), (top.clone(), ruled(None))];
@@ -362,7 +369,7 @@ fn a_whole_read_goes_on_from_the_newest_rules_a_list_was_judged_by() {
     for b in backends() {
         let exec = executor(b.store.clone(), true);
         let top = uniq("rule");
-        let path = format!("{top}/a/b/o");
+        let path = format!("{top}/a/b/c/o");
         object(&exec, &path);
         exec.ctx.store.put_attrs(&format!("{top}/a/b"), &ruled(Some(hands_down("inherited")))).unwrap();
         exec.ctx.store.put_attrs(&format!("{top}/a"), &ruled(Some(hands_down("sub:bob")))).unwrap();
@@ -375,7 +382,7 @@ fn a_whole_read_goes_on_from_the_newest_rules_a_list_was_judged_by() {
     }
 }
 
-/// Under a memo a walk that meets a newer record does not go back to the rules it was answered before it.
+/// Under a memo a walk (here by hand) that meets a newer record does not go back to the rules it was answered before it.
 #[test]
 fn a_walk_drops_the_rules_read_ahead_of_a_newer_record() {
     for b in backends() {
