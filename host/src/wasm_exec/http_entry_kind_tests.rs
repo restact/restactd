@@ -29,6 +29,15 @@ struct Seen {
 struct RecordExec {
     inner: WasmtimeExecutor,
     seen: Mutex<Vec<Seen>>,
+    /// Every run's route, whether it came as an HTTP verb, and its request context's `operator_unchosen`.
+    marks: Mutex<Vec<(String, bool, bool)>>,
+}
+
+impl RecordExec {
+    fn note_mark(&self, route: &str, http: bool) {
+        let marked = crate::request::current().is_some_and(|c| c.operator_unchosen);
+        self.marks.lock().unwrap().push((route.to_string(), http, marked));
+    }
 }
 
 impl Executor for RecordExec {
@@ -93,6 +102,7 @@ impl Executor for RecordExec {
         principal: &crate::auth::Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
+        self.note_mark(route, false);
         self.inner.invoke(route, required, principal, input)
     }
     fn invoke_http(
@@ -103,6 +113,7 @@ impl Executor for RecordExec {
         _input: Vec<u8>,
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        self.note_mark(route, true);
         let ctx_header = crate::request::current().and_then(|c| c.header("x-github-event").map(str::to_string));
         self.seen.lock().unwrap().push(Seen {
             route: route.to_string(),
@@ -376,8 +387,8 @@ impl Executor for RecordExec {
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)
     }
-    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
-        self.inner.object_get_repr(p, who)
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal, pre: Option<&crate::Preconditions>) -> ObjectRepr {
+        self.inner.object_get_repr(p, who, pre)
     }
     fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> {
         self.inner.object_owner(p)
@@ -436,62 +447,68 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
 }
 
 fn plant_requiring(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, requires: Vec<String>) {
-    exec.ctx.registry.insert(
-        object,
-        verb,
-        DeployedVerb {
-            call_owners: Default::default(),
-            declared: Default::default(),
-            owner_authored: false,
-            code_writer: crate::registry::CodeWriter::NotOwner,
-            anonymous_code: false,
-            sha256: "entry-kind-test".to_string(),
-            kind,
-            limits: Limits::default(),
-            imports: Vec::new(),
-            allowed_calls: Default::default(),
-            action_calls: Default::default(),
-            policy: Policy::default_for("alice"),
-            granted_compose: false,
-            granted_data: false,
-            granted_event: false,
-            granted_llm: false,
-            source_media_type: "application/wasm".into(),
-            source_sha256: None,
-            produces: None,
-            description: None,
-            requires,
-            http: Some(HttpDecl {
-                request_query: Vec::new(),
-                request_query_any: false,
-                request_headers: vec!["x-github-event".to_string()],
-                produces: Vec::new(),
-                redirects: Redirects::None,
-                verify: None,
-            }),
-            schemas: Default::default(),
-            data_properties: vec![],
-            runs_as_owner: false,
-            invoker_grant: false,
-            invoker_via: Vec::new(),
-            elevated: None,
-            paused: false,
-            code_fault: None,
-            native: None,
-        },
-    );
+    exec.ctx.registry.insert(object, verb, deployed(kind, requires));
+}
+
+fn deployed(kind: VerbKind, requires: Vec<String>) -> DeployedVerb {
+    DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
+        anonymous_code: false,
+        sha256: "entry-kind-test".to_string(),
+        kind,
+        limits: Limits::default(),
+        imports: Vec::new(),
+        allowed_calls: Default::default(),
+        action_calls: Default::default(),
+        policy: Policy::default_for("alice"),
+        granted_compose: false,
+        granted_data: false,
+        granted_event: false,
+        granted_llm: false,
+        source_media_type: "application/wasm".into(),
+        source_sha256: None,
+        produces: None,
+        description: None,
+        requires,
+        http: Some(HttpDecl {
+            request_query: Vec::new(),
+            request_query_any: false,
+            request_headers: vec!["x-github-event".to_string()],
+            produces: Vec::new(),
+            redirects: Redirects::None,
+            verify: None,
+        }),
+        schemas: Default::default(),
+        data_properties: vec![],
+        runs_as_owner: false,
+        invoker_grant: false,
+        invoker_via: Vec::new(),
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: None,
+    }
 }
 
 async fn send(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str) {
-    let req = Request::builder()
+    send_with(st, method, uri, &[]).await;
+}
+
+async fn send_with(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, headers: &[(&str, &str)]) {
+    let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
-        .header("x-github-event", "push")
-        .body(Body::from("{}"))
-        .unwrap();
+        .header("x-github-event", "push");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let req = req.body(Body::from("{}")).unwrap();
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     // The recording executor answers every run with an error; only what it saw matters.
     assert_ne!(resp.status(), StatusCode::OK);
@@ -504,7 +521,7 @@ fn rig() -> (Arc<crate::app_state::AppState>, Arc<RecordExec>, String) {
     plant(&inner, &object, "update", VerbKind::Action);
     plant(&inner, &object, "probe", VerbKind::Action);
     plant(&inner, &object, "get", VerbKind::Function);
-    let exec = Arc::new(RecordExec { inner, seen: Mutex::new(Vec::new()) });
+    let exec = Arc::new(RecordExec { inner, seen: Mutex::default(), marks: Mutex::default() });
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-github-event"], &[], false));
@@ -553,6 +570,42 @@ async fn an_http_get_accessor_is_dispatched_with_an_accessor_entry_and_none_of_t
     assert_eq!(s.kind, EntryKind::Accessor);
     assert_eq!(s.fields, 0);
     assert_eq!(s.ctx_header, None, "the GET accessor's request context holds no x-github-event");
+}
+
+/// An operator's write to an accessor they own and wrote passes the edge's question, so the edge hands the executor
+/// the mark that has the frame ask again, for an action and an HTTP verb, keyed or not. `run-accessor`, and a caller
+/// who is no operator, send none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operators_write_reaches_the_executor_marked_until_a_choice_is_made() {
+    let (st, exec, object) = rig();
+    let own = |http| DeployedVerb {
+        code_writer: crate::registry::CodeWriter::OwnerFull,
+        http,
+        ..deployed(VerbKind::Action, Vec::new())
+    };
+    let http = deployed(VerbKind::Action, Vec::new()).http;
+    let (plain, shaped) = (format!("{object}/plain"), format!("{object}/shaped"));
+    exec.inner.ctx.registry.insert(&plain, "update", own(None));
+    exec.inner.ctx.registry.insert(&shaped, "update", own(http));
+    const CHOICE: (&str, &str) = ("x-restact-operator-exempt", "run-accessor");
+    const KEY: (&str, &str) = ("idempotency-key", "k1");
+    const KEY2: (&str, &str) = ("idempotency-key", "k2");
+
+    let mut want = Vec::new();
+    for (o, is_http) in [(&plain, false), (&shaped, true)] {
+        send(&st, "PUT", &format!("/act/{o}")).await;
+        want.push((format!("{o}:update"), is_http, false));
+    }
+    let st = crate::tests::http_tests::with_reown_policy(st, &["sub:alice"]);
+    for (o, is_http) in [(&plain, false), (&shaped, true)] {
+        for (headers, marked) in
+            [(&[][..], true), (&[KEY][..], true), (&[CHOICE][..], false), (&[CHOICE, KEY2][..], false)]
+        {
+            send_with(&st, "PUT", &format!("/act/{o}"), headers).await;
+            want.push((format!("{o}:update"), is_http, marked));
+        }
+    }
+    assert_eq!(*exec.marks.lock().unwrap(), want);
 }
 
 /// A verb the server holds (it requires a feature the host no longer advertises) answers 501 at the run, with or

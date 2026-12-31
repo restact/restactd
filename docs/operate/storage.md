@@ -179,7 +179,7 @@ Details of process isolation:
 
 | Variable | Default | What it bounds |
 |---|---|---|
-| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: the `GET` answers `500` and the log names its size. |
+| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: a `GET` that needs its bytes answers `500` and the log names its size. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |

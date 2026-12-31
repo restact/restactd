@@ -31,7 +31,7 @@ const COUNT: u64 = 3;
 const BYTES: &str = "bytes";
 const MAX_FOREIGN: usize = 32;
 
-// ---- the rules, in the order a creation applies them ------------------------------------------------
+// ---- the rules, in the order a direct creation applies them; a verb's asks the connector rule earlier ---
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rule {
@@ -117,6 +117,17 @@ impl Chan {
     /// A write of an object other than the one the verb is bound to.
     fn foreign(self) -> bool {
         matches!(self, Chan::SetAt | Chan::SetAtIf | Chan::SetBytesAt | Chan::SetSubjectAt)
+    }
+
+    /// The rules in the order this channel applies them. A verb writes no connector whatever is stored there, so its
+    /// path alone is refused right after the write scope.
+    fn rules(self) -> Vec<Rule> {
+        let mut rules = EVERY_RULE.to_vec();
+        if self.in_a_verb() {
+            rules.retain(|r| *r != Rule::ConnectorBirth);
+            rules.insert(1, Rule::ConnectorBirth);
+        }
+        rules
     }
 
     fn in_a_verb(self) -> bool {
@@ -219,6 +230,9 @@ fn expected(rule: Rule, chan: Chan, path: &str, root: &str) -> Expect {
             is(400, "invalid-input", "a secret is created owner-only; widen its policy after creating it".into())
         }
         Rule::Precondition => has(412, "precondition-failed", ""),
+        Rule::ConnectorBirth if chan.in_a_verb() => {
+            is(422, "connector-birth-ungoverned", crate::egress::CONNECTOR_VERB_WRITE_DETAIL.into())
+        }
         Rule::ConnectorBirth => has(422, "connector-birth-ungoverned", "must be born governed"),
         Rule::Size => has(413, "object-too-large", "object data is"),
         Rule::Count => has(429, "quota", "objects"),
@@ -653,9 +667,16 @@ async fn neighbouring_creation_rules_are_answered_in_order() {
     for chan in EVERY_CHAN {
         for &atomic in chan.modes() {
             // A store fault is the count read failing, not a position in the order.
-            let reached: Vec<Rule> =
-                EVERY_RULE.into_iter().filter(|r| *r != Rule::StoreFault && reach(*r, chan, atomic).is_ok()).collect();
-            plans.extend(reached.windows(2).map(|p| (chan, atomic, p.to_vec())));
+            let reached: Vec<Rule> = chan
+                .rules()
+                .into_iter()
+                .filter(|r| *r != Rule::StoreFault && reach(*r, chan, atomic).is_ok())
+                .collect();
+            // Only a long property name makes a subject write large, and that name is not the declared one.
+            let apart = |p: &[Rule]| {
+                matches!(chan, Chan::SetSubject | Chan::SetSubjectAt) && p == [Rule::WriteCheck, Rule::Size]
+            };
+            plans.extend(reached.windows(2).filter(|p| !apart(p)).map(|p| (chan, atomic, p.to_vec())));
         }
     }
     run(plans).await;
@@ -715,8 +736,10 @@ async fn a_reader_who_may_not_write_keeps_the_forbidden() {
         for chan in EVERY_CHAN {
             for &atomic in chan.modes() {
                 for rule in EVERY_RULE {
-                    // The foreign-path cap is met before the object is looked at; the others need capped stores.
+                    // The foreign-path cap and a verb's connector rule are met before the object is looked at; the
+                    // others need capped stores.
                     let left = matches!(rule, Rule::ForeignPaths | Rule::Count | Rule::Storage | Rule::StoreFault)
+                        || (rule == Rule::ConnectorBirth && chan.in_a_verb())
                         || (chan, rule) == (Chan::Secret, Rule::Stateless);
                     if left || reach(rule, chan, atomic).is_err() || (chan.guest() && wasm.is_none()) {
                         continue;

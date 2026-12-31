@@ -187,7 +187,7 @@ for the next step.
 | `budget-ungoverned` | `403` | The budget object an `llm` connector charges, or a row of its ledger, does not have the `$policy` the host requires. | The owner gives the budget object a `$policy` whose `write` and `delete` are each exactly `["owner"]`, and makes sure that owner may write the ledger. |
 | `splice-slot-conflict` | `422` | The verb sent a header the connector fills, or a body that already has a value, or cannot take one, where the connector writes. | Leave that header or member out of the call. |
 | `splice-body-not-json` | `422` | The connector fills members of the body, and the body is not JSON. | Send a JSON body. |
-| `connector-birth-ungoverned` | `422` | Not from a call: a write creates an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` without a `$policy` whose `write` and `delete` are each exactly `["owner"]`, or removes the `$policy` of one there. | Create it with a data-plane `PUT` that carries that `$policy`, and keep the policy. |
+| `connector-birth-ungoverned` | `422` | Not from a call: a write creates an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` without a `$policy` whose `write` and `delete` are each exactly `["owner"]`, or removes the `$policy` of one there. Or a verb creates, changes or deletes an object there. | Create it with a data-plane `PUT` that carries that `$policy`, and keep the policy. Change or delete it with a direct request, not from a verb. |
 
 See [Outbound calls and secrets](../guides/egress.md).
 

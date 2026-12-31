@@ -1285,7 +1285,7 @@ async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
         let mut incoming = crate::store::Attrs::new();
         incoming.insert("secret".into(), serde_json::json!("x"));
         assert!(
-            matches!(Executor::object_get_repr(exec.as_ref(), &path, &who), ObjectRepr::Fault),
+            matches!(Executor::object_get_repr(exec.as_ref(), &path, &who, None), ObjectRepr::Fault),
             "[{label}] a read answered from an empty registry"
         );
         let Err(refusal) = Executor::object_put(exec.as_ref(), &path, &who, incoming, None) else {

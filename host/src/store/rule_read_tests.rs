@@ -36,6 +36,16 @@ fn a_rule_is_cut_from_the_record_as_stored() {
         ("not stored", with(&[of(json!({"read": ["prop:gone"]}))]), vec!["$policy"]),
         ("escaped", with(&[("$policy", json!("{\"read\":[\"pro\\u0070:m\"]}"))]), vec!["$policy", "m"]),
         ("malformed", with(&[owner.clone(), ("$policy", json!("{not json"))]), vec!["$owner", "$policy"]),
+        (
+            "seeded",
+            with(&[owner.clone(), of(json!({"inherit": true})), ("$seeded", json!("1"))]),
+            vec!["$owner", "$policy", "$seeded"],
+        ),
+        (
+            "seeded, named",
+            with(&[of(json!({"write": ["prop:m"]})), ("$seeded", json!("1"))]),
+            vec!["$policy", "$seeded", "m"],
+        ),
         ("no text", with(&[("$owner", json!(7)), ("$policy", json!({"read": ["prop:m"]}))]), vec!["$owner", "$policy"]),
     ];
     for b in backends() {

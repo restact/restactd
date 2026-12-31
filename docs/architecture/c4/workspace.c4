@@ -470,6 +470,7 @@ model {
     restactd.host.seed -> restactd.host.store "uses" #Minor
     restactd.host.seed -> restactd.host.wasm_exec "uses" #Minor
     restactd.host.seed -> restactd.host.write_rules "uses" #Minor
+    restactd.host.server -> restactd.host.ancestry_guard "uses" #Minor
     restactd.host.server -> restactd.host.boot_error "uses"
     restactd.host.server -> restactd.host.compile_child "uses" #Minor
     restactd.host.server -> restactd.host.edge_auth "uses" #Minor
@@ -849,6 +850,7 @@ views {
         exclude restactd.host.registry -> restactd.host.auth
         exclude restactd.host.registry -> restactd.host.store
         exclude restactd.host.replay_floor -> restactd.host.store
+        exclude restactd.host.server -> restactd.host.ancestry_guard
         exclude restactd.host.site_checks -> restactd.host.auth
         exclude restactd.host.site_checks -> restactd.host.http_verb
         exclude restactd.host.site_checks -> restactd.host.process_exec

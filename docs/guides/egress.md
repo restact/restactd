@@ -64,7 +64,7 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 |---|---|
 | `RESTACT_EGRESS_ALLOW` | Comma-separated `host[:port]` destinations the host may call. A DNS name, a `*.`-prefixed suffix or an address literal. Unset means the feature does not exist. |
 | `RESTACT_SECRETS_URL` | The backend that keeps the values of [secrets](../http-api.md#secrets), a local file or OpenBao. It also turns `/secrets` on. |
-| `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
+| `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. No verb can write there. |
 
 If the host takes identity from a [trusted header](authentication.md#run-behind-an-authenticating-proxy), keep the host's own address out of `RESTACT_EGRESS_ALLOW`: a call that reaches the host without passing the proxy is one whose identity header nobody has checked.
 
@@ -188,7 +188,7 @@ The `${secret:…}` placeholder in `splice` is the only place the host substitut
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}
 ```
 
-Updating an existing object under the prefix is not affected by that rule.
+A direct update by the owner is an ordinary write. A verb cannot create, change or delete an object under the prefix: the call is refused with the same code.
 
 ## 6. Make the call
 

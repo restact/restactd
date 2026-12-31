@@ -321,7 +321,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/server/serve.rs",
         r#"println!(
-                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
+                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates and accessor writes)",
                     policy::render_subjects(&subs).join(", ")
                 )"#,
         "D3 residual: admin-reown posture (on)",

@@ -30,6 +30,7 @@ mod json_usage_error;
 mod long_url;
 mod no_redirect_follow;
 mod operation_follow;
+mod operator_accessor;
 mod redirect_downgrade;
 mod redirect_location;
 mod request_query;

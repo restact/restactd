@@ -299,7 +299,8 @@ Boundaries:
 
 - **The first writer owns the object.** Undeclared properties follow the effective object policy.
   A declared property's ACL can further restrict access, and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
-  including ownership of objects it creates. See [Configuration](configuration.md#security).
+  including ownership of objects it creates. With it, a caller who is not signed in is no owner of a
+  [seeded object](seeding.md#what-the-host-does) for a write or a delete, inside a verb too. See [Configuration](configuration.md#security).
   With `RESTACT_CREATION_ALLOW` set, only the accounts it lists may create an object where no governing anchor reaches
   the path: any other caller gets `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`, also for a path that holds an object the caller may neither read nor write.
 - **Inherited values are bounded.** When the inherited values and declared defaults the caller may read take more than 32 MiB once parsed, `GET`, `HEAD` and a write that sends `If-Match` (or an `If-None-Match` other than `*`) answer `507` `memory-limit`. A verb bound to the object is not refused: past the bound, each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask ([Inherited values](guides/object-data.md#inherited-values)).
@@ -320,7 +321,7 @@ Boundaries:
     `$owner`, `readFrom`, the folder's path, when a folder above supplies the `read` list, and `listFrom` when one supplies the `list`; answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
     `404`), or `?meta=policy&raw=1` for only the lists the object's own `$policy` sets (an unset list is left out, and the answer is `{}` for an object without a `$policy`). The effective view shows the `publish` list that governs, the server's default included, and leaves it out while eventing is disabled; `raw=1` shows only a stored list. The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, a folder's `read` or `list`, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     A `prop:<name>` matcher (feature `prop-matchers`) admits each subject the object's `<name>` property names: one name, or a list whose text elements are compared exactly. On a governing anchor the list covers everything below that has no policy of its own. Whoever may write the property decides who gets in. A verb cannot change such a list (`403` `forbidden`); a client does with a `PUT`.
-    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy, or to the defaults with the readers a folder hands down. It needs the authority a `$policy` rewrite needs, and is refused under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
+    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy, or to the defaults with the readers a folder hands down. It needs the authority a `$policy` rewrite needs, and is refused under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`). A verb that creates, changes or deletes an object under the connector prefix gets that `422` too, whoever it runs as.
   - `GET /act/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
@@ -408,6 +409,30 @@ Boundaries:
 
 A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.
 
+#### An operator's object write and accessor verbs
+
+An operator is one of the `RESTACT_ADMIN_REOWN` subjects ([Configuration](configuration.md)) sending a request with
+their own credential. When their `PUT`, `PATCH`, `POST` or `DELETE` on an object would run an
+[accessor verb](concepts/verbs-and-objects.md#accessor-verbs) that somebody else owns or wrote, the host answers
+`403` `forbidden`, runs nothing and names the accessor. The operator repeats the request with one of two entries in
+`X-Restact-Operator-Exempt`, a comma-separated list:
+
+- `run-accessor` runs the accessor, as for any caller.
+- `skip-accessor`, on `PUT` and `DELETE` only, acts on the stored object without looking for an accessor. `$policy`,
+  property ACLs, `final`, the write scope, preconditions and the delete cascade of strict binding apply as they do on
+  an object that has no accessor.
+
+Both entries together, or `skip-accessor` on another method, are `400` `invalid-input`. From any other caller
+`skip-accessor` is `403` `forbidden`, unless an earlier check already refused the request. A delegated token of an
+operator is treated as any caller's. Every operator request that carries either entry is logged.
+
+A native verb, and one that [`RESTACT_TRUSTED_AUTHORS`](concepts/identity-and-authority.md#trusted-authors) trusts,
+run without the operator being asked. Code that the operator saved to their own accessor with a delegated credential
+counts as their own.
+
+An operator whom only an object's `$policy` admits cannot set `$policy` with `skip-accessor`, and
+[reowns](#operator-ownership-recovery-post-adminreown) the object first.
+
 ### Binary object values
 
 An object's value can be **binary** — an avatar, post media — not just JSON properties
@@ -452,7 +477,9 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   read"). A `$blob` reference whose bytes the store does not have, whose bytes fail the content-hash
   check, or whose stored size is over `RESTACT_MAX_BLOB_BYTES`, is `500` (`internal`, "the stored value is damaged"); the hash or the size and the store error are logged
   with the escaped path, never sent. Writing the same bytes again, to any object, stores a missing copy and replaces one whose content is wrong, for
-  every object that holds that value. A read that loses the race with an overwrite of the same object
+  every object that holds that value. An answer that the preconditions decide (`304`, `412`, or `400` for a malformed header) does not
+  read the bytes, so it does not report that they are damaged or missing; where a [site check](building-applications.md#site-checks)
+  covers the read, the bytes are read and checked first. A read that loses the race with an overwrite of the same object
   (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
   after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
   verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`, with two exceptions: an

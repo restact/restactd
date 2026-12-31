@@ -932,13 +932,13 @@ pub(crate) fn parse_object_policy(raw: &str) -> Option<ObjectPolicyRecord> {
     serde_json::from_str(raw).ok()
 }
 
-/// The members of a record that what is below it is judged by: its `$policy`, its `$owner` and the properties that
-/// policy names. Empty where the record stores no `$policy`. A `$policy` that does not parse is among them.
+/// The members of a record that what is below it is judged by: its `$policy`, its `$owner`, the seeding mark and the
+/// properties that policy names. Empty where the record stores no `$policy`. A `$policy` that does not parse is among them.
 pub(crate) fn rule_of(record: &Attrs) -> Attrs {
     let Some(policy) = record.get("$policy") else { return Attrs::new() };
     let named = policy.as_str().filter(|raw| may_name_properties(raw)).and_then(parse_object_policy);
     let named = named.map(|p| p.named_properties()).unwrap_or_default();
-    ["$policy", "$owner"]
+    ["$policy", "$owner", crate::policy::SEEDED_ATTR]
         .into_iter()
         .chain(named.iter().map(String::as_str))
         .filter_map(|name| record.get_key_value(name).map(|(k, v)| (k.clone(), v.clone())))

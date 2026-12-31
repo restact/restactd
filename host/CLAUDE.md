@@ -50,7 +50,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
   write-authorization gates, so it costs no extra store read and an unauthorized writer never learns
-  whether the object existed), the D8 boot interlock, and D5's send discipline (operator allowlist on
+  whether the object existed), the rule that no verb writes under the connector prefix (`connector_verb_write_refusal`, asked by
+  `HostState::target_refusal` and `bound_target_refusal` at every object write call and again by `recheck_write_targets` at the commit), the D8 boot interlock, and D5's send discipline (operator allowlist on
   the DECLARED name; resolve once, verify EVERY resolved address against the blocked ranges, pin ONE
   — so there is no DNS-rebinding window; TLS verification on with SNI and `Host` the declared name;
   redirects refused, never followed) with D6's bounds, response-header allowlist, truncation flag,

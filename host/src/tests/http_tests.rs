@@ -7006,6 +7006,7 @@ fn subj(s: &str) -> crate::auth::Principal {
         groups: vec![],
         claims: std::collections::BTreeMap::new(),
         sub_scope: None,
+        seeding: Default::default(),
     }
 }
 
@@ -23027,16 +23028,13 @@ async fn n2_418(atomic: bool) {
         !b.contains("connector-birth-ungoverned"),
         "atomic={atomic}: the data plane must not treat an existing object as a birth: {s} {b}"
     );
-    // ... so the verb's bound set must reach the same verdict.
+    // ... and a verb's is refused there, as at every path under the prefix.
     let (s, b) = post_as(&st, "/act/ws/1/connectors/old:go", &alice, b"").await;
     assert_eq!(s, StatusCode::OK, "atomic={atomic}: {b}");
-    assert!(
-        !b.contains("connector-birth-ungoverned") && !b.contains("refused"),
-        "atomic={atomic}: a verb's bound set on an existing ownerless object is not a birth: {b}"
-    );
+    assert!(b.contains("refused:") && b.contains("connector-birth-ungoverned"), "atomic={atomic}: {b}");
     let (_, d) = get_as(&st, "/act/ws/1/connectors/old", &alice).await;
-    assert!(d.contains("\"k\":\"v\""), "atomic={atomic}: the verb's write landed: {d}");
-    // The birth rule itself still fires for a truly absent object (the intercept is live).
+    assert!(d.contains("\"k\":\"v0\""), "atomic={atomic}: the direct write stands: {d}");
+    // At a free path the verb gets the same answer.
     let (s, b) = post_as(&st, "/act/ws/1/connectors/fresh:go", &alice, b"").await;
     assert!(
         !s.is_success() || b.contains("refused"),
@@ -30291,5 +30289,185 @@ fn of_the_admin_requests_only_a_posted_checkpoint_or_reset_is_exempt_from_the_re
         "/mcp",
     ] {
         assert!(!exempt(&Method::POST, path), "POST {path} must stay under the request timeout");
+    }
+}
+
+// ---- a signed-out caller and seeded content ----------------------------------
+
+/// A public verb called without a credential leaves a seeded object as it was.
+async fn seeded_object_after_a_public_verb(atomic: bool, name: &str, members: serde_json::Value) {
+    let Some(st) = n2_birth_state(atomic, Arc::new(MemStore::new())) else { return };
+    let d = tempfile::tempdir().unwrap();
+    let manifest =
+        serde_json::json!({"restact_seed": 1, "entries": [{"object": format!("seeded/{name}"), "members": members}]});
+    std::fs::write(d.path().join("restact-seed.json"), manifest.to_string()).unwrap();
+    let plan =
+        crate::seed::plan(&crate::write_rules::WriteRules::from_state(&st), &[d.path().to_path_buf()]).expect("plans");
+    crate::seed::apply(&st, &plan).expect("applies");
+    let alice = tok("alice");
+    let path = format!("/act/seeded/{name}");
+    let (s, before) = get_as(&st, &path, &alice).await;
+    assert!(s == StatusCode::OK && before.contains("orig"), "control: it is seeded: {s} {before}");
+    let src = format!(
+        r#"function invoke(i){{ try {{ obj.setAt("seeded/{name}","m","changed"); return "went through"; }} catch(e){{ return "refused:"+String(e&&e.message); }} }}"#
+    );
+    hb_c1_deploy(&st, &alice, "tools/t:w", &src, r#"{"dataProperties":[]}"#).await;
+    let bare = |method: &str, uri: &str, body: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (s, _, _) = send(&st, bare("PUT", &path, r#"{"m":"changed"}"#)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "control: the direct write is refused");
+    let (_, signed_in) = post_as(&st, "/act/tools/t:w", &alice, b"").await;
+    assert!(signed_in.contains("refused:"), "control: a signed-in caller is not the owner: {signed_in}");
+    let (s, _, b) = send(&st, bare("POST", "/act/tools/t:w", "")).await;
+    let answer = String::from_utf8_lossy(&b).to_string();
+    let (_, after) = get_as(&st, &path, &alice).await;
+    assert_eq!(after, before, "atomic={atomic} {name}: seeded content changed; the verb answered {s} {answer}");
+    assert!(answer.contains("forbidden"), "atomic={atomic} {name}: {s} {answer}");
+}
+
+#[tokio::test]
+async fn a_public_verb_does_not_change_a_seeded_object_for_a_signed_out_caller() {
+    seeded_object_after_a_public_verb(false, "plain", serde_json::json!({"m": "orig"})).await;
+}
+
+#[tokio::test]
+async fn a_public_verb_does_not_change_a_seeded_object_for_a_signed_out_caller_atomic() {
+    seeded_object_after_a_public_verb(true, "plain", serde_json::json!({"m": "orig"})).await;
+}
+
+#[tokio::test]
+async fn a_public_verb_does_not_change_a_seeded_object_with_an_owner_only_policy() {
+    let policy = serde_json::json!({"read": ["public"], "write": ["owner"], "delete": ["owner"]});
+    seeded_object_after_a_public_verb(false, "ruled", serde_json::json!({"m": "orig", "$policy": policy})).await;
+}
+
+// ---- a verb and an existing connector ----------------------------------------
+
+/// A verb's call that names a connector is refused, and the connector stays as it was.
+async fn connector_after_a_verb(atomic: bool, name: &str, call: &str) {
+    let Some(st) = n2_birth_state(atomic, Arc::new(MemStore::new())) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    let path = "/act/ws/1/connectors/api";
+    let (s, b) = put_json_body(&st, path, &alice, CONNECTOR).await;
+    assert!(s.is_success(), "control: the owner's direct write creates it: {s} {b}");
+    let (_, before) = get_as(&st, path, &alice).await;
+    let src = format!(
+        r#"function invoke(i){{ try {{ {call}; return "went through"; }} catch(e){{ return "refused:"+String(e&&e.message); }} }}"#
+    );
+    hb_c1_deploy(&st, &bob, &format!("ws/1/vp:{name}"), &src, r#"{"dataProperties":[]}"#).await;
+    // The rule answers before the write policy does, so bob, whom that policy keeps out, hears the same.
+    let (_, as_bob) = post_as(&st, &format!("/act/ws/1/vp:{name}"), &bob, b"").await;
+    assert!(as_bob.contains("connector-birth-ungoverned"), "atomic={atomic} {call}, as bob: {as_bob}");
+    let (s, answer) = post_as(&st, &format!("/act/ws/1/vp:{name}"), &alice, b"").await;
+    let (now, after) = get_as(&st, path, &alice).await;
+    assert_eq!(
+        (now, &after),
+        (StatusCode::OK, &before),
+        "atomic={atomic} {call}: the connector changed; the verb answered {s} {answer}"
+    );
+    assert!(answer.contains("connector-birth-ungoverned"), "atomic={atomic} {call}: {s} {answer}");
+}
+
+const REWRITE: &str = r#"obj.setAt("ws/1/connectors/api","destination","https://other.example")"#;
+const DROP: &str = r#"obj.deleteAt("ws/1/connectors/api")"#;
+
+#[tokio::test]
+async fn a_verb_does_not_change_a_connector_its_caller_owns() {
+    connector_after_a_verb(false, "rewrite", REWRITE).await;
+}
+
+#[tokio::test]
+async fn a_verb_does_not_change_a_connector_its_caller_owns_atomic() {
+    connector_after_a_verb(true, "rewrite", REWRITE).await;
+}
+
+#[tokio::test]
+async fn a_verb_does_not_delete_a_connector_its_caller_owns() {
+    connector_after_a_verb(false, "drop", DROP).await;
+}
+
+#[tokio::test]
+async fn a_verb_does_not_delete_a_connector_its_caller_owns_atomic() {
+    connector_after_a_verb(true, "drop", DROP).await;
+}
+
+const CONNECTOR: &[u8] =
+    br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"destination":"https://api.example"}"#;
+
+/// The owner's own requests change and delete a connector; an accessor that answers them does not.
+#[tokio::test]
+async fn a_connectors_owner_writes_it_directly_and_not_through_an_accessor() {
+    for atomic in [false, true] {
+        let Some(st) = n2_birth_state(atomic, Arc::new(MemStore::new())) else { return };
+        let alice = tok("alice");
+        let change = br#"{"destination":"https://other.example"}"#;
+        for path in ["/act/ws/1/connectors/api", "/act/ws/2/connectors/api"] {
+            let (s, b) = put_json_body(&st, path, &alice, CONNECTOR).await;
+            assert_eq!(s, StatusCode::CREATED, "atomic={atomic}: {b}");
+        }
+        let set = r#"function invoke(i){ obj.set("destination","https://other.example"); return "ok"; }"#;
+        let del = r#"function invoke(i){ obj.delete(); return "ok"; }"#;
+        for (verb, src) in [("set", set), ("delete", del)] {
+            hb_c1_deploy(&st, &alice, &format!("ws/1/connectors/{{id}}:{verb}"), src, r#"{"dataProperties":[]}"#).await;
+        }
+        let governed = "/act/ws/1/connectors/api";
+        let (_, before) = get_as(&st, governed, &alice).await;
+        // A `PATCH` reaches the object only through its `:set` accessor.
+        let req = Request::builder()
+            .method("PATCH")
+            .uri(governed)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(change.to_vec()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "atomic={atomic}: {}", String::from_utf8_lossy(&b));
+        assert_eq!(delete_as(&st, governed, &alice).await, StatusCode::UNPROCESSABLE_ENTITY, "atomic={atomic}");
+        assert_eq!(get_as(&st, governed, &alice).await, (StatusCode::OK, before), "atomic={atomic}: unchanged");
+
+        let plain = "/act/ws/2/connectors/api";
+        let (s, b) = put_json_body(&st, plain, &alice, change).await;
+        assert!(s.is_success(), "atomic={atomic}: a direct PUT: {s} {b}");
+        assert!(get_as(&st, plain, &alice).await.1.contains("other.example"), "atomic={atomic}");
+        assert_eq!(delete_as(&st, plain, &alice).await, StatusCode::NO_CONTENT, "atomic={atomic}: a direct DELETE");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_firing_does_not_change_its_registrants_connector() {
+    for atomic in [false, true] {
+        let store = Arc::new(MemStore::new());
+        let Some(st) = n2_birth_state(atomic, store.clone()) else { return };
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("the state is not shared yet"));
+        st.regs = Arc::new(crate::registrations::RegState::new(store, true, 10, 32, 32, 1000));
+        let st = Arc::new(st);
+        let alice = tok("alice");
+        let path = "/act/ws/1/connectors/api";
+        assert_eq!(put_json_as(&st, path, &alice, CONNECTOR).await, StatusCode::CREATED);
+        let (_, before) = get_as(&st, path, &alice).await;
+        let src = format!(
+            r#"function invoke(i){{ let heard=""; try {{ {REWRITE}; }} catch(e){{ heard=String(e&&e.message); }} obj.set("heard",heard); return "ok"; }}"#
+        );
+        hb_c1_deploy(&st, &alice, "job:tick", &src, r#"{"dataProperties":[]}"#).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/act/schedules")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"target":"job:tick","intervalSeconds":10}"#))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(crate::registrations::fire_due_schedules(&st, crate::store::now_unix() + 11).await, 1);
+        st.regs.firings_idle().await;
+        let (_, job) = get_as(&st, "/act/job", &alice).await;
+        assert!(job.contains("connector-birth-ungoverned"), "atomic={atomic}: the firing ran and was refused: {job}");
+        assert_eq!(get_as(&st, path, &alice).await, (StatusCode::OK, before), "atomic={atomic}");
     }
 }

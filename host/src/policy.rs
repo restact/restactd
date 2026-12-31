@@ -745,9 +745,13 @@ pub(crate) struct AuthorFacts<'a> {
 impl TrustedAuthors {
     /// Does `verb` run as a signed-in principal who does not own it?
     pub(crate) fn runs_for_others(&self, verb: &AuthorFacts<'_>) -> bool {
+        verb.runs_as_owner || !(verb.compose || verb.data || verb.event || verb.llm) || self.vouches_for(verb)
+    }
+
+    /// Is `verb`'s code vouched for, whatever it was granted: native, a listed author's own full write, or seeded
+    /// where the list says so?
+    fn vouches_for(&self, verb: &AuthorFacts<'_>) -> bool {
         verb.native
-            || verb.runs_as_owner
-            || !(verb.compose || verb.data || verb.event || verb.llm)
             || (verb.code_writer == CodeWriter::OwnerFull && self.subjects.iter().any(|s| s == verb.owner))
             || (self.seeded && verb.anonymous_code)
     }
@@ -776,6 +780,26 @@ pub(crate) fn trusted_author_admits(
     let Some(list) = list else { return true };
     principal.subject.as_deref().is_none_or(|s| s == verb.owner && verb.code_writer != CodeWriter::NotOwner)
         || list.runs_for_others(verb)
+}
+
+/// Must an operator choose before their own object write runs the accessor `verb` (ADR-0031)? Not for a native verb,
+/// one they own and wrote, or one the list vouches for. Running with no grant or as its owner does not excuse it.
+pub(crate) fn operator_must_choose(
+    list: Option<&TrustedAuthors>,
+    principal: &Principal,
+    verb: &AuthorFacts<'_>,
+) -> bool {
+    let own = principal.subject.as_deref() == Some(verb.owner) && verb.code_writer != CodeWriter::NotOwner;
+    !(verb.native || own || list.is_some_and(|l| l.vouches_for(verb)))
+}
+
+/// What an operator's object write is refused with at the edge and in the frame (ADR-0031). It names no owner or author.
+pub(crate) fn accessor_choice_detail(route: &str) -> String {
+    format!(
+        "{route} is an accessor you do not own or did not write, so nothing ran. Repeat the request with \
+         X-Restact-Operator-Exempt: run-accessor to run it, or, on PUT and DELETE, skip-accessor to act on the \
+         stored object without it"
+    )
 }
 
 /// Is `verb` named to `principal`? Its owner keeps sight of it, and a verb that verifies deliveries never meets the
@@ -999,11 +1023,26 @@ impl ObjectPolicy {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
     pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
+        changes_admit(&self.write, p, owner, attrs)
     }
     pub fn allows_delete_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
+        changes_admit(&self.delete, p, owner, attrs)
     }
+}
+
+/// The host-owned attribute on every object that startup seeding wrote with authentication configured (ADR-0193).
+pub(crate) const SEEDED_ATTR: &str = "$seeded";
+
+/// Is `p` a caller without a subject at a record that startup seeding marked? `anonymous` owns the record, yet `owner`
+/// does not mean this caller where a change is decided.
+pub(crate) fn closed_by_seeding(p: &Principal, attrs: &crate::store::Attrs) -> bool {
+    p.is_anonymous() && !p.is_seeder() && attrs.contains_key(SEEDED_ATTR)
+}
+
+/// Whether a `write` or `delete` list of the record `attrs` admits `p`.
+fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+    let closed = attrs.is_some_and(|a| closed_by_seeding(p, a));
+    list.iter().any(|s| !(closed && matches!(s, Subject::Owner)) && s.matches_ctx(p, owner, attrs))
 }
 
 /// Most entries one `publish` list holds (ADR-0223 D1).
@@ -1446,6 +1485,7 @@ mod tests {
             groups: Vec::new(),
             claims: claims.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             sub_scope: None,
+            seeding: Default::default(),
         }
     }
     /// A principal carrying `groups`, for the `group:` matcher tests.

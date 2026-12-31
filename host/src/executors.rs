@@ -53,8 +53,9 @@ pub const DAMAGED_VALUE: &str = "the stored value is damaged";
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
 pub enum ObjectRepr {
-    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)` and its ADR-0148 tag.
-    Binary { content_type: String, bytes: Vec<u8>, etag: String },
+    /// A content-addressed binary value (`$blob`): its type, its bytes and its ADR-0148 tag. `bytes` is `None`
+    /// only when the read's preconditions did not pass on `etag`, so the answer needs no bytes.
+    Binary { content_type: String, bytes: Option<Vec<u8>>, etag: String },
     /// The caller-readable JSON properties (per-property ACL applied).
     /// The properties and the ADR-0148 tag of the same snapshot.
     Json(crate::store::Attrs, String),
@@ -732,7 +733,15 @@ pub(crate) trait Executor: Send + Sync {
     /// could compose return `Option` and cannot carry a store fault, so a default would answer an
     /// error as "absent" (restact#999). The ACL semantics are those of the two methods it replaces
     /// (object-level `$policy` for a blob, per-property ACL for JSON).
-    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> ObjectRepr;
+    ///
+    /// With `pre`, a binary value the caller may read is not loaded when those preconditions do not pass on its
+    /// tag. A caller that must see the bytes before the tag is compared passes `None`.
+    fn object_get_repr(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> ObjectRepr;
 
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL

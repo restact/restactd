@@ -73,7 +73,7 @@ fn observe_read(path: &str) {
 /// The log label of a write's origin (the `at` field of the operator log line).
 fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
-        CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
+        CreateOrigin::Request { .. } | CreateOrigin::Seed { .. } => "request write",
         CreateOrigin::VerbFrame => "verb write",
     }
 }
@@ -224,8 +224,13 @@ impl WasmtimeExecutor {
     }
 
     /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
-    pub fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
-        self.ctx.object_get_repr(path, principal)
+    pub fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
+        self.ctx.object_get_repr(path, principal, pre)
     }
 
     /// Merge `incoming` into a bare object's instance-scoped data, honoring each
@@ -3288,6 +3293,16 @@ impl ExecCtx {
         // on every backend; a refusal above returned before this line. The
         // actor is the delegation record of the write's frame or request.
         crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
+        // Each boot writes every entry again, so the mark follows the server's authentication.
+        match origin {
+            CreateOrigin::Seed { mark: true } => {
+                fresh.insert(crate::policy::SEEDED_ATTR.to_string(), "1".into());
+            }
+            CreateOrigin::Seed { mark: false } => {
+                fresh.remove(crate::policy::SEEDED_ATTR);
+            }
+            _ => {}
+        }
         // ADR-0158 D1(a): any change to the stored `$policy` (set, changed, removed, or present on
         // creation) moves the object's replay floor, in the same write.
         // One to who may list it moves nothing: a stream with replay asks for `read` (ADR-0228).
@@ -3669,7 +3684,7 @@ impl ExecCtx {
         let effective = self.write_policy(path, current, principal);
         effective.require_resolved().map_err(gated)?;
         // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
-        if !decided_as_creation(current) {
+        if !decided_as_creation(principal, current) {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
             let allowed = effective.allows_write(principal);
@@ -4200,8 +4215,14 @@ impl ExecCtx {
     }
 
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
-    /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6).
-    pub(crate) fn object_get_repr(&self, path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
+    /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6). `pre` is asked after
+    /// the gate and before the blob read, so a caller who may not read learns nothing from a tag.
+    pub(crate) fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pre: Option<&crate::Preconditions>,
+    ) -> crate::executors::ObjectRepr {
         use crate::executors::ObjectRepr;
         self.registry
             .judged(|| {
@@ -4267,8 +4288,11 @@ impl ExecCtx {
                             .str_of("$blob-type")
                             .map(String::from)
                             .unwrap_or_else(|| "application/octet-stream".to_string());
+                        if pre.is_some_and(|p| p.evaluate_read(Some(&etag)).is_err()) {
+                            return ObjectRepr::Binary { content_type, bytes: None, etag };
+                        }
                         return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
-                            Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
+                            Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes: Some(bytes), etag },
                             // A miss with changed attributes is an overwrite and a reclaim that ran after the
                             // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
                             // (ADR-0151 D4). Unchanged attributes are a ref the store cannot serve: a fault, never
@@ -4959,9 +4983,8 @@ impl ExecCtx {
             name,
             pending_create,
         )?;
-        // ADR-0094 D1 rule 1 / restact#327: the connector birth rule, AFTER
-        // the authorization gates (an unauthorized writer never learns the prefix),
-        // at the call so the guest sees the refusal. Shared state writes no object.
+        // ADR-0094: a verb's call was refused by `connector_write_check` before this; it only backs that rule.
+        // Shared state writes no object.
         if !shared {
             // A birth is an absent object, as on the data plane (restact#418).
             let creating = pending_create || instance_attrs.is_empty();
@@ -4987,7 +5010,7 @@ impl ExecCtx {
         pending_create: bool,
     ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
         let stored = !pending_create && !instance_attrs.is_empty();
-        let eff = (stored || !decided_as_creation(instance_attrs))
+        let eff = (stored || !decided_as_creation(principal, instance_attrs))
             .then(|| self.write_policy(object_path, instance_attrs, principal));
         if let (true, Some(e)) = (stored, &eff) {
             e.require_resolved().map_err(|err| match err {
@@ -5014,7 +5037,7 @@ impl ExecCtx {
         principal: &Principal,
         pending_create: bool,
     ) -> Result<(), Deny> {
-        if !decided_as_creation(instance_attrs) {
+        if !decided_as_creation(principal, instance_attrs) {
             return Ok(());
         }
         let existing = !pending_create && !instance_attrs.is_empty();
@@ -5029,9 +5052,17 @@ impl ExecCtx {
         })
     }
 
-    /// The connector birth rule (ADR-0094) for a verb-tier write, which never
-    /// carries `$policy` (R2): a CREATE under the declared connector prefix refuses.
-    /// Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
+    /// A verb's write of an object under the connector prefix is refused, whatever is stored there. A direct write, an
+    /// embedder's route and seeding do not ask it.
+    pub(crate) fn connector_write_check(&self, object_path: &str) -> std::result::Result<(), InvokeError> {
+        match crate::egress::connector_verb_write_refusal(self.egress_connector_prefix.as_deref(), object_path) {
+            Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
+            None => Ok(()),
+        }
+    }
+
+    /// The connector birth rule (ADR-0094) behind [`connector_write_check`](Self::connector_write_check), which every
+    /// verb's write meets first: a create without a `$policy` under the connector prefix refuses. Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
     pub(crate) fn connector_birth_check(
         &self,
         object_path: &str,
@@ -6542,7 +6573,7 @@ impl ExecCtx {
         server_write: bool,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         // An existing object's writes are gated by the ordinary write path.
-        if !decided_as_creation(current) {
+        if !decided_as_creation(principal, current) {
             return Ok((None, Vec::new()));
         }
         // Read off the walk the gate makes anyway (ADR-0209).
@@ -6965,16 +6996,17 @@ fn data_member_object_grant(
     principal: &Principal,
     cache: &mut Option<bool>,
 ) -> bool {
-    object_grant_by(current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
+    object_grant_by(principal, current, effective, |eff| cached_object_write_allowed(cache, eff, principal))
 }
 
 /// [`data_member_object_grant`]'s rule with the object-level decision left to the caller.
 fn object_grant_by(
+    principal: &Principal,
     current: &crate::store::Attrs,
     effective: Option<&EffectivePolicy<'_>>,
     decide: impl FnOnce(&EffectivePolicy<'_>) -> bool,
 ) -> bool {
-    match (decided_as_creation(current), effective) {
+    match (decided_as_creation(principal, current), effective) {
         (false, Some(eff)) => decide(eff),
         _ => true,
     }
@@ -6987,7 +7019,7 @@ pub(crate) fn object_write_grant_unrecorded(
     effective: &EffectivePolicy<'_>,
     principal: &Principal,
 ) -> bool {
-    object_grant_by(current, Some(effective), |eff| eff.allows_write(principal))
+    object_grant_by(principal, current, Some(effective), |eff| eff.allows_write(principal))
 }
 
 /// Whether a call may be bound to `path`: an addressable one, or the empty path of a verb at the root. A path that a
@@ -7021,9 +7053,11 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
 
 /// Whether a write to the record `attrs` is decided as a creation: nothing is stored, or the stored object has
 /// neither `$owner` nor a `$policy` of its own. With a `$policy`, whatever it holds, the object exists and that
-/// policy decides (ADR-0111).
-pub(super) fn decided_as_creation(attrs: &crate::store::Attrs) -> bool {
-    !attrs.contains_key("$owner") && !attrs.contains_key("$policy")
+/// policy decides (ADR-0111). So does the default policy for a caller whom the seeding mark closes out (ADR-0193 D11).
+pub(super) fn decided_as_creation(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
+    !attrs.contains_key("$owner")
+        && !attrs.contains_key("$policy")
+        && !crate::policy::closed_by_seeding(principal, attrs)
 }
 
 /// The object's `$owner` as stored; a non-string one matches no caller (ADR-0136 D6).
@@ -8340,7 +8374,7 @@ pub(crate) fn check_object_write(
                         return Err(InvokeError::Forbidden(format!(
                             "writing '$policy' on '{object_path}' requires its owner"
                         )));
-                    } else if !decided_as_creation(current) {
+                    } else if !decided_as_creation(principal, current) {
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`, `anonymous` where none is stored,
@@ -8367,9 +8401,10 @@ pub(crate) fn check_object_write(
 }
 
 /// Is `principal` the `$owner` recorded in `attrs`? A missing owner is `anonymous`; a
-/// non-string one matches no caller (ADR-0136 D6).
+/// non-string one matches no caller (ADR-0136 D6). A caller without a subject does not own what seeding marked.
 fn owns(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
-    crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
+    !crate::policy::closed_by_seeding(principal, attrs)
+        && crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
 }
 
 /// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
@@ -8459,7 +8494,8 @@ pub(crate) fn check_object_size_stamped(
     extra: Option<(&str, &serde_json::Value)>,
     owner_stamp: Option<&str>,
 ) -> std::result::Result<(), InvokeError> {
-    let host_owned = |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR;
+    let host_owned =
+        |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR || k == crate::policy::SEEDED_ATTR;
     let replaced = |k: &str| extra.is_some_and(|(n, _)| n == k);
     let mut keys = base.keys().filter(|k| !host_owned(k) && !replaced(k)).count();
     let mut bytes: usize = base
@@ -9815,7 +9851,7 @@ mod tests {
             m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
             exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
             let (_, tag) = exec.ctx().read_object_tagged_checked("bl/1", &anon).expect("no fault").expect("readable");
-            match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
+            match crate::Executor::object_get_repr(&exec, "bl/1", &anon, None) {
                 crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
                 _ => panic!("expected the binary representation"),
             }
@@ -14277,8 +14313,7 @@ mod tests {
             exec.ctx
                 .object_set_at("ws/1/plain/new", "k", serde_json::json!("v"), &alice(), 0)
                 .expect("an ordinary verb-tier create is untouched");
-            // And an UPDATE under the prefix is untouched too: seed the object with
-            // its own owner-only policy first, then write a property.
+            // This gate judges births only: `connector_write_check` refuses a verb's update before the write gets here.
             let governed: crate::store::Attrs = [
                 ("$owner".to_string(), "alice".to_string()),
                 ("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
@@ -14289,7 +14324,7 @@ mod tests {
             exec.ctx.store.put_attrs("ws/1/connectors/api", &governed).expect("seed");
             exec.ctx
                 .object_set_at("ws/1/connectors/api", "k", serde_json::json!("v"), &alice(), 0)
-                .expect("an update under the prefix is not a birth");
+                .expect("this gate judges births only");
         }
         crate::tests::test_support::run_cases!(a_verb_tier_create_under_the_connector_prefix_is_refused,);
     }
@@ -15379,9 +15414,8 @@ mod tests {
                 "an atomic bound set must not conjure a connector-shaped object"
             );
         }
-        /// Not a birth: an UPDATE under the prefix of an already-governed object still
-        /// lands through both buffered commit paths (the rule must not over-block).
-        fn issue_327_update_under_the_connector_prefix_is_not_a_birth_on_the_buffered_paths() {
+        /// An UPDATE of a stored connector is refused on both buffered commit paths too, whoever may write it.
+        fn issue_327_a_buffered_update_under_the_connector_prefix_is_refused() {
             for atomic in [false, true] {
                 let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
                 let mut exec = WasmtimeExecutor::new(store).expect("executor");
@@ -15396,15 +15430,19 @@ mod tests {
                 let mut d = super::load_object_snapshot(&exec.ctx, path, path, &dv, &alice());
                 d.instance_attrs.insert("pub".into(), "x".into());
                 d.wrote_instance.insert("pub".into());
-                super::persist_object_data(&exec.ctx, &d, &alice());
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &alice(), atomic, None);
+                assert!(
+                    matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "connector-birth-ungoverned"),
+                    "atomic={atomic}: {r:?}"
+                );
                 let after = exec.ctx.store.get_attrs(path).unwrap();
-                assert_eq!(after.str_of("pub"), Some("x"), "atomic={atomic}: {after:?}");
+                assert_eq!(after.str_of("pub"), None, "atomic={atomic}: {after:?}");
             }
         }
         crate::tests::test_support::run_cases!(
             issue_327_atomic_foreign_set_at_create_under_the_connector_prefix_discards_the_set,
             issue_327_atomic_bound_set_create_under_the_connector_prefix_is_discarded,
-            issue_327_update_under_the_connector_prefix_is_not_a_birth_on_the_buffered_paths,
+            issue_327_a_buffered_update_under_the_connector_prefix_is_refused,
         );
     }
 

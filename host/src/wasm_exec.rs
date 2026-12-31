@@ -540,18 +540,11 @@ pub(crate) struct ExecCtx {
     /// The embedder's own secret lookup, in place of `secrets_backend`. Set as that is: only on the server's
     /// executor, never on a worker's.
     secret_lookup: Option<Arc<dyn crate::secret_lookup::SecretLookup>>,
-    /// ADR-0094's creating-write rule (D1 rule 1): the declared connector
-    /// prefix, or `None` when the mediated-egress feature does not exist — which
-    /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
-    /// the rule inert with no extra store read anywhere. Enforced INSIDE the
-    /// object write lock (`write_object_props_held` / `object_put_blob`), after
-    /// the write-authorization gate, so an unauthorized writer never learns
-    /// whether the object existed, and the create/update classification is the
-    /// one the write itself makes rather than a racy pre-read. Read from the
-    /// SAME env source in the parent and in a `RESTACT_ISOLATION=process` worker
-    /// (which inherits it at spawn), exactly like
-    /// `governed_creation` above, so a verb-tier create is judged identically
-    /// wherever it executes.
+    /// The declared connector prefix (ADR-0094), or `None` on a host without mediated egress, where both its rules are
+    /// inert. A verb's write under it is refused at the call and at the commit (`connector_write_check`). A direct
+    /// write that creates an object there must be born governed: judged inside the object write lock, after the
+    /// write-authorization gate, so an unauthorized writer never learns whether the object existed. An isolation
+    /// worker gets it from its parent with the request (`worker_hand_over`).
     egress_connector_prefix: Option<String>,
     /// ADR-0095: the boot-verified mediated-egress config, so
     /// `host::llm::complete` (reached from `llm::Host::complete`, a wasm host
@@ -2317,21 +2310,26 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, None);
 }
 
-/// Every object a frame's buffer holds a write for lies inside the scope that bound the frame, before any lock is taken.
-fn recheck_write_scope(
+/// Every object a frame's buffer holds a write for lies inside the scope that bound the frame and outside the connector
+/// prefix, before any lock is taken. A `shared` value is no connector's member, so the prefix does not judge it.
+fn recheck_write_targets(
+    ctx: &ExecCtx,
     d: &ObjData,
     principal: &Principal,
     scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> std::result::Result<(), InvokeError> {
-    if scope.is_none() {
+    if scope.is_none() && ctx.egress_connector_prefix.is_none() {
         return Ok(());
     }
-    let check = |target: &str| data::write_scope_refusal(scope, principal, target);
+    let check = |target: &str| {
+        data::write_scope_refusal(scope, principal, target)?;
+        ctx.connector_write_check(target)
+    };
     if !d.wrote_instance.is_empty() || d.deleted {
         check(&d.object_path)?;
     }
     if !d.wrote_shared.is_empty() {
-        check(&d.def_path)?;
+        data::write_scope_refusal(scope, principal, &d.def_path)?;
     }
     for (path, buf) in &d.foreign {
         if !buf.wrote.is_empty() || buf.deleted {
@@ -2383,7 +2381,8 @@ fn refuse_gone_updates(
 /// invocation, so this cannot deadlock. An `instance` key is last-writer-wins (ADR-0013). A write of the
 /// shared record is refused when a value the frame read from that record has changed (ADR-0020).
 ///
-/// Returns `Err` when a bound delete's checks refuse, when a declared property's rule, as read at this commit,
+/// Returns `Err` when a buffered write lies outside the write scope or under the connector prefix, when a bound
+/// delete's checks refuse, when a declared property's rule, as read at this commit,
 /// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`) or keeps its value in another record than the one
 /// it was buffered for (`Busy`), when a value's declaration was removed since the frame loaded the object (`Busy`),
 /// when no definition declares a written shared value any more (`Busy`), when a shared value the frame read has
@@ -2391,8 +2390,8 @@ fn refuse_gone_updates(
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
-/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth,
-/// governed creation and the connector prefix. A stored object whose governing policy cannot be
+/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth
+/// and governed creation. A stored object whose governing policy cannot be
 /// resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
@@ -2402,7 +2401,7 @@ fn persist_object_data_checked(
     scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> std::result::Result<(), InvokeError> {
     // The call-time checks decided every write; this is the backstop for a site that missed one (ADR-0187).
-    recheck_write_scope(d, principal, scope)?;
+    recheck_write_targets(ctx, d, principal, scope)?;
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
     refuse_reserved_tombstones(d)?;
@@ -2720,7 +2719,7 @@ fn instance_gates(
     // with neither `$owner` nor `$policy` is held to the same anchor
     // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
-    if data::decided_as_creation(fresh) {
+    if data::decided_as_creation(principal, fresh) {
         let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
         if let Err(e) = gate.map(|g| (anchor, missing) = g) {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
@@ -2774,7 +2773,7 @@ fn instance_gates(
         s.require_resolved()?;
     }
     let object_vetoed =
-        !data::decided_as_creation(fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
     if object_vetoed {
         for name in sorted_names(&d.wrote_instance) {
             if !d.instance_attrs.contains_key(name) && !fresh.contains_key(name) {
@@ -2818,11 +2817,7 @@ fn commit_instance(
 ) -> std::result::Result<bool, InvokeError> {
     let created = fresh.is_empty();
     if created {
-        // ADR-0094 D1 rule 1: the connector birth
-        // rule, after the admission gate above. A bound `set` never
-        // carries `$policy` (R2), so a create under the declared
-        // connector prefix always refuses: drop the write, best-effort
-        // like the other commit-time refusals.
+        // ADR-0094: `recheck_write_targets` has refused a verb's write under the prefix; this only backs it.
         if let Some(e) =
             crate::egress::connector_birth_refusal(ctx.egress_connector_prefix.as_deref(), &d.object_path, true, None)
         {
@@ -3371,10 +3366,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
                         judged.and_then(|()| member_list::check_all(&merged, written.iter().copied(), p.src))
                     })
-                    // ADR-0094 D1 rule 1 / restact#327: the connector birth
-                    // rule, AFTER the authorization gates (an unauthorized writer
-                    // never learns the prefix). A verb never carries `$policy`, so
-                    // a create under the prefix always refuses and discards the set.
+                    // ADR-0094: `recheck_write_targets` has refused a verb's write under the prefix; this only backs it.
                     .and_then(|()| {
                         match crate::egress::connector_birth_refusal(
                             ctx.egress_connector_prefix.as_deref(),
@@ -3863,20 +3855,26 @@ impl HostState {
         data::write_scope_refusal(self.write_scope.as_deref(), &self.principal, target).map_err(invoke_error_to_ie)
     }
 
-    /// [`Self::scope_refusal`] for a write of `name` on the bound object; the target is resolved only when a scope applies.
-    fn bound_scope_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
-        if self.write_scope.is_none() {
-            return Ok(());
-        }
-        self.scope_refusal(&self.bound_write_target(name))
+    /// What the path alone refuses, asked of every write of an object before anything stored there is read: the write
+    /// scope, then the connector prefix. An event is no object write and asks the scope alone.
+    fn target_refusal(&self, target: &str) -> std::result::Result<(), InvocationError> {
+        self.scope_refusal(target)?;
+        self.ctx.connector_write_check(target).map_err(invoke_error_to_ie)
     }
 
-    /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
-    /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
-    fn bound_write_target(&self, name: &str) -> String {
-        let Some(d) = self.data.as_ref() else { return String::new() };
+    /// [`Self::target_refusal`] for a write of `name` on the bound object. A `shared`-scoped member lands on its
+    /// definition object (the registry says, no stored state is read), which the scope judges and the connector prefix
+    /// does not. An unbound frame has no target, which no scope holds.
+    fn bound_target_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
+        if self.write_scope.is_none() && self.ctx.egress_connector_prefix.is_none() {
+            return Ok(());
+        }
+        let Some(d) = self.data.as_ref() else { return self.scope_refusal("") };
         let rule = self.ctx.registry.resolve_property(&d.object_path, name);
-        rule.as_ref().and_then(PropertyRule::shared_path).unwrap_or(&d.object_path).to_string()
+        match rule.as_ref().and_then(PropertyRule::shared_path) {
+            Some(definition) => self.scope_refusal(definition),
+            None => self.target_refusal(&d.object_path),
+        }
     }
 
     /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
@@ -4421,7 +4419,7 @@ impl HostState {
         if update && is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
-        self.bound_scope_refusal(&name)?;
+        self.bound_target_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(if update { removal_after_delete_refusal() } else { write_after_delete_refusal() });
         }
@@ -4701,7 +4699,7 @@ impl HostState {
         if is_bound {
             return self.write_bound(name, value, mode);
         }
-        self.scope_refusal(&path)?;
+        self.target_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(if update { removal_after_delete_refusal() } else { write_after_delete_refusal() });
         }
@@ -4806,7 +4804,7 @@ impl HostState {
         // under the target's write lock, an explicit external effect that is not
         // rolled back if the invocation later traps. Gated exactly as `set-at`
         // (cross-object write-policy intersection).
-        self.scope_refusal(&path)?;
+        self.target_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(match swap {
                 Swap::Set => write_after_delete_refusal(),
@@ -4888,7 +4886,7 @@ impl HostState {
             (None, Some(b)) if !b.is_empty() => b.clone(),
             _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        self.scope_refusal(&target)?;
+        self.target_refusal(&target)?;
         if self.path_closed(&target) {
             return Err(write_after_delete_refusal());
         }
@@ -5416,7 +5414,7 @@ impl HostState {
         let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         };
-        self.scope_refusal(&path)?;
+        self.target_refusal(&path)?;
         self.delete_path_refusal(&path)?;
         {
             let Some(d) = self.data.as_ref() else {
@@ -5505,7 +5503,7 @@ impl HostState {
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             return self.delete_value();
         }
-        self.scope_refusal(&path)?;
+        self.target_refusal(&path)?;
         self.delete_path_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(removal_after_delete_refusal());
@@ -5552,7 +5550,7 @@ impl HostState {
             (None, Some(b)) if !b.is_empty() => (b, true),
             _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        self.scope_refusal(&target)?;
+        self.target_refusal(&target)?;
         if self.path_closed(&target) {
             return Err(removal_after_delete_refusal());
         }
@@ -5794,7 +5792,7 @@ impl rest_act::plugin::object::Host for HostState {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
-        self.bound_scope_refusal(&name)?;
+        self.bound_target_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
@@ -5923,7 +5921,7 @@ impl rest_act::plugin::object::Host for HostState {
             if is_bound {
                 return self.remove(name);
             }
-            self.scope_refusal(&path)?;
+            self.target_refusal(&path)?;
             if self.path_closed(&path) {
                 return Err(removal_after_delete_refusal());
             }
@@ -8021,6 +8019,15 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(UNTRUSTED_AUTHOR_DETAIL.to_string()));
     }
 
+    // An operator's own write (ADR-0031), asked again on the definition about to run: the edge's look-up may be old.
+    // Only the request's root carries the mark, and a hook's root is not it.
+    if !caller.hook_root
+        && request.as_ref().is_some_and(|r| r.operator_unchosen)
+        && crate::policy::operator_must_choose(ctx.trusted_authors.as_ref(), principal, &dv.author_facts())
+    {
+        return Err(InvokeError::Forbidden(crate::policy::accessor_choice_detail(route)));
+    }
+
     // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
     let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
 
@@ -9726,7 +9733,7 @@ impl WasmtimeExecutor {
         // The content-type channel is the request context; make one when the caller has none.
         let (ctx, own) = match crate::request::current() {
             Some(c) => (c, false),
-            None => (Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new())), true),
+            None => (Arc::new(entry.request_context(Vec::new())), true),
         };
         let run = || self.invoke_entered(route, required, principal, input, Some(&entry));
         let body = if own { crate::request::with_request(ctx.clone(), run) } else { run() }?;
@@ -9907,10 +9914,11 @@ impl WasmtimeExecutor {
         entry: &crate::http_verb::frame::HttpEntry,
         redirect_origins: Vec<String>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
-        let ctx = Arc::new(
-            crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins),
-        );
         let outer = crate::request::current();
+        let mut ctx =
+            crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins);
+        ctx.operator_unchosen = outer.as_ref().is_some_and(|o| o.operator_unchosen);
+        let ctx = Arc::new(ctx);
         let (result, fuel, produces) = crate::request::with_request(ctx.clone(), || {
             self.invoke_metered_entered(route, required, principal, input, Some(entry))
         });
@@ -11461,6 +11469,9 @@ mod refused_owner_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;
+
+#[cfg(test)]
+mod connector_write_tests;
 
 #[cfg(test)]
 mod blob_repair_site_tests;

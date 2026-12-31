@@ -2731,5 +2731,29 @@ else
 fi
 
 # ============================================================================
+# An operator's object write asks before it runs another's accessor (ADR-0031): alice deploys on A, B answers.
+say "Phase: an operator's object write over another's accessor"
+truncate_all
+start_two RESTACT_ADMIN_REOWN=sub:op || exit 2
+OPTOK=$(mint op)
+hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"k":"0","$policy":{"read":["public"],"write":["owner","sub:op"],"delete":["owner","sub:op"]}}' "$A/act/opw/1"
+setup_ok "operator phase setup: alice creates opw/1" || exit 2
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/wasm' \
+  --data-binary @examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm "$A/act/modules?verb=opw/1:delete&kind=action&$WALL"
+setup_ok "operator phase setup: alice deploys opw/1:delete" || exit 2
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/opw/1:delete/code" \
+  || bad "operator phase setup: opw/1:delete did not reach B (last HTTP '$POLL_GOT')"
+hreq -X DELETE -H "Authorization: Bearer $OPTOK" "$B/act/opw/1"
+case "$HCODE $HBODY" in "403 "*opw/1:delete*) ok "operator DELETE over alice's :delete is refused and names it";; *) bad "operator DELETE: HTTP $HCODE $HBODY (want 403 naming opw/1:delete)";; esac
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/opw/1")
+[ "$c" = 200 ] && ok "the object stands" || bad "the refused DELETE: object read is $c (want 200)"
+c=$(code_of -X DELETE -H "Authorization: Bearer $OPTOK" -H 'X-Restact-Operator-Exempt: skip-accessor' "$B/act/opw/1")
+[ "$c" = 204 ] && ok "skip-accessor deletes the stored object" || bad "skip-accessor DELETE: HTTP $c (want 204)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/act/opw/1")
+[ "$c" = 404 ] && ok "the object is gone on A" || bad "after skip-accessor DELETE: object read is $c (want 404)"
+stop_hosts
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

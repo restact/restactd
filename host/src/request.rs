@@ -60,6 +60,15 @@ struct ReadersMemo {
 /// A status and the header fields to send with it.
 pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
 
+/// What the HTTP edge knows about a request that the frame which runs it needs too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EdgeMarks {
+    /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0221 D3).
+    pub bare_read: bool,
+    /// An operator's own object write that accessor dispatch hands over without `run-accessor` (ADR-0031).
+    pub operator_unchosen: bool,
+}
+
 /// The request's negotiation inputs + the verb's response-Content-Type channel +
 /// the ADR-0083 read-set collector.
 pub struct RequestContext {
@@ -67,6 +76,8 @@ pub struct RequestContext {
     pub method: String,
     /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0221 D3).
     pub(crate) bare_read: bool,
+    /// [`EdgeMarks::operator_unchosen`]: the root frame asks on the definition it is about to run.
+    pub(crate) operator_unchosen: bool,
     /// Request headers (names lowercased). A NATIVE verb is trusted host code, so it
     /// may read any of them — e.g. the federation inbox reading `Signature`/`Digest`/
     /// `Date` to verify an HTTP Signature. (An *uploaded* verb's request-context WIT
@@ -122,6 +133,7 @@ impl RequestContext {
         Self {
             method: method.into(),
             bare_read: false,
+            operator_unchosen: false,
             headers,
             accept_read: AtomicBool::new(false),
             response_content_type: Mutex::new(None),

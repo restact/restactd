@@ -23,7 +23,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 ## Ownership: first-writer-owns
 
 The first writer of an object becomes its `$owner`. By default only the
-owner can read, write or delete it (an object `anonymous` owns is public-read).
+owner can read, write or delete it (an object `anonymous` owns is public-read; under auth, a public verb changes a seeded one for an anonymous caller only if its `write` says `public`).
 Undeclared properties follow the effective object policy. A declared ACL can narrow access
 further. To share, name readers in `$policy.read`; to share everything below an object too,
 add `"inherit": ["read"]`: `{"$policy":{"read":["public"],"inherit":["read"]}}`.
@@ -109,7 +109,7 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 - Over the server's blob cap → `413`.
 - A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. The per-object caps count the properties and the small reference to the bytes together, so a binary write can be `413` `object-too-large` too. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by the principal the verb runs as; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read and remove (`remove-bytes`) but not write. A verb can also delete an object (`delete` / `delete-at`, feature `object-delete`) with a data-plane `DELETE`'s authority.
 - A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
-- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`; writing the same bytes again repairs it. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
+- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500` (a matching `If-None-Match` is still `304`: it reads no bytes); writing the same bytes again repairs it. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge, `put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs as you by default.
   `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) limits such a write to its own path and the paths under it on a host with
@@ -167,6 +167,8 @@ An accessor is not a read boundary: its `execute` policy governs only the method
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).
+
+An operator (a `RESTACT_ADMIN_REOWN` subject, own credential) whose write would run an accessor somebody else owns or wrote gets `403 forbidden` naming it, unless it is native or a trusted author's. Repeat with `X-Restact-Operator-Exempt: run-accessor`, or `skip-accessor` on `PUT`/`DELETE` to act on the stored object (`restact put`/`rm` `--run-accessor`, `--skip-accessor`). Both, or `skip-accessor` on another method: `400`; `skip-accessor` from anyone else: `403`.
 
 ## Secrets (feature `secrets-management`)
 
