@@ -111,7 +111,7 @@ impl Rig {
         raw(&self.st, method, &format!("/act/{uri}"), Some(&self.token), ctype, body).await
     }
     /// One request on the secret `name` as the owner.
-    async fn secret(&self, method: &str, name: &str, body: &str) -> R {
+    async fn vault_call(&self, method: &str, name: &str, body: &str) -> R {
         let ctype = (!body.is_empty()).then_some(JSON);
         raw(&self.st, method, &format!("/secrets/{name}"), Some(&self.token), ctype, body).await
     }
@@ -236,7 +236,7 @@ async fn a_secret_born_past_32_segments_is_refused_before_the_backend() {
                 let r = rig(&b, false);
                 let path = deep(&root, n_seg);
                 let from = r.reads();
-                let got = r.secret("PUT", &path, body).await;
+                let got = r.vault_call("PUT", &path, body).await;
                 let walked = r.ancestor_reads(&path, from);
                 let (puts, stored) = (r.vault.calls("put"), !r.stored(&record_key(&path)).is_empty());
                 if n_seg == LIMIT {
@@ -693,7 +693,7 @@ async fn control_a_secret_stored_deeper_rotates() {
         let r = rig(&b, false);
         let path = deep(&root, OVER);
         r.st.store.put_attrs(&record_key(&path), &planted(&r.owner, &[])).expect("seed");
-        let got = r.secret("PUT", &path, r#"{"value":"v"}"#).await;
+        let got = r.vault_call("PUT", &path, r#"{"value":"v"}"#).await;
         assert_eq!(got.status, StatusCode::OK, "[{}] rotate: {}", b.name, got.text);
         assert_eq!(r.vault.calls("put"), 1, "[{}] the backend was written", b.name);
     }

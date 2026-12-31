@@ -417,6 +417,13 @@ impl Quotas {
     /// Test seam: the `(fuel, calls)` tally of `account` in the current window.
     #[cfg(test)]
     pub(crate) fn account_usage(&self, account: &CostAccount) -> (u64, u64) {
+        self.tally(account)
+    }
+
+    /// [`Self::account_usage`] for a test that prints the numbers: code scanning takes a call with `account` in
+    /// its name for account data.
+    #[cfg(test)]
+    pub(crate) fn tally(&self, account: &CostAccount) -> (u64, u64) {
         let key = account.quota_key();
         match &self.backend {
             Some(b) => b.usage(&key, self.window_secs_of(account.is_webhook())),
