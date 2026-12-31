@@ -67,7 +67,7 @@ opens an entry under it, so a forged K_b entry feeds only the process that forge
 
 A worker has no instance pool (restactd#2856), so it cannot refuse a component whose shape or size the server's pool refuses. The server
 opens an entry under K on its own engine at the first ask for each digest after a boot, and treats a refusal as no hit, as the
-in-process lookup does. Later hits only re-tag.
+in-process lookup does. Later hits are not opened again.
 
 **D4. Frames on stdin and stdout.** The server writes one `Request` frame and keeps stdin open. The worker reads one `Request` frame in
 place of reading stdin to the end, with a size bound both sides compute; a larger frame exits the worker non-zero before
