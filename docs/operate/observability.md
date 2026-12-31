@@ -61,6 +61,8 @@ cargo build -p restactd --release --features otel
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 cargo run -p restactd --release --features otel
 ```
 
+The host records its metrics only when it has a metrics endpoint. A program that [embeds the host](../building-applications.md) and installs its own global OpenTelemetry meter provider gets only the event subscriber gauge there, so set the endpoint to a collector to receive the rest.
+
 With an endpoint set, a binary built without the feature says so on its first line: `telemetry: off (otel feature not compiled)`. With export on it prints, for example:
 
 ```text
