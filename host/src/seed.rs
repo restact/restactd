@@ -1102,8 +1102,7 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
         &v.route,
         || {
             check_owner(state, &v.route)?;
-            match crate::management::object_binding_gate(binding, &*state.exec, &Principal::anonymous(), &v.route, true)
-            {
+            match crate::management::object_binding_gate(binding, &*state.exec, &Principal::seeder(), &v.route, true) {
                 GateDecision::Proceed => {}
                 GateDecision::Reject { code: "unavailable", .. } => {
                     return Err(Failure::new("the object store is unavailable"))
@@ -1126,7 +1125,7 @@ fn apply_object(state: &AppState, root: &Root, o: &ObjectSeed) -> Result<Done, F
     let attrs = resolve_object(root, o).ok_or_else(|| Failure::new("a text file changed during seeding"))?;
     state
         .exec
-        .object_put_origin(&o.path, &Principal::anonymous(), attrs, Default::default(), None, CreateOrigin::Seed)
+        .object_put_origin(&o.path, &Principal::seeder(), attrs, Default::default(), None, CreateOrigin::seed(state))
         .map(|_| Done::Object)
         .map_err(|err| Failure::new(err.to_string()))
 }

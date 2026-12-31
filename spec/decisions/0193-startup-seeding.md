@@ -55,7 +55,8 @@ and writes nothing. The apply runs entries in list order after the runners regis
 hash. A verb's owner is checked and its code compiled outside every lock; then, inside the verb section with the anchor held, the
 owner is checked again, the object-binding gate runs as the anonymous principal, and the deploy commits. The deploy proceeds only
 when the route is absent or owned by `anonymous` and the gate admits the anchor. An object write goes through `object_put` as the
-anonymous principal: the ACL, the creation gate (except the list of ADR-0085 D8), the ancestor guard, hooks and events, as any write. No deployer is recorded
+anonymous principal: the ACL (without the mark of D11), the creation gate (except the list of ADR-0085 D8), the ancestor guard, hooks
+and events, as any write. No deployer is recorded
 (ADR-0089). A verb entry at a native verb's route, or under a native that denies shadowing, fails as the HTTP deploy is
 refused (ADR-0052).
 
@@ -84,6 +85,16 @@ reset, never request content. The `Executor` gains `prepare_source_trusted` so t
 ### D10 — No feature token
 Nothing a client sees changes.
 
+### D11 — A caller who is not signed in does not own seeded content
+On a host with authentication the seeder marks each object it writes, the `strict` anchors of seeded verbs included, with the
+host-owned attribute `$seeded`. Where a marked object's policy decides, for itself or for what lies below it, `owner` in the
+`write` or `delete` list admits no caller who is not signed in, and such a caller has no owner's authority over that policy. So a
+public verb cannot change seeded content for them. An entry that means to allow it says `"write": ["public"]`. The seeder is
+judged without the mark: it rewrites its objects at each boot, creates below a seeded folder and deploys at a seeded anchor.
+Reading is not affected. The mark shows in no representation, event, size count or audit comparison (D7), and no client and
+no verb can set or remove it. A host without authentication sets no mark, and its apply takes an existing one off: there every
+caller is the anonymous owner.
+
 ## Threat model
 The seed directory and the variable are operator authority. A caller, a verb or an object value cannot change what is seeded.
 A caller holding a route or anchor that a later entry names makes the entry fail and keeps what it holds. A third-party bundle
@@ -91,7 +102,8 @@ acts within the anonymous principal's authority: it owns the accessors and hooks
 binding it cannot bind to another owner's anchor. It cannot deploy at root scope, run as owner, take an invoker grant, declare an
 HTTP verb, name an owner, enter the `@` namespace, touch a secret, or read outside its directory, and it has only the
 grants it lists. Confinement is a security property: a `text` member publishes a file's contents: `anonymous` owns
-what is seeded, so everyone may read it unless the entry sets `$policy`.
+what is seeded, so everyone may read it unless the entry sets `$policy`. On a host with authentication, a caller who is not signed in
+cannot change it through a verb (D11).
 
 ## Alternatives considered
 - **Keep `RESTACT_EXAMPLES` and rename its paths.** Rejected: demo code stays in the host.
@@ -106,6 +118,10 @@ what is seeded, so everyone may read it unless the entry sets `$policy`.
 - **Create the anchor inside the verb section.** Rejected: the section holds the anchor's lock and the object write takes it
   again (self-deadlock). The gate's re-read under the lock gives the same guarantee.
 - **Seed as the operator subject.** Deferred to the owner option.
+- **`owner` never admits a caller who is not signed in.** Rejected: a public verb that writes one new object in several calls would
+  be refused after the first.
+- **Mark what callers who are not signed in create, and protect the rest.** Rejected: every executor and worker would have to
+  know whether authentication is configured, and each place that creates an object would need the mark.
 
 ## Consequences
 - The host keeps no demo content; the example content is four manifests.
@@ -126,6 +142,10 @@ HTTP API: no change. `restact mcp`: none. `plugins/`: the configuration cheat-sh
   whole collections from it.
 - No total size cap: 4096 entries of up to 10 MiB each can make boot slow or large.
 - Nodes booted with different manifests: the last boot wins per entry.
+- Only seeding sets the mark of D11. Another object that `anonymous` owns, such as one written without authentication, admits every
+  caller who is not signed in where its policy says `owner`. `POST /admin/reown` gives it an owner.
+- `owner` in the `read` or `list` list of a seeded `$policy`, or as the `exec` of a seeded verb, admits exactly the callers who are not
+  signed in. An entry that keeps something private names a `sub:`, `role:`, `group:`, `scope:` or `claim:`.
 
 ## References
 ADR-0023, ADR-0024, ADR-0025, ADR-0030, ADR-0047, ADR-0085, ADR-0087, ADR-0089, ADR-0100, ADR-0118, ADR-0123, ADR-0132,

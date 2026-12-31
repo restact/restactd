@@ -45,7 +45,14 @@ pub struct Principal {
     /// enforced by `crate::sub_tokens`, not by this module. `None` for every
     /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer).
     pub sub_scope: Option<SubScope>,
+    /// Set on the server's own seeding alone; the default everywhere else.
+    pub seeding: Seeding,
 }
+
+/// Whether a principal is startup seeding, which is judged without the `$seeded` mark (ADR-0193). Only this crate can
+/// make one that is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seeding(bool);
 
 /// Path-scoped read-only confinement carried by a sub-token principal (ADR-0092
 /// D1). Minted by `POST /act/tokens/sub` ([`crate::sub_tokens`]) and recognized on
@@ -80,6 +87,14 @@ impl Principal {
     /// The unauthenticated caller: no subject, scopes, roles or groups.
     pub fn anonymous() -> Self {
         Self::default()
+    }
+    /// Startup seeding: the anonymous principal that may rewrite what it marked.
+    pub(crate) fn seeder() -> Self {
+        Self { seeding: Seeding(true), ..Self::anonymous() }
+    }
+    /// Whether this is [`Self::seeder`].
+    pub(crate) fn is_seeder(&self) -> bool {
+        self.seeding.0
     }
     /// True when the caller carries no subject.
     pub fn is_anonymous(&self) -> bool {
@@ -143,7 +158,15 @@ pub fn principal_from_trusted_headers(headers: &HeaderMap, cfg: &TrustedHeaders)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
-    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new(), sub_scope: None })
+    Some(Principal {
+        subject: Some(subject),
+        scopes,
+        roles,
+        groups,
+        claims: BTreeMap::new(),
+        sub_scope: None,
+        seeding: Default::default(),
+    })
 }
 
 #[derive(Debug)]
@@ -172,7 +195,7 @@ struct Claims {
     /// The confining path prefix (ADR-0092 D2) — present only on a sub-token.
     prefix: Option<String>,
     /// ADR-0109 D4: `act` and `grant`, read ONLY on a verified delegated token
-    /// ([`verified_delegated_claims`]); on any other credential they are ignored,
+    /// ([`DelegatedClaims`]); on any other credential they are ignored,
     /// never matchable and never recorded.
     #[serde(default)]
     act: Option<serde_json::Value>,
@@ -228,36 +251,70 @@ pub fn authenticate(
     now: u64,
     max_ttl: Option<u64>,
 ) -> Result<Principal, AuthError> {
+    match authenticate_bearer(bearer, secret, now, max_ttl, false)? {
+        VerifiedBearer::Ordinary(p) => Ok(p),
+        VerifiedBearer::Delegated(_) => Err(delegated_refused()),
+    }
+}
+
+/// Whom a bearer that was not refused speaks for.
+#[derive(Debug)]
+pub(crate) enum VerifiedBearer {
+    /// An ordinary or a sub-token principal, or anonymous when there is no token.
+    Ordinary(Principal),
+    /// The claims to compare to the stored grant, which decides whether the token signs anybody in.
+    Delegated(DelegatedClaims),
+}
+
+fn delegated_refused() -> AuthError {
+    AuthError::InvalidToken("delegated tokens are not accepted by this server".into())
+}
+
+/// [`authenticate`], which also tells a delegated token apart where the router recognises one (`recognised`), so that
+/// one signature check serves both questions. The audience is read only from a token that verified.
+pub(crate) fn authenticate_bearer(
+    bearer: Option<&str>,
+    secret: Option<&[u8]>,
+    now: u64,
+    max_ttl: Option<u64>,
+    recognised: bool,
+) -> Result<VerifiedBearer, AuthError> {
     let token = match bearer {
         Some(t) if !t.trim().is_empty() => t.trim(),
-        _ => return Ok(Principal::anonymous()),
+        _ => return Ok(VerifiedBearer::Ordinary(Principal::anonymous())),
     };
     let secret = secret.ok_or_else(|| AuthError::InvalidToken("no issuer configured".into()))?;
-    let (claims, extra) = verify_hs256(token, secret, now, max_ttl)?;
+    let (claims, payload) = verify_hs256(token, secret, now, max_ttl)?;
+    let delegated = claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD));
+    // Before the sub-token branch: a token that names both audiences is a delegated one here.
+    if delegated && recognised {
+        return Ok(VerifiedBearer::Delegated(DelegatedClaims::of(claims)));
+    }
     // ADR-0092 D3: a validated token carrying `aud: SUBTOKEN_AUD` is a
     // path-scoped sub-token, not an ordinary bearer — build a CONFINED principal
     // instead of the full-authority one below. Checked after signature + expiry
     // verification (above), so a forged/expired claim of sub-token-ness can
     // never reach here.
     if claims.aud.as_ref().is_some_and(|a| a.contains(SUBTOKEN_AUD)) {
-        return sub_token_principal(claims);
+        return sub_token_principal(claims).map(VerifiedBearer::Ordinary);
     }
     // ADR-0109 D12: "Authentication refuses every delegated token with `401`"
     // until delegation is advertised. Checked after the signature and expiry
     // verification, like the sub-token branch, and BEFORE the ordinary
     // principal is built, so a delegated token can never be served as its
     // subject's ordinary bearer.
-    if claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
-        return Err(AuthError::InvalidToken("delegated tokens are not accepted by this server".into()));
+    if delegated {
+        return Err(delegated_refused());
     }
-    Ok(Principal {
+    Ok(VerifiedBearer::Ordinary(Principal {
         subject: claims.sub,
         scopes: claims.scope.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default(),
         roles: claims.roles.unwrap_or_default(),
         groups: claims.groups.unwrap_or_default(),
-        claims: extra,
+        claims: scalar_claims(&payload),
         sub_scope: None,
-    })
+        seeding: Default::default(),
+    }))
 }
 
 /// Is `token` a DELEGATED token (ADR-0109 D4) whose signature and expiry verify
@@ -278,24 +335,28 @@ pub(crate) struct DelegatedClaims {
     pub(crate) grant: Option<String>,
 }
 
-/// `Some` only for a token whose signature and expiry verify AND whose `aud`
-/// contains [`DELEGATED_AUD`]. Anything else (not verified, not delegated) is
-/// `None`, so an unverified claim of delegation is never read.
+impl DelegatedClaims {
+    fn of(c: Claims) -> Self {
+        DelegatedClaims {
+            sub: c.sub,
+            act_sub: c.act.as_ref().and_then(|a| a.get("sub")).and_then(|s| s.as_str()).map(String::from),
+            grant: c.grant.and_then(|g| g.as_str().map(String::from)),
+        }
+    }
+}
+
+/// The claims [`authenticate_bearer`] gives for a delegated token, `None` for any other.
+#[cfg(test)]
 pub(crate) fn verified_delegated_claims(
     token: &str,
     secret: &[u8],
     now: u64,
     max_ttl: Option<u64>,
 ) -> Option<DelegatedClaims> {
-    let (c, _) = verify_hs256(token.trim(), secret, now, max_ttl).ok()?;
-    if !c.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
-        return None;
+    match authenticate_bearer(Some(token), Some(secret), now, max_ttl, true).ok()? {
+        VerifiedBearer::Delegated(c) => Some(c),
+        VerifiedBearer::Ordinary(_) => None,
     }
-    Some(DelegatedClaims {
-        sub: c.sub,
-        act_sub: c.act.as_ref().and_then(|a| a.get("sub")).and_then(|s| s.as_str()).map(String::from),
-        grant: c.grant.and_then(|g| g.as_str().map(String::from)),
-    })
 }
 
 /// Does `token`'s payload NAME the delegated audience, signature unchecked?
@@ -354,6 +415,7 @@ fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
         // trusting a wire flag, since no write-capable sub-token exists to trust
         // it for.
         sub_scope: Some(SubScope { prefix, read_only: true }),
+        seeding: Default::default(),
     })
 }
 
@@ -438,7 +500,7 @@ pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String
         for (k, val) in map {
             // ADR-0109 D4: "An `act` claim on any other credential is ignored: it
             // is not matchable and not recorded." Only the delegated principal's
-            // `act` is ever read, and only by `verified_delegated_claims`.
+            // `act` is ever read, and only into `DelegatedClaims`.
             if k == "act" {
                 continue;
             }
@@ -454,16 +516,18 @@ pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Signature checks on this thread, so a test can assert how many one authentication pass costs.
+    pub(crate) static HMAC_CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Verify an HS256 token. Every refusal below comes after the HMAC check, so a forger
 /// learns nothing beyond "signature mismatch". A token must carry `exp` (a leaked token
 /// with none is a permanent credential), and with `max_ttl` set its remaining lifetime
-/// `exp - now` may not exceed the cap plus the shared clock-skew leeway.
-fn verify_hs256(
-    token: &str,
-    secret: &[u8],
-    now: u64,
-    max_ttl: Option<u64>,
-) -> Result<(Claims, BTreeMap<String, String>), AuthError> {
+/// `exp - now` may not exceed the cap plus the shared clock-skew leeway. The payload comes back
+/// beside the claims, for the caller that needs its other members.
+fn verify_hs256(token: &str, secret: &[u8], now: u64, max_ttl: Option<u64>) -> Result<(Claims, Vec<u8>), AuthError> {
     let bad = |m: &str| AuthError::InvalidToken(m.to_string());
     let mut parts = token.split('.');
     let (h, p, sig) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -474,6 +538,8 @@ fn verify_hs256(
     // header's declared alg, so an RS256/`none` token simply fails here.
     let signing_input = format!("{h}.{p}");
     let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| bad("bad signature encoding"))?;
+    #[cfg(test)]
+    HMAC_CHECKS.with(|c| c.set(c.get() + 1));
     let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| bad("bad key"))?;
     mac.update(signing_input.as_bytes());
     mac.verify_slice(&sig).map_err(|_| bad("signature mismatch"))?;
@@ -499,8 +565,7 @@ fn verify_hs256(
     if claims.nbf.is_some_and(|nbf| now.saturating_add(crate::oidc::LEEWAY_SECS) < nbf) {
         return Err(bad("token not yet valid (nbf)"));
     }
-    let extra = scalar_claims(&payload);
-    Ok((claims, extra))
+    Ok((claims, payload))
 }
 
 // ---- token lifetime cap (RESTACT_JWT_MAX_TTL_SECS) -----------------------------------

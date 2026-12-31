@@ -128,6 +128,8 @@ Consequences of the rule as stated:
   the caller (its `owner` matcher means the anchor's `$owner`), and with no governing anchor the write
   is admitted unless `RESTACT_GOVERNED_CREATION` is on, which refuses it. The data plane, the bound
   `object.set` and the foreign `set-at` agree on this.
+- On a host with authentication, `owner` in the `write` or `delete` list of an object that startup seeding
+  wrote admits no caller who is not signed in ([ADR-0193](0193-startup-seeding.md) D11).
 
 **Verb plane.** `PUT …:verb/policy` keeps its `manage` gate (owner only, ADR-0060 D3) and its
 `If-Match` handling. Once the body parses, its `owner` member is read like this:
