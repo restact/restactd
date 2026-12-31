@@ -111,25 +111,27 @@ fn http_method_label(m: &Method) -> &'static str {
 pub(crate) async fn http_server_span_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use tracing::Instrument as _;
     let metric_start = std::time::Instant::now();
-    let method = req.method().as_str().to_string();
+    let method = req.method().as_str();
     let method_label = http_method_label(req.method());
-    let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+    let scheme = req.uri().scheme_str().unwrap_or("http");
     let scheme_label: &'static str = if scheme == "https" { "https" } else { "http" };
     // The raw `Host` header value is validated by
     // `telemetry::facade::server_address` (host[:port] grammar, ≤ 253 bytes)
     // BEFORE it ever reaches a span field — an unparsed/oversized/userinfo-
     // carrying Host header leaves `server.address` absent, never truncated
     // or recorded verbatim.
-    let raw_host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
-    let matched_route = crate::server::dispatch::answering_route(&req).map(str::to_string);
-    let span = telemetry::facade::http_server_span(&method, &scheme);
-    if let Some(route) = &matched_route {
+    let raw_host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let validated_address = telemetry::facade::server_address(raw_host);
+    let matched_route = crate::server::dispatch::answering_route(&req);
+    let span = telemetry::facade::http_server_span(method, scheme);
+    if let Some(route) = matched_route {
         telemetry::facade::record_http_route(&span, route);
     }
-    if let Some(address) = &validated_address {
+    if let Some(address) = validated_address {
         telemetry::facade::record_server_address(&span, address);
     }
+    // The duration point outlives the request, so the route is copied, but only for a metric that is exported.
+    let metric_route = matched_route.filter(|_| telemetry::metrics::enabled()).map(str::to_string);
     // ADR-0100 review B2: `active`'s `Drop` is the ONLY thing that must run on
     // every exit path, including a client abort — when the peer disconnects
     // while this future is still awaiting `next.run(req).await`, hyper drops
@@ -144,12 +146,12 @@ pub(crate) async fn http_server_span_middleware(req: axum::extract::Request, nex
     async move {
         let mut active = HttpActiveGuard::new(method_label, Some(scheme_label));
         let resp = next.run(req).await;
-        let status = resp.status().as_u16();
-        telemetry::facade::record_http_status(&tracing::Span::current(), status);
+        let status = resp.status();
+        telemetry::facade::record_http_status(&tracing::Span::current(), status.as_u16());
         active.release();
         telemetry::facade::record_http_duration(
             method_label,
-            matched_route.as_deref(),
+            metric_route.as_deref(),
             status,
             Some(scheme_label),
             metric_start.elapsed().as_secs_f64(),

@@ -12,30 +12,9 @@ mod misc;
 mod text;
 mod url;
 
-use rquickjs::{qjs, Ctx, Error, Result, Value};
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::ptr::NonNull;
-
-extern "C" {
-    /// Defined by the vendored QuickJS (patch 0121), declared in no header: an autoinit property on the global object whose
-    /// `init` runs once, on the first read, assignment or descriptor query. `flags` are `JS_PROP_*` bits.
-    fn JS_DefineLazyGlobal(
-        ctx: *mut qjs::JSContext,
-        name: *const c_char,
-        init: extern "C" fn(*mut qjs::JSContext, *mut c_void) -> qjs::JSValue,
-        opaque: *mut c_void,
-        flags: c_int,
-    ) -> c_int;
-}
-
-/// Builds one global's value. It allocates and runs no script; a refused allocation comes back as the engine's exception.
-type Init = for<'js> fn(&Ctx<'js>) -> Result<Value<'js>>;
-
-/// One web global: an entry of the registry `install` walks. `self` is not lazy and is defined in `install` itself.
-struct Lazy {
-    name: &'static CStr,
-    init: Init,
-}
+use crate::lazy::{self, Lazy};
+use rquickjs::{qjs, Ctx, Result};
+use std::ffi::c_int;
 
 /// The attributes of a WebIDL interface object or namespace, and of the engine's own builtins: writable, configurable, not
 /// enumerable.
@@ -52,47 +31,15 @@ static GLOBALS: [Lazy; 8] = [
     Lazy { name: c"reportError", init: misc::report_error },
 ];
 
+/// The number of web globals built on this thread since the last call.
 #[cfg(test)]
-thread_local! {
-    /// How many web globals this thread's engine has built, for the cell that proves a name nobody reads is never built.
-    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+pub(crate) fn take_built() -> usize {
+    lazy::take_built().iter().filter(|n| GLOBALS.iter().any(|g| g.name.to_str() == Ok(**n))).count()
 }
 
-/// The number of web globals built so far on this thread.
-#[cfg(test)]
-pub(crate) fn built() -> usize {
-    BUILT.with(std::cell::Cell::get)
-}
-
-/// The engine's callback for a lazy global: `opaque` is the registry entry `install` passed.
-extern "C" fn materialize(raw: *mut qjs::JSContext, opaque: *mut c_void) -> qjs::JSValue {
-    let Some(raw) = NonNull::new(raw) else { return qjs::JS_EXCEPTION };
-    // SAFETY: `opaque` is a reference to an entry of the static registry, which lives for the process.
-    let lazy = unsafe { &*opaque.cast::<Lazy>() };
-    // SAFETY: the engine calls this inside the runtime's lock with its live context; the handle is released on drop.
-    let ctx = unsafe { Ctx::from_raw(raw) };
-    #[cfg(test)]
-    BUILT.with(|b| b.set(b.get() + 1));
-    match (lazy.init)(&ctx) {
-        Ok(v) => buffer::into_raw(&ctx, v),
-        Err(Error::Exception) => qjs::JS_EXCEPTION,
-        Err(e) => {
-            let _ = rquickjs::Exception::throw_message(&ctx, &e.to_string());
-            qjs::JS_EXCEPTION
-        }
-    }
-}
-
-/// Defines every web global as a lazy global. One function, so the way they are installed changes in one place.
+/// Defines every web global as a lazy global; `self` is not lazy and is defined here itself.
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    for lazy in &GLOBALS {
-        let opaque = std::ptr::from_ref(lazy).cast_mut().cast::<c_void>();
-        // SAFETY: the context is live, the name is NUL-terminated, and the registry entry outlives the runtime.
-        let rc = unsafe { JS_DefineLazyGlobal(ctx.as_raw().as_ptr(), lazy.name.as_ptr(), materialize, opaque, FLAGS) };
-        if rc != 0 {
-            return Err(Error::Exception);
-        }
-    }
+    lazy::define(ctx, &GLOBALS, FLAGS)?;
     // `self` is the global object itself, replaceable like `globalThis`.
     let global = ctx.globals();
     global.prop("self", rquickjs::object::Property::from(global.clone()).writable().configurable())?;
