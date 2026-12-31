@@ -64,7 +64,7 @@ fn world(declarations: usize) -> (Arc<dyn Store>, Arc<WasmtimeExecutor>) {
 }
 
 #[test]
-fn a_read_of_many_declared_fields_visits_each_entry_at_most_twice() {
+fn a_read_of_many_declared_fields_visits_the_declaring_verb_alone() {
     let (_store, exec) = world(1);
     let entries = (OTHERS + 1) as u64;
     assert_eq!(exec.descriptors().len() as u64, entries, "control: the entry count");
@@ -77,11 +77,10 @@ fn a_read_of_many_declared_fields_visits_each_entry_at_most_twice() {
     let ObjectRepr::Json(members, _) = repr else { panic!("control: the object was not read as JSON") };
     let read = (0..FIELDS).filter(|i| members.contains_key(&field(*i))).count();
     assert_eq!(read, FIELDS, "control: every stored field is read");
-    assert!(visits >= entries, "control: the read walked the registry, {visits} visits");
+    assert!(visits >= 1, "control: the visits are counted");
     assert!(
-        visits <= 2 * entries,
-        "one GET of {FIELDS} stored declared fields made {visits} entry visits over {entries} entries (at most {})",
-        2 * entries
+        visits <= 2,
+        "one GET of {FIELDS} stored declared fields made {visits} visits, with one verb that declares"
     );
 }
 

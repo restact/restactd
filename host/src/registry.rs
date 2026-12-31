@@ -2853,26 +2853,52 @@ mod tests {
         assert_eq!(names(&r, "d/1", "d/{id}"), Some(1), "an upload dormant under a native still declares");
     }
 
-    /// Reading every declared name walks the entries once, however many names are declared.
+    /// A property look-up reads the definitions that declare something on a pattern covering the object, and no other.
     #[test]
-    fn effective_properties_visits_each_entry_once() {
-        const OTHERS: usize = 1000;
+    fn a_property_look_up_visits_only_the_declarations_over_its_object() {
         const FIELDS: usize = 20;
-        let r = Registry::new();
-        for i in 0..OTHERS {
-            r.insert(&format!("items/i{i:05}"), "run", dv(VerbKind::Action));
+        let visits = |f: &dyn Fn() -> usize, found: usize| {
+            work::reset();
+            assert_eq!(f(), found, "control: what the look-up found");
+            work::entry_visit()
+        };
+        let r = filled(MANY);
+        assert_eq!(visits(&|| r.effective_properties("items/i00001").len(), 0), 0, "nothing declares");
+        assert_eq!(visits(&|| r.resolve_property("items/i00001", "f00").iter().count(), 0), 0, "nothing declares");
+
+        let fields = || (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
+        for i in 0..MANY {
+            r.insert(&format!("other/o{i:05}"), "decl", dv_with_props(VerbKind::Action, fields()));
         }
-        let props = (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
-        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, props));
-        let entries = (OTHERS + 1) as u64;
+        r.insert("ws", "decl", dv_with_props(VerbKind::Action, vec![pdef("f00"), pdef("top")]));
+        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, fields()));
+        r.insert("ws/{id}", "run", dv(VerbKind::Action));
+        assert_eq!(visits(&|| r.effective_properties("ws/o1").len(), FIELDS + 1), 2);
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "f00").iter().count(), 1), 1, "the nearest level settles it");
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "top").iter().count(), 1), 2);
+        assert_eq!(visits(&|| r.resolve_property("ws/o1", "none").iter().count(), 0), 2);
+        assert_eq!(visits(&|| r.effective_properties("items/i00001").len(), 0), 0);
+    }
 
+    /// The look-ups by verb name read that name's own definitions.
+    #[test]
+    fn look_ups_by_verb_name_visit_only_that_names_definitions() {
+        let r = filled(MANY);
+        r.insert("items/{id}", "run", dv(VerbKind::Action));
+        for (path, hook) in [("a", "onCreate"), ("b/{id}", "onChange"), ("", "onDelete")] {
+            let mut d = dv(VerbKind::Action);
+            d.policy.owner = hook.to_string();
+            r.insert(path, hook, d);
+        }
         work::reset();
-        let found = r.effective_properties("ws/o1").len();
-        let visits = work::entry_visit();
-
-        assert_eq!(found, FIELDS, "control: every declared name is in effect");
-        assert!(visits > 0, "control: the walk is counted");
-        assert!(visits <= entries, "{FIELDS} declared names: {visits} entry visits over {entries} entries");
+        assert_eq!(r.hook_owners().len(), 3);
+        assert_eq!(work::entry_visit(), 3, "hook_owners");
+        work::reset();
+        assert_eq!(r.matching_routes("items/i00001/x", "run"), ["items/i00001:run", "items/{id}:run"]);
+        assert_eq!(work::entry_visit(), 2, "matching_routes");
+        work::reset();
+        assert_eq!(r.resolvable_verbs("items/i00001"), ["onDelete", "run"]);
+        assert_eq!(work::entry_visit(), 0, "resolvable_verbs asks each name's trie");
     }
 
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
@@ -3063,7 +3089,8 @@ mod tests {
         }
 
         const LITS: [&str; 3] = ["a", "b", "c"];
-        const VERBS: [&str; 3] = ["get", "run", "list"];
+        const VERBS: [&str; 3] = ["get", "run", "onChange"];
+        const PROPS: [&str; 4] = ["p", "q", "r", "$x"];
         const SHAS: [&str; 5] = ["s0", "s1", "s2", "s3", "s4"];
 
         #[derive(Clone)]
@@ -3075,6 +3102,23 @@ mod tests {
             native: bool,
             fenced: bool,
             stamp: u64,
+            owner: String,
+            props: Vec<Arc<PropertyDef>>,
+        }
+
+        /// None in half the definitions, else one to three, a name sometimes twice. The default names the definition,
+        /// so two rules are equal only when the same declarations made them.
+        fn some_props(rng: &mut Lcg, id: &str) -> Vec<Arc<PropertyDef>> {
+            let n = [0, 0, 0, 1, 2, 3][rng.below(6)];
+            (0..n)
+                .map(|i| {
+                    let mut p = pdef(PROPS[rng.below(4)]);
+                    p.scope = if rng.below(3) == 0 { PropScope::Shared } else { PropScope::Instance };
+                    p.final_ = rng.below(4) == 0;
+                    p.default = Some(format!("{id}.{i}").into());
+                    Arc::new(p)
+                })
+                .collect()
         }
 
         #[derive(Default)]
@@ -3159,6 +3203,26 @@ mod tests {
                 (0..=concrete.len()).rev().find_map(|n| self.best(&concrete[..n], verb))
             }
 
+            /// Every entry in write order, a dormant one included, as a registry without an index reads them.
+            fn rules(&self, concrete: &[&str]) -> Vec<PropertyRule> {
+                let mut levels: BTreeMap<&str, Level> = BTreeMap::new();
+                for e in &self.entries {
+                    if e.path.len() > concrete.len() || !matches(&e.path, &concrete[..e.path.len()]) {
+                        continue;
+                    }
+                    for def in e.props.iter().filter(|p| !p.name.starts_with('$')) {
+                        levels.entry(&def.name).or_insert_with(Level::new).add(Candidate {
+                            def,
+                            path: &e.path,
+                            verb: &e.verb,
+                            owner: &e.owner,
+                            is_native: e.native,
+                        });
+                    }
+                }
+                levels.into_values().filter_map(Level::finish).collect()
+            }
+
             fn exact(&self, path: &[Seg], verb: &str, native: bool) -> Option<&OEntry> {
                 self.entries.iter().find(|e| e.verb == verb && e.path == path && e.native == native)
             }
@@ -3233,7 +3297,20 @@ mod tests {
                     reg.info(&path, verb).map(|i| (i.route, i.description.unwrap())),
                     want.map(|e| (render_route(&e.path, &e.verb), e.id.clone())),
                 );
+                let rules = o.rules(&concrete);
+                for name in PROPS {
+                    let one = reg.resolve_property(&path, name);
+                    ctx.check("resolve_property", &format!("{path} {name}"), one.as_ref(), rule_named(&rules, name));
+                }
+                ctx.check("effective_properties", &path, reg.effective_properties(&path), rules);
             }
+            let hooks: HashSet<String> = o
+                .entries
+                .iter()
+                .filter(|e| e.verb == "onChange" && (e.native || o.exact(&e.path, &e.verb, true).is_none()))
+                .map(|e| e.owner.clone())
+                .collect();
+            ctx.check("hook_owners", "", reg.hook_owners(), hooks);
             // Exact lookups over every spelling the registry could hold, found or not.
             for _ in 0..8 {
                 let text = pattern_text(rng);
@@ -3316,8 +3393,12 @@ mod tests {
                     next_id += 1;
                     let fenced = !native && rng.below(5) == 0;
                     let id = format!("v{next_id}");
-                    let base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let mut base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let owner = ["alice", "bob", "carol"][rng.below(3)].to_string();
+                    let props = some_props(rng, &id);
+                    base.policy.owner = owner.clone();
                     let d = DeployedVerb {
+                        data_properties: props.clone(),
                         sha256: sha.to_string(),
                         description: Some(id.clone()),
                         code_fault: fenced.then_some(CodeFault::Missing),
@@ -3331,6 +3412,8 @@ mod tests {
                         native,
                         fenced,
                         stamp: 0,
+                        owner,
+                        props,
                     };
                     (d, e)
                 };
