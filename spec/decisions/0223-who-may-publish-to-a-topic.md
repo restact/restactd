@@ -280,8 +280,8 @@ it has no control for. The `plugins/` references list the member, its entries an
    empty path and `not-found` at the object, and so learns that something is stored there. An attempt to create an object
    at the path tells it the same.
 7. An object the anonymous principal owns, a seeded one for example, belongs to every caller without a credential.
-   `owner` then admits any verb such a caller runs, as it does for `write`. `["code:owner"]` keeps the topic to the
-   seeded verbs, and a seed entry can carry the policy.
+   `owner` then admits any verb such a caller runs, also where [ADR-0193](0193-startup-seeding.md) D11 keeps that
+   caller from writing. `["code:owner"]` keeps the topic to the seeded verbs, and a seed entry can carry the policy.
 
 ## References
 

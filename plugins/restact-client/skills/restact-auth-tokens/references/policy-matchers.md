@@ -61,7 +61,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 - Dimensions: `read`, `write`, `delete`, `publish` (below), and optionally `list`. Default = owner only for `read`, `write` and
-  `delete`; an object `anonymous` owns is public-read. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
+  `delete`; an object `anonymous` owns is public-read. On a seeded object under auth, `owner` in `write`/`delete` matches no anonymous caller. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
   which keeps the actions you leave out. Name every list you still want, with
   `owner` in it if the owner should keep the right.
 - `list` (feature `object-list-policy`) = who finds the object in listings; left out, whoever

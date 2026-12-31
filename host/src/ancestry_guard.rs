@@ -76,13 +76,19 @@ pub enum CreateOrigin {
     /// Any write made by a verb or hook, wasm, script or native.
     VerbFrame,
     /// Startup seeding alone: a seeded object, or the one made for a seeded verb. The creation list is not asked
-    /// (ADR-0085 D8); everything else judges it as [`CreateOrigin::REQUEST`].
-    Seed,
+    /// (ADR-0085 D8); everything else judges it as [`CreateOrigin::REQUEST`]. `mark` puts `$seeded` on the record, or
+    /// takes it off (ADR-0193).
+    Seed { mark: bool },
 }
 
 impl CreateOrigin {
     /// A request write with no exemption: embedders among them.
     pub const REQUEST: CreateOrigin = CreateOrigin::Request { operator_exempt: false, signal_absent: false };
+
+    /// Startup seeding on this server: without authentication every caller is the anonymous owner, so nothing is marked.
+    pub(crate) fn seed(state: &AppState) -> CreateOrigin {
+        CreateOrigin::Seed { mark: state.auth_configured() }
+    }
 }
 
 /// The origin of a direct request's creating writes: exempt when the caller is one of the

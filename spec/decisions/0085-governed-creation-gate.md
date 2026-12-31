@@ -99,7 +99,8 @@ deployment records, `@shared/<def>` keys. None routes through the gate, and none
 to it (restoring a backup must never re-litigate creation).
 
 The startup seeder writes as the anonymous principal through the creation gate and the object-binding
-gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4); only the list of D8 is not asked.
+gate, as any write does ([ADR-0193](0193-startup-seeding.md) D4), without the mark of ADR-0193 D11; only the list
+of D8 is not asked.
 
 ### D4 — Discovery token: `governed-creation`
 

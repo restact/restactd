@@ -7,6 +7,10 @@ All notable changes to this project are recorded here. The format follows
 
 Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.4
+
+- **Breaking:** with authentication configured, a caller who is not signed in no longer counts as the owner of an object that startup seeding wrote. A public verb that changes or deletes one for such callers is refused `403` `forbidden`, and so is one that creates below a seeded folder whose inherited `$policy` says `owner`. Where that is meant, give the seed entry a `$policy` with `"read": ["public"]` and `"write": ["public"]`, and `"delete": ["public"]` for a delete ([Seed content](docs/seeding.md#what-the-host-does)). For an embedder, `Principal` has a new public field, `seeding`; a full struct literal sets it to `Default::default()`.
+
 ### Changed since v0.1.0-rc.3
 
 This is what changed for users, operators and embedding programs since that candidate. The sections after it describe the whole release and have the details of the short entries here.

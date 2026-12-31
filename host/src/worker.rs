@@ -552,6 +552,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             // It DOES carry the delegation actor (`req.actor`, ADR-0109 D6 a), which
             // is not a field of `Principal` and rides the root frame instead.
             sub_scope: None,
+            seeding: Default::default(),
         };
         let (required, required_refusal) = match required_from_wire(req.required.as_deref()) {
             Ok(r) => (r, None),

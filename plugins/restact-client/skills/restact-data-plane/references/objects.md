@@ -23,7 +23,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 ## Ownership: first-writer-owns
 
 The first writer of an object becomes its `$owner`. By default only the
-owner can read, write or delete it (an object `anonymous` owns is public-read).
+owner can read, write or delete it (an object `anonymous` owns is public-read; under auth, a public verb changes a seeded one for an anonymous caller only if its `write` says `public`).
 Undeclared properties follow the effective object policy. A declared ACL can narrow access
 further. To share, name readers in `$policy.read`; to share everything below an object too,
 add `"inherit": ["read"]`: `{"$policy":{"read":["public"],"inherit":["read"]}}`.

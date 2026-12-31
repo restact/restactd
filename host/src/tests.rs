@@ -484,6 +484,9 @@ pub(crate) mod path_depth_tests;
 mod refused_write_lock_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
+/// `owner` on seeded content and a caller without a subject.
+#[cfg(test)]
+mod seeded_owner_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
 #[cfg(test)]
 pub(crate) mod put_create_tests;

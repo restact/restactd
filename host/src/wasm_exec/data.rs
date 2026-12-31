@@ -73,7 +73,7 @@ fn observe_read(path: &str) {
 /// The log label of a write's origin (the `at` field of the operator log line).
 fn origin_site(origin: CreateOrigin) -> &'static str {
     match origin {
-        CreateOrigin::Request { .. } | CreateOrigin::Seed => "request write",
+        CreateOrigin::Request { .. } | CreateOrigin::Seed { .. } => "request write",
         CreateOrigin::VerbFrame => "verb write",
     }
 }
@@ -3288,6 +3288,16 @@ impl ExecCtx {
         // on every backend; a refusal above returned before this line. The
         // actor is the delegation record of the write's frame or request.
         crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
+        // Each boot writes every entry again, so the mark follows the server's authentication.
+        match origin {
+            CreateOrigin::Seed { mark: true } => {
+                fresh.insert(crate::policy::SEEDED_ATTR.to_string(), "1".into());
+            }
+            CreateOrigin::Seed { mark: false } => {
+                fresh.remove(crate::policy::SEEDED_ATTR);
+            }
+            _ => {}
+        }
         // ADR-0158 D1(a): any change to the stored `$policy` (set, changed, removed, or present on
         // creation) moves the object's replay floor, in the same write.
         // One to who may list it moves nothing: a stream with replay asks for `read` (ADR-0228).
@@ -7021,9 +7031,9 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
 
 /// Whether a write to the record `attrs` is decided as a creation: nothing is stored, or the stored object has
 /// neither `$owner` nor a `$policy` of its own. With a `$policy`, whatever it holds, the object exists and that
-/// policy decides (ADR-0111).
+/// policy decides (ADR-0111). One that seeding marked exists too (ADR-0193 D11).
 pub(super) fn decided_as_creation(attrs: &crate::store::Attrs) -> bool {
-    !attrs.contains_key("$owner") && !attrs.contains_key("$policy")
+    !["$owner", "$policy", crate::policy::SEEDED_ATTR].iter().any(|name| attrs.contains_key(*name))
 }
 
 /// The object's `$owner` as stored; a non-string one matches no caller (ADR-0136 D6).
@@ -8367,9 +8377,10 @@ pub(crate) fn check_object_write(
 }
 
 /// Is `principal` the `$owner` recorded in `attrs`? A missing owner is `anonymous`; a
-/// non-string one matches no caller (ADR-0136 D6).
+/// non-string one matches no caller (ADR-0136 D6). A caller without a subject does not own what seeding marked.
 fn owns(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
-    crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
+    !crate::policy::closed_by_seeding(principal, attrs)
+        && crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
 }
 
 /// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
@@ -8459,7 +8470,8 @@ pub(crate) fn check_object_size_stamped(
     extra: Option<(&str, &serde_json::Value)>,
     owner_stamp: Option<&str>,
 ) -> std::result::Result<(), InvokeError> {
-    let host_owned = |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR;
+    let host_owned =
+        |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR || k == crate::policy::SEEDED_ATTR;
     let replaced = |k: &str| extra.is_some_and(|(n, _)| n == k);
     let mut keys = base.keys().filter(|k| !host_owned(k) && !replaced(k)).count();
     let mut bytes: usize = base

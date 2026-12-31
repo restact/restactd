@@ -999,11 +999,26 @@ impl ObjectPolicy {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
     pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
+        changes_admit(&self.write, p, owner, attrs)
     }
     pub fn allows_delete_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
-        self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
+        changes_admit(&self.delete, p, owner, attrs)
     }
+}
+
+/// The host-owned attribute on every object that startup seeding wrote with authentication configured (ADR-0193).
+pub(crate) const SEEDED_ATTR: &str = "$seeded";
+
+/// Is `p` a caller without a subject at a record that startup seeding marked? `anonymous` owns the record, yet `owner`
+/// does not mean this caller where a change is decided.
+pub(crate) fn closed_by_seeding(p: &Principal, attrs: &crate::store::Attrs) -> bool {
+    p.is_anonymous() && !p.is_seeder() && attrs.contains_key(SEEDED_ATTR)
+}
+
+/// Whether a `write` or `delete` list of the record `attrs` admits `p`.
+fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+    let closed = attrs.is_some_and(|a| closed_by_seeding(p, a));
+    list.iter().any(|s| !(closed && matches!(s, Subject::Owner)) && s.matches_ctx(p, owner, attrs))
 }
 
 /// Most entries one `publish` list holds (ADR-0223 D1).
@@ -1446,6 +1461,7 @@ mod tests {
             groups: Vec::new(),
             claims: claims.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             sub_scope: None,
+            seeding: Default::default(),
         }
     }
     /// A principal carrying `groups`, for the `group:` matcher tests.
