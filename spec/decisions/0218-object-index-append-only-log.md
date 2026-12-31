@@ -88,7 +88,8 @@ release has not happened.
   base plus 1 MiB at most while folds succeed. Under process isolation the call whose worker exits past the threshold
   pays for the fold.
 - A listing that overlaps a create makes that create copy the set once.
-- A process holds one set of paths, and loading it still grows with the store, in every isolation worker too.
+- A process holds one set of paths, and loading it grows with the store. An isolation worker loads it before the verb
+  starts, except for an uploaded verb that can use neither objects, nor other verbs, nor a model.
 - A fold runs inside the request that triggers it and holds the index lock: median 30 ms at 100,000 objects and 243 ms
   at 1,000,000.
 - A damaged or unfinished last line is dropped with a warning. A zeroed tail over several lines has no newline left in
