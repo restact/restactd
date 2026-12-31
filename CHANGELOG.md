@@ -13,7 +13,12 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - **Breaking:** an operator's (`RESTACT_ADMIN_REOWN`) own `PUT`, `PATCH`, `POST` or `DELETE` on an object that would run an accessor somebody else owns or wrote is refused `403` `forbidden`, unless the accessor is native or trusted by `RESTACT_TRUSTED_AUTHORS`. `X-Restact-Operator-Exempt` is now a comma-separated list: `run-accessor` runs the accessor, and `skip-accessor` (`PUT` and `DELETE`) acts on the stored object without it. `restact put` and `restact rm` take `--run-accessor` and `--skip-accessor`.
 - Under `RESTACT_ISOLATION=process` with a data directory, a call of an uploaded verb that can use neither objects, nor other verbs, nor a model no longer gets slower with the number of stored objects. A script verb needs `object=deny` for that.
 - With a data directory, a create or a delete of an object while a listing runs copies at most about 1,000 stored paths, where it copied them all.
+- With OpenTelemetry metrics on, requests no longer queue on one lock shared by every metric of a kind. With metrics off, or in a build without the `otel` feature, recording one allocates no memory. A program that embeds the host with its own global OpenTelemetry meter provider and sets no OTLP metrics endpoint now gets only the event subscriber gauge; set the endpoint to a collector to receive the other metrics.
+- On PostgreSQL, a write asks for all the locks of one pass in one query, where it sent one query for each lock. `RESTACT_PG_STATEMENT_TIMEOUT_MS` bounds the waits of the whole pass.
+- On PostgreSQL, a write set of several objects sends its rows in one statement, where it sent one for each object.
 - With delegation on, the server checks the signature of an ordinary HS256 token at most twice per request, where it was up to four times. What a token may do is unchanged.
+- A listing of all objects (`GET /act` without `prefix`) no longer reads the records the host keeps about deleted objects. They counted towards the 10,000 entries one page looks at, so after many deletions a listing was slow and its first page could be empty with a `nextPageToken`.
+- A JavaScript verb starts faster: the runner builds `obj`, `caller`, `console` and the other host globals when a script first uses them. In a test, a small verb that uses none took about 7 % less time per call in process.
 
 ### Changed since v0.1.0-rc.3
 

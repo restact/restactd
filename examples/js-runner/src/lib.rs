@@ -57,7 +57,10 @@ mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
 #[cfg(test)]
+mod host_lazy_tests;
+#[cfg(test)]
 mod internal_error_tests;
+mod lazy;
 #[cfg(test)]
 mod memlimit_fork_tests;
 #[cfg(test)]
@@ -109,17 +112,20 @@ use console_tests::{api_root, log};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::ffi::c_int;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rquickjs::convert::Coerced;
 use rquickjs::function::{Opt, Rest};
-use rquickjs::object::Filter;
+use rquickjs::object::{Filter, Property};
 use rquickjs::FromJs;
 use rquickjs::{
-    Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
+    qjs, Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
     Persistent, Promise, Runtime, Value,
 };
+
+use lazy::Lazy;
 
 struct Component;
 
@@ -208,7 +214,7 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
-/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
+/// script with every global defined, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
 /// cap at a size where a trivial script still runs.
 const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
@@ -905,40 +911,78 @@ fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
     Ok(Coerced::<String>::from_js(ctx, v)?.0)
 }
 
-/// Install the host-capability globals a script may call. The lifetime `'js` is
-/// named (not elided) so the `caller.*` closures can return `'js`-branded JS
-/// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
-fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    let g = ctx.globals();
+/// The host-capability globals a script may call, in the order it enumerates them. Each is built on its first read, so a call
+/// pays only for those it uses. A build therefore runs after script code: it creates fresh objects and functions and defines
+/// their properties, and consults nothing the script can replace (see [`member`]).
+static HOST_GLOBALS: [Lazy; 11] = [
+    Lazy { name: c"log", init: log_global },
+    Lazy { name: c"console", init: console_global },
+    Lazy { name: c"apiRoot", init: api_root_global },
+    Lazy { name: c"compose", init: compose_global },
+    Lazy { name: c"composeLimited", init: compose_limited_global },
+    Lazy { name: c"publish", init: publish_global },
+    Lazy { name: c"obj", init: obj_global },
+    Lazy { name: c"llm", init: llm_global },
+    Lazy { name: c"caller", init: caller_global },
+    Lazy { name: c"request", init: request_global },
+    Lazy { name: c"response", init: response_global },
+];
 
-    // log(...) and console.{log,info,debug,warn,error}(...) → host.log at the method's level.
-    g.set("log", log_fn(ctx, LogLevel::Info)?)?;
+/// The attributes an assignment gives a property: writable, enumerable, configurable.
+const HOST_FLAGS: c_int = (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_ENUMERABLE | qjs::JS_PROP_CONFIGURABLE) as c_int;
+
+fn install_globals(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    lazy::define(ctx, &HOST_GLOBALS, HOST_FLAGS)?;
+    web::install(ctx)?;
+    #[cfg(test)]
+    install_test_absorber(ctx)?;
+    Ok(())
+}
+
+/// Gives a namespace one function. It defines the property and never assigns it (`Object::set`): an assignment looks at
+/// `Object.prototype`, where a script may have put a setter or a read-only property of that name.
+fn member<'js>(namespace: &Object<'js>, name: &str, f: Function<'js>) -> rquickjs::Result<()> {
+    namespace.prop(name, Property::from(f).writable().enumerable().configurable())
+}
+
+/// log(...) → host.log at the info level.
+fn log_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Ok(log_fn(ctx, LogLevel::Info)?.into_value())
+}
+
+/// console.{log,info,debug,warn,error}(...) → host.log at the method's level.
+fn console_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let console = Object::new(ctx.clone())?;
-    console.set("log", log_fn(ctx, LogLevel::Info)?)?;
-    console.set("info", log_fn(ctx, LogLevel::Info)?)?;
-    console.set("debug", log_fn(ctx, LogLevel::Debug)?)?;
-    console.set("warn", log_fn(ctx, LogLevel::Warn)?)?;
-    console.set("error", log_fn(ctx, LogLevel::Error)?)?;
-    g.set("console", console)?;
+    member(&console, "log", log_fn(ctx, LogLevel::Info)?)?;
+    member(&console, "info", log_fn(ctx, LogLevel::Info)?)?;
+    member(&console, "debug", log_fn(ctx, LogLevel::Debug)?)?;
+    member(&console, "warn", log_fn(ctx, LogLevel::Warn)?)?;
+    member(&console, "error", log_fn(ctx, LogLevel::Error)?)?;
+    Ok(console.into_value())
+}
 
-    // apiRoot() → host.api-root, the path a link to an object or a verb starts with.
-    g.set("apiRoot", Function::new(ctx.clone(), api_root)?)?;
+/// apiRoot() → host.api-root, the path a link to an object or a verb starts with.
+fn api_root_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Ok(Function::new(ctx.clone(), api_root)?.into_value())
+}
 
-    // compose(verb, input?) → callee output string; throws on a compose error.
-    let compose_fn =
-        Function::new(ctx.clone(), |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
-            live(&ctx)?;
-            let body = input.0.unwrap_or_default();
-            match compose::invoke(&verb, body.as_bytes()) {
-                Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
-                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
-            }
-        })?;
-    g.set("compose", compose_fn)?;
+/// compose(verb, input?) → callee output string; throws on a compose error.
+fn compose_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let f = Function::new(ctx.clone(), |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
+        live(&ctx)?;
+        let body = input.0.unwrap_or_default();
+        match compose::invoke(&verb, body.as_bytes()) {
+            Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
+            Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+        }
+    })?;
+    Ok(f.into_value())
+}
 
-    // composeLimited(verb, input?, {fuel?, wallMs?}) → compose with limits for this one call
-    // (feature `composition-limits`).
-    let compose_limited_fn = Function::new(
+/// composeLimited(verb, input?, {fuel?, wallMs?}) → compose with limits for this one call
+/// (feature `composition-limits`).
+fn compose_limited_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let f = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, verb: String, input: Opt<Value<'js>>, limits: Opt<Value<'js>>| -> rquickjs::Result<String> {
             let body = match input.0 {
@@ -956,11 +1000,13 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         },
     )?;
-    g.set("composeLimited", compose_limited_fn)?;
+    Ok(f.into_value())
+}
 
-    // publish(topic, name, data?) → event.publish (ADR-0030); throws if the verb
-    // is not granted the event capability or the topic is invalid.
-    let publish_fn = Function::new(
+/// publish(topic, name, data?) → event.publish (ADR-0030); throws if the verb
+/// is not granted the event capability or the topic is invalid.
+fn publish_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let f = Function::new(
         ctx.clone(),
         |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -970,9 +1016,11 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         },
     )?;
-    g.set("publish", publish_fn)?;
+    Ok(f.into_value())
+}
 
-    // obj.get / obj.getAt / obj.set → the object-data capability.
+/// obj.get / obj.getAt / obj.set → the object-data capability.
+fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let obj = Object::new(ctx.clone())?;
     // obj.path() → the CONCRETE path of the bound object `this` (ADR-0080, feature
     // `object-self-path`), or `null` for an `unbound` verb / a verb without the
@@ -986,7 +1034,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // path is a structural fact about the invocation that a verb typically drops
     // straight into an output document, and `JSON.stringify({p: undefined})` silently
     // omits the key. Same reason ADR-0071 nulls an exhausted `page.cursor`.
-    obj.set(
+    member(
+        &obj,
         "path",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             match object::path() {
@@ -995,34 +1044,39 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "get",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
             opt_pv_to_js(&ctx, object::get(&key))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "getAt",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
             opt_pv_to_js(&ctx, object::get_at(&path, &key))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "getBytes",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             binary_to_js(&ctx, object::get_bytes())
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "getBytesAt",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
             binary_to_js(&ctx, object::get_bytes_at(&path))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "set",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String, val: Value<'js>| -> rquickjs::Result<()> {
             let val = js_to_pv(&ctx, val)?;
@@ -1032,14 +1086,16 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     // obj.remove / obj.removeAt → the object-remove feature: remove a data property of the
     // bound object / of another object (same authority and errors as set / setAt).
-    obj.set(
+    member(
+        &obj,
         "remove",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "removeAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -1049,7 +1105,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
     // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
     // value only. Same errors as remove.
-    obj.set(
+    member(
+        &obj,
         "delete",
         Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -1057,14 +1114,16 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "deleteAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             object::delete_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "removeBytes",
         Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -1072,7 +1131,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "removeBytesAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -1081,14 +1141,16 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
     // to a property, returning nothing (ADR-0173 D7).
-    obj.set(
+    member(
+        &obj,
         "setSubject",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             object::set_subject(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "setSubjectAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
             live(&ctx)?;
@@ -1097,7 +1159,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
     // write (gated as the caller) + object-graph introspection.
-    obj.set(
+    member(
+        &obj,
         "setAt",
         Function::new(
             ctx.clone(),
@@ -1114,7 +1177,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // synchronous commit; throws `precondition-failed` on a mismatch so a verb can
     // run a bounded read-modify-write retry loop over JSON-encoded state with no
     // lost updates (feature `object-cas`).
-    obj.set(
+    member(
+        &obj,
         "setAtIf",
         Function::new(
             ctx.clone(),
@@ -1140,7 +1204,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     // obj.updateAt / obj.updateAtIf → feature `object-update`: setAt and setAtIf that never create.
     // `compare` names the property `expected` is compared with; `null` or left out is `name`.
-    obj.set(
+    member(
+        &obj,
         "updateAt",
         Function::new(
             ctx.clone(),
@@ -1151,7 +1216,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             },
         )?,
     )?;
-    obj.set(
+    member(
+        &obj,
         "updateAtIf",
         Function::new(
             ctx.clone(),
@@ -1197,7 +1263,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     //   } while (cursor);
     //
     // A pure read, so `function` verbs may call it (view verbs are the point).
-    obj.set(
+    member(
+        &obj,
         "query",
         Function::new(ctx.clone(), |ctx: Ctx, opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
             let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(opts)?;
@@ -1208,7 +1275,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     // obj.querySelect(opts) → obj.query returning only `opts.properties` of each row (feature
     // `verb-object-query-select`).
-    obj.set(
+    member(
+        &obj,
         "querySelect",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> rquickjs::Result<JsQueryPage> {
             let Some(opts) = opts.0.and_then(Value::into_object) else {
@@ -1223,35 +1291,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             Ok(JsQueryPage(page))
         })?,
     )?;
-    obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
-    obj.set(
+    member(&obj, "shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
+    member(
+        &obj,
         "shapeAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<JsShape> {
             live(&ctx)?;
             Ok(JsShape(object::shape_at(&path)))
         })?,
     )?;
-    g.set("obj", obj)?;
+    Ok(obj.into_value())
+}
 
-    // llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
-    // ONE bounded, synchronous, text-only model completion through a
-    // governed connector object, named by `req.connector`. Present in every
-    // runner build from the `llm` import on (the runner's world is the SUPERSET
-    // `plugin-object-compose-event-llm-http-handler`), exactly like `publish`/`obj.*` — a
-    // script on an OLDER runner build (bound to a verb deployed before this
-    // change) sees no `llm` global at all, since that runner's own compiled
-    // code never installs one; presence tracks the RUNNER a verb is bound to,
-    // not a per-script declaration. Actual authority is still the host's:
-    // `llm::Host::complete` (host/src/wasm_exec.rs) additionally refuses an
-    // ungranted verb (`forbidden`), a `function` frame (`forbidden-side-
-    // effect`, D4), and a process-isolation worker (`typed-call-unavailable-
-    // under-isolation`, D7) before ever reaching the connector. Every refusal
-    // throws with the SAME `HOST_ERR_TAG`-tagged code+detail shape every other
-    // host-capability error here does (D3's own js-runner-binding note: "a
-    // refusal throws with `.message` carrying the stable code prefix exactly
-    // as `obj.setAtIf`'s `precondition-failed` does").
+/// llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3): one bounded, synchronous, text-only
+/// model completion through the governed connector object `req.connector` names. The global is always there; the authority is
+/// the host's. `llm::Host::complete` refuses an ungranted verb (`forbidden`), a `function` frame (`forbidden-side-effect`, D4)
+/// and a process-isolation worker (`typed-call-unavailable-under-isolation`, D7) before it reaches the connector, and each
+/// refusal throws with the same tagged code and detail as every other host error here.
+fn llm_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let llm_obj = Object::new(ctx.clone())?;
-    llm_obj.set(
+    member(
+        &llm_obj,
         "complete",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
             let request = read_completion_request(&ctx, &req)?;
@@ -1262,35 +1322,41 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    g.set("llm", llm_obj)?;
+    Ok(llm_obj.into_value())
+}
 
-    // caller.* → the ambient, read-only caller identity (ADR-0027). No grant, no
-    // attenuation — it reveals no authority the verb does not already hold (it
-    // runs AS this caller), exactly like `log`. subject()/claim() return the
-    // string or null (absent/anonymous); roles()/scopes() return string arrays
-    // (`Vec<String>` reaches JS via the `&[T]` IntoJs impl).
+/// caller.* → the ambient, read-only caller identity (ADR-0027). No grant, no
+/// attenuation — it reveals no authority the verb does not already hold (it
+/// runs AS this caller), exactly like `log`. subject()/claim() return the
+/// string or null (absent/anonymous); roles()/scopes() return string arrays
+/// (`Vec<String>` reaches JS via the `&[T]` IntoJs impl).
+fn caller_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let caller = Object::new(ctx.clone())?;
-    caller.set("subject", Function::new(ctx.clone(), identity::subject)?)?;
-    caller.set("isAnonymous", Function::new(ctx.clone(), identity::is_anonymous)?)?;
-    caller.set(
+    member(&caller, "subject", Function::new(ctx.clone(), identity::subject)?)?;
+    member(&caller, "isAnonymous", Function::new(ctx.clone(), identity::is_anonymous)?)?;
+    member(
+        &caller,
         "roles",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             identity::roles().into_js(&ctx)
         })?,
     )?;
-    caller.set(
+    member(
+        &caller,
         "scopes",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             identity::scopes().into_js(&ctx)
         })?,
     )?;
-    caller.set(
+    member(
+        &caller,
         "groups",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             identity::groups().into_js(&ctx)
         })?,
     )?;
-    caller.set(
+    member(
+        &caller,
         "claim",
         Function::new(ctx.clone(), |ctx: Ctx, name: String| -> rquickjs::Result<Option<String>> {
             live(&ctx)?;
@@ -1300,25 +1366,29 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // invoker() (ADR-0084): UNLIKE every other `caller.*` binding above, this
     // one is NOT ambient — the host refuses a read it does not allow, as a trap
     // the guest cannot catch, so the binding is a plain passthrough like `subject()`.
-    caller.set("invoker", Function::new(ctx.clone(), identity::invoker)?)?;
+    member(&caller, "invoker", Function::new(ctx.clone(), identity::invoker)?)?;
     // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
     // record; a string, or null when no delegation bounds the frame.
-    caller.set("actor", Function::new(ctx.clone(), identity::actor)?)?;
+    member(&caller, "actor", Function::new(ctx.clone(), identity::actor)?)?;
     // subjectKind() (ADR-0173 D6): "real" or "pairwise".
-    caller.set(
+    member(
+        &caller,
         "subjectKind",
         Function::new(ctx.clone(), || match identity::subject_kind() {
             identity::SubjectForm::Real => "real",
             identity::SubjectForm::Pairwise => "pairwise",
         })?,
     )?;
-    g.set("caller", caller)?;
+    Ok(caller.into_value())
+}
 
-    // request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;
-    // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
+/// request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;
+/// in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
+fn request_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let request_obj = Object::new(ctx.clone())?;
-    request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
-    request_obj.set(
+    member(&request_obj, "method", Function::new(ctx.clone(), request::method)?)?;
+    member(
+        &request_obj,
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
@@ -1329,7 +1399,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    request_obj.set(
+    member(
+        &request_obj,
         "query",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
@@ -1340,7 +1411,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    request_obj.set(
+    member(
+        &request_obj,
         "queryAll",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
@@ -1350,9 +1422,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    g.set("request", request_obj)?;
+    Ok(request_obj.into_value())
+}
+
+/// response.* → the write half of the same view.
+fn response_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let response_obj = Object::new(ctx.clone())?;
-    response_obj.set(
+    member(
+        &response_obj,
         "setStatus",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, status: Value<'js>| -> rquickjs::Result<()> {
             // The same integer-in-range rule as a returned `status`; the host's table decides the rest.
@@ -1362,25 +1439,23 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             response::set_status(status).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    response_obj.set(
+    member(
+        &response_obj,
         "setHeader",
         Function::new(ctx.clone(), |ctx: Ctx, name: String, value: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             response::set_header(&name, &value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    response_obj.set(
+    member(
+        &response_obj,
         "setContentType",
         Function::new(ctx.clone(), |ctx: Ctx, value: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             response::set_content_type(&value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
-    g.set("response", response_obj)?;
-    web::install(ctx)?;
-    #[cfg(test)]
-    install_test_absorber(ctx)?;
-    Ok(())
+    Ok(response_obj.into_value())
 }
 
 /// Test-only globals `__absorb(f)` and `new __AbsorbCtor(f)`: each calls `f` and drops whatever it threw, as a builtin that

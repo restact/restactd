@@ -5,9 +5,9 @@ use super::web;
 use super::web_text_tests::{js, js_ticks};
 
 fn built_by(body: &str) -> usize {
-    let before = web::built();
+    web::take_built();
     let _ = js(body);
-    web::built() - before
+    web::take_built()
 }
 
 #[test]
