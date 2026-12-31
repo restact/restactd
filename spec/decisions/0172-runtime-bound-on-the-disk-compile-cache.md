@@ -54,7 +54,8 @@ writes in flight (at most C/4, or one entry when only one is in flight).
 **D1 — Recency is the entry's modification time, refreshed on use.** An entry's age is its `mtime`, read with
 nanoseconds; ties go by file name. A verified load from disk refreshes it when it is ten seconds or more away from now
 (in either direction, so a backward clock step cannot invert the order), with `futimens` on the descriptor the load
-already read through. A rejected entry is not refreshed. A call served from the loaded-component cache is a use too:
+already read through. An answer from the copy the server keeps in memory (ADR-0180 D6) refreshes it by the same rule, on the
+descriptor the file was checked through. A rejected entry is not refreshed. A call served from the loaded-component cache is a use too:
 the executor calls `note_use` with the 32-byte digest after it drops its guard, and `note_use` refreshes the file by
 `utimensat` without following a link, at most once per entry per ten seconds, from a map capped at 65,536 digests.
 

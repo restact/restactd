@@ -46,7 +46,8 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
 - **The class is derived by the server.** The first ask for a sha in an exchange is a `First` load; a repeat is a `Reload`, since a
   worker re-asks only after its own cache evicted the component. A worker cannot choose the priority class.
 - **The principal is the request's.** The scheduler's ring key comes from the server's own copy of the principal, never from the query.
-- **Hit and miss.** On a disk hit the server reads the entry, re-tags it from K to K_b (D3) and sends it. A failed tag is ADR-0119 D5:
+- **Hit and miss.** On a disk hit the server reads the entry, re-tags it from K to K_b (D3) and sends it, or sends the K_b copy
+  it kept from an earlier read (D6). A failed tag is ADR-0119 D5:
   the server recompiles and overwrites. On a miss the server compiles through its own scheduler and compile child (ADR-0164), stores
   under K and sends a K_b copy, within the request deadline. One flight per sha across all exchanges means concurrent workers asking
   for one sha share one compile.
@@ -79,6 +80,11 @@ code path in a worker that would compile answers `internal`.
 
 **D6. The pinned-runner memo (R4).** The server keeps the K_b bytes of the pinned script runners in its own memory, about 34 MB for the
 two, with no setting, so a JavaScript or Python request makes the server do no per-request hashing or reading of the runner entry.
+
+The server also keeps the K_b bytes of other entries it read from the cache, at most 64 MiB in total and half of that for one, the
+least recently used let go first, with no setting. An entry is kept only after its tag verified under K and the server's own engine
+opened it (D3). It is sent again only while its file has the device, inode, length and times it had before that read; otherwise the
+ask takes the disk path. Recording a use (ADR-0172 D1) changes those times, so an entry in steady use is read and verified again.
 
 **D7. The worker's Landlock plan, and a withheld cache root.**
 
@@ -154,7 +160,7 @@ client, the `restact mcp` bridge, the SDK and the plugins see no change. The one
   wire in every mode but keeps it unreachable on disk only where Landlock applies. Only a separate uid closes it, which ADR-0177
   does not plan. restactd#1511 closes with this residual documented in `docs/project/limits.md` and
   `docs/architecture/security-model.md`.
-- **The server's CPU** carries the per-load hashing the memo does not cover.
+- **The server's CPU** carries the hashing of every load that is not answered from memory (D6).
 - **A later narrowing of a worker's store access** would turn the artifact channel into a way to read any blob's compiled form by sha.
   That narrowing should bind each ask to a route and revisit R2.
 
