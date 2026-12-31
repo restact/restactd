@@ -215,7 +215,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
 | `RESTACT_PG_POOL_SIZE` | `16` | Query pool size per node. |
 | `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node ceiling on concurrent object writes and verb-management writes. |
 | `RESTACT_PG_RUNTIME_THREADS` | `4` | Backend Tokio runtime threads. |
-| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server statement timeout (stuck write / hot-key lock wait). `0` disables (not recommended). |
+| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server statement timeout (stuck write / the lock waits of one write pass together). `0` disables (not recommended). |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |

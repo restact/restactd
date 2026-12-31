@@ -1664,6 +1664,38 @@ fn query_over_index(
     }
 }
 
+/// Where the host's own keys, which start with `@`, begin in path order, and where the paths after them do.
+pub(crate) const INTERNAL_KEYS: (&str, &str) = ("@", "A");
+
+/// The paths of `index` under `prefix` that [`Store::page_keys`] gives, after `after` and before `before`. An
+/// internal key is one of them only when the prefix names it: the range they fill is stepped over, not walked.
+fn paths_under<'a>(
+    index: &'a BTreeSet<String>,
+    prefix: &'a str,
+    after: Option<&'a str>,
+    before: Option<&'a str>,
+) -> impl DoubleEndedIterator<Item = &'a String> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    // `range` panics on a start past its end.
+    let span = |from: &'a str, to: Option<&'a str>| {
+        let to = to.into_iter().chain(before).min();
+        let (start, at) = match after {
+            Some(a) if a >= from => (Excluded(a), a),
+            _ => (Included(from), from),
+        };
+        match to {
+            Some(to) if at >= to => std::collections::btree_set::Range::default(),
+            to => index.range::<str, _>((start, to.map_or(Unbounded, Excluded))),
+        }
+    };
+    let (own, rest) = INTERNAL_KEYS;
+    let (first, second) = match prefix.is_empty() {
+        true => (span("", Some(own)), span(rest, None)),
+        false => (span(prefix, None), Default::default()),
+    };
+    first.chain(second)
+}
+
 /// [`Store::page_keys`] over a sorted path `index`: path order takes the keys from the index, property order
 /// passes over the prefix.
 fn keys_over_index(
@@ -1683,27 +1715,14 @@ fn path_keys(
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-    use std::ops::Bound;
     let prefix = q.prefix.as_str();
-    let after = q.cursor.as_ref().map(|c| c.path.as_str());
+    let cursor = q.cursor.as_ref().map(|c| c.path.as_str());
+    let end = prefix_upper_bound(prefix);
     let paths: Box<dyn Iterator<Item = &String> + '_> = if q.descending {
-        let end = prefix_upper_bound(prefix);
-        let upper = match (after, end.as_deref()) {
-            (Some(a), Some(e)) => Some(a.min(e)),
-            (a, e) => a.or(e),
-        };
-        match upper {
-            // `range` panics on a start past its end, and nothing is below the prefix anyway.
-            Some(u) if u <= prefix => Box::new(std::iter::empty()),
-            Some(u) => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(u))).rev()),
-            None => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)).rev()),
-        }
+        let before = cursor.into_iter().chain(end.as_deref()).min();
+        Box::new(paths_under(index, prefix, None, before).rev())
     } else {
-        let lower = match after {
-            Some(a) if a >= prefix => Bound::Excluded(a),
-            _ => Bound::Included(prefix),
-        };
-        Box::new(index.range::<str, _>((lower, Bound::Unbounded)))
+        Box::new(paths_under(index, prefix, cursor, None))
     };
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     let want = if q.limit == 0 { usize::MAX } else { q.limit.saturating_add(1) };
@@ -1735,7 +1754,6 @@ fn ordered_keys(
     col: &str,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-    use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     let mut kept = KeyList {
@@ -1747,10 +1765,7 @@ fn ordered_keys(
         more: false,
     };
     note_prefix_pass();
-    for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
-        if !path.starts_with(prefix) {
-            break;
-        }
+    for path in paths_under(index, prefix, None, None).take_while(|p| p.starts_with(prefix)) {
         deadline_check(q.deadline)?;
         let attrs = get_attrs(path)?;
         if pred.as_ref().is_some_and(|p| !p.matches(&attrs)) {
@@ -3128,8 +3143,9 @@ pub trait Store: Send + Sync {
     }
 
     /// The first `q.limit` rows of `query` as keys, without their records, and the cursor after them when
-    /// more remain. That cursor carries the whole sort value of the last key; an array or object has none. A
-    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
+    /// more remain. That cursor carries the whole sort value of the last key; an array or object has none.
+    /// An empty prefix gives the keys of objects alone, without the host's own `@` keys, and in path order no
+    /// store reads those. A property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
     /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
         let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
@@ -3833,14 +3849,15 @@ pub struct MemStore {
 
 impl MemStore {
     /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
-    /// a delete takes the attrs lock before this one.
-    fn index_under(&self, prefix: &str) -> BTreeSet<String> {
+    /// a delete takes the attrs lock before this one. Those of the whole store hold the host's own keys only
+    /// where `internal` asks for them.
+    fn index_under(&self, prefix: &str, internal: bool) -> BTreeSet<String> {
         let index = self.index.lock_safe();
-        let under: BTreeSet<String> = index
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-            .take_while(|p| p.starts_with(prefix))
-            .cloned()
-            .collect();
+        let under: BTreeSet<String> = if internal && prefix.is_empty() {
+            index.clone()
+        } else {
+            paths_under(&index, prefix, None, None).take_while(|p| p.starts_with(prefix)).cloned().collect()
+        };
         #[cfg(test)]
         self.index_copied.fetch_add(under.len(), std::sync::atomic::Ordering::Relaxed);
         under
@@ -4300,11 +4317,11 @@ impl Store for MemStore {
     /// still visits every candidate in the prefix (the documented O(collection)
     /// case; see `Store::query`'s doc comment).
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = self.index_under(&q.prefix);
+        let index = self.index_under(&q.prefix, true);
         query_over_index(&index, q, |p| self.record_or_empty(p))
     }
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index = self.index_under(&q.prefix);
+        let index = self.index_under(&q.prefix, false);
         keys_over_index(&index, q, |p| self.record_or_empty(p))
     }
     /// The record is shared as it is, so nothing is left out.
@@ -8751,9 +8768,14 @@ mod tests {
                 s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
             }
         }
+        for s in [&mem as &dyn Store, &fs] {
+            for p in ["@replay-floor/feed/1", "@shared/feed"] {
+                s.put_attrs(p, &BTreeMap::from([("ts".to_string(), serde_json::json!("2026-01-04"))])).unwrap();
+            }
+        }
         let copied = || mem.index_copied.load(std::sync::atomic::Ordering::Relaxed);
         let cursors = [None, Some("a"), Some("feed/alice/2"), Some("feed0"), Some("zz/1")];
-        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10)] {
+        for (prefix, under) in [("feed/", 4), ("feed/alice/", 3), ("nothing/", 0), ("", 10), ("@shared/", 1)] {
             for order_by in [None, Some("ts".to_string())] {
                 for descending in [false, true] {
                     for cursor in cursors {
@@ -8769,11 +8791,19 @@ mod tests {
                             let what = format!("{prefix:?} {order_by:?} desc={descending} {cursor:?} limit={limit}");
                             let before = copied();
                             let rows = qpaths(&mem.query(&q).unwrap().0);
-                            assert_eq!(copied() - before, under, "query {what}");
-                            let keys = mem.page_keys(&q).unwrap().0;
-                            assert_eq!(copied() - before, 2 * under, "page_keys {what}");
+                            // Only a query of the whole store has the host's own records.
+                            let own = if prefix.is_empty() { 2 } else { 0 };
+                            assert_eq!(copied() - before, under + own, "query {what}");
+                            let keys = |s: &dyn Store| -> Vec<String> {
+                                s.page_keys(&q).unwrap().0.into_iter().map(|k| k.path).collect()
+                            };
+                            let mem_keys = keys(&mem);
+                            assert_eq!(copied() - before, 2 * under + own, "page_keys {what}");
                             assert_eq!(rows, qpaths(&fs.query(&q).unwrap().0), "{what}");
-                            assert_eq!(rows, keys.into_iter().map(|k| k.path).collect::<Vec<_>>(), "{what}");
+                            assert_eq!(mem_keys, keys(&fs), "{what}");
+                            if own == 0 {
+                                assert_eq!(rows, mem_keys, "{what}");
+                            }
                             assert!(rows.iter().all(|p| p.starts_with(prefix)), "{what}: {rows:?}");
                         }
                     }

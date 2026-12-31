@@ -254,7 +254,8 @@ signal or failed exit could have interrupted a write, the parent also removes th
   path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
-  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order. It then writes the rows of
+  the set in one upsert, or in several where a path repeats or the rows are large (`upsert_runs`).
   A release or the leader's pin prune deletes the pins and reclaims in one transaction, locking the
   `blob_refs` rows first as a pin writer does, so a process killed part-way leaves its pins, never an
   unpinned blob nothing visits again.
@@ -269,6 +270,7 @@ returns the same children in the same order.
 
 **Paged reads.** A listing or query takes sort keys from `Store::page_keys` and records from `Store::load_rows`,
 which stops after the record that passes its byte limit and fails once the call's deadline has passed.
+With an empty prefix `page_keys` leaves out the host's own keys, which start with `@`, so they count towards no page.
 The caller says what it wants of each record: all of it, or every name, every `$` member and the values of the names it
 gives (`Want`). For any other member the row says that it is stored and whether its value names the caller's subject,
 which is what a `prop:` matcher asks (ADR-0042). `FsStore` reads the file and skips those values:
