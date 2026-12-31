@@ -618,8 +618,8 @@ fn b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal()
 
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 4 — structural: zero `eprintln!` left in this cluster's PRODUCTION
-// code (`store.rs` + all four `pg/` files). The cluster has 37 sites: 4 in
-// store.rs, 33 across pg/.
+// code (`store.rs` + all four `pg/` files). The cluster has 39 sites: 4 in
+// store.rs, 35 across pg/.
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Counts `eprintln!` occurrences in `rel`'s source, skipping the body of a
@@ -905,17 +905,17 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
 // clusters use it" — `b6c2_pg_message_text_survives_conversion` above pins
 // message TEXT only, and its own doc comment says outright "level is
 // documentation … not independently verified"). `SITE_TABLE` below covers
-// every one of this cluster's 37 sites (4 in `store.rs`, 33 in `pg/`) with
+// every one of this cluster's 39 sites (4 in `store.rs`, 35 in `pg/`) with
 // the shared `site_pin` helper's level/target/args check, structurally, from
 // source — the same mechanism cluster 1 uses, so a level dropped to
 // `debug!`, an arg swapped, or a target retargeted is caught here exactly as
 // it is there.
 //
 // Rule 8's guest-text-target question, applied to this cluster: every one of
-// these 37 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
+// these 39 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
 // a local `io::Error`/`serde_json::Error` — infrastructure-layer failures,
 // never a verb's own output — so NONE of them carries guest-derived text and
-// none needs a `restact.guest.*` target. All 37 keep their pre-existing
+// none needs a `restact.guest.*` target. All 39 keep their pre-existing
 // targets.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -1204,7 +1204,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 ];
 
 fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 38, "cluster 2 has 38 sites (3 + 35)");
+    assert_eq!(SITE_TABLE.len(), 39, "cluster 2 has 39 sites (4 + 35)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
