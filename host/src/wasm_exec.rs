@@ -9389,6 +9389,20 @@ impl WasmtimeExecutor {
         self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
     }
 
+    /// Drops an isolation worker's executor when the process is about to end, all but what is slow to free and is only
+    /// memory: a kept reference leaves the registry, the engine with its instance pool and a store that allows it for
+    /// the kernel to reclaim. Freeing them takes tens of milliseconds at a large deployment, and the caller waits for
+    /// it. Everything else drops as usual, keys, database backends and native handlers included; keep nothing here that
+    /// holds a secret or whose `Drop` acts outside this process.
+    pub(crate) fn leave_to_process_exit(self) {
+        let ctx = &self.ctx;
+        ctx.registry.drop_native_verbs();
+        std::mem::forget((ctx.registry.clone(), ctx.engine.clone(), ctx.linker.clone(), ctx.pre_cache.clone()));
+        if !self.store.must_drop_at_exit() {
+            std::mem::forget(self.store.clone());
+        }
+    }
+
     /// This is an isolation worker: its loads use the artifact channel or fail `internal`, never a compile here (ADR-0180 D5).
     pub(crate) fn require_artifact_channel(&mut self) {
         self.ctx.artifact_only = true;
@@ -11539,6 +11553,9 @@ mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;
+
+#[cfg(test)]
+mod process_exit_tests;
 
 #[cfg(test)]
 pub(crate) mod loaded_cache_tests;

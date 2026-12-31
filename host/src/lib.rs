@@ -69,6 +69,7 @@ mod budget;
 mod canonical_json;
 // The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
 mod checkpoint;
+mod child_wait;
 mod civil;
 mod claim_limiter;
 mod compile_cache;

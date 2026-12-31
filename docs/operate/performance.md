@@ -88,7 +88,7 @@ This is the smallest point on the filesystem store (one route, no objects): 12.5
 | &nbsp;&nbsp;Ask the server for the compiled component | 0.66 ms | The verb called |
 | &nbsp;&nbsp;Open it | 0.36 ms | The verb called |
 | Worker total, from its first step until it exits, including clean-up after the reply | 6.87 ms | About 1.9 ms falls outside the marked phases, nearly all of it the clean-up after the reply, during the exit wait |
-| Parent waits for the worker to exit, after the reply | 5.07 ms | How long the worker takes to exit, checked every 5 ms; longer at large deployments (below) |
+| Parent waits for the worker to exit, after the reply | 5.07 ms | How long the worker takes to exit, which the measured version checked every 5 ms; [shorter now](#the-exit-wait) |
 
 The work that depends on neither the request nor the deployment is spawn, start-up, confinement and the Wasmtime engine and pool set-up: about 4.5 ms, a third of the 12.5 ms call. The store open, the registry restore and the component read depend on what is stored and deployed, and the exit wait is the other large piece at this size.
 
@@ -119,7 +119,9 @@ PostgreSQL loads no index. Its figures stay flat from 0 to 1,000,000 objects, at
 
 ##### The exit wait
 
-After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store and the index loaded, it measured between 25 and 81 ms.
+After the worker replies, the parent waits for it to exit. The version measured above checked every 5 ms, and its worker freed all of its memory piece by piece before it ended. So a small call usually paid one full interval, about 5 ms, and the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store and the index loaded, measured between 25 and 81 ms.
+
+The server no longer does either. On Linux the kernel tells the parent when the worker is gone, and the worker leaves most of its memory to the kernel. Measured before and after that change on another, slower machine (Intel i7-6700T, 4 cores, 8 threads, 16 GB of RAM, ext4; 4 clients, 80 requests per point, two runs of each version), the wait went from 5.1 to about 2.1 ms with one route and from about 74 to about 10 ms with 10,000 routes. The whole call went from about 23 to 20 ms and from about 355 to 284 ms. The other tables on this page were not measured again. Where the kernel cannot give that notice (another system, a kernel before 5.3, or a container that refuses `pidfd_open`), the parent checks after 0.1 ms and then at growing intervals up to 5 ms.
 
 Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) or 230 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 47 and 72 MB and 23 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
 
