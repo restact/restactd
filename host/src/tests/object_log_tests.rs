@@ -1,6 +1,5 @@
 //! The object index log's format and rules (#2357): what a reader accepts, drops and refuses.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +9,7 @@ use crate::object_log::{
     LogView, OBJECT_LOG_FILE,
 };
 use crate::store::is_object_index_fault;
+use crate::store::path_set::PathSet;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -19,7 +19,7 @@ fn scratch() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-fn set(paths: &[&str]) -> BTreeSet<String> {
+fn set(paths: &[&str]) -> PathSet {
     paths.iter().map(|p| p.to_string()).collect()
 }
 
@@ -29,8 +29,8 @@ fn load(path: &Path) -> (LogView, CatchUp) {
     (view, got)
 }
 
-fn fresh(path: &Path) -> BTreeSet<String> {
-    load(path).0.paths.as_ref().clone()
+fn fresh(path: &Path) -> PathSet {
+    load(path).0.paths
 }
 
 /// What a writer does: catch up, append, catch up to apply its own line.
@@ -120,7 +120,7 @@ fn a_hand_built_file_is_read() {
     );
     fs::write(&path, file).unwrap();
     let (view, got) = load(&path);
-    assert_eq!(*view.paths, set(&["b", "c"]));
+    assert_eq!(view.paths, set(&["b", "c"]));
     assert!(!got.torn);
 }
 
@@ -198,13 +198,13 @@ fn round_trip() {
     for (change, want) in steps {
         write_change(&path, &mut writer, change);
         catch_up(&path, &mut follower).unwrap();
-        assert_eq!(*writer.paths, set(want));
-        assert_eq!(*follower.paths, set(want));
+        assert_eq!(writer.paths, set(want));
+        assert_eq!(follower.paths, set(want));
         assert_eq!(fresh(&path), set(want));
     }
     write_change(&path, &mut writer, Change::del(&["zz", "e"]));
     catch_up(&path, &mut follower).unwrap();
-    assert_eq!(*follower.paths, set(&["a", "b"]));
+    assert_eq!(follower.paths, set(&["a", "b"]));
     assert_eq!(fresh(&path), set(&["a", "b"]));
 }
 
@@ -232,7 +232,7 @@ fn escapes() {
     }
     let bytes = fs::read(&path).unwrap();
     assert_eq!(records(&bytes).len(), paths.len() + 1, "one line each, after the header");
-    assert_eq!(*view.paths, set(&paths));
+    assert_eq!(view.paths, set(&paths));
     assert_eq!(fresh(&path), set(&paths));
 
     fs::write(&path, encode(&paths).unwrap()).unwrap();
@@ -261,17 +261,17 @@ fn every_cut_of_the_last_line_is_torn() {
         fs::write(&path, &bytes).unwrap();
 
         let (view, got) = load(&path);
-        assert_eq!(*view.paths, without, "cut at {n}");
+        assert_eq!(view.paths, without, "cut at {n}");
         assert_eq!(got.torn, n > 0, "cut at {n}");
         let mut follower = at_head.clone();
         let got = catch_up(&path, &mut follower).unwrap();
-        assert_eq!(*follower.paths, without, "cut at {n}, following");
+        assert_eq!(follower.paths, without, "cut at {n}, following");
         assert_eq!(got.torn, n > 0, "cut at {n}, following");
         assert_eq!(fs::read(&path).unwrap(), bytes, "reading repairs nothing");
 
         append(&path, view.tail(), &Change::add(&["e"])).expect("append over a torn line");
         let (after, got) = load(&path);
-        assert_eq!(*after.paths, set(&["a", "b", "e"]), "cut at {n}");
+        assert_eq!(after.paths, set(&["a", "b", "e"]), "cut at {n}");
         assert!(!got.torn, "cut at {n}: the partial line is gone");
     }
 }
@@ -286,7 +286,7 @@ fn a_whole_last_line_with_a_bad_checksum_is_torn() {
     bytes.extend(last);
     fs::write(&path, &bytes).unwrap();
     let (view, got) = load(&path);
-    assert_eq!(*view.paths, set(&["a"]));
+    assert_eq!(view.paths, set(&["a"]));
     assert!(got.torn);
 }
 
@@ -398,7 +398,7 @@ fn a_view_that_meets_damage_keeps_what_it_had() {
     push_raw(&path, &bad);
     push_raw(&path, &add_line(&["after"]));
     assert_refused(&path, &mut view, "a bad line followed by a good one");
-    assert_eq!(*view.paths, set(&["a"]));
+    assert_eq!(view.paths, set(&["a"]));
 
     fs::write(&path, b"").unwrap();
     assert_refused(&path, &mut view, "a file emptied under a loaded view");
@@ -415,7 +415,7 @@ fn a_replaced_last_line_is_noticed() {
     fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
     let mut shorter = view.clone();
     catch_up(&path, &mut shorter).unwrap();
-    assert_eq!(*shorter.paths, set(&["a"]), "the file was cut back");
+    assert_eq!(shorter.paths, set(&["a"]), "the file was cut back");
 
     assert_eq!(add_line(&["cccc"]).len(), add_line(&["bbbb"]).len());
     push_raw(&path, &add_line(&["cccc"]));
@@ -423,8 +423,8 @@ fn a_replaced_last_line_is_noticed() {
     let (len, line) = (fs::metadata(&path).unwrap().len(), add_line(&["cccc"]).len() as u64);
     assert!(len >= 128, "the header probe is a full one");
     assert_eq!(got.bytes_read, 128 + line + len, "the header probe, the changed line, then the whole file");
-    assert_eq!(*view.paths, set(&["a", "cccc"]));
-    assert_eq!(*view.paths, fresh(&path));
+    assert_eq!(view.paths, set(&["a", "cccc"]));
+    assert_eq!(view.paths, fresh(&path));
 }
 
 #[test]
@@ -443,14 +443,14 @@ fn a_fold_is_noticed() {
     assert_ne!(epoch_of(&folded), old_epoch);
 
     assert!(catch_up(&path, &mut old).unwrap().reloaded);
-    assert_eq!(*old.paths, set(&["b", "c"]));
-    assert_eq!(*old.paths, fresh(&path));
+    assert_eq!(old.paths, set(&["b", "c"]));
+    assert_eq!(old.paths, fresh(&path));
 
     // Same paths, same length, same last line: only the epoch differs.
     let mut same = old.clone();
     fold(&path, &old).unwrap();
     assert!(catch_up(&path, &mut same).unwrap().reloaded);
-    assert_eq!(*same.paths, set(&["b", "c"]));
+    assert_eq!(same.paths, set(&["b", "c"]));
     write_change(&path, &mut same, Change::add(&["d"]));
     assert_eq!(fresh(&path), set(&["b", "c", "d"]));
 }
@@ -536,7 +536,7 @@ fn a_replaced_last_line_with_the_same_crc_is_noticed() {
     fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
     push_raw(&path, &other);
     catch_up(&path, &mut view).unwrap();
-    assert_eq!(*view.paths, set(&["a", "tmp/8bx30gkf"]));
+    assert_eq!(view.paths, set(&["a", "tmp/8bx30gkf"]));
 }
 
 #[test]
@@ -612,8 +612,8 @@ fn dead_lines_fold_at_once_and_creates_later() {
     assert_eq!(written, folded.len() as u64);
     catch_up(&path, &mut view).unwrap();
     assert!(!wants_fold(&view), "a folded file wants no fold");
-    assert_eq!(*view.paths, set(&refs(&live)));
-    assert_eq!(*view.paths, fresh(&path));
+    assert_eq!(view.paths, set(&refs(&live)));
+    assert_eq!(view.paths, fresh(&path));
     let lines = records(&folded);
     assert_eq!(lines.len(), 4, "a header and three lines for 2,500 paths");
     for json in &lines[1..] {
@@ -672,12 +672,12 @@ fn a_hand_built_mixed_record_is_read() {
     let (mut follower, _) = load(&path);
     push_raw(&path, framed(r#"{"add":["c"],"del":["a","zz"]}"#).as_bytes());
     catch_up(&path, &mut follower).expect("following a mixed record");
-    assert_eq!(*follower.paths, set(&["b", "c"]));
+    assert_eq!(follower.paths, set(&["b", "c"]));
     assert_eq!(fresh(&path), set(&["b", "c"]));
     // One empty list beside a full one is read, though no writer sends it.
     push_raw(&path, framed(r#"{"add":[],"del":["b"]}"#).as_bytes());
     catch_up(&path, &mut follower).expect("an empty list beside a full one");
-    assert_eq!(*follower.paths, set(&["c"]));
+    assert_eq!(follower.paths, set(&["c"]));
     assert_eq!(fresh(&path), set(&["c"]));
 }
 
@@ -696,8 +696,8 @@ fn mixed_records_round_trip() {
     for (change, want) in steps {
         write_change(&path, &mut writer, change);
         catch_up(&path, &mut follower).unwrap();
-        assert_eq!(*writer.paths, set(want));
-        assert_eq!(*follower.paths, set(want));
+        assert_eq!(writer.paths, set(want));
+        assert_eq!(follower.paths, set(want));
         assert_eq!(fresh(&path), set(want));
     }
 }
@@ -715,11 +715,11 @@ fn every_cut_of_a_mixed_last_line_loses_all_of_it() {
         let bytes = [&head[..], &last[..n]].concat();
         fs::write(&path, &bytes).unwrap();
         let (view, got) = load(&path);
-        assert_eq!(*view.paths, without, "cut at {n}");
+        assert_eq!(view.paths, without, "cut at {n}");
         assert_eq!(got.torn, n > 0, "cut at {n}");
         let mut follower = at_head.clone();
         catch_up(&path, &mut follower).unwrap();
-        assert_eq!(*follower.paths, without, "cut at {n}, following");
+        assert_eq!(follower.paths, without, "cut at {n}, following");
     }
     fs::write(&path, [&head[..], &last[..]].concat()).unwrap();
     assert_eq!(fresh(&path), set(&["b", "cc", "dd"]), "the whole line applies all of it");
@@ -841,6 +841,6 @@ fn growing_from_empty_folds_a_few_times() {
         }
     }
     assert!(folds >= 1, "never folded");
-    assert_eq!(*view.paths, set(&refs(&paths)));
+    assert_eq!(view.paths, set(&refs(&paths)));
     assert_eq!(fresh(&path), set(&refs(&paths)));
 }

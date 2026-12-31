@@ -2,16 +2,16 @@
 //! naming the file's epoch and how many bytes were written with it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::store::path_set::PathSet;
 use crate::store::{object_index_error, sync_dir, write_atomic};
 
 pub(crate) const OBJECT_LOG_FILE: &str = "objects.log";
@@ -98,7 +98,7 @@ struct Seen {
 
 #[derive(Clone, Default)]
 pub(crate) struct LogView {
-    pub paths: Arc<BTreeSet<String>>,
+    pub paths: PathSet,
     seen: Option<Seen>,
     /// What the live paths would take as one `add` line each.
     live: u64,
@@ -106,9 +106,53 @@ pub(crate) struct LogView {
     grown_above: u64,
 }
 
+/// What a view knows beside its paths: `live`, `grown_above`, and the epoch, end and last line read.
+#[cfg(test)]
+pub(crate) type ViewMarks = (u64, u64, Option<(String, u64, Option<(u64, [u8; 32])>)>);
+
 impl LogView {
+    #[cfg(test)]
+    pub(crate) fn marks(&self) -> ViewMarks {
+        let seen = self.seen.as_ref().map(|s| (s.epoch.clone(), s.end, s.last));
+        (self.live, self.grown_above, seen)
+    }
+
     pub(crate) fn tail(&self) -> LogTail {
-        LogTail { exists: self.seen.is_some(), end: self.seen.as_ref().map_or(0, |s| s.end) }
+        let epoch = self.seen.as_ref().map(|s| s.epoch.clone());
+        LogTail { epoch, end: self.seen.as_ref().map_or(0, |s| s.end) }
+    }
+
+    /// Take in the line this process appended at `tail`, as a catch-up would, without reading it.
+    /// `false`, with nothing changed, if the view has moved since or the file was written whole.
+    pub(crate) fn applied(&mut self, tail: &LogTail, change: &Change<'_>, appended: &Appended) -> bool {
+        let (Some(line), Some(seen)) = (&appended.line, &self.seen) else { return false };
+        if tail.epoch.as_deref() != Some(seen.epoch.as_str()) || tail.end != seen.end {
+            return false;
+        }
+        for p in change.add {
+            self.apply(Cow::Borrowed(p), true);
+        }
+        for p in change.del {
+            self.apply(Cow::Borrowed(p), false);
+        }
+        // The position moves last, as in `resume`: a view that stopped halfway reads the line again.
+        if let Some(seen) = &mut self.seen {
+            seen.last = Some((seen.end, Sha256::digest(line).into()));
+            seen.end += line.len() as u64;
+        }
+        true
+    }
+
+    /// One path of a record, keeping `live` with the set.
+    fn apply(&mut self, path: Cow<'_, str>, add: bool) {
+        if !add {
+            if self.paths.remove(path.as_ref()) {
+                self.live -= line_cost(&path);
+            }
+        } else if !self.paths.contains(path.as_ref()) {
+            self.live += line_cost(&path);
+            self.paths.insert(path.into_owned());
+        }
     }
 
     /// The file length past which a fold is due: dead lines dominate it, or what was appended has
@@ -127,15 +171,16 @@ pub(crate) struct CatchUp {
     pub torn: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct LogTail {
-    exists: bool,
+    /// The epoch of the file read; `None` if there was none.
+    epoch: Option<String>,
     end: u64,
 }
 
 impl LogTail {
     /// Where the next record goes.
-    pub(crate) fn end(self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.end
     }
 }
@@ -283,7 +328,7 @@ fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Catc
         }
     }
     let grown_above = base_end.saturating_add(header.base).saturating_add(FOLD_SLACK);
-    *view = LogView { paths: Arc::new(paths.into_iter().collect()), seen: Some(seen), live, grown_above };
+    *view = LogView { paths: paths.into_iter().collect(), seen: Some(seen), live, grown_above };
     Ok(CatchUp {
         bytes_read: buf.len() as u64,
         #[cfg(test)]
@@ -317,18 +362,8 @@ fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Re
     let mut ops = Vec::new();
     let from = seen.end;
     let torn = scan(path, rest, from, 0, &mut seen, &mut ops)?;
-    if !ops.is_empty() {
-        let paths = Arc::make_mut(&mut view.paths);
-        for (p, add) in ops {
-            if !add {
-                if paths.remove(p.as_ref()) {
-                    view.live -= line_cost(&p);
-                }
-            } else if !paths.contains(p.as_ref()) {
-                view.live += line_cost(&p);
-                paths.insert(p.into_owned());
-            }
-        }
+    for (p, add) in ops {
+        view.apply(p, add);
     }
     view.seen = Some(seen);
     Ok(Ok(CatchUp {
@@ -438,10 +473,37 @@ fn cut_back(file: &fs::File, end: u64) -> io::Result<()> {
     file.sync_data()
 }
 
-/// Write one change at `tail` and sync it, returning the bytes written. The caller holds the exclusive
-/// lock and has just caught up; the view is not touched.
+#[cfg(test)]
+type Hook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_APPEND: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `hook` once this thread's next appended line is in the file, before the writer goes on.
+#[cfg(test)]
+pub(crate) fn set_after_append(hook: Hook) {
+    AFTER_APPEND.set(Some(hook));
+}
+
+/// What one append wrote.
+pub(crate) struct Appended {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub bytes: u64,
+    /// The line added; `None` when the file was written whole.
+    line: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
 pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Result<u64> {
-    if !tail.exists {
+    append_line(path, tail, change).map(|a| a.bytes)
+}
+
+/// Write one change at `tail` and sync it. The caller holds the exclusive lock and has just caught up;
+/// the view is not touched.
+pub(crate) fn append_line(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Result<Appended> {
+    if tail.epoch.is_none() {
         // There is nothing to delete from a file that is not there.
         let bytes = encode(change.add)?;
         #[cfg(test)]
@@ -458,7 +520,7 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
                 path.display()
             );
         }
-        return Ok(bytes.len() as u64);
+        return Ok(Appended { bytes: bytes.len() as u64, line: None });
     }
     let line = encode_line(change)?;
     let mut file = fs::OpenOptions::new().write(true).open(path)?;
@@ -479,7 +541,11 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
             ),
         });
     }
-    Ok(line.len() as u64)
+    #[cfg(test)]
+    if let Some(hook) = AFTER_APPEND.take() {
+        hook();
+    }
+    Ok(Appended { bytes: line.len() as u64, line: Some(line) })
 }
 
 /// Whether the file is worth rewriting.

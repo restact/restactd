@@ -23,7 +23,7 @@
 
 use crate::auth::Principal;
 use crate::egress::{EgressError, MediatedResponse};
-use crate::telemetry::instruments;
+use crate::telemetry::instruments::{self, LabelValue};
 use crate::wasm_exec::{InvokeError, ScriptLimit};
 
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
@@ -906,11 +906,9 @@ pub(crate) fn mcp_call_tool_span() -> tracing::Span {
 // the metrics vocabulary the same way the span vocabulary above already
 // works). Every function below takes plain values (numbers, closed enums,
 // already-validated strings) and builds an attribute list from the consts
-// below — never a `restact.`-prefixed literal at a CALL site. Behind the
-// `otel` feature each named instrument is minted once (memoized, `OnceLock`-
-// guarded) through the process-global meter; without it every
-// `telemetry::metrics::*` function is a no-op, so nothing here branches on
-// the feature itself.
+// below — never a `restact.`-prefixed literal at a CALL site. The list lives
+// on the stack and borrows its values: `telemetry::metrics` copies them only
+// when an exporter runs, so nothing here branches on the `otel` feature.
 
 // ── §6-5 label keys D4 did not yet spell (plan §6 item 5; the D4 table edit
 // landing in this same change admits each on the metric signal) ──────────
@@ -1033,32 +1031,28 @@ fn status_class(status: u16) -> &'static str {
     }
 }
 
-fn attrs(pairs: &[(&'static str, Option<String>)]) -> Vec<(&'static str, String)> {
-    pairs.iter().filter_map(|(k, v)| v.clone().map(|v| (*k, v))).collect()
-}
-
 /// `http.server.request.duration` (tower layer): recorded once per request,
 /// on the way out — `http.route` and `url.scheme` are ABSENT exactly when
 /// the span's own fields are (D4's own rule, reused here).
 pub(crate) fn record_http_duration(
     method: &'static str,
     route: Option<&str>,
-    status: u16,
+    status: axum::http::StatusCode,
     scheme: Option<&'static str>,
     elapsed_secs: f64,
 ) {
-    let a = attrs(&[
-        (HTTP_REQUEST_METHOD, Some(method.to_string())),
-        (HTTP_ROUTE, route.map(str::to_string)),
-        (HTTP_RESPONSE_STATUS_CODE, Some(status.to_string())),
-        (URL_SCHEME, scheme.map(str::to_string)),
-    ]);
+    let a = [
+        (HTTP_REQUEST_METHOD, method.into()),
+        (HTTP_ROUTE, route.map_or(LabelValue::Absent, LabelValue::Borrowed)),
+        (HTTP_RESPONSE_STATUS_CODE, LabelValue::Borrowed(status.as_str())),
+        (URL_SCHEME, scheme.into()),
+    ];
     crate::telemetry::metrics::record_histogram(&instruments::HTTP_DURATION, elapsed_secs, &a);
 }
 
 /// `http.server.active_requests`: `delta` is `+1` on entry, `-1` on exit.
 pub(crate) fn record_http_active(delta: i64, method: &'static str, scheme: Option<&'static str>) {
-    let a = attrs(&[(HTTP_REQUEST_METHOD, Some(method.to_string())), (URL_SCHEME, scheme.map(str::to_string))]);
+    let a = [(HTTP_REQUEST_METHOD, method.into()), (URL_SCHEME, scheme.into())];
     crate::telemetry::metrics::add_updown(&instruments::HTTP_ACTIVE, delta, &a);
 }
 
@@ -1074,11 +1068,11 @@ pub(crate) fn record_invoke_duration_metric(
     elapsed_secs: f64,
 ) {
     let a = [
-        (VERB_ROUTE, route_pattern.to_string()),
-        (VERB_KIND, kind.to_string()),
-        (VERB_TIER, tier.to_string()),
-        (INVOKE_OUTCOME, outcome.as_str().to_string()),
-        (CALLER_KIND, caller_kind.to_string()),
+        (VERB_ROUTE, LabelValue::Borrowed(route_pattern)),
+        (VERB_KIND, kind.into()),
+        (VERB_TIER, tier.into()),
+        (INVOKE_OUTCOME, outcome.as_str().into()),
+        (CALLER_KIND, caller_kind.into()),
     ];
     crate::telemetry::metrics::record_histogram(&instruments::INVOKE_DURATION, elapsed_secs, &a);
 }
@@ -1086,7 +1080,7 @@ pub(crate) fn record_invoke_duration_metric(
 /// `restact.invoke.fuel` (D5's route view): recorded only at the request
 /// root (fuel is tracked for the whole tree, not per composed step).
 pub(crate) fn record_invoke_fuel_metric(route_pattern: &str, kind: &'static str, fuel_consumed: u64) {
-    let a = [(VERB_ROUTE, route_pattern.to_string()), (VERB_KIND, kind.to_string())];
+    let a = [(VERB_ROUTE, LabelValue::Borrowed(route_pattern)), (VERB_KIND, kind.into())];
     crate::telemetry::metrics::record_histogram(&instruments::INVOKE_FUEL, fuel_consumed as f64, &a);
 }
 
@@ -1108,7 +1102,7 @@ fn isolation_posture() -> &'static str {
 /// `restact.invoke.inflight`: `delta` is `+1` on acquiring the blocking-pool
 /// permit, `-1` on release (`invoke.rs`'s `run_wasm_blocking`).
 pub(crate) fn record_invoke_inflight(delta: i64) {
-    let a = [(STORE_BACKEND_ISOLATION_KEY, isolation_posture().to_string())];
+    let a = [(STORE_BACKEND_ISOLATION_KEY, isolation_posture().into())];
     crate::telemetry::metrics::add_updown(&instruments::INVOKE_INFLIGHT, delta, &a);
 }
 // `restact.isolation` reuses no existing const (it names a RESOURCE
@@ -1118,7 +1112,7 @@ pub(crate) const STORE_BACKEND_ISOLATION_KEY: &str = "restact.isolation";
 
 /// `restact.worker.spawn.duration`: alongside every [`record_worker_exit`].
 pub(crate) fn record_worker_spawn_duration(exit: WorkerExit, elapsed_secs: f64) {
-    let a = [(WORKER_EXIT, exit.as_str().to_string())];
+    let a = [(WORKER_EXIT, exit.as_str().into())];
     crate::telemetry::metrics::record_histogram(&instruments::WORKER_SPAWN_DURATION, elapsed_secs, &a);
 }
 
@@ -1127,9 +1121,9 @@ pub(crate) fn record_worker_spawn_duration(exit: WorkerExit, elapsed_secs: f64) 
 /// `Result` the same call site already has.
 pub(crate) fn record_store_op_duration(backend: &'static str, op: &'static str, outcome_ok: bool, elapsed_secs: f64) {
     let a = [
-        (STORE_BACKEND, backend.to_string()),
-        (STORE_OP, op.to_string()),
-        (STORE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
+        (STORE_BACKEND, backend.into()),
+        (STORE_OP, op.into()),
+        (STORE_OUTCOME, if outcome_ok { "ok" } else { "error" }.into()),
     ];
     crate::telemetry::metrics::record_histogram(&instruments::STORE_OP_DURATION, elapsed_secs, &a);
 }
@@ -1219,7 +1213,7 @@ pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
 }
 
 pub(crate) fn record_events_published(class: EventsTopicClass) {
-    let a = [(EVENTS_TOPIC_CLASS, class.as_str().to_string())];
+    let a = [(EVENTS_TOPIC_CLASS, class.as_str().into())];
     crate::telemetry::metrics::add_counter(&instruments::EVENTS_PUBLISHED, 1, &a);
 }
 
@@ -1227,7 +1221,7 @@ pub(crate) fn record_events_published(class: EventsTopicClass) {
 /// carries — always `topic_class=gap` (D5: the only source is a subscriber's
 /// own lag notice, never a real publish).
 pub(crate) fn record_events_dropped(n: u64) {
-    let a = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().to_string())];
+    let a = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().into())];
     crate::telemetry::metrics::add_counter(&instruments::EVENTS_DROPPED, n, &a);
 }
 
@@ -1251,7 +1245,7 @@ impl ScheduleOutcome {
 }
 
 pub(crate) fn record_schedule_fired(outcome: ScheduleOutcome) {
-    let a = [(SCHEDULE_OUTCOME, outcome.as_str().to_string())];
+    let a = [(SCHEDULE_OUTCOME, outcome.as_str().into())];
     crate::telemetry::metrics::add_counter(&instruments::SCHEDULE_FIRED, 1, &a);
 }
 
@@ -1309,10 +1303,10 @@ pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((route_pattern.to_string(), caller_kind));
     let a = [
-        (LIFECYCLE_OP, op.as_str().to_string()),
-        (LIFECYCLE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
-        (CALLER_KIND, caller_kind.to_string()),
-        (VERB_ROUTE, route_pattern.to_string()),
+        (LIFECYCLE_OP, op.as_str().into()),
+        (LIFECYCLE_OUTCOME, if outcome_ok { "ok" } else { "error" }.into()),
+        (CALLER_KIND, caller_kind.into()),
+        (VERB_ROUTE, LabelValue::Borrowed(route_pattern)),
     ];
     crate::telemetry::metrics::add_counter(&instruments::VERB_LIFECYCLE, 1, &a);
 }
@@ -1329,10 +1323,7 @@ pub(crate) static LIFECYCLE_CALLERS: std::sync::Mutex<Vec<(String, &'static str)
 /// D4's never-list, never an operator-configured value). `status` is `None`
 /// for a refusal that never reached an upstream response.
 pub(crate) fn record_egress_call(outcome: EgressOutcome, status: Option<u16>, elapsed_secs: f64) {
-    let a = attrs(&[
-        (EGRESS_OUTCOME, Some(outcome.as_str().to_string())),
-        (EGRESS_STATUS_CLASS, status.map(status_class).map(str::to_string)),
-    ]);
+    let a = [(EGRESS_OUTCOME, outcome.as_str().into()), (EGRESS_STATUS_CLASS, status.map(status_class).into())];
     crate::telemetry::metrics::add_counter(&instruments::EGRESS_CALLS, 1, &a);
     crate::telemetry::metrics::record_histogram(&instruments::EGRESS_DURATION, elapsed_secs, &a);
 }
@@ -1344,7 +1335,7 @@ pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
     if n == 0 {
         return;
     }
-    let a = [(EGRESS_DIRECTION, direction.to_string())];
+    let a = [(EGRESS_DIRECTION, direction.into())];
     crate::telemetry::metrics::add_counter(&instruments::EGRESS_BYTES, n, &a);
 }
 
@@ -1356,8 +1347,7 @@ pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
 /// `llm.rs`'s `LlmError` IS `EgressError` (`type LlmError = EgressError`), so
 /// [`egress_outcome`]'s classification already covers it.
 pub(crate) fn record_llm_call(provider: Option<&'static str>, outcome: EgressOutcome) {
-    let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string())];
-    a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
+    let a = [(LLM_OUTCOME, outcome.as_str().into()), (LLM_PROVIDER, provider.into())];
     crate::telemetry::metrics::add_counter(&instruments::LLM_CALLS, 1, &a);
 }
 
@@ -1370,8 +1360,8 @@ pub(crate) fn record_llm_tokens(
     if n == 0 {
         return;
     }
-    let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string()), (LLM_DIRECTION, direction.to_string())];
-    a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
+    let a =
+        [(LLM_OUTCOME, outcome.as_str().into()), (LLM_DIRECTION, direction.into()), (LLM_PROVIDER, provider.into())];
     crate::telemetry::metrics::add_counter(&instruments::LLM_TOKENS, n, &a);
 }
 
@@ -1379,7 +1369,7 @@ pub(crate) fn record_llm_tokens(
 /// mechanism — a request with no credential increments nothing, so this is
 /// called ONLY when a credential was presented, successfully or not).
 pub(crate) fn record_auth_decision(mechanism: Option<&'static str>, outcome: &'static str) {
-    let a = attrs(&[(AUTH_MECHANISM, mechanism.map(str::to_string)), (AUTH_OUTCOME, Some(outcome.to_string()))]);
+    let a = [(AUTH_MECHANISM, mechanism.into()), (AUTH_OUTCOME, outcome.into())];
     crate::telemetry::metrics::add_counter(&instruments::AUTH_DECISIONS, 1, &a);
 }
 
@@ -1394,10 +1384,10 @@ pub(crate) fn record_auth_decision(mechanism: Option<&'static str>, outcome: &'s
 /// (rather than inlined into both callers) so the counting logic has one
 /// body.
 fn record_policy_decision(decision_allow: bool, reason: Option<PolicyDenyReason>) {
-    let a = attrs(&[
-        (POLICY_DECISION, Some(if decision_allow { "allow".to_string() } else { "deny".to_string() })),
-        (POLICY_REASON, reason.map(PolicyDenyReason::as_str).map(str::to_string)),
-    ]);
+    let a = [
+        (POLICY_DECISION, if decision_allow { "allow" } else { "deny" }.into()),
+        (POLICY_REASON, reason.map(PolicyDenyReason::as_str).into()),
+    ];
     crate::telemetry::metrics::add_counter(&instruments::POLICY_DECISIONS, 1, &a);
 }
 
@@ -1410,7 +1400,7 @@ pub(crate) fn record_guest_log_dropped(reason: &str, n: u64) {
         "size" => "size",
         _ => return, // defensive: guest_log.rs never produces another value
     };
-    let a = [(GUEST_LOG_REASON, reason.to_string())];
+    let a = [(GUEST_LOG_REASON, reason.into())];
     crate::telemetry::metrics::add_counter(&instruments::GUEST_LOG_DROPPED, n, &a);
 }
 
@@ -1449,7 +1439,7 @@ pub(crate) fn record_blob_reclaimed(backend: &'static str, path: BlobReclaimPath
     if freed.blobs == 0 {
         return;
     }
-    let a = [(STORE_BACKEND, backend.to_string()), (STORE_BLOB_PATH, path.as_str().to_string())];
+    let a = [(STORE_BACKEND, backend.into()), (STORE_BLOB_PATH, path.as_str().into())];
     crate::telemetry::metrics::add_counter(&instruments::STORE_BLOB_RECLAIMED, freed.blobs, &a);
     crate::telemetry::metrics::add_counter(&instruments::STORE_BLOB_RECLAIMED_BYTES, freed.bytes, &a);
 }

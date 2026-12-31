@@ -80,7 +80,7 @@ This is the smallest point on the filesystem store (one route, no objects): 12.5
 | Read the request | 0.07 ms | The request |
 | Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
 | Build the executor | 3.29 ms | Partly, as below |
-| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.28 ms | The store's contents |
+| &nbsp;&nbsp;Open the store (deployment manifest, page-token key; measured when it also read an empty object index) | 0.28 ms | The store's contents |
 | &nbsp;&nbsp;Wasmtime engine and instance pool set-up (a worker no longer builds a pool, see below), the rest of the executor build | 2.97 ms | Nothing |
 | &nbsp;&nbsp;Registry restore (list deployments) | 0.03 ms | The deployment set |
 | Invoke | 1.45 ms | The request |
@@ -117,20 +117,27 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, or once creates have outgrown the part last rewritten, one request [rewrites the index](storage.md#the-object-index).
 
-The filesystem store loads that index on every isolated call, so the load grows with the number of stored objects. It was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with the earlier index format.
+On the filesystem store, an isolated call loads that index before the verb starts if the verb might need it, and that load grows with the number of stored objects. A call skips it, and stays flat as objects are added, only when its verb is uploaded and can use neither objects, nor other verbs, nor a model:
+
+- A component skips it if it imports no `object` interface, declares no calls and has no `llm` grant.
+- A JavaScript or Python verb is granted `object` unless you deploy it with `object=deny`. It skips the load only with that flag, no declared calls and no `llm` grant.
+
+Every other verb pays for the load, even when a call only reads one object by its path. The load isn't counted toward `wall_ms`, but it does count toward `RESTACT_WORKER_TIMEOUT_MS` and the request's own deadline.
+
+The load was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with every call loading the index, in an earlier format, so read them as the cost of a call that needs it.
 
 PostgreSQL loads no index. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 
 ##### The exit wait
 
-After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store, it measured between 25 and 81 ms.
+After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store and the index loaded, it measured between 25 and 81 ms.
 
 Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) or 230 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 47 and 72 MB and 23 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
 
 #### Sizing with process isolation
 
 - Count the deployed routes. The call cost follows them whether they share one component or each has its own.
-- On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
+- On the filesystem store, a large object count adds to every isolated call whose verb [can need the index](#stored-objects). If you have many such calls and store more than about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
 - With 100 routes or 100 components, a call stayed under about 22 ms at p50 (23 ms at p99) on either store. If you plan to deploy thousands of routes or components, benchmark your own verbs first.
 
 ### Cold start
@@ -214,7 +221,7 @@ Set `BENCH_WORKDIR` to a directory on disk. Otherwise the data may be on tmpfs, 
 
 ### Isolation start-up against deployment and object counts
 
-`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. The table adds a `startup` column, the time from the parent's `spawn` returning to the worker's first stamp (loader, `main`, telemetry set-up), derived from the two sides' lines, and a `lines_dropped` count of phase lines that reached the log damaged. Every point runs warm, because seeding leaves the store in the page cache, so the filesystem figures are not a cold start after a reboot. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build. One axis can run alone, for example `BENCH_AXES=digests ./scripts/bench-isolation.sh RESULTS_DIR`; the script header lists the axes and the other knobs. The PostgreSQL leg needs `BENCH_BACKENDS="fs pg"` and `BENCH_PG_BIN`, the path of a host built with `--features postgres`. A large point can be seeded once and measured on later runs: `BENCH_STORE=DIR` keeps each point's store (filesystem points under `DIR`, PostgreSQL points in a docker volume the script names), and `BENCH_SEED_ONLY=1` with it seeds without measuring. The [envelope](#process-isolation-envelope) above comes from this script.
+`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. The table adds a `startup` column, the time from the parent's `spawn` returning to the worker's first stamp (loader, `main`, telemetry set-up), derived from the two sides' lines, and a `lines_dropped` count of phase lines that reached the log damaged. Every point runs warm, because seeding leaves the store in the page cache, so the filesystem figures are not a cold start after a reboot. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build. One axis can run alone, for example `BENCH_AXES=digests ./scripts/bench-isolation.sh RESULTS_DIR`; the script header lists the axes and the other knobs. The PostgreSQL leg needs `BENCH_BACKENDS="fs pg"` and `BENCH_PG_BIN`, the path of a host built with `--features postgres`. A large point can be seeded once and measured on later runs: `BENCH_STORE=DIR` keeps each point's store (filesystem points under `DIR`, PostgreSQL points in a docker volume the script names), and `BENCH_SEED_ONLY=1` with it seeds without measuring. The default verb uses no objects, so the `objects` axis shows a call that skips the object index. To include the load, set `BENCH_WASM` to a component that imports the `object` interface. The [envelope](#process-isolation-envelope) above comes from this script, run when every call loaded the index.
 
 ## Sizing
 

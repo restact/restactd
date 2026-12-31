@@ -23,7 +23,10 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod path_set;
 mod rule_files;
+
+use path_set::PathSet;
 
 use crate::policy::{
     parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, PublishList, Subject,
@@ -1450,7 +1453,7 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 /// `get_attrs` is injected so this core does not depend on either backend's storage
 /// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
 fn query_path_ordered_resume(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1539,7 +1542,7 @@ fn note_prefix_pass() {
 /// (any cursor value stays correct here). With a `limit`, `PageSelector::offer` enforces
 /// the cursor and keeps only the page's rows; with none, `finish_query` does both.
 fn query_full_prefix_scan(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1653,7 +1656,7 @@ impl<'a> PageSelector<'a> {
 /// `MemStore` and `FsStore` call through, so they can never diverge on WHEN the fast
 /// path is safe to take (only on HOW they read `get_attrs`).
 fn query_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -1670,23 +1673,19 @@ pub(crate) const INTERNAL_KEYS: (&str, &str) = ("@", "A");
 /// The paths of `index` under `prefix` that [`Store::page_keys`] gives, after `after` and before `before`. An
 /// internal key is one of them only when the prefix names it: the range they fill is stepped over, not walked.
 fn paths_under<'a>(
-    index: &'a BTreeSet<String>,
+    index: &'a PathSet,
     prefix: &'a str,
     after: Option<&'a str>,
     before: Option<&'a str>,
 ) -> impl DoubleEndedIterator<Item = &'a String> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
-    // `range` panics on a start past its end.
     let span = |from: &'a str, to: Option<&'a str>| {
         let to = to.into_iter().chain(before).min();
-        let (start, at) = match after {
-            Some(a) if a >= from => (Excluded(a), a),
-            _ => (Included(from), from),
+        let start = match after {
+            Some(a) if a >= from => Excluded(a),
+            _ => Included(from),
         };
-        match to {
-            Some(to) if at >= to => std::collections::btree_set::Range::default(),
-            to => index.range::<str, _>((start, to.map_or(Unbounded, Excluded))),
-        }
+        index.range::<str, _>((start, to.map_or(Unbounded, Excluded)))
     };
     let (own, rest) = INTERNAL_KEYS;
     let (first, second) = match prefix.is_empty() {
@@ -1699,7 +1698,7 @@ fn paths_under<'a>(
 /// [`Store::page_keys`] over a sorted path `index`: path order takes the keys from the index, property order
 /// passes over the prefix.
 fn keys_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
@@ -1711,7 +1710,7 @@ fn keys_over_index(
 
 /// Path order, either way: no record is read unless there is a predicate to judge.
 fn path_keys(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
 ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
@@ -1749,7 +1748,7 @@ fn path_keys(
 
 /// Property order: one pass, keeping the keys of the first rows after the cursor and one record at a time.
 fn ordered_keys(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     q: &Query,
     col: &str,
     mut get_attrs: impl FnMut(&str) -> io::Result<Record>,
@@ -2210,7 +2209,7 @@ pub(crate) fn check_probe_deadline() -> io::Result<()> {
 
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     prefix: &str,
     owner: Option<&str>,
     bound: usize,
@@ -2256,7 +2255,7 @@ pub(crate) fn children_steps_take() -> usize {
 /// after `/`), so the cost is the children plus the child segments that have descendants, never the
 /// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
 fn children_over_index(
-    index: &BTreeSet<String>,
+    index: &PathSet,
     parent: &str,
     after: Option<&str>,
     limit: usize,
@@ -3045,6 +3044,11 @@ pub trait Store: Send + Sync {
     /// internal `@shared/<def>` key when the cascade prunes one.
     fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
+    /// Read now what a call's object operations need of the path index, because its wall-clock limit counts from
+    /// when the verb starts. Only an isolation worker's store has anything left to read. A fault is answered by the
+    /// operation that needs the index. A wrapper of a worker's store has to forward it.
+    fn prepare_index(&self) {}
+
     /// The per-owner object cap this store enforces (`None`: no cap), fixed when it was opened. The
     /// host reads it to refuse a creation early and to hand a worker the same value. No trait
     /// default: every store and wrapper decides.
@@ -3148,7 +3152,7 @@ pub trait Store: Send + Sync {
     /// store reads those. A property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record, of
     /// which `FsStore` builds only the order and filter members.
     fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
-        let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
+        let index: PathSet = self.list_objects()?.into_iter().collect();
         keys_over_index(&index, q, |p| self.get_attrs(p).map(Record::from))
     }
 
@@ -3823,7 +3827,7 @@ pub struct MemStore {
     /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
     /// reading `attrs` directly and stays documented UNORDERED.
-    index: Mutex<BTreeSet<String>>,
+    index: Mutex<PathSet>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
     /// The identity key, its id and the mode the data was written under (ADR-0173 D3); `wipe_all` leaves all three.
@@ -3851,9 +3855,9 @@ impl MemStore {
     /// The indexed paths under `prefix`, copied so that the index lock is not held while attrs are read:
     /// a delete takes the attrs lock before this one. Those of the whole store hold the host's own keys only
     /// where `internal` asks for them.
-    fn index_under(&self, prefix: &str, internal: bool) -> BTreeSet<String> {
+    fn index_under(&self, prefix: &str, internal: bool) -> PathSet {
         let index = self.index.lock_safe();
-        let under: BTreeSet<String> = if internal && prefix.is_empty() {
+        let under: PathSet = if internal && prefix.is_empty() {
             index.clone()
         } else {
             paths_under(&index, prefix, None, None).take_while(|p| p.starts_with(prefix)).cloned().collect()
@@ -3923,7 +3927,7 @@ impl MemStore {
                 }
                 None => {
                     rows.remove(*key);
-                    index.remove(*key);
+                    index.remove(key);
                 }
             }
         }
@@ -4351,7 +4355,7 @@ impl Store for MemStore {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
         let lo = format!("{prefix}/");
-        let window: BTreeSet<String> = self
+        let window: PathSet = self
             .index
             .lock_safe()
             .range(lo.clone()..)
@@ -4456,9 +4460,13 @@ pub struct FsStore {
     /// same whole-file pattern as the deployments manifest.
     regs_path: PathBuf,
     regs: Mutex<HashMap<String, RegistrationRecord>>,
+    /// Set while a worker has not read `registrations.json`; [`FsStore::loaded_regs`] reads it. Changed under `regs`.
+    regs_unread: std::sync::atomic::AtomicBool,
     /// Delegation grants (`grants.json`, ADR-0109) — the same whole-file pattern.
     grants_path: PathBuf,
     grants: Mutex<HashMap<String, GrantRecord>>,
+    /// As `regs_unread`, for `grants.json`.
+    grants_unread: std::sync::atomic::AtomicBool,
     /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
     /// is atomic (temp + rename) and each object maps to its own file, so a torn
     /// read/write is impossible; the read-modify-write *cycle* is serialized by
@@ -4508,6 +4516,8 @@ pub struct FsStore {
     index_gen: std::sync::atomic::AtomicU64,
     /// An isolation worker's handle: a torn last line may be another process's unfinished write.
     worker: bool,
+    /// The one load of the index a worker makes ([`Store::prepare_index`]).
+    worker_index: std::sync::Once,
     /// Whether this handle may rewrite the log ([`FsStore::with_folding`]).
     folds: bool,
     /// Whether the view last read wants a fold, so that asking costs no lock.
@@ -4908,6 +4918,22 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How long a worker's index load on this thread takes at least.
+    pub(crate) static INDEX_LOAD_DELAY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn read_regs(path: &Path) -> io::Result<HashMap<String, RegistrationRecord>> {
+    let records = read_manifest_or_refuse::<RegistrationRecord>(path, "registrations")?;
+    Ok(records.into_iter().map(|r| (r.id.clone(), r)).collect())
+}
+
+fn read_grants(path: &Path) -> io::Result<HashMap<String, GrantRecord>> {
+    let records = read_manifest_or_refuse::<GrantRecord>(path, "grants")?;
+    Ok(records.into_iter().map(|r| (r.id.clone(), r)).collect())
+}
+
 impl FsStore {
     /// Open (creating if needed) a store rooted at `root`, loading any existing
     /// manifest.
@@ -4931,10 +4957,10 @@ impl FsStore {
         Self::open_inner(root.into(), None, None, false, false)
     }
 
-    /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.log`
-    /// belongs to the server alone: a worker logs it once to stderr and starts with an empty view. Every
-    /// write then takes the slow path, which reads the log under the lock and refuses; list and query read
-    /// it too and error.
+    /// `open_with_object_cap` for an isolation worker, which reads `objects.log` and `registrations.json` only for a
+    /// call that needs them ([`Store::prepare_index`]), so that no other call pays for their size. A verb saved under
+    /// a delegation needs its grant, so `grants.json` is read, and refused if damaged, where one is deployed. Damage to
+    /// `objects.log` keeps the server from starting, never a worker ([`Self::load_worker_index`]).
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
         Self::open_inner(root.into(), objects, storage, true, false)
     }
@@ -4943,7 +4969,7 @@ impl FsStore {
         root: PathBuf,
         object_cap: Option<u64>,
         storage_cap: Option<u64>,
-        tolerate_damaged_index: bool,
+        worker: bool,
         finish_wipe: bool,
     ) -> io::Result<Self> {
         let blobs_dir = root.join("blobs");
@@ -5003,21 +5029,17 @@ impl FsStore {
         // at the dir exactly as `FsStore::open` first found it — creating
         // those side effects before the refusal would falsify that premise. A
         // missing manifest file is unchanged by this move: still "no records".
-        let mut manifests_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_manifests"));
+        let mut manifests_phase = worker.then(|| crate::phase_timing::worker("store_manifests"));
         let manifest: HashMap<String, DeploymentRecord> =
             read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
                 .into_iter()
                 .map(|r| (r.route.clone(), r))
                 .collect();
-        let regs: HashMap<String, RegistrationRecord> =
-            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-        let grants: HashMap<String, GrantRecord> = read_manifest_or_refuse::<GrantRecord>(&grants_path, "grants")?
-            .into_iter()
-            .map(|r| (r.id.clone(), r))
-            .collect();
+        let regs = if worker { HashMap::new() } else { read_regs(&regs_path)? };
+        // Code saved under a delegation asks for its grant when it runs, and a hook's answer comes after the write
+        // that fires it, so a file that cannot be read has to fail the call before it starts.
+        let grants_unread = worker && manifest.values().all(|r| r.delegation.stamp.is_none());
+        let grants = if grants_unread { HashMap::new() } else { read_grants(&grants_path)? };
         if let Some(p) = manifests_phase.as_mut() {
             p.note(format_args!("deployments={}", manifest.len()));
         }
@@ -5054,8 +5076,10 @@ impl FsStore {
             manifest: Mutex::new(manifest),
             regs_path,
             regs: Mutex::new(regs),
+            regs_unread: std::sync::atomic::AtomicBool::new(worker),
             grants_path,
             grants: Mutex::new(grants),
+            grants_unread: std::sync::atomic::AtomicBool::new(grants_unread),
             state_dir,
             rule_files: Default::default(),
             log_path,
@@ -5072,7 +5096,8 @@ impl FsStore {
             identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_gen: std::sync::atomic::AtomicU64::new(0),
-            worker: tolerate_damaged_index,
+            worker,
+            worker_index: std::sync::Once::new(),
             folds: false,
             fold_due: Default::default(),
             fold_above: Default::default(),
@@ -5118,7 +5143,9 @@ impl FsStore {
             #[cfg(test)]
             wipe_fault: Default::default(),
         };
-        store.load_index_at_open()?;
+        if !worker {
+            store.load_index_at_open()?;
+        }
         // Off for a worker, which may open beside a running wipe, and for a command that only reports.
         if finish_wipe {
             store.finish_interrupted_wipe()?;
@@ -5296,30 +5323,67 @@ impl FsStore {
 
     /// Read the log once at open, so a damaged one refuses the boot.
     fn load_index_at_open(&self) -> io::Result<()> {
-        let mut phase = self.worker.then(|| crate::phase_timing::worker("store_index"));
-        match self.catch_up_unlocked(true) {
-            Ok(paths) => {
-                if let Some(p) = phase.as_mut() {
-                    p.note(format_args!("objects={}", paths.len()));
-                }
-            }
-            Err(e) if self.worker => {
-                // A tracing event on stderr: a worker's stdout carries nothing but its response.
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
-                );
-            }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("refusing to open the store: {e}. Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
-                ));
-            }
-        }
+        self.catch_up_unlocked(true).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("refusing to open the store: {e}. Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
+            )
+        })?;
         // The first listing reads the file again: another handle may have written since.
         self.index.lock_safe().generation = None;
         Ok(())
+    }
+
+    /// In a worker, load the index unless [`Store::prepare_index`] did; a server has read it at open. A call that
+    /// gets here unprepared pays for the load out of its verb's wall-clock limit, hence the warning.
+    fn load_index_in_worker(&self) {
+        if self.worker && !self.worker_index.is_completed() {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: a worker read the object index at its first use, so the time counts toward the verb's wall-clock limit"
+            );
+            self.load_worker_index();
+        }
+    }
+
+    /// Read the log, once. The caller holds no index lock, because this read grows with the store and would hold up
+    /// every other writer. Damage is logged here and leaves the view empty: every write then takes the slow path, which reads
+    /// the log under the lock and refuses, and a listing or a query reads it too and errors.
+    fn load_worker_index(&self) {
+        self.worker_index.call_once(|| {
+            #[cfg(test)]
+            std::thread::sleep(INDEX_LOAD_DELAY.get());
+            let mut phase = crate::phase_timing::worker("store_index");
+            match self.catch_up_unlocked(false) {
+                Ok(paths) => phase.note(format_args!("objects={}", paths.len())),
+                // A tracing event on stderr: a worker's stdout carries nothing but its response.
+                Err(e) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
+                ),
+            }
+            self.index.lock_safe().generation = None;
+        });
+    }
+
+    /// The registrations held in memory, read from disk first where a worker has not yet.
+    fn loaded_regs(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, RegistrationRecord>>> {
+        let mut map = self.regs.lock_safe();
+        if self.regs_unread.load(std::sync::atomic::Ordering::Relaxed) {
+            *map = read_regs(&self.regs_path)?;
+            self.regs_unread.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(map)
+    }
+
+    /// As [`Self::loaded_regs`], for the grants.
+    fn loaded_grants(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, GrantRecord>>> {
+        let mut map = self.grants.lock_safe();
+        if self.grants_unread.load(std::sync::atomic::Ordering::Relaxed) {
+            *map = read_grants(&self.grants_path)?;
+            self.grants_unread.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(map)
     }
 
     /// Let this handle rewrite the log. Only the server asks: a command beside it would take the file over.
@@ -5392,6 +5456,12 @@ impl FsStore {
     pub(crate) fn index_bytes(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
+    }
+
+    /// The index view as it stands, without catching it up.
+    #[cfg(test)]
+    pub(crate) fn index_view(&self) -> object_log::LogView {
+        self.index.lock_safe().log.clone()
     }
 
     /// Make the write of the counts file fail (or work again).
@@ -5521,10 +5591,15 @@ impl FsStore {
         let done = object_log::catch_up(&self.log_path, &mut view.log)?;
         #[cfg(test)]
         self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
+        self.stamp_view(view, generation);
+        Ok(done)
+    }
+
+    /// Stamp a view just brought up to the file, and note whether it wants a fold.
+    fn stamp_view(&self, view: &mut IndexView, generation: u64) {
         view.generation = Some(generation);
         self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
         self.fold_above.store(view.log.fold_above(), std::sync::atomic::Ordering::Relaxed);
-        Ok(done)
     }
 
     /// Once per position: a write that appends nothing leaves the line in place.
@@ -5545,7 +5620,7 @@ impl FsStore {
     /// Catch up without the index lock, which the caller must not hold. A writer part-way can read as
     /// damage, so a failure is tried again under the shared lock. `at_boot`: no writer is at work, so a
     /// torn line is reported.
-    fn catch_up_unlocked(&self, at_boot: bool) -> io::Result<Arc<BTreeSet<String>>> {
+    fn catch_up_unlocked(&self, at_boot: bool) -> io::Result<PathSet> {
         let read = |view: &mut IndexView| {
             let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
             let done = self.catch_up_view(view, generation)?;
@@ -5562,7 +5637,8 @@ impl FsStore {
     }
 
     /// The object-path index for a listing: the view while its stamp holds, else caught up from disk.
-    pub(crate) fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
+    pub(crate) fn index_for_read(&self) -> io::Result<PathSet> {
+        self.load_index_in_worker();
         {
             let view = self.index.lock_safe();
             if view.generation == Some(self.index_gen.load(std::sync::atomic::Ordering::Acquire)) {
@@ -5664,7 +5740,7 @@ impl FsStore {
     fn index_record(&self, change: Change<'_>) -> io::Result<()> {
         let (tail, add, del) = {
             let view = self.index.lock_safe();
-            let listed = |p: &&str| view.log.paths.contains(*p);
+            let listed = |p: &&str| view.log.paths.contains(p);
             let add: Vec<&str> = change.add.iter().copied().filter(|p| !listed(p)).collect();
             let del: Vec<&str> = change.del.iter().copied().filter(listed).collect();
             (view.log.tail(), add, del)
@@ -5679,16 +5755,21 @@ impl FsStore {
             self.fail_index_cut.load(std::sync::atomic::Ordering::Relaxed),
             self.fail_index_whole.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let appended = object_log::append(&self.log_path, tail, &change);
+        let appended = object_log::append_line(&self.log_path, tail.clone(), &change);
         #[cfg(test)]
         object_log::set_append_fault(false, false, false);
         // Moved after a failure too: a listing may have applied a line that was then cut back.
         let generation = self.bump_index_gen();
-        let _written = appended?;
+        let appended = appended?;
         #[cfg(test)]
-        self.index_bytes.1.fetch_add(_written, std::sync::atomic::Ordering::Relaxed);
-        // The record is stored: if this read fails, the stale stamp makes the next one try again.
-        let _ = self.catch_up_view(&mut self.index.lock_safe(), generation);
+        self.index_bytes.1.fetch_add(appended.bytes, std::sync::atomic::Ordering::Relaxed);
+        let mut view = self.index.lock_safe();
+        if view.log.applied(&tail, &change, &appended) {
+            self.stamp_view(&mut view, generation);
+        } else {
+            // The record is stored: if this read fails, the stale stamp makes the next one try again.
+            let _ = self.catch_up_view(&mut view, generation);
+        }
         Ok(())
     }
 
@@ -6203,6 +6284,7 @@ impl FsStore {
         // bytes (review M-perf4). The deployments manifest stays pretty.
         let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
         let new = RowKey::of(attrs);
+        self.load_index_in_worker();
         // A repeat write that moves no count, no blob and no charge, and adds no index entry, needs no
         // exclusive lock (the common case). It holds the lock shared so that no writer that does move
         // one is between its read of the row and its write.
@@ -6293,6 +6375,7 @@ impl FsStore {
         }
         let rows = final_rows(writes);
         let deletes = rows.iter().any(|(_, a)| a.is_none());
+        self.load_index_in_worker();
         // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
         // lock (as `put_row`).
         {
@@ -6868,7 +6951,7 @@ impl Store for FsStore {
         Ok(())
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
-        let mut map = self.regs.lock_safe();
+        let mut map = self.loaded_regs()?;
         // Same tripwire as `put_deployment` — `registrations.json` has the
         // identical whole-file-manifest shape and the identical risk (F-2).
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
@@ -6884,7 +6967,7 @@ impl Store for FsStore {
         self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
-        let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
+        let mut v: Vec<RegistrationRecord> = self.loaded_regs()?.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
@@ -6892,7 +6975,7 @@ impl Store for FsStore {
         Ok(None)
     }
     fn delete_registration(&self, id: &str) -> io::Result<()> {
-        let mut map = self.regs.lock_safe();
+        let mut map = self.loaded_regs()?;
         if !map.contains_key(id) {
             return Ok(());
         }
@@ -6904,7 +6987,7 @@ impl Store for FsStore {
         Ok(())
     }
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         // Same tripwire as `put_registration` — `grants.json` is the same
         // whole-file manifest shape.
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
@@ -6923,7 +7006,7 @@ impl Store for FsStore {
         prune_limit: usize,
         cap: usize,
     ) -> io::Result<Option<usize>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
         if live >= cap {
             return Ok(None);
@@ -6947,7 +7030,7 @@ impl Store for FsStore {
         rotation: Option<&SecretRotation>,
     ) -> io::Result<Option<GrantRecord>> {
         // The check and the write happen under the same lock `delete_grant` takes.
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(None);
         }
@@ -6965,7 +7048,7 @@ impl Store for FsStore {
         Ok(Some(out))
     }
     fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         let Some(id) =
             map.values().find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash)).map(|g| g.id.clone())
         else {
@@ -6983,7 +7066,7 @@ impl Store for FsStore {
         Ok(Some(before))
     }
     fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(false);
         }
@@ -7000,10 +7083,10 @@ impl Store for FsStore {
         Ok(true)
     }
     fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
-        Ok(self.grants.lock_safe().get(id).cloned())
+        Ok(self.loaded_grants()?.get(id).cloned())
     }
     fn delete_all_grants(&self) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
         let next = HashMap::new();
         self.write_grants(&next)?;
@@ -7017,7 +7100,7 @@ impl Store for FsStore {
         now: u64,
         patch: &GrantPatch,
     ) -> io::Result<Option<GrantRecord>> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.get(id).is_some_and(|g| g.subject == subject && g.is_live(now)) {
             return Ok(None);
         }
@@ -7033,12 +7116,12 @@ impl Store for FsStore {
         Ok(Some(out))
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
-        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        let mut v: Vec<GrantRecord> = self.loaded_grants()?.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
     fn delete_grant(&self, id: &str) -> io::Result<()> {
-        let mut map = self.grants.lock_safe();
+        let mut map = self.loaded_grants()?;
         if !map.contains_key(id) {
             return Ok(());
         }
@@ -7087,6 +7170,7 @@ impl Store for FsStore {
         self.batch_ops(&ops)
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        self.load_index_in_worker();
         let _guard = self.index_lock()?;
         self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
@@ -7122,6 +7206,11 @@ impl Store for FsStore {
         self.maybe_fold();
         unlisted
     }
+    fn prepare_index(&self) {
+        if self.worker {
+            self.load_worker_index();
+        }
+    }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
     }
@@ -7156,8 +7245,11 @@ impl Store for FsStore {
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // A completed isolation-worker write always bumps the stamp (see the comment above
-        // `ObjectIndexFault`). Sorted (BTreeSet).
-        Ok(self.index_for_read()?.iter().cloned().collect())
+        // `ObjectIndexFault`). Sorted.
+        let index = self.index_for_read()?;
+        let mut paths = Vec::with_capacity(index.len());
+        paths.extend(index.iter().cloned());
+        Ok(paths)
     }
 
     /// Ordered query over the sorted object index. A path-ordered
@@ -7218,6 +7310,7 @@ impl Store for FsStore {
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
+        self.load_index_in_worker();
         let index = self.catch_up_unlocked(false)?;
         self.maybe_fold();
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p).map(Record::from))
@@ -7273,11 +7366,11 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments") {
                 *manifest = v.into_iter().map(|r| (r.route.clone(), r)).collect();
             }
-            if let Ok(v) = read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations") {
-                *regs = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            if let Ok(v) = read_regs(&self.regs_path) {
+                *regs = v;
             }
-            if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
-                *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            if let Ok(v) = read_grants(&self.grants_path) {
+                *grants = v;
             }
             // The listing must not outlive rows that were set aside, by this call or an earlier one.
             if gone || had_mark {
@@ -9230,7 +9323,7 @@ mod tests {
                 // A repeat write to an existing path doesn't duplicate the index entry.
                 s.put_attrs("counters/1", &a).unwrap();
                 s.put_attrs("@shared/counters/{id}", &a).unwrap();
-                // Sorted (BTreeSet iteration order).
+                // Sorted.
                 assert_eq!(s.list_objects().unwrap(), vec!["@shared/counters/{id}", "counters/1", "docs/intro"]);
                 // The index lives at objects.log.
                 assert!(dir.path().join("objects.log").exists());
@@ -10412,6 +10505,77 @@ mod tests {
             grant: None,
             outcome: Default::default(),
         }
+    }
+
+    /// An isolation worker uses neither file while no verb was saved under a delegation, so it opens without them; what does ask reads the file first, and
+    /// a write never puts an empty list over it.
+    #[test]
+    fn a_worker_leaves_registrations_and_grants_unread_until_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sch-1")).unwrap();
+        s.put_grant(&grant_fixture("g-1")).unwrap();
+        let worker = || FsStore::open_for_worker(dir.path(), None, None).unwrap();
+        let regs = |s: &FsStore| s.registrations().unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let grants = |s: &FsStore| s.grants().unwrap().into_iter().map(|g| g.id).collect::<Vec<_>>();
+
+        let w = worker();
+        w.put_registration(&sample_registration("sch-2")).unwrap();
+        w.put_grant(&grant_fixture("g-2")).unwrap();
+        let fresh = FsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            (regs(&fresh), grants(&fresh)),
+            (vec!["sch-1".into(), "sch-2".into()], vec!["g-1".into(), "g-2".into()])
+        );
+        let w = worker();
+        assert_eq!(regs(&w), ["sch-1", "sch-2"]);
+        assert_eq!(w.grant("g-1").unwrap().map(|g| g.id).as_deref(), Some("g-1"));
+        let w = worker();
+        w.delete_registration("sch-2").unwrap();
+        w.delete_grant("g-2").unwrap();
+        let fresh = FsStore::open(dir.path()).unwrap();
+        assert_eq!((regs(&fresh), grants(&fresh)), (vec!["sch-1".to_string()], vec!["g-1".to_string()]));
+
+        for file in ["registrations.json", "grants.json"] {
+            let path = dir.path().join(file);
+            let good = fs::read(&path).unwrap();
+            fs::write(&path, b"[{").unwrap();
+            assert!(FsStore::open(dir.path()).is_err(), "{file}: the server opened over a damaged file");
+            let w = worker();
+            let (reads, writes) = match file {
+                "grants.json" => (w.grants().err(), w.put_grant(&grant_fixture("g-3")).err()),
+                _ => (w.registrations().err(), w.put_registration(&sample_registration("sch-3")).err()),
+            };
+            for e in [reads, writes] {
+                assert!(e.is_some_and(|e| e.to_string().contains("is corrupt")), "{file}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"[{", "{file}: a damaged file was changed");
+            fs::write(&path, good).unwrap();
+        }
+    }
+
+    /// A verb saved under a delegation is refused, or a hook skipped, by what its grant says, so a worker that cannot
+    /// read the grants fails before the call starts.
+    #[test]
+    fn a_worker_reads_the_grants_at_open_where_a_verb_was_saved_under_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_grant(&grant_fixture("g-1")).unwrap();
+        s.put_deployment(&sample_deployment("things:poke")).unwrap();
+        let worker = || FsStore::open_for_worker(dir.path(), None, None);
+        let path = dir.path().join("grants.json");
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, b"[{").unwrap();
+        worker().expect("no verb needs a grant");
+
+        let mut stamped = sample_deployment("things:sweep");
+        let by = DelegatedWrite { grant: "g-1".into(), actor: "bob".into(), subject: "alice".into() };
+        stamped.delegation.stamp = Some(by);
+        s.put_deployment(&stamped).unwrap();
+        let e = worker().err().expect("opened over grants a verb needs");
+        assert!(e.to_string().contains("is corrupt"), "{e}");
+        fs::write(&path, good).unwrap();
+        assert!(worker().unwrap().grant("g-1").unwrap().is_some());
     }
 
     /// ADR-0047: `wipe_all` returns the store to a freshly-opened state — blobs,
@@ -12912,7 +13076,7 @@ mod scan_deadline_tests {
 
     type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
 
-    fn index() -> BTreeSet<String> {
+    fn index() -> PathSet {
         (0..10).map(|i| format!("s/r{i:02}")).collect()
     }
 
@@ -12920,7 +13084,7 @@ mod scan_deadline_tests {
     /// scan's result and how many reads it made.
     fn run_held(
         q: Query,
-        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Record>) -> Scanned,
+        scan: impl FnOnce(&PathSet, &Query, &mut dyn FnMut(&str) -> io::Result<Record>) -> Scanned,
     ) -> (Scanned, usize) {
         let deadline = Instant::now() + Duration::from_millis(300);
         let q = Query { deadline: Some(deadline), ..q };
@@ -12997,7 +13161,7 @@ mod page_key_tests {
             "p/b" => long("3"),
             _ => long("2"),
         };
-        let index: BTreeSet<String> = ["p/a", "p/b", "p/c"].iter().map(|p| p.to_string()).collect();
+        let index: PathSet = ["p/a", "p/b", "p/c"].iter().map(|p| p.to_string()).collect();
         for (limit, listed, more) in [(3, vec!["p/a", "p/c"], false), (1, vec!["p/a"], true)] {
             let q = Query {
                 prefix: "p/".into(),

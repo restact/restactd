@@ -10,20 +10,23 @@ use crate::egress::secret_refused;
 use crate::http_verb::webhook::keys::KeyRefusal;
 use crate::http_verb::webhook::schemes::Reason;
 use crate::http_verb::webhook::verify::{
-    lookup_refused, AuditReason, DeliveryOutcome, AUDIT_DROPPED_COUNTER, DELIVERIES_COUNTER,
+    self, lookup_refused, AuditLimiter, AuditReason, DeliveryOutcome, AUDIT_DROPPED_COUNTER, DELIVERIES_COUNTER,
 };
 use crate::secret_lookup::{NotBound, Refused};
 use crate::telemetry::facade::{
     self, BlobReclaimPath, EgressOutcome, EventsTopicClass, InvokeOutcome, LifecycleOp, PolicyDenyReason,
     ScheduleOutcome, WorkerExit,
 };
-use crate::telemetry::instruments::{check, render_json, render_markdown_table, Instrument, Kind, Label, ALL};
+use crate::telemetry::instruments::{
+    check, render_json, render_markdown_table, Instrument, Kind, Label, LabelValue, ALL,
+};
 use crate::wasm_exec::{InvokeError, VerbKind};
 
 const BEGIN: &str = "<!-- metrics-table:begin -->\n";
 const END: &str = "<!-- metrics-table:end -->";
 const UNDECLARED: &str = "undeclared.key";
 const NOT_A_VALUE: &str = "not-a-value";
+const HTTP_OK: axum::http::StatusCode = axum::http::StatusCode::OK;
 
 fn repo_file(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
@@ -60,6 +63,10 @@ fn type_name(kind: Kind) -> &'static str {
 /// Every declared label, each with a value its set admits.
 fn all_labels(i: &Instrument) -> Vec<(&'static str, String)> {
     i.labels().iter().map(|l| (l.key(), l.values().first().copied().unwrap_or("x").to_string())).collect()
+}
+
+fn borrowed<'a>(labels: &'a [(&'static str, String)]) -> Vec<(&'static str, LabelValue<'a>)> {
+    labels.iter().map(|(k, v)| (*k, LabelValue::Borrowed(v))).collect()
 }
 
 #[test]
@@ -298,15 +305,15 @@ fn a_refused_lookup_is_labelled_by_the_codes_own_words_and_never_by_a_name() {
 #[test]
 fn the_check_accepts_a_correct_recording() {
     for i in ALL {
-        assert_eq!(check(i, i.kind(), &all_labels(i)), Ok(()), "{}: every label", i.name());
+        assert_eq!(check(i, i.kind(), &borrowed(&all_labels(i))), Ok(()), "{}: every label", i.name());
         let always: Vec<_> =
             all_labels(i).into_iter().filter(|(k, _)| i.labels().iter().any(|l| l.key() == *k && l.always())).collect();
-        assert_eq!(check(i, i.kind(), &always), Ok(()), "{}: the always labels alone", i.name());
+        assert_eq!(check(i, i.kind(), &borrowed(&always)), Ok(()), "{}: the always labels alone", i.name());
         for l in i.labels() {
             for v in l.values() {
                 let mut attrs = all_labels(i);
                 attrs.iter_mut().filter(|(k, _)| *k == l.key()).for_each(|a| a.1 = v.to_string());
-                assert_eq!(check(i, i.kind(), &attrs), Ok(()), "{} {}={v}", i.name(), l.key());
+                assert_eq!(check(i, i.kind(), &borrowed(&attrs)), Ok(()), "{} {}={v}", i.name(), l.key());
             }
         }
     }
@@ -319,27 +326,74 @@ fn the_check_refuses_what_the_table_does_not_declare() {
         let name = i.name();
         let mut extra = all_labels(i);
         extra.push((UNDECLARED, "x".to_string()));
-        assert!(check(i, i.kind(), &extra).is_err(), "{name}: undeclared key accepted");
+        assert!(check(i, i.kind(), &borrowed(&extra)).is_err(), "{name}: undeclared key accepted");
         for kind in [Kind::Counter, Kind::Histogram, Kind::UpDownCounter, Kind::Gauge] {
             if kind != i.kind() {
-                assert!(check(i, kind, &all_labels(i)).is_err(), "{name}: {kind:?} accepted");
+                assert!(check(i, kind, &borrowed(&all_labels(i))).is_err(), "{name}: {kind:?} accepted");
             }
         }
         for l in i.labels() {
             if l.always() {
                 let attrs: Vec<_> = all_labels(i).into_iter().filter(|(k, _)| *k != l.key()).collect();
-                assert!(check(i, i.kind(), &attrs).is_err(), "{name}: missing {} accepted", l.key());
+                assert!(check(i, i.kind(), &borrowed(&attrs)).is_err(), "{name}: missing {} accepted", l.key());
                 missing += 1;
             }
             if !l.values().is_empty() {
                 let mut attrs = all_labels(i);
                 attrs.iter_mut().filter(|(k, _)| *k == l.key()).for_each(|a| a.1 = NOT_A_VALUE.to_string());
-                assert!(check(i, i.kind(), &attrs).is_err(), "{name}: {} outside its set accepted", l.key());
+                assert!(check(i, i.kind(), &borrowed(&attrs)).is_err(), "{name}: {} outside its set accepted", l.key());
                 closed += 1;
             }
         }
     }
     assert!(missing > 0 && closed > 0, "control: the table has always labels and closed sets");
+}
+
+/// Every recording function the host has, called once or more. `limiter` admits no audit line.
+fn record_everything(limiter: &AuditLimiter) {
+    let freed = crate::store::Reclaimed { blobs: 1, bytes: 2 };
+    let span = tracing::Span::none();
+    facade::record_http_active(1, "GET", Some("http"));
+    facade::record_http_duration("GET", Some("/act/{*path}"), HTTP_OK, Some("http"), 0.1);
+    facade::record_http_active(-1, "GET", Some("http"));
+    facade::record_invoke_duration_metric("ws/{id}:x", "function", "js", InvokeOutcome::Ok, "user", 0.1);
+    facade::record_invoke_fuel_metric("ws/{id}:x", "function", 7);
+    facade::record_invoke_inflight(1);
+    facade::record_worker_spawn_duration(WorkerExit::Ok, 0.1);
+    facade::record_store_op_duration("mem", "put", true, 0.1);
+    facade::record_events_published(EventsTopicClass::Object);
+    facade::record_events_dropped(1);
+    facade::record_schedule_fired(ScheduleOutcome::Ok);
+    facade::record_lifecycle(LifecycleOp::Upload, true, "user", "metric-work/{id}:x");
+    facade::record_egress_call(EgressOutcome::Ok, Some(200), 0.1); // two instruments
+    facade::record_egress_bytes("in", 1);
+    let provider = crate::llm::REGISTERED_PROVIDERS.first().copied();
+    facade::record_llm_call(provider, EgressOutcome::Ok);
+    facade::record_llm_tokens(provider, EgressOutcome::Ok, "in", 1);
+    facade::record_auth_decision(Some("oidc"), "ok");
+    facade::record_policy_allow(&span);
+    facade::record_policy_deny(&span, PolicyDenyReason::Policy);
+    facade::record_guest_log_dropped("rate", 1);
+    facade::record_blob_reclaimed("fs", BlobReclaimPath::Boot, &freed); // two instruments
+    verify::record(limiter, "r", "github", DeliveryOutcome::Accepted, AuditReason::NoReason, None);
+    assert!(!limiter.admit(AuditReason::TooLarge), "control: the limiter counts a dropped line");
+}
+
+/// With metrics off (no `otel` build, or no exporter) a recording builds no label list and copies no
+/// label value, whatever the instrument. No lib test installs an exporter.
+#[test]
+fn no_recording_builds_a_label_list_while_metrics_are_off() {
+    use crate::telemetry::metrics::work::take;
+
+    let clock = std::sync::Arc::new(crate::quota::InstantClock);
+    let limiter = AuditLimiter::new(0, std::time::Duration::from_secs(60), clock);
+    take();
+    record_everything(&limiter);
+    let work = take();
+    let recorded: BTreeSet<_> = work.recorded.into_iter().collect();
+    let table: BTreeSet<_> = ALL.iter().filter(|i| i.kind() != Kind::Gauge).map(|i| i.name()).collect();
+    assert_eq!(recorded, table, "every instrument but the gauge, which reads a count at collection, is recorded");
+    assert_eq!((work.label_lists, work.owned_labels), (0, 0));
 }
 
 /// The recording functions apply the check themselves, with or without `otel`.
@@ -349,7 +403,8 @@ fn a_wrong_recording_panics_in_a_debug_build() {
     use crate::telemetry::metrics;
     let counter = find(concat!("restact", ".events.published"));
     let good = all_labels(counter);
-    let bad = [(UNDECLARED, "x".to_string())];
+    let good = borrowed(&good);
+    let bad = [(UNDECLARED, "x".into())];
     let refused = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
     assert!(refused(&|| metrics::add_counter(counter, 1, &bad)), "add_counter took an undeclared key");
     assert!(refused(&|| metrics::record_histogram(counter, 1.0, &good)), "record_histogram took a counter");
