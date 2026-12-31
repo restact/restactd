@@ -1356,6 +1356,48 @@ fn an_entry_the_servers_pool_refuses_never_reaches_a_worker() {
     }
 }
 
+/// An entry the server's pool refuses is neither kept nor sent from memory, however often it is asked for.
+fn an_entry_the_servers_pool_refuses_is_never_kept_in_memory() {
+    let wat = "(component (core module $m (table 1 funcref) (table 1 funcref)) (core instance (instantiate $m)))";
+    let bytes = wat::parse_str(wat).unwrap();
+    let mut r = rig(2);
+    r.seed(&bytes);
+    // Settled, so that only the refusal can keep it out of memory.
+    settle(&r, &bytes);
+    let on_demand = r.server();
+    let _ = ask_ok(&r, &on_demand, &bytes);
+    assert!(on_demand.stats().hot_bytes > 0, "without a pool this entry is kept");
+
+    r.lazy.engine = crate::wasm_exec::WasmtimeExecutor::small_pool_engine(512 * 1024 * 1024);
+    let (blob, _) = blob_of(&bytes);
+    let s = r.server();
+    for class in [AskClass::First, AskClass::Reload, AskClass::First] {
+        let a = s.answer(&hex_of(&bytes), class, "alice", soon(), &blob);
+        let st = s.stats();
+        assert_eq!((st.hot_bytes, st.memo_hits), (0, 0), "{class:?}: {st:?}");
+        assert!(matches!(a, Answer::Failed(_)), "{class:?}: {a:?}");
+        assert_eq!(st.opens, 1, "{class:?}: {st:?}");
+    }
+}
+
+/// An accepted entry is not opened again when it is answered from memory or read again.
+fn an_entry_kept_in_memory_is_opened_once() {
+    let r = rig(2);
+    let bytes = wat_unique(42);
+    r.seed(&bytes);
+    settle(&r, &bytes);
+    let s = r.server();
+    let _ = ask_ok(&r, &s, &bytes);
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((counts(&s), s.stats().opens), ((1, 1, 1), 1));
+    let path = r.entry_path(&bytes);
+    let copy = path.with_extension("copy");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    let _ = ask_ok(&r, &s, &bytes);
+    assert_eq!((counts(&s), s.stats().opens), ((2, 2, 1), 1));
+}
+
 /// The server opens a digest's entry once, not at every hit, and not once for each asker of a burst.
 fn a_digest_is_opened_by_the_server_once() {
     let mut r = rig(2);
@@ -1391,6 +1433,8 @@ fn artifact_accessor_hit_miss_boot_key_and_errors() {
         a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing,
         a_busy_compile_is_failed_busy_with_retry_after,
         an_entry_the_servers_pool_refuses_never_reaches_a_worker,
+        an_entry_the_servers_pool_refuses_is_never_kept_in_memory,
+        an_entry_kept_in_memory_is_opened_once,
         a_digest_is_opened_by_the_server_once,
     );
 }
