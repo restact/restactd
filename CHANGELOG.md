@@ -7,6 +7,12 @@ All notable changes to this project are recorded here. The format follows
 
 Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.5
+
+This is what changed for users, operators and embedding programs since that candidate.
+
+- No verb changes a list of names that only the `list` member of the object's own `$policy` names with `prop:`. Such a write or removal is refused `403` `forbidden`, as it already was for the policy's other lists. Change the list with a `PUT` of the object.
+
 ### Changed since v0.1.0-rc.4
 
 This is what changed for users, operators and embedding programs since that candidate.
