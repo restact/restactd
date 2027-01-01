@@ -48,7 +48,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::store::{RegistrationRecord, Store};
 use crate::sync::LockExt;
@@ -137,6 +138,18 @@ pub trait Coordinator: Send + Sync {
     /// connection (the body's `Store` writes go through the pool while the lock is
     /// held → cluster-wide mutual exclusion), released after `body` returns.
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError>;
+
+    /// [`with_locks`](Self::with_locks) that gives up at `until`: `false`, and `body` did not run. The default
+    /// waits as `with_locks` does.
+    fn with_locks_until(
+        &self,
+        keys: &[&str],
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let _ = until;
+        self.with_locks(keys, body).map(|()| true)
+    }
 
     /// [`with_locks`](Self::with_locks) on `exclusive`, also holding each key of `shared` against
     /// exclusive holders only. A key in both lists is exclusive. Both lists are one acquisition in
@@ -280,6 +293,29 @@ impl LockStripes {
     fn at(&self, i: usize) -> &Arc<Mutex<()>> {
         &self.stripes[i]
     }
+
+    /// The stripes of `keys`, each once, in the one order every holder takes them in.
+    fn ordered(&self, keys: &[&str]) -> Vec<usize> {
+        let mut stripes: Vec<usize> = keys.iter().map(|k| self.stripe_index(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        stripes
+    }
+}
+
+/// `attempt` until it answers or `until` passes, pausing a little longer after each miss.
+fn retry_until<T>(until: Option<Instant>, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut pause = Duration::from_micros(50);
+    loop {
+        if let Some(found) = attempt() {
+            return Some(found);
+        }
+        if until.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(5));
+    }
 }
 
 /// The default single-node coordinator: a fixed array of striped per-key locks
@@ -320,11 +356,28 @@ impl Coordinator for InProcessCoordinator {
         // hash to the same stripe must take that stripe once, and the global sorted
         // order keeps acquisition deadlock-free even when a write set's keys collide
         // on a stripe (the `persist_atomic` pattern). Guards held across `body`.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| self.stripes.stripe_index(k)).collect();
-        stripes.sort_unstable();
-        stripes.dedup();
+        let stripes = self.stripes.ordered(keys);
         let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes.at(i).lock_safe()).collect();
         body()
+    }
+
+    fn with_locks_until(
+        &self,
+        keys: &[&str],
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let mut guards = Vec::new();
+        for i in self.stripes.ordered(keys) {
+            let taken = retry_until(until, || match self.stripes.at(i).try_lock() {
+                Ok(g) => Some(g),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            });
+            let Some(guard) = taken else { return Ok(false) };
+            guards.push(guard);
+        }
+        body().map(|()| true)
     }
 
     fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
@@ -604,6 +657,24 @@ impl FileLockCoordinator {
         lock_file_exclusive(&file)?;
         Ok(StripeLock { file })
     }
+
+    /// [`acquire`](Self::acquire) that gives up at `until`, with `None`.
+    fn acquire_until(&self, i: usize, until: Option<Instant>) -> io::Result<Option<StripeLock>> {
+        let file = self.open_stripe_file(&self.stripe_path(i))?;
+        let taken = retry_until(until, || match try_lock_file_exclusive(&file) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            other => Some(other),
+        });
+        match taken {
+            Some(locked) => locked.map(|()| Some(StripeLock { file })),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The error for a write lock that could not be taken at all.
+fn stripe_unavailable(i: usize, e: &io::Error) -> InvokeError {
+    InvokeError::Trap(format!("cross-process write lock (stripe {i}) unavailable: {e}"))
 }
 
 impl Coordinator for FileLockCoordinator {
@@ -627,9 +698,7 @@ impl Coordinator for FileLockCoordinator {
         // opposite order cannot deadlock, and DEDUPED because `flock` is per
         // open-file-description — one stripe taken twice would block on itself forever,
         // with no self-deadlock detection to save us.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| self.inner.stripes.stripe_index(k)).collect();
-        stripes.sort_unstable();
-        stripes.dedup();
+        let stripes = self.inner.stripes.ordered(keys);
         let mut guards: Vec<StripeLock> = Vec::with_capacity(stripes.len());
         for i in stripes {
             match self.acquire(i) {
@@ -637,14 +706,30 @@ impl Coordinator for FileLockCoordinator {
                 // Fail the write rather than run `body` unprotected: an unlocked write
                 // is the corruption this coordinator exists to prevent. Guards taken so
                 // far drop here, releasing what we held.
-                Err(e) => {
-                    return Err(InvokeError::Trap(format!("cross-process write lock (stripe {i}) unavailable: {e}")))
-                }
+                Err(e) => return Err(stripe_unavailable(i, &e)),
             }
         }
         let result = body();
         drop(guards);
         result
+    }
+
+    fn with_locks_until(
+        &self,
+        keys: &[&str],
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let mut guards = Vec::new();
+        for i in self.inner.stripes.ordered(keys) {
+            let Some(guard) = self.acquire_until(i, until).map_err(|e| stripe_unavailable(i, &e))? else {
+                return Ok(false);
+            };
+            guards.push(guard);
+        }
+        let result = body();
+        drop(guards);
+        result.map(|()| true)
     }
 
     fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {

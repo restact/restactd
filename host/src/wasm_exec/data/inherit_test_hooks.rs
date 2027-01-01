@@ -12,6 +12,12 @@ pub(crate) enum Point {
     HolderVerdict,
     /// In a bound `get` of `name`, before it resolves again what stands in place of a value the call removed.
     RemovedName,
+    /// In a `get` of a `shared` name, after the store said nothing is at the path and before the shared value is
+    /// read.
+    AbsentShared,
+    /// Between the read of an object's row and the read of a `shared` value judged by it (`name` is empty where
+    /// a call loads both).
+    BetweenRowAndShared,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
