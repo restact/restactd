@@ -613,15 +613,15 @@ att_own_refusals() {
   st="$(awk 'NR==1{print $2}' "$HDR")"
   [ "$st" = 401 ] && ok "[$p] a bad bearer is still 401" || bad "[$p] a bad bearer wanted 401, got '$st'"
   grep -qi '^www-authenticate: *bearer' "$HDR" && ok "[$p] ...with WWW-Authenticate: Bearer" || bad "[$p] 401 lost WWW-Authenticate"
-  # A runner-minted cpu-budget stays attested: 429 with Retry-After and its own code.
+  # A runner-minted cpu-budget stays attested: 429 and its own code, with no Retry-After, since the same call costs the same again.
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ while(true){} }' \
     "$B/act/modules?verb=$p:spin&kind=action&lang=text/javascript&exec=public&wall_ms=30000" || { bad "[$p] spin deploy failed"; return; }
   body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/act/$p:spin")"
   st="$(awk 'NR==1{print $2}' "$HDR")"
   [ "$st" = 429 ] && ok "[$p] a runner-minted cpu-budget is still 429" || bad "[$p] spin wanted 429, got '$st' ($body)"
   case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] spin not named cpu-budget ($body)" ;; esac
-  grep -qi '^retry-after:' "$HDR" && ok "[$p] ...with Retry-After" || bad "[$p] cpu-budget 429 lost Retry-After"
-  # The same spin in Python is metered by the host: still 429 cpu-budget with Retry-After.
+  grep -qi '^retry-after:' "$HDR" && bad "[$p] cpu-budget 429 carries Retry-After" || ok "[$p] ...with no Retry-After"
+  # The same spin in Python is metered by the host: still 429 cpu-budget with no Retry-After.
   if [ -f "$PY_RUNNER" ]; then
     curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    while True:\n        pass' \
       "$B/act/modules?verb=$p:pyspin&kind=action&lang=text/x-python&exec=public&wall_ms=30000" || { bad "[$p] pyspin deploy failed"; return; }
@@ -629,7 +629,7 @@ att_own_refusals() {
     st="$(awk 'NR==1{print $2}' "$HDR")"
     [ "$st" = 429 ] && ok "[$p] a Python spin is 429" || bad "[$p] pyspin wanted 429, got '$st' ($body)"
     case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] pyspin not named cpu-budget ($body)" ;; esac
-    grep -qi '^retry-after:' "$HDR" && ok "[$p] ...with Retry-After" || bad "[$p] python cpu-budget 429 lost Retry-After"
+    grep -qi '^retry-after:' "$HDR" && bad "[$p] python cpu-budget 429 carries Retry-After" || ok "[$p] ...with no Retry-After"
   fi
   # A real host refusal a script passes up keeps its code and status: a call the verb never declared
   # is refused not-declared (403) by the host, and the verb lets it propagate.

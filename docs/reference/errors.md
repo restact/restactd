@@ -42,19 +42,24 @@ content-type: application/problem+json
 Check the response headers before retrying.
 
 - A `401` carries `WWW-Authenticate: Bearer`.
-- A `408`, a compute-budget `429`, a `429` for a full anonymous share or a
-  `429` for a caller’s schedule or subscription writes in progress can all
-  indicate a short wait. So can a `503` for a full request-body or response
-  budget, a `409` `request-in-flight`, a `503` when the store couldn’t claim
-  a key or delivery, or a `503` when a store or lock refused a management
-  request. When repeating the request is safe and can succeed, the server
-  sends `Retry-After: 1`, advising you to wait one second.
+- A `408`, a `429` for a full anonymous share or a `429` for a caller’s
+  schedule or subscription writes in progress can all indicate a short wait.
+  So can a `503` for a full request-body or response budget, a `409`
+  `request-in-flight`, a `503` when the store couldn’t claim a key or
+  delivery, or a `503` when a store or lock refused a management request. When
+  repeating the request is safe and can succeed, the server sends
+  `Retry-After: 1`, advising you to wait one second.
 - A `504` carries no retry delay. The request hit a deadline that may apply
   again on retry, for example when a stored component is still compiling
   on first use.
 - A quota `429` gives the seconds remaining in the quota window. The server
   omits `Retry-After` if waiting won’t help, as with a lifetime cap, storage
   quota or object count limit.
+- A `429` for a call that met a limit of its own carries no retry delay. The
+  call, or its whole call tree, used up its compute budget (`cpu-budget`) or
+  made more model calls than one request may (`llm-calls-exceeded`), and the
+  same call does so again. Give the verb more fuel, or make the call smaller.
+- Repeat a `429` only when it carries `Retry-After`.
 
 A body over a size limit is always a `413` problem document on the REST routes.
 
