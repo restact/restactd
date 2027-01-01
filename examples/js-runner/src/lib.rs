@@ -664,7 +664,8 @@ impl<'js> IntoJs<'js> for JsQueryPage {
         for (i, row) in self.0.objects.into_iter().enumerate() {
             let props = Object::new(ctx.clone())?;
             for (k, v) in row.properties {
-                props.set(k, pv_to_js(ctx, v)?)?;
+                // Defined, not assigned: an assignment to `__proto__` creates no property.
+                props.prop(k, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
             }
             let o = Object::new(ctx.clone())?;
             o.set("path", row.path)?;
