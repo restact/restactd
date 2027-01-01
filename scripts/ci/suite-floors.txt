@@ -28,7 +28,7 @@ pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
 postgres-test.sh 820 9
 publish-policy-test.sh 382 2
-py-parity-test.sh 390 2
+py-parity-test.sh 389 2
 query-test.sh 364 5
 quota-deploy-test.sh 63 0
 quota-test.sh 411 15
