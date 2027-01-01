@@ -13,7 +13,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > up in `tools/list` immediately — the "write it, deploy it, call it" forge
 > loop, without leaving the MCP session. The same server also has `get_verb`
 > (descriptor, policy, and with `source: true` the source text),
-> `verb_history`, `rollback_verb` (`sha256`, plus `sourceSha256` and
+> `verb_history`, `get_verb_access` (which definition a path runs and whether the
+> caller may run it; needs `verb-access-read`), `rollback_verb` (`sha256`, plus `sourceSha256` and
 > `sourceMediaType` from the history entry for a source verb),
 > `set_verb_policy` (`read`/`execute`/`write`/`invokerVia` only; an absent key keeps its
 > value) and `set_verb_props` (an array); the last two need the operator's

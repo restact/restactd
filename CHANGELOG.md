@@ -23,6 +23,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - Under `RESTACT_ISOLATION=process` the server keeps the compiled components in use in memory, up to 64 MiB besides the script runners, so a repeated call no longer reads and verifies the cache entry each time. An entry whose cache file was removed or changed is not served from memory.
 - A JavaScript verb starts faster: the runner builds `obj`, `caller`, `console` and the other host globals when a script first uses them. In a test, a small verb that uses none took about 7 % less time per call in process.
 - `THIRD-PARTY-LICENSES.txt` names the crates that the Rust standard library is built with, and carries the licence texts they add.
+- `GET /act/<object>:<verb>/access` (feature `verb-access-read`, always advertised) says which definition a path runs, its kind, whether it runs as its owner or learns who called, and whether the caller may read and run it, so a client knows before it calls. A caller who may only run the verb gets the answer too; one who may do neither gets what `…/meta` answers. The `restact mcp` bridge lists a read tool, `get_verb_access`, when the host advertises the token ([HTTP API](docs/http-api.md#your-own-access-to-a-verb)).
 
 ### Changed since v0.1.0-rc.3
 
