@@ -302,6 +302,20 @@ enum ReplaceKind {
 /// compiles under the scheduler; the commit never compiles under its locks.
 pub(crate) const WRITE_RACE_DETAIL: &str = "the verb changed while this write was being prepared; retry";
 
+/// A rollback or a policy write stores a verb again. One removed since its plan stays removed on a route that
+/// takes no new verb (ADR-0234).
+fn refuse_restoring_removed(
+    route: &str,
+    stamp: &crate::store::StampCtx,
+    prior: Option<&DeploymentRecord>,
+) -> std::result::Result<(), DeployError> {
+    let restores = stamp.rollback_of.is_some() || matches!(stamp.authored, crate::store::Authored::Nothing);
+    if restores && prior.is_none() && crate::write_rules::hidden_route(route) {
+        return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+    }
+    Ok(())
+}
+
 impl PreparedReplace {
     /// A component compiled (or refused) under the scheduler from the bytes whose sha256 is `sha256`.
     pub(crate) fn compiled(
@@ -822,10 +836,7 @@ impl WasmtimeExecutor {
         if inherited.is_some() && prior_rec.is_some() {
             return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
         }
-        // A verb removed since the rollback's plan is not stored again on a route that takes no new one (ADR-0234).
-        if stamp_ctx.rollback_of.is_some() && prior_rec.is_none() && crate::write_rules::hidden_route(route) {
-            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
-        }
+        refuse_restoring_removed(route, &stamp_ctx, prior_rec.as_ref())?;
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
         let held = prior_rec.as_ref().map(held_grants).or(inherited).unwrap_or_default().union(declared_caps(&imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
@@ -1251,10 +1262,7 @@ impl WasmtimeExecutor {
         if inherited.is_some() && prior_rec.is_some() {
             return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
         }
-        // A verb removed since the rollback's plan is not stored again on a route that takes no new one (ADR-0234).
-        if stamp_ctx.rollback_of.is_some() && prior_rec.is_none() && crate::write_rules::hidden_route(route) {
-            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
-        }
+        refuse_restoring_removed(route, &stamp_ctx, prior_rec.as_ref())?;
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
         let held = prior_rec
             .as_ref()

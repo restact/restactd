@@ -749,6 +749,67 @@ async fn a_rollback_does_not_recreate_a_removed_verb_on_a_hidden_route() {
     report(failures);
 }
 
+/// A policy write takes the verb from this process's registry, then writes it again. A verb removed in between
+/// (by another node) must stay removed on a route that takes no new verb.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_does_not_recreate_a_removed_verb_on_a_hidden_route() {
+    let Some(wasm) = have_probe() else { return };
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(runner) = std::fs::read(runner) else {
+        assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but no js-runner");
+        return;
+    };
+    let mut failures = Vec::new();
+    for b in backends() {
+        for script in [false, true] {
+            let cell = format!("[{} {}]", b.name, if script { "script" } else { "component" });
+            let r = rig_with(b.store.clone(), false, None, |exec| {
+                if script {
+                    exec.register_script_runtime("text/javascript", &runner).expect("js runner");
+                }
+            });
+            let root = name("pw");
+            let _scratch = scratch(&b, &root);
+            let route = format!("{root}/d{ZWSP}/{{id}}:run");
+            if script {
+                let mut opts = verb_opts(&r.owner);
+                opts.source_media_type = "text/javascript".to_string();
+                r.exec.deploy_source(&route, b"function invoke(i){ return 1; }", opts).expect("store the verb");
+            } else {
+                r.exec.deploy(&route, &wasm, verb_opts(&r.owner)).expect("store the verb");
+            }
+            let write =
+                || r.exec.set_policy(&route, crate::policy::Policy::default_for(&r.owner), Some(r.owner.clone()), None);
+            assert!(matches!(write(), Some(Ok(()))), "{cell} control: a policy write on the stored verb");
+            let fired = Arc::new(AtomicUsize::new(0));
+            let (exec, gone, n) = (r.exec.clone(), route.clone(), fired.clone());
+            r.fault.before_deployment_read(
+                &crate::registry::canonical_route(&route),
+                0,
+                Box::new(move || {
+                    exec.remove(&gone).expect("registered").expect("removed");
+                    n.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let got = write();
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "{cell} the removal between plan and write did not run");
+            let refused = matches!(got, Some(Err(_)));
+            if !refused || record(&b, &route).is_some() || r.exec.verb_info(&route).is_some() {
+                let answer = match got {
+                    Some(Ok(())) => "Ok",
+                    Some(Err(_)) => "Err",
+                    None => "None",
+                };
+                let stored = record(&b, &route).is_some();
+                failures.push(format!("{cell} the policy write answered {answer}, record stored again: {stored}"));
+                let _ = r.exec.remove(&route);
+            }
+        }
+    }
+    report(failures);
+}
+
 // ---- calls -----------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
