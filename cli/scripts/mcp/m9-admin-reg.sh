@@ -752,6 +752,10 @@ run_override_round() {
     --data-binary 'function invoke(i){ return 1; }' \
     "$BASE/act/modules?verb=demo:held&kind=action&lang=text/javascript&requires=schedules")
   [ "$RC" = 201 ] || bad "setup: deploy of demo:held failed (RC=$RC)"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/act/modules?verb=demo:lent&kind=action&lang=text/javascript&requires=schedules&runs_as=owner&invoker=1&calls=demo:held")
+  [ "$RC" = 201 ] || bad "setup: deploy of demo:lent failed (RC=$RC)"
   stop_host
   start_host "$HOSTENV" RESTACT_DATA_DIR="$store" RESTACT_DISABLE_SCHEDULES=1 || { bad "start_host failed to start"; return 0; }
   if curl -gs "$BASE/.well-known/restact" | jq -e '[.verbs[].route] | index("demo:held") == null' >/dev/null 2>&1 \
@@ -780,11 +784,24 @@ run_override_round() {
     else
       bad "expected demo/y:held to be created, with created:true: $BODY"
     fi
+    call deploy_verb '{"object":"demo/y","verb":"lent","kind":"action","source":"function invoke(i){ return 3; }","wall_ms":1500,"requires":[]}'
+    if printf '%s' "$BODY" | jq -e '
+        .result.isError != true and .result.structuredContent.created == true
+        and ([.result.structuredContent.warnings[]? | select(contains("inherited verb: runs_as=owner, invoker, calls."))] | length == 1)
+      ' >/dev/null 2>&1 \
+       && [ "$(curl -gs "$BASE/act/demo:lent/meta" | jq -c '[.verb.runsAs, .verb.invoker, (.verb.callGraph | length)]')" = '["owner",true,1]' ] \
+       && curl -gs "$BASE/act/demo/y:lent/meta" \
+         | jq -e '.route == "demo/y:lent" and .verb.runsAs != "owner" and .verb.invoker != true and (.verb.callGraph // [] | length) == 0' >/dev/null 2>&1; then
+      ok "it takes over neither runs_as=owner, invoker nor calls, and says so"
+    else
+      bad "expected demo/y:lent to run as its caller, without invoker or calls, and the result to say so: $BODY"
+    fi
     mcp_stop
   else
     bad "setup: demo:held should be unlisted and demo/x:held/code readable"
     bad "setup failed: withheld warning not checked"
     bad "setup failed: options deploy not checked"
+    bad "setup failed: authority of the options deploy not checked"
   fi
   stop_host
   rm -rf "$store"
@@ -1576,5 +1593,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=186
+MCP_EXPECT_ROWS=187
 summary

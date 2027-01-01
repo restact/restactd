@@ -406,6 +406,7 @@ pub async fn deploy_impl(
     let mut via_post = true;
     let mut host_gated = existing.is_some_and(|e| e.verb.is_verify_gated());
     let mut defined_over_inherited = false;
+    let mut not_taken_over = Vec::new();
     let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
@@ -439,10 +440,13 @@ pub async fn deploy_impl(
         // override `execute` alone (ADR-0108 D2/D3), so this is ONE request with no window and
         // nothing to read or put back. Every other declaration is re-declared from the upload,
         // so rebuild them from the verb's own descriptor and override only what was given.
-        let (descriptor, read_tag, inherited) = match read_descriptor(host, &route).await {
+        let (mut descriptor, read_tag, inherited) = match read_descriptor(host, &route).await {
             Ok(read) => read,
             Err(refused) => return Ok((refused, false)),
         };
+        if inherited {
+            not_taken_over = drop_inherited_authority(&mut descriptor, &args);
+        }
         let language = args.language.clone().unwrap_or_else(|| {
             existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
@@ -527,6 +531,12 @@ pub async fn deploy_impl(
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
+            }
+            if !not_taken_over.is_empty() {
+                warnings.push(format!(
+                    "Not taken over from the inherited verb: {}. The new verb has only the authority this deploy names.",
+                    not_taken_over.join(", ")
+                ));
             }
             // The host's own `warnings` array (a deploy answer's, ADR-0161): strings only, one
             // line each and bounded, since they reach the model as text.
@@ -932,6 +942,30 @@ pub(crate) fn own_deployment_tag<'a>(meta: &'a JsonObject, route: &str) -> Optio
     } else {
         None
     }
+}
+
+/// Take out of an inherited verb's descriptor what carries authority, so a new definition has only what its own
+/// deploy names. `calls` counts: saving an edge vouches for the owner of the verb it reaches, whose code then runs
+/// under this verb's lent authority (ADR-0197). Returns what the inherited verb has and `args` leaves out. `event`
+/// and `llm` are never carried as granted, and the host warns about those itself.
+fn drop_inherited_authority(descriptor: &mut Value, args: &DeployArgs) -> Vec<&'static str> {
+    let mut left = Vec::new();
+    let Some(d) = descriptor.as_object_mut() else { return left };
+    if d.remove("runsAs").is_some_and(|v| v == "owner") && args.runs_as.is_none() {
+        left.push("runs_as=owner");
+    }
+    if d.remove("invoker").is_some_and(|v| v == true) && args.invoker.is_none() {
+        left.push("invoker");
+    }
+    let edges = d.remove("callGraph");
+    if edges.and_then(|v| v.as_array().map(|a| !a.is_empty())) == Some(true) && args.calls.is_none() {
+        left.push("calls");
+    }
+    // `module_params` never carries the gate.
+    if d.get("httpVerb").and_then(|h| h.get("verify")).is_some_and(|v| !v.is_null()) && args.verify.is_none() {
+        left.push("verify (without it the verb takes unsigned requests)");
+    }
+    left
 }
 
 /// Whether the verb a `meta` body describes is defined at `route` itself. `None` when the body does not say.
@@ -2674,14 +2708,57 @@ mod m9_deploy_tests {
     async fn a_definition_over_an_inherited_verb_does_not_hold_its_llm_grant() {
         let mut d = plain_descriptor();
         d["kind"] = json!("action");
-        d["runsAs"] = json!("owner");
         d["capabilities"] = json!({"interfaces": ["rest-act:plugin/llm"]});
         for (world, warned) in [(tagged_world(d.clone()), true), (inheriting_world(d.clone()), false)] {
             let h = host_for(world).await;
-            let (res, _) = deploy(&h, json!({"kind": "action", "wall_ms": 3000})).await;
+            let (res, _) = deploy(&h, json!({"kind": "action", "runs_as": "owner"})).await;
             assert_ne!(res.is_error, Some(true), "{}", all_text(&res));
             assert_eq!(!d12_warnings(&res).is_empty(), warned, "{}", all_text(&res));
         }
+    }
+
+    #[tokio::test]
+    async fn a_definition_over_an_inherited_verb_takes_over_no_authority_it_was_not_given() {
+        let sent = |h: &MockHost| {
+            let q = query(&one_post(h));
+            ["runs_as", "invoker", "calls"].map(|k| q.get(k).cloned().unwrap_or_default())
+        };
+        let (all, edges) = ("runs_as=owner, invoker, calls", "*:accept,demo:greet");
+        let mut gated = full_descriptor();
+        gated["kind"] = json!("action");
+        gated["httpVerb"] = json!({"verify": {"scheme": "github"}});
+        for (descriptor, extra, expected, named) in [
+            (full_descriptor(), json!({"wall_ms": 3000}), ["", "", ""], all),
+            (
+                gated,
+                json!({"kind": "action", "wall_ms": 3000}),
+                ["", "", ""],
+                "runs_as=owner, invoker, calls, verify (without it the verb takes unsigned requests)",
+            ),
+            (full_descriptor(), json!({"runs_as": "owner"}), ["owner", "", ""], "invoker, calls"),
+            (full_descriptor(), json!({"invoker": true}), ["", "1", ""], "runs_as=owner, calls"),
+            (full_descriptor(), json!({"calls": ["demo:greet"]}), ["", "", "demo:greet"], "runs_as=owner, invoker"),
+            (full_descriptor(), json!({"runs_as": "caller", "invoker": false, "calls": []}), ["caller", "", ""], ""),
+            (plain_descriptor(), json!({"wall_ms": 3000}), ["", "", ""], ""),
+        ] {
+            let h = host_for(inheriting_world(descriptor)).await;
+            let (res, changed) = deploy(&h, extra.clone()).await;
+            assert!(res.is_error != Some(true) && changed, "{extra}: {}", all_text(&res));
+            assert_eq!(sent(&h), expected, "{extra}");
+            let said: Vec<String> = d12_warnings(&res).into_iter().filter(|w| w.contains("Not taken over")).collect();
+            if named.is_empty() {
+                assert!(said.is_empty(), "{extra}: {said:?}");
+            } else {
+                let list = format!("inherited verb: {named}.");
+                assert!(said.len() == 1 && said[0].contains(&list), "{extra}: {said:?}");
+                assert!(all_text(&res).contains(&list), "{extra}: {}", all_text(&res));
+            }
+        }
+
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(sent(&h), ["owner", "1", edges], "the route's own verb keeps them");
+        assert!(!all_text(&res).contains("Not taken over"), "{}", all_text(&res));
     }
 
     #[tokio::test]

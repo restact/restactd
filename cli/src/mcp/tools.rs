@@ -1412,7 +1412,8 @@ fn deploy_verb_tool(
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \
-             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
+             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it \
+             (over a verb the route only inherits, `runs_as`, `invoker`, `calls` and `verify` are not taken over); \
              `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: \"none\"`.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret's name) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \

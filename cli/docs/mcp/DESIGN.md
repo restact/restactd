@@ -1593,7 +1593,9 @@ between is never undone. A `412` says the verb changed and that `get_verb` shoul
 not retry. No tag is sent with `exec`, and without the token or the tag the POST replaces whatever is there.
 Over an inherited verb (`meta` answers with the ancestor's `route`) the deploy is a create: it carries
 `If-None-Match: *` instead of a tag where the host advertises `verb-conditional-requests`, with `exec` too, unless the
-caller gave `if_match`. It answers `created: true`, and a `412` says that somebody else defined the verb in between. Every other declaration is re-declared from the upload
+caller gave `if_match`. It answers `created: true`, and a `412` says that somebody else defined the verb in between.
+The new definition takes over no authority: `runs_as=owner`, `invoker`, `calls` and a `verify` gate apply only when this
+deploy names them (saving a `calls` edge vouches for the owner of the verb it reaches, ADR-0197), and a warning in the result lists those of the inherited verb that it did not name. Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
 limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb whose new code is a script too. It is the type

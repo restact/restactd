@@ -11,6 +11,7 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 - `POST /act/modules` accepts `If-Match` (feature `verb-conditional-deployment`), so a deploy no longer undoes a change somebody else made in the meantime. The tag to send is the new `deploymentTag` member of a deploy's `201` and of `GET …:verb/meta`; it changes with the code and with every option. A stale tag, or a route without a verb of its own, is `412`, and `exec` together with `If-Match` is `400`. An `If-Match` here used to be `400`. `restact deploy --if-match <tag>` sends it. In the bridge, `deploy_verb` takes `if_match` also when it changes options, `get_verb` returns `etags.deployment`, and a redeploy with options that does not set `exec` sends the tag by itself ([HTTP API](docs/http-api.md#deploy-a-verb)).
 - `restact mcp`'s `deploy_verb` with options, at a route that only inherits a verb, no longer replaces a verb that somebody else defined there in the meantime: the deploy is refused `412` and changes nothing. When it succeeds, the result says `created: true`, where it said `false`.
+- **Security:** such a deploy no longer takes over `runs_as=owner`, `invoker` or `calls` from the inherited verb. The new verb runs as its caller, cannot see the invoking principal and may call no other verb unless the deploy names these options, and a warning in the result lists what was not taken over. To find a verb made this way, look in its `GET …:verb/meta` for a `runsAs`, an `invoker` or `callGraph` entries you did not ask for.
 
 ### Changed since v0.1.0-rc.4
 
