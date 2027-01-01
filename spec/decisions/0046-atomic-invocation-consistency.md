@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0046 — The `atomic-invocation` consistency level (opt-in)
 
-See also [ADR-0208](0208-verb-side-object-delete.md): the atomic write set holds a verb's delete as well as its puts; a silently discarded set (see *One commit point*) that held a delete answers `409 conflict` instead (nothing commits, the object remains, no `onDelete`).
+See also [ADR-0208](0208-verb-side-object-delete.md): the atomic write set holds a verb's delete as well as its puts; a refusal at commit ends the call (see *One commit point*), and then nothing commits, the object remains and no `onDelete` fires.
 
 See also [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
 
@@ -43,14 +43,15 @@ At frame success the ENTIRE write set — bound instance + bound shared + every 
 commits together: all touched per-key locks are acquired in **sorted order** (the deadlock-free
 pattern the snapshot loader already uses), every key is reloaded fresh, and the full
 `check_object_write` re-runs against the fresh state (subsuming the conditional path's narrower under-lock `final`/`$policy` re-checks). **Any commit-time refusal — or any reload failure — discards
-the whole set** (logged): all-or-nothing where the conditional path drops per key. What the caller sees depends on the
+the whole set** (logged): all-or-nothing, foreign writes included, where under `conditional` a foreign write has already committed at its call. What the caller sees depends on the
 refusal: a declared property's `final` or `acl` answers `409` `property-final` or `403` `forbidden`; a property whose
 declaration moved between `instance` and `shared` during the call answers `503` `unavailable` with `Retry-After: 1`; a
 store failure answers `503` (see *Consequences*); an ancestor claim answers `409` `ancestor-claim` (ADR-0118), the
 object-count or storage cap `429` `quota`, a lost anchor or a missing parent `409` `conflict` (ADR-0209), and a value
 that changed after the frame read it from the `shared` record it writes `409` `conflict` (ADR-0020); a timeout
-ends the call as a timeout; any other policy drop (`$policy`, an object size cap, the creation gate) is silent when the
-set holds only puts. Then each
+ends the call as a timeout; any other refusal (`$policy`, the creation gate, the path depth, a `prop:` member list, an
+object's size or property count) ends the call with the code the same write gets at the call. Its text is fixed and names no
+object and no size, and a caller who may not read the object gets what the same write gets at an empty path. Then each
 per-key write is applied; per-path semantics are preserved (a foreign commit stamps `$owner`
 first-writer-owns like the data-plane PUT it replaces; the bound buffered `set` does not stamp). Lifecycle reactions fire per changed object after all locks are released (a hook may
 re-enter `lock_for`). A trap still discards everything — `persist_object_data` only runs on
@@ -72,16 +73,16 @@ The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit
 - **Observable guarantees only** (ADR-0013's framing): durability is implementation-defined. On FsStore the batch is all or none on any error it returns ([ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)): shadows, stop at the first error, undo, one index append as the commit point ([ADR-0218](0218-object-index-append-only-log.md)). Only a process crash mid-batch, or a failed undo, can still leave earlier keys written (no journal; #229). MemStore is trivially atomic under the held locks, and on PostgreSQL the write set commits in one transaction (`put_attrs_batch`, [ADR-0050](0050-postgres-active-active-backend.md)). The level guarantees that no *refusal, trap, or limit failure* produces a partial commit.
 - **Fs write order.** `persist_atomic` applies the batch in the ascending lock order, so a prefix-parent holder lands before its children. A crash inside the batch can leave a reference without its referent. Applying creates before updates and descending path order within each class would restore referent-before-reference for prefix-parentage and update-references-create, and is only a partial fix (references live in opaque app data). The complete fix is the journal.
 - **Per-invocation, not per-tree** (`transactional` stays deferred): each composed frame commits at its own success, as ADR-0013 defines the level.
-- **All-or-nothing on commit-time races is deliberately harsher** than conditional's per-key drop: a racing writer that makes any part of the set inadmissible (e.g. wins a `final` write, which answers `409`) discards the whole invocation's writes, keeping the trade indivisible.
+- **All-or-nothing covers foreign writes.** A racing writer that makes any part of the set inadmissible (e.g. wins a `final` write, which answers `409`) discards the whole invocation's writes, keeping the trade indivisible.
 - **Foreign-path cap.** 32 distinct foreign paths per invocation (`MAX_FOREIGN_PATHS`) bound the commit's lock set; a larger import frame is refused.
 - **Verb-declared minimum level** (the x-restact `consistency` field + ADR-0015's refuse-if-unmet) is out of scope: the host accepts no `?consistency=` deploy param yet (#229).
 
 ## Consequences
 
 - A two-party trade is expressible: one action writing both sides either lands entirely or not at all, under every failure mode the host controls (trap, limit, refusal), on both backends.
-- `conditional` stores the bound object and its shared scope together (`put_attrs_batch`) and is otherwise per key: a policy drop can take one record and not the other, and a foreign write commits at its call.
+- `conditional` stays the default: a frame's own writes commit at its success, a foreign write at its call.
 - The factored `check_object_write`/`check_object_size` make the data plane, the buffered capability checks and the atomic commit the same decision core (the C1 posture).
 - Coverage: `scripts/cas-test.sh` (default and atomic adverts, the discard/commit matrix, the `set-at-if` refusal and `object-cas` withdrawal, on both backends) and conformance `CONS/ATOMIC-DISCARD`, keyed on the ADVERTISED level (a service property, not a feature token).
-- A store failure at commit (a reload, a batch write or a write lock that cannot be taken) fails the call with `503` `unavailable` (restact#947, #1109). At this level a reload or lock failure stores nothing, and a `503` from a rolled-back batch is a known failure that stored nothing. Composed frames commit per frame. Under `conditional`, the same failures of the bound-instance, shared-scope or lock step answer the same `503`. The bound object and the shared scope are one batch, so a failed write stores neither, with no hook, event or stamp, unless the filesystem store could not undo it (ADR-0184). A call that deletes its object commits the delete first, so a shared-scope failure can answer `503` after the delete landed. Each foreign `set-at` has already written through. A write that a declared property's `final` or `acl` refuses at commit ends the call with `409` `property-final` or `403` `forbidden` at both levels, and none of the frame's buffered writes commit. A write to a property whose declaration moved between `instance` and `shared` during the call ends it with `503` `unavailable` and `Retry-After: 1`, also at both levels and with nothing buffered committed; a retry runs under the new declaration. Other policy drops at commit (`$policy`, size caps) stay silent per-key drops under `conditional`.
+- A store failure at commit (a reload, a batch write or a write lock that cannot be taken) fails the call with `503` `unavailable` (restact#947, #1109). At this level a reload or lock failure stores nothing, and a `503` from a rolled-back batch is a known failure that stored nothing. Composed frames commit per frame. Under `conditional`, the same failures of the bound-instance, shared-scope or lock step answer the same `503`. The bound object and the shared scope are one batch, so a failed write stores neither, with no hook, event or stamp, unless the filesystem store could not undo it (ADR-0184). A call that deletes its object commits the delete first, so a shared-scope failure can answer `503` after the delete landed. Each foreign `set-at` has already written through. A write that a declared property's `final` or `acl` refuses at commit ends the call with `409` `property-final` or `403` `forbidden` at both levels, and none of the frame's buffered writes commit. A write to a property whose declaration moved between `instance` and `shared` during the call ends it with `503` `unavailable` and `Retry-After: 1`, also at both levels and with nothing buffered committed; a retry runs under the new declaration. Every other refusal at commit (*One commit point*) ends the call in the same way, also at both levels: no refused write is answered as a success.
 
 [ADR-0013]: 0013-consistency-and-transactions.md

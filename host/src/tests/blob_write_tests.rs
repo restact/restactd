@@ -1255,9 +1255,9 @@ async fn sb4_set_and_set_bytes_on_one_object_are_one_commit() {
 }
 
 /// Park the invocation at its gate read (after its set-bytes call, before its commit) while the
-/// object's policy changes under it. The commit re-runs the decision: at `conditional` the write
-/// is dropped with a warning, at `atomic-invocation` the whole write set is discarded.
-async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
+/// object's policy changes under it. The commit re-runs the decision and the call gets its refusal: at
+/// `conditional` the bound write is not stored, at `atomic-invocation` nothing of the write set is.
+async fn sb4_a_policy_change_between_call_and_commit_refuses_the_write() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
         let b = backends().into_iter().next().unwrap();
@@ -1289,13 +1289,9 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
         fx.must_put_json(&fx.alice, &other, &format!(r#"{{"$policy":{OWNER_ONLY}}}"#)).await;
         park.release();
         let res = th.join().expect("invocation thread");
-        let lines: Vec<String> = match &res {
-            Ok(o) => String::from_utf8_lossy(o).lines().map(String::from).collect(),
-            Err(_) => Vec::new(),
-        };
-        if !atomic {
-            assert_eq!(&lines[..3], ["ok", "ok", "ok"], "[{n}] the calls themselves succeeded: {res:?}");
-        }
+        // The new policy hides the object from bob, so the refusal is an absent object's.
+        let absent = matches!(&res, Err(crate::wasm_exec::InvokeError::Refused { code, .. }) if code == "not-found");
+        assert!(absent, "[{n}] {res:?}");
         assert!(fx.blob_ref(&home).is_none(), "[{n}] the commit-time refusal dropped the bound reference");
         assert!(
             !fx.attrs(&home).contains_key("b"),
@@ -1327,7 +1323,7 @@ fn sb3_a_composed_trap_bytes_policy_cases() {
         sb3_a_composed_child_without_the_data_bit_cannot_write,
         sb4_a_trap_discards_the_reference_and_the_blob,
         sb4_set_and_set_bytes_on_one_object_are_one_commit,
-        sb4_a_policy_change_between_call_and_commit_drops_the_write,
+        sb4_a_policy_change_between_call_and_commit_refuses_the_write,
     );
 }
 
