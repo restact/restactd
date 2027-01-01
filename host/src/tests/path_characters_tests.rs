@@ -20,6 +20,9 @@ use crate::tests::path_depth_tests::{
     bound_ops, foreign_ops, have_probe, have_remove_probe, held_write_then_delete, isolated,
     isolated_write_then_delete, name, report, rig_on, rig_with, scratch, spec, Rig, Verb, JSON,
 };
+use crate::tests::running_read_rules_moment_tests::{at_gate, start};
+use crate::tests::running_read_rules_policy_tests::{declared, stored, Kept, World, ANCHOR};
+use crate::tests::running_read_rules_tests::{MEMBER, NONE, VALUE};
 use crate::wasm_exec::{NativeCtx, NativeHandler};
 
 const OBJECT_TEXT: &str =
@@ -886,6 +889,57 @@ fn a_seed_with_a_hidden_character_is_refused() {
         }
         if !r.stored(&format!("{root}/a{ZWSP}b")).is_empty() {
             failures.push(format!("[{}] the refused object was stored", b.name));
+        }
+    }
+    report(failures);
+}
+
+// ---- a read while the call runs --------------------------------------------------------------------
+
+/// A running verb is shown what its caller may read only with a write that the commit would take. The member is a
+/// `shared` value whose reader `editor` names, so it stays stored when the object goes, and after that only the
+/// call's own write can admit bob. A held write is buffered only under atomic-invocation.
+#[tokio::test]
+async fn a_read_does_not_count_a_write_that_would_create_a_hidden_object_again() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for (atomic, held) in [(false, false), (true, false), (true, true)] {
+            for (hidden, tail, want) in [(false, "p".to_string(), VALUE), (true, format!("p{ZWSP}"), NONE)] {
+                let n = format!("[{} atomic={atomic} held={held}] hidden={hidden}", b.name);
+                let w = World::new(b.store.clone(), ANCHOR[0], atomic).await;
+                let mut w = declared(w, Kept::Shared, &["prop:editor"]).await;
+                let record = stored(&w.fx, &w.o);
+                w.o = format!("{}/{tail}", w.folder);
+                w.fx.st.store.put_attrs(&w.o, &record).expect("store the object directly");
+
+                // Bound to the object itself, or to another one that holds a write to it.
+                let (bound, write, read) = if held {
+                    let home = format!("{}/home", w.folder);
+                    w.fx.put(&home, json!({"x":"1"})).await;
+                    (home, format!("setat {} editor bob", w.o), format!("getat {} {MEMBER}", w.o))
+                } else {
+                    (w.o.clone(), "set editor bob".to_string(), format!("get {MEMBER}"))
+                };
+                let input = [write, w.fx.hold(), read];
+                let pattern = format!("{}/{{id}}", w.folder);
+                let begin = || start(&w.fx, &pattern, &bound, "bob", &input);
+                let delete = || async { w.fx.st.store.delete_attrs(&w.o).expect("delete") };
+                let (call, ()) = at_gate(&w.fx, &w.fx.gate(), begin, delete).await;
+                let (ended, out) = call.end();
+
+                assert!(out.len() == input.len() && out[0] == "ok", "{n}: setup: the write and the read");
+                // Without the value in the message.
+                if out[2] != want {
+                    failures.push(format!("{n}: the read answers wrongly"));
+                }
+                let after = stored(&w.fx, &w.o);
+                if hidden && !after.is_empty() {
+                    failures.push(format!("{n}: the commit stored the object"));
+                }
+                if !hidden && after.get("editor") != Some(&json!("bob")) {
+                    failures.push(format!("{n}: control: the write was not taken, ended {ended:?}"));
+                }
+            }
         }
     }
     report(failures);
