@@ -1033,6 +1033,138 @@ fn gate(r: &mut Runner, id: &'static str, tok: &'static str) -> bool {
     false
 }
 
+const GET_MANY_MAX_JS: &[u8] = br#"function invoke(i){ var a=JSON.parse(i), n=["title","k"];
+    if (!a.max) return Object.keys(obj.getManyAt(a.path,n)).join(",");
+    if (a.typo) { try { obj.getManyAt(a.path,n,{maxBytes:4096,maxbytes:4096}); return "accepted"; } catch (e) { return String(e.message); } }
+    var m=obj.getManyAt(a.path,n,{maxBytes:4096});
+    return Object.keys(m.properties).join(",")+" tooLarge="+m.tooLarge.join(","); }"#;
+
+const GET_MANY_MAX_PY: &[u8] = br#"import json
+def invoke(i):
+    a = json.loads(i)
+    n = ["title", "k"]
+    if not a["max"]:
+        return ",".join(list(obj.get_many_at(a["path"], n)))
+    if a["typo"]:
+        try:
+            obj.get_many_at(a["path"], n, maxbytes=4096)
+            return "accepted"
+        except Exception as e:
+            return str(e)
+    m = obj.get_many_at(a["path"], n, max_bytes=4096)
+    return ",".join(list(m.properties)) + " tooLarge=" + ",".join(m.too_large)
+"#;
+
+/// The answer of `getManyAt` and, when asked, of a `querySelect` row ordered by a property, both with a limit.
+const HIDDEN_MAX_JS: &[u8] = br#"function invoke(i){ var a=JSON.parse(i), me=obj.path();
+    var m=obj.getManyAt(me,["open","secret","rank"],{maxBytes:4096}), out={p:m.properties,t:m.tooLarge};
+    if (a.prefix) { var r=obj.querySelect({prefix:a.prefix,properties:["open","secret"],orderBy:"rank",maxBytes:4096}).objects[0];
+        out.row={p:r.properties,t:r.tooLarge}; }
+    return JSON.stringify(out); }"#;
+
+const HIDDEN_MAX_PY: &[u8] = br#"import json
+def invoke(i):
+    a = json.loads(i)
+    m = obj.get_many_at(obj.path(), ["open", "secret", "rank"], max_bytes=4096)
+    out = {"p": m.properties, "t": m.too_large}
+    if a.get("prefix"):
+        r = obj.query_select(a["prefix"], ["open", "secret"], order_by="rank", max_bytes=4096).objects[0]
+        out["row"] = {"p": r.properties, "t": r.too_large}
+    return json.dumps(out)
+"#;
+
+fn get_many_max(c: &Client, py: bool) -> Result<(), String> {
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let base = format!("confmax{}", run_uid());
+    let src: &[u8] = if py { GET_MANY_MAX_PY } else { GET_MANY_MAX_JS };
+    let route = format!("{base}/%7Bid%7D:big");
+    deploy_replaced(&c.send(
+        "POST",
+        &format!("/act/modules?verb={route}&kind=action&exec=public&lang={ct}&fuel=10000000&wall_ms=30000"),
+        &[("content-type", ct)],
+        Some(src),
+    )?)?;
+    let j = &[("content-type", "application/json")];
+    // Just under 1 MiB of numbers: far more than a script can parse on this fuel.
+    let list = vec!["123456789"; 100_000].join(",");
+    let rec = format!(r#"{{"title":[{list}],"k":"v"}}"#);
+    stored(&c.send("PUT", &format!("/act/{base}/rec"), j, Some(rec.as_bytes()))?)?;
+    let call = |max: bool, typo: bool| {
+        let args = serde_json::json!({"path": format!("{base}/rec"), "max": max, "typo": typo}).to_string();
+        c.send("POST", &format!("/act/{base}/rec:big"), j, Some(args.as_bytes()))
+    };
+    let got = call(true, false)?;
+    status(&got, 200).map_err(|e| format!("maxBytes must answer without parsing the large value: {e}"))?;
+    if got.body != "k tooLarge=title" {
+        return Err(format!("the small value is returned and the large one named: {}", truncate(&got.body)));
+    }
+    let typo = call(true, true)?;
+    let name = if py { ["get_many_at", "get_many_at"] } else { ["getManyAt", "maxbytes"] };
+    status(&typo, 200)?;
+    for part in ["invalid-input", name[0], name[1]] {
+        contains(&typo.body, part).map_err(|e| format!("a misspelled option: {e}"))?;
+    }
+    // Control: the same call without the option runs out of fuel, so the answer above did not parse the value.
+    let control = call(false, false)?;
+    if control.status == 200 {
+        return Err(format!("{UNAVAILABLE}this server parses the large value within the fuel given"));
+    }
+    status(&control, 429).and_then(|_| contains(&control.body, "cpu-budget"))
+}
+
+fn get_many_hidden(c: &Client, py: bool, ah: &str, bh: &str, rows: bool) -> Result<(), String> {
+    let base = format!("confmaxacl{}", run_uid());
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    stored(&c.send("PUT", &format!("/act/{base}"), &aj, Some(br#"{"seed":"0"}"#))?)?;
+    let route = format!("{base}/%7Bid%7D:read");
+    let src: &[u8] = if py { HIDDEN_MAX_PY } else { HIDDEN_MAX_JS };
+    deploy_replaced(&c.send(
+        "POST",
+        &format!("/act/modules?verb={route}&kind=action&exec=public&lang={ct}&wall_ms=30000"),
+        &[("authorization", ah), ("content-type", ct)],
+        Some(src),
+    )?)?;
+    props_exposed_as(c, ah, &route, &["PUT"])?;
+    let acl = r#"{"read":["owner"],"write":["owner"]}"#;
+    succeeded(
+        &c.send(
+            "PUT",
+            &format!("/act/{route}/props"),
+            &aj,
+            Some(
+                format!(r#"{{"dataProperties":[{{"name":"secret","acl":{acl}}},{{"name":"rank","acl":{acl}}}]}}"#)
+                    .as_bytes(),
+            ),
+        )?,
+    )?;
+    let large = "z".repeat(8000);
+    let rec = format!(
+        r#"{{"open":"o","secret":"{large}","rank":"{large}","$policy":{{"read":["public"],"list":["public"],"write":["owner"]}}}}"#
+    );
+    stored(&c.send("PUT", &format!("/act/{base}/1"), &aj, Some(rec.as_bytes()))?)?;
+    let args = match rows {
+        true => serde_json::json!({"prefix": format!("{base}/")}),
+        false => serde_json::json!({}),
+    }
+    .to_string();
+    for (who, named) in [(ah, serde_json::json!(["rank", "secret"])), (bh, serde_json::json!([]))] {
+        let h = [("authorization", who), ("content-type", "application/json")];
+        let got = c.send("POST", &format!("/act/{base}/1:read"), &h, Some(args.as_bytes()))?;
+        status(&got, 200)?;
+        let v: serde_json::Value =
+            serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+        let seen = serde_json::json!({"p": {"open": "o"}, "t": named});
+        if v["p"] != seen["p"] || v["t"] != seen["t"] {
+            return Err(format!("getManyAt: wanted {seen}, got {}", truncate(&got.body)));
+        }
+        if rows && v["row"] != seen {
+            return Err(format!("the query row: wanted {seen}, got {}", truncate(&got.body)));
+        }
+    }
+    Ok(())
+}
+
 /// `gate` plus the JS tier the probe verbs are written in.
 fn js_gate(r: &mut Runner, has_js: bool, id: &'static str, tok: &'static str) -> bool {
     if !gate(r, id, tok) {
@@ -6039,6 +6171,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
             Ok(())
         });
+    }
+
+    // `getManyAt` with `maxBytes` leaves a larger value unparsed and names it, and an option it does not have is refused.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJGETMANY-02", "object-get-many") {
+        r.run("OPT/OBJGETMANY-02", Optional("object-get-many"), |c| get_many_max(c, false));
+    }
+    if gate(r, "OPT/OBJGETMANY-02-PY", "object-get-many") {
+        if disc.body.contains("text/x-python") {
+            r.run("OPT/OBJGETMANY-02-PY", Optional("object-get-many"), |c| get_many_max(c, true));
+        } else {
+            r.skip("OPT/OBJGETMANY-02-PY", "text/x-python not advertised");
+        }
     }
 
     // A removal that compares first (feature object-remove-if). The data plane reads back every case.
@@ -14194,6 +14338,33 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             call(ah.as_str(), &boxp, serde_json::json!({"v":"alice","exp":"x"}), "swapped", "control: the owner's matching swap")?;
             call(ah.as_str(), &boxp, serde_json::json!({"v":"alice2","exp":"o","cmp":"other"}), "swapped", "control: the owner's matching compare")
         });
+    }
+    // A value the caller may not read is in neither list of a limited read: `tooLarge` names it to the owner only.
+    if gate(r, "AUTHZ/OBJGETMANY-HIDDEN", "object-get-many")
+        && gate(r, "AUTHZ/OBJGETMANY-HIDDEN", "object-policy")
+        && gate(r, "AUTHZ/OBJGETMANY-HIDDEN", "data-properties")
+    {
+        if has_js {
+            let rows = r.features.contains("verb-object-query-select");
+            r.run("AUTHZ/OBJGETMANY-HIDDEN", Level::Optional("object-get-many"), |c| {
+                get_many_hidden(c, false, &ah, &bh, rows)
+            });
+        } else {
+            r.skip("AUTHZ/OBJGETMANY-HIDDEN", "needs a JavaScript source tier");
+        }
+    }
+    if gate(r, "AUTHZ/OBJGETMANY-HIDDEN-PY", "object-get-many")
+        && gate(r, "AUTHZ/OBJGETMANY-HIDDEN-PY", "object-policy")
+        && gate(r, "AUTHZ/OBJGETMANY-HIDDEN-PY", "data-properties")
+    {
+        if has_py {
+            let rows = r.features.contains("verb-object-query-select");
+            r.run("AUTHZ/OBJGETMANY-HIDDEN-PY", Level::Optional("object-get-many"), |c| {
+                get_many_hidden(c, true, &ah, &bh, rows)
+            });
+        } else {
+            r.skip("AUTHZ/OBJGETMANY-HIDDEN-PY", "text/x-python not advertised");
+        }
     }
     // The property `compare` names has its own read rule: bob may read and write the object, and may not read `secret`.
     // A server that checks the read right on the property written, and not on the one compared, tells its value.
