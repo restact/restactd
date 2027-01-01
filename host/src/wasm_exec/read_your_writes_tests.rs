@@ -1240,6 +1240,7 @@ fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
         json!({"op": "update-at", "path": "t/p", "value": "w"}),
         // The comparison a non-reader is withheld comes before `final`.
         json!({"op": "update-at-if", "path": "t/p", "value": "w", "expected": "v"}),
+        json!({"op": "remove-at-if", "path": "t/p", "name": "value", "expected": "v"}),
     ];
     for (leg, level) in matrix(&BOTH) {
         for writer in [true, false] {
@@ -1254,7 +1255,7 @@ fn a_set_final_property_is_named_to_a_writer_who_may_not_read() {
                     r.seed(path, json!({"value": "v", "$policy": policy}));
                 }
                 let out = r.exec.invoke("t/o:run", None, &who("bob"), serde_json::to_vec(&[op]).unwrap());
-                let swap = op["op"] == "update-at-if";
+                let swap = op["op"] == "update-at-if" || op["op"] == "remove-at-if";
                 if swap && level == ATOMIC {
                     continue;
                 }

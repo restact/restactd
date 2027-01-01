@@ -1357,6 +1357,29 @@ async fn a_code_replacement_gated_parameter_object_cases() {
     );
 }
 
+// ---- object-remove-if --------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_with_object_remove_if_is_refused_naming_both() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("rmif");
+        let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&http=true&requires=object-remove-if")).await;
+        assert_invalid(&resp, &format!("[{}] http with object-remove-if", be.name));
+        assert!(
+            resp.detail().contains("http=true") && resp.detail().contains("object-remove-if"),
+            "[{}] names both: {}",
+            be.name,
+            resp.text
+        );
+        assert!(record_json(&st, &r).is_none(), "[{}]", be.name);
+        // The control: the token alone deploys, so it is one the server advertises.
+        let q = format!("verb={}&kind=action&requires=object-remove-if", route("rmifonly"));
+        let alone = deploy(&st, "alice", &q).await;
+        assert_eq!(alone.status, StatusCode::CREATED, "[{}] {}", be.name, alone.text);
+    }
+}
+
 // ---- the parameter-list detail ------------------------------------------------------------------------------
 
 async fn an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail() {

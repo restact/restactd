@@ -155,6 +155,13 @@ fn a_function_behind_an_advertised_token_deploys() {
             "update-at-if",
             format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
         ),
+        (
+            "object",
+            "remove-at-if",
+            format!(
+                r#"(param "path" string) (param "name" string) (param "expected" (option $value)) (param "compare" (option string)) {written}"#
+            ),
+        ),
         ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#)),
         ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#)),
     ];
@@ -267,6 +274,7 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
                 "update-at-if",
                 "remove",
                 "remove-at",
+                "remove-at-if",
                 "set-bytes-at",
                 "set-subject-at",
                 "delete",

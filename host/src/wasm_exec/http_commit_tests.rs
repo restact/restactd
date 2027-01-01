@@ -9,6 +9,7 @@
 //!   `object.set-at-if(path, "value", text(value), expected)`.
 //! * `{"op":"remove","name":..}` and `{"op":"remove-at","path":..,"name":..}` call `object.remove` and
 //!   `object.remove-at`.
+//! * `{"op":"remove-at-if",..}` calls `object.remove-at-if`, on the bound object when `path` is absent.
 //! * `{"op":"update-at",..}` and `{"op":"update-at-if",..}` call `object.update-at` and
 //!   `object.update-at-if`, on the bound object when `path` is absent.
 //!
@@ -1470,6 +1471,45 @@ fn an_object_deleted_and_created_again_takes_the_held_update_of_an_http_frame() 
             assert_eq!(ok(out).status, 200, "[{at}]");
             assert_eq!(value_of(&e, &target).as_deref(), Some("u1"), "[{at}]");
         }
+    }
+}
+
+fn remove_at_if(path: Option<&str>, expected: &str) -> Value {
+    let mut op = json!({"op": "remove-at-if", "name": "value", "expected": expected});
+    if let Some(p) = path {
+        op["path"] = json!(p);
+    }
+    op
+}
+
+/// Kills: a conditional removal that commits at the call from an HTTP frame.
+#[test]
+fn remove_at_if_is_unsupported_in_an_http_frame_and_in_one_composed_below() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let w = world(&e);
+        let ops = [remove_at_if(Some(&w.foreign), "v0"), body("|"), remove_at_if(None, "v0")];
+        let t = text(&ok(run_http(&e, &w.route, &ops)));
+        let parts: Vec<&str> = t.split('|').collect();
+        assert!(
+            parts.len() == 2 && parts.iter().all(|p| p.starts_with("ERR:unsupported-consistency:")),
+            "[{level}] {t}"
+        );
+        assert_eq!(
+            (value_of(&e, &w.foreign).as_deref(), value_of(&e, &w.bound).as_deref()),
+            (Some("v0"), Some("v0")),
+            "[{level}] nothing removed"
+        );
+
+        // An HTTP frame composes only functions, so the composed frame here is an HTTP action below a plain one.
+        seed(&e, "rx/k", Some("v0"));
+        put(&e, "rx/k", "act", VerbKind::Action, Some(decl()), &[]);
+        put(&e, "rx/r", "go", VerbKind::Action, None, &["rx/k:act"]);
+        let child = serde_json::to_string(&[remove_at_if(None, "v0")]).unwrap();
+        let out = run_plain(&e, "rx/r:go", &[compose("rx/k:act", &child)]).expect("the root ran");
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("ERR:unsupported-consistency:"), "[{level}] composed: {out}");
+        assert_eq!(value_of(&e, "rx/k").as_deref(), Some("v0"), "[{level}] composed: nothing removed");
     }
 }
 
