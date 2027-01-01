@@ -146,9 +146,9 @@ fn a_worker_refuses_what_the_in_process_executor_refuses() {
 }
 
 /// A list admits a publish by more than the caller's own name: by the owner a verb runs as, and by the code's
-/// writer. The server's second check of the list does not drop what the worker rightly let through.
+/// writer. The worker alone decides that (ADR-0223 D9), and the server sends what it let through.
 #[test]
-fn an_event_the_list_admits_by_owner_or_code_survives_the_second_check() {
+fn an_event_the_list_admits_by_owner_or_code_is_sent_by_the_server() {
     let r = Rig::new(Be::Proc, "conditional");
     let t = format!("iso{}", NEXT.fetch_add(1, Ordering::SeqCst));
     let (bobs, code) = (format!("{t}/bobs"), format!("{t}/code"));
@@ -275,7 +275,6 @@ fn the_server_drops_an_ephemeral_event_that_the_worker_had_to_refuse() {
         Lie { topic: |w| format!("{}/{}", w.topic, "t".repeat(MAX_TOPIC_BYTES)), ..row("a long topic") },
         Lie { topic: |_| "@host/x".into(), ..row("a reserved topic") },
         Lie { topic: |_| String::new(), ..row("no topic") },
-        Lie { topic: |w| format!("{}-closed", w.topic), ..row("a topic whose list admits nobody here") },
         Lie { by_verb: false, ..row("an event of the host's") },
         Lie { by_verb: false, name: "onCreate".into(), ..row("the host's onCreate") },
         Lie { by_verb: false, name: "onChange".into(), ..row("the host's onChange") },
@@ -287,11 +286,6 @@ fn the_server_drops_an_ephemeral_event_that_the_worker_had_to_refuse() {
             vec![handed(&(l.topic)(w), &l.name, &l.data, l.by_verb), handed(&w.topic, "typing", &marked("GOOD"), true)]
         });
         let topic = (l.topic)(&w);
-        policy(
-            &r,
-            &format!("{}-closed", w.topic),
-            json!({"read": ["public"], "write": ["owner"], "publish": ["sub:nobody"]}),
-        );
         let before = (kept(&r, &topic), kept(&r, &w.topic));
         let (mut lie, mut good) = (r.bus.subscribe_ephemeral(&topic), r.bus.subscribe_ephemeral(&w.topic));
         r.http(&w.route, &[body("x")], "POST").unwrap_or_else(|e| panic!("{what}: the reply is read: {e:?}"));
