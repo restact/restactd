@@ -72,7 +72,7 @@ implementations must give clients the same observable behavior.
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
-  ordered against the delete (ADR-0156).
+  ordered against the delete (ADR-0156). An event of any kind on a topic that is not an object path is dropped with a warning.
   It likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
   or cannot be read, where `S0` is a sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
   reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The

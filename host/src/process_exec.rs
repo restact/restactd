@@ -1948,7 +1948,12 @@ impl ProcessExecutor {
         // PostgreSQL log's answer; each publish below decides it again under the lock that allocates its seq (the
         // rings' lock in-process, the log's ledger lock with a transport).
         let verdicts = {
-            let mut topics: Vec<String> = worker_events.iter().map(|e| e.0.clone()).collect();
+            // A topic that is not an object path gets no verdict: the loop drops its events.
+            let mut topics: Vec<String> = worker_events
+                .iter()
+                .filter(|e| crate::wasm_exec::has_addressable_shape(&e.0))
+                .map(|e| e.0.clone())
+                .collect();
             topics.sort();
             topics.dedup();
             self.inner.late_verdicts(&topics, spawn_mark, s0)
@@ -6463,7 +6468,14 @@ mod tests {
             let read = crate::policy::PreDeleteRead::from_atoms(vec![]);
             let set = read.encode();
             for topic in ["@host/checkpoint", "wk/@shared/x", "", "/wk/lead", "wk//x", "wk/../x", nul.as_str()] {
-                for (name, by_verb) in [("note", true), ("onCreate", false), ("onChange", false), ("onDelete", false)] {
+                for (name, by_verb) in [
+                    ("note", true),
+                    ("onCreate", true),
+                    ("onDelete", true),
+                    ("onCreate", false),
+                    ("onChange", false),
+                    ("onDelete", false),
+                ] {
                     let what = format!("{topic:?} {name}");
                     let (pe, _dir) = stub_worker(&events_reply(serde_json::json!([
                         ["wk/before", "note", "{}", true],
