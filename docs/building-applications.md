@@ -317,8 +317,8 @@ In the server process a native verb holds one of the server's 512 threads for bl
 returns, also while it waits in `block_on`. The future runs on the server's own runtime, so blocking work
 that it starts, such as `tokio::fs` or the DNS lookup of an HTTP client, needs a second thread from the
 same 512. If waiting native verbs hold all of them, that work cannot start and neither can any other
-blocking work in the server, until one of them returns. A verb waiting for such work waits until its
-deadline.
+blocking work in the server, until one of them returns. A verb waiting for such work waits until
+then, or until its own deadline.
 
 At the default `RESTACT_MAX_WASM_INFLIGHT` of 256, native verbs alone cannot fill the pool. With `0`, or
 from 512 up, they can, so keep it below 512 less [`RESTACT_MAX_BLOCKING_READS`](configuration.md). A
