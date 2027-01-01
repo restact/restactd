@@ -223,7 +223,7 @@ write does. An object created again at a path that `delete-at` removed counts as
 still reads committed state, so after a held `delete()` it compares a child against the deleted holder's value.
 
 - A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or
-  first read, until a change named in the next section makes it read the property again: one the running verb
+  first read, until a change named in the next two sections makes it read the property again: one the running verb
   declares is loaded before it runs. This holds for a frame that runs as its caller, up to the 32 MiB bound of
   ADR-0112.
   `get-at` sees the stored one.
@@ -232,7 +232,7 @@ still reads committed state, so after a held `delete()` it compares a child agai
 
 When a declaration that can apply to a property has changed since the call loaded the object, `get`, and
 `get-at` of an object the call holds writes to, read that property from the store again under the rule in force,
-unless the call wrote it.
+unless the call wrote it and it is still kept where the call wrote it.
 
 A write of a value to a property whose declaration was removed since the call loaded the object, and to which no
 declaration applies now, is refused `unavailable`, unless the caller's own checks refuse or drop it first, or
@@ -245,3 +245,19 @@ has loaded it.
 Under `RESTACT_ISOLATION=process` a call follows the declarations its worker loaded at its start.
 Only the check that a `shared` value is still declared reads the declarations from the store, and only on
 PostgreSQL.
+
+## A get answers from the loaded copy only what the caller could have read
+
+`get` answers from the copy of the object that the call loaded, while a policy above the object is asked at each `get`. A value that was erased before that policy was opened must not reach a reader it lets in. So where an object has no `$policy` of its own, or takes readers in with `inherited`, the call reads the stored object once more at the first `get` the object's policy allows, after that policy, and compares it with the copy.
+
+- A property answers from the copy for the rest of the call when it is the same and every property that a `prop:` matcher in its read rule names is the same too. The caller could have read it at that moment.
+- Any other property is read from the store from then on. The call then sees what another caller, or a call it composed, has written.
+- Every property is read from the store from then on when the object is gone or was stored only after the call loaded it, or its `$policy` or `$owner` is not the same, or, once the call has written to the object, when the comparison finds any property that is not the same.
+- The `shared` values the call loaded are compared in the same way, with the object's own properties for a `prop:` matcher, at the first such `get` of one.
+- What the call wrote answers from its own writes for as long as it is still kept where the call wrote it, and a `get` of it compares nothing. Where a `prop:` matcher in a read rule names a property the call wrote, the property under that rule is compared again at each `get` of it.
+
+A value read from the store is judged by the object as stored, with the call's own writes on it. A write counts there only while the stored object would still accept it from the caller, and `$policy` and `$owner` always come from the store. Whether the save would be refused for the object's size, a storage limit, an object stored below the path or a definition that stands on it is judged at the save, not at the read. While nothing is stored at the path, a call that found it absent answers as its creator. On the memory and file stores a call that loads `shared` values, and a later read of one it did not load, waits for a write of the same object, or another such read, that is under way; the later read waits no longer than until the call's deadline.
+
+`get-at` of an object the call holds writes to follows the same rule, and so does an inherited value taken from such an object. An inherited value the call remembers keeps the decision made on its holder when the call took it, for as long as the property answers from the copy.
+
+Until the call writes to it, nothing is read once more for an object with a path of one segment, which has nothing above it, for an object whose own `$policy` does not hold `inherited` in `read`, or, with policy inheritance off, for the signed-in owner of an object without a `$policy`. Those are judged by what the call loaded. After a write the object is compared like the others.
