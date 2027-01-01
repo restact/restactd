@@ -149,7 +149,8 @@ impl<'n> Kept<'n> {
 #[derive(Clone, Copy)]
 pub(super) enum Shared<'a, 'n> {
     Records(&'a [(String, crate::store::Attrs)], Counted),
-    Kept(&'a Kept<'n>),
+    /// The values kept, and the inherited bytes the views already judged gave.
+    Kept(&'a Kept<'n>, usize),
 }
 
 impl Shared<'_, '_> {
@@ -157,9 +158,27 @@ impl Shared<'_, '_> {
     fn left(self) -> usize {
         let counted = match self {
             Self::Records(_, counted) => counted.0,
-            Self::Kept(kept) => kept.bytes,
+            Self::Kept(kept, given) => kept.bytes.saturating_add(given),
         };
         value_bound().saturating_sub(counted)
+    }
+
+    /// For the view after one that gave `given`: what it gave comes off the bound. The `shared` values kept are
+    /// counted where they were taken.
+    fn less(self, given: &[(&str, Given)], rules: &Rules<'_>) -> Self {
+        let shared = |name: &str| rules.get(name).and_then(Option::as_ref).is_some_and(PropertyRule::is_shared);
+        let bytes = |of: &(&str, Given)| crate::strict_json::parsed_size(&of.1.value);
+        let counted = given.iter().filter(|(_, g)| g.counted);
+        match self {
+            Self::Records(records, before) => {
+                let more = counted.map(bytes).fold(0, usize::saturating_add);
+                Self::Records(records, Counted(before.0.saturating_add(more)))
+            }
+            Self::Kept(kept, before) => {
+                let more = counted.filter(|(name, _)| !shared(name)).map(bytes).fold(0, usize::saturating_add);
+                Self::Kept(kept, before.saturating_add(more))
+            }
+        }
     }
 }
 
@@ -4865,9 +4884,9 @@ impl ExecCtx {
     ) -> std::result::Result<Option<serde_json::Value>, PassError> {
         let key = format!("@shared/{home}");
         let records = match read {
-            Shared::Kept(kept) if kept.over() => return Err(PassError::TooLarge),
+            Shared::Kept(kept, _) if kept.over() => return Err(PassError::TooLarge),
             // A judgement asks for each name once.
-            Shared::Kept(kept) => return Ok(kept.values.borrow_mut().remove(name)),
+            Shared::Kept(kept, _) => return Ok(kept.values.borrow_mut().remove(name)),
             Shared::Records(records, _) => records,
         };
         if let Some((_, record)) = records.iter().find(|(read, _)| *read == key) {
@@ -5099,10 +5118,10 @@ impl ExecCtx {
             return Ok(Vec::new());
         }
         let ask = ManyAsk { path, principal, rules: self.rules_of(path, names), until, counted, views: &views };
-        let mut judge = |views: Vec<JudgedView<'n>>, shared: Shared<'_, 'n>| {
-            let mut out = Vec::new();
+        let mut judge = |views: Vec<JudgedView<'n>>, mut shared: Shared<'_, 'n>| {
+            let mut out: Vec<(&'n str, Given)> = Vec::new();
             #[cfg(test)]
-            if let Shared::Kept(kept) = shared {
+            if let Shared::Kept(kept, _) = shared {
                 inherit_test_hooks::judging(kept.values.borrow().values());
             }
             for (attrs, pending_create, group) in views {
@@ -5123,10 +5142,12 @@ impl ExecCtx {
                     note,
                     until,
                 )?;
+                let before = out.len();
                 out.extend(group.into_iter().zip(given).filter_map(|(name, given)| Some((name, given?))));
+                shared = shared.less(out.get(before..).unwrap_or_default(), &ask.rules);
             }
             #[cfg(test)]
-            if let Shared::Kept(kept) = shared {
+            if let Shared::Kept(kept, _) = shared {
                 let given = out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value);
                 inherit_test_hooks::judged(kept.values.borrow().values().chain(given));
             }
@@ -5155,7 +5176,7 @@ impl ExecCtx {
                     judge((ask.views)(row)?, Shared::Records(record.as_slice(), ask.counted))
                 })
             }
-            keys => self.load_many(&ask, keys).and_then(|load| judge(load.views, Shared::Kept(&load.kept))),
+            keys => self.load_many(&ask, keys).and_then(|load| judge(load.views, Shared::Kept(&load.kept, 0))),
         };
         names.iter().for_each(|name| turn.check_read(path, name));
         found

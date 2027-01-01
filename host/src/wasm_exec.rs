@@ -2201,6 +2201,9 @@ type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
 /// The names of a path that one view judges: the view, whether the call is creating the object, and the names.
 type JudgedView<'n> = (crate::store::Attrs, bool, Vec<&'n str>);
 
+/// The values resolved again from the copy, and the names that are the store's.
+type GotAgain<'n> = (Vec<(&'n str, serde_json::Value)>, Vec<&'n str>);
+
 /// The values one attempt of `get-many-at` gave, and the shared values of the verb's own definition it read.
 type ManySeen = (Vec<(String, data::Given)>, Vec<(String, Option<serde_json::Value>)>);
 
@@ -4915,33 +4918,53 @@ impl HostState {
     }
 
     /// [`get_from_store`](Self::get_from_store) for several names the copy answers when resolved again, with one
-    /// resolve for them all.
+    /// resolve for them all. Returns the values given, and the names that are the store's to answer.
     fn get_again_from_copy<'n>(
         &mut self,
         path: &str,
         names: &[&'n str],
-    ) -> std::result::Result<Vec<(&'n str, serde_json::Value)>, InvokeError> {
+    ) -> std::result::Result<GotAgain<'n>, InvokeError> {
         let registry = self.ctx.registry.clone();
         settle_read(&registry, |turn| {
-            self.forget_replaced(names);
-            let read = self.resolve_bound(names)?;
-            let mut out = Vec::new();
+            // Asked in each attempt: a redeclaration can make a name the store's.
+            let mut absent = None;
+            let (mut here, mut stored) = (Vec::new(), Vec::new());
             for &name in names {
-                if self.wall.expired() {
-                    return Err(InvokeError::Timeout);
+                match self.answered_from(name, &mut absent)? {
+                    AnsweredFrom::Copy => here.push(name),
+                    AnsweredFrom::Store => stored.push(name),
+                    AnsweredFrom::Nothing => {}
                 }
-                let CopiedOf { found, seen, .. } = match read.admitted {
-                    true => self.read_copy(name, Some(&read.inherited), None)?,
-                    false => CopiedOf::default(),
-                };
-                turn.check_read(path, name);
-                if !turn.changed() {
-                    self.note_seen(name, seen);
-                }
-                out.extend(found.map(|value| (name, value)));
             }
-            Ok(out)
+            let mut out = Vec::new();
+            if !here.is_empty() {
+                self.forget_replaced(&here);
+                let mut read = self.resolve_bound(&here)?;
+                for name in here {
+                    if self.wall.expired() {
+                        return Err(InvokeError::Timeout);
+                    }
+                    let CopiedOf { found, seen, .. } = match read.admitted {
+                        true => self.read_copy(name, Some(&read.inherited), None)?,
+                        false => CopiedOf::default(),
+                    };
+                    // Not held twice.
+                    read.inherited.remove(name);
+                    turn.check_read(path, name);
+                    if !turn.changed() {
+                        self.note_seen(name, seen);
+                    }
+                    out.extend(found.map(|value| (name, value)));
+                }
+            }
+            Ok((out, stored))
         })
+    }
+
+    /// A name that is not the definition's and that the call neither wrote nor deleted with its object.
+    fn unwritten(&self, path: &str, name: &str) -> bool {
+        let shared = || self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        self.data.as_ref().is_some_and(|d| !d.copy().own(&self.ctx, name)) && !shared()
     }
 
     /// Keeps the shared value an answer was given from, for the commit to compare.
@@ -5117,10 +5140,23 @@ impl HostState {
                 },
             }
         }
+        drop(read);
         if !again.is_empty() {
-            for (name, value) in self.get_again_from_copy(path, &again)? {
+            let (found, turned) = self.get_again_from_copy(path, &again)?;
+            for (name, value) in found {
                 self.give_bound(path, name, value, &mut counted, given)?;
             }
+            stored.extend(turned);
+        }
+        // Once one unwritten name is the store's, they all are, so that they answer from one version.
+        if stored.iter().any(|name| self.unwritten(path, name)) {
+            let there: BTreeSet<&str> = stored.iter().copied().collect();
+            for &name in names.iter().filter(|name| !there.contains(*name) && self.unwritten(path, name)) {
+                given.remove(name);
+                stored.push(name);
+            }
+            counted = data::Counted::default();
+            given.values().try_for_each(|g| counted.add(g))?;
         }
         Ok((counted, stored))
     }
@@ -5540,6 +5576,8 @@ impl HostState {
                 );
                 buffered.iter().for_each(|name| turn.check_read(path, name));
                 let (mut answering, mut gate, mut absent) = (Vec::new(), None, None);
+                // Whether an unwritten name is the store's, which makes them all its own.
+                let mut split = false;
                 let looked = std::cell::Cell::new(false);
                 let mut copy = buf.copy(path);
                 copy.same = Some(&looked);
@@ -5571,8 +5609,19 @@ impl HostState {
                     if answers {
                         answering.push(place);
                     } else {
+                        split |= !copy.own(&self.ctx, name);
                         stored.push(name);
                     }
+                }
+                if split {
+                    answering.retain(|&place| {
+                        let name = buffered[place];
+                        let written = copy.own(&self.ctx, name);
+                        if !written {
+                            stored.push(name);
+                        }
+                        written
+                    });
                 }
                 if !answering.is_empty() {
                     let mut found = found?;
