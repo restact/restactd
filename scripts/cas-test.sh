@@ -702,7 +702,7 @@ get_many_cells() {
   gma_is "[$p] $lang a hidden object answers nothing" 'same [] k=undefined' "$lang" "$g/locked" '"names":["k","nosuch"]'
   gma_is "[$p] $lang an absent object answers the same" 'same [] k=undefined' "$lang" "$g/absent" '"names":["k","nosuch"]'
   gma_is "[$p] $lang 2048 names are read" '- [k] k=new' "$lang" "$r" '"repeat":2048'
-  rw_call "[$p] $lang 2049 names end the call" 400 invalid-input -X POST --data "{\"path\":\"$r\",\"repeat\":2049}" "$B/act/$g:run"
+  rw_call "[$p] $lang 2049 names end the call" 422 invalid-input -X POST --data "{\"path\":\"$r\",\"repeat\":2049}" "$B/act/$g:run"
   code "[$p] deploy $g:nogrant (object=deny)" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:nogrant&kind=action&lang=$t&object=deny&$WALL"
   gma_is "[$p] $lang object=deny reads nothing" 'same [] k=undefined' "$lang" "$r" '"names":["k"]' nogrant
 }
