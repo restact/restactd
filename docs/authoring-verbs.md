@@ -274,8 +274,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `remove-at-if(path, name, expected, compare)` (feature `object-remove-if`) is `remove-at` only if an object is stored at `path`
   and its property `compare` (`name` when none) equals `expected` (`none` means not set): `not-found` for an absent object,
-  `precondition-failed` for a differing value, and also, without comparing, for a property the caller may not read. An unset
-  `name` succeeds and changes nothing. It commits at the call and is refused with `unsupported-consistency` under
+  `precondition-failed` for a differing value, and also, without comparing, for a property the caller may not read. When the
+  comparison holds and `name` is not set, it succeeds and changes nothing. It commits at the call and is refused with `unsupported-consistency` under
   `atomic-invocation` and in an HTTP verb. See [Remove a property](guides/object-data.md#remove-a-property).
 - `delete()` and `delete-at(path)` delete the bound object or another object (feature `object-delete`; JavaScript `obj.delete()` and
   `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
