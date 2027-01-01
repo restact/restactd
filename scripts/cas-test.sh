@@ -709,6 +709,51 @@ lease_cells() {
   rmif_is "[$p] $lang a reserved name is forbidden" forbidden "$lang" "$r" '$policy'
 }
 
+# Events and hooks of remove-at-if, from another object's verb and from the object's own. The frame that removes
+# throws afterwards: the removal, its event and its hook stay. A call that removes nothing adds neither.
+RMFX_JS='function invoke(i){ var o=JSON.parse(i);
+  try { obj.removeAtIf(o.path,o.name,o.expected,o.compare); } catch(e){ return String((e&&e.message)||e); }
+  if (o.fail) throw new Error("abort");
+  return "ok"; }'
+RMFX_HOOK='function invoke(i){ var k=obj.path().split("/").pop(); obj.setAt("rmfxhits",k,String(Number(obj.getAt("rmfxhits",k)||"0")+1)); return "ok"; }'
+# rmfx_fired DESC OBJECT COUNT: the object's stream and its hook each saw COUNT changes.
+rmfx_fired() {
+  local n
+  n="$(curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/rmfx/par/$2" 2>/dev/null | grep -c '^event: onChange')"
+  same_val "$1: $3 onChange in the stream" "$3" "$n"
+  same_val "$1: $3 hook runs" "$3" "$(curl -gs "$B/act/rmfxhits" | jf "$2")"
+}
+lease_effects() {
+  local p="$1" o at t c tag
+  say "[$p] remove-at-if: one event and one hook per effective removal"
+  code "[$p] seed the holder of an inherited value" 201 -X PUT -H "$JA" --data '{"inh":"up","other":"o"}' "$B/act/rmfx/par"
+  code "[$p] seed the hook counter" 201 -X PUT -H "$JA" --data '{"other":"o"}' "$B/act/rmfxhits"
+  code "[$p] seed rmfx/par/home" 201 -X PUT -H "$JA" --data '{"other":"o"}' "$B/act/rmfx/par/home"
+  code "[$p] deploy rmfx/par/{id}:rel" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RMFX_JS" "$B/act/modules?verb=rmfx/par/%7Bid%7D:rel&kind=action&lang=text/javascript&$WALL"
+  code "[$p] declare the inherited property" 204 -X PUT -H "$JA" --data '{"dataProperties":[{"name":"inh","inherit":true}]}' "$B/act/rmfx/par/%7Bid%7D:rel/props"
+  code "[$p] deploy rmfx/par/{id}:onChange" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RMFX_HOOK" "$B/act/modules?verb=rmfx/par/%7Bid%7D:onChange&kind=action&lang=text/javascript&$WALL"
+  for o in away own; do
+    at=home; [ "$o" = own ] && at=own
+    t="rmfx/par/$o"
+    code "[$p] seed $t" 201 -X PUT -H "$JA" --data '{"lease":"me","k":"1","other":"o"}' "$B/act/$t"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data "{\"path\":\"$t\",\"name\":\"lease\",\"expected\":\"me\",\"fail\":true}" "$B/act/rmfx/par/$at:rel")"
+    [ "$c" != 200 ] && ok "[$p] $o: the call that removes and throws fails (HTTP $c)" || bad "[$p] $o: the throwing call returned 200"
+    unset_in "[$p] $o: its removal stays" "$t" lease
+    rmfx_fired "[$p] $o: after the removal" "$o" 1
+
+    tag="$(etag_of "$B/act/$t")"
+    exact "[$p] $o: a match with the name unset succeeds" ok -X POST --data "{\"path\":\"$t\",\"name\":\"lease\",\"expected\":\"1\",\"compare\":\"k\"}" "$B/act/rmfx/par/$at:rel"
+    exact "[$p] $o: an inherited value equal to expected succeeds" ok -X POST --data "{\"path\":\"$t\",\"name\":\"inh\",\"expected\":\"up\"}" "$B/act/rmfx/par/$at:rel"
+    body "[$p] $o: a different expected is precondition-failed" precondition-failed -X POST --data "{\"path\":\"$t\",\"name\":\"k\",\"expected\":\"2\"}" "$B/act/rmfx/par/$at:rel"
+    [ -n "$tag" ] && same_val "[$p] $o: the three calls left the ETag" "$tag" "$(etag_of "$B/act/$t")" || bad "[$p] $o: no ETag"
+    body "[$p] $o: the holder keeps the inherited value" '"inh":"up"' "$B/act/rmfx/par"
+    rmfx_fired "[$p] $o: after three calls that removed nothing" "$o" 1
+
+    exact "[$p] $o: a second removal" ok -X POST --data "{\"path\":\"$t\",\"name\":\"k\",\"expected\":\"1\"}" "$B/act/rmfx/par/$at:rel"
+    rmfx_fired "[$p] $o: after the second removal" "$o" 2
+  done
+}
+
 update_matrix() {
   local p="$1"
   say "[$p] writes that never create (feature object-update)"
@@ -716,7 +761,7 @@ update_matrix() {
   need_js "[$p] update-at from JS" && update_cells "$p" js
   if [ "$HAVE_PY" = 1 ]; then update_cells "$p" py; else skip "[$p] update_at from Python: runner not built"; fi
   body "[$p] discovery advertises object-remove-if" '"object-remove-if"' "$B/.well-known/restact"
-  need_js "[$p] remove-at-if from JS" && lease_cells "$p" js
+  need_js "[$p] remove-at-if from JS" && { lease_cells "$p" js; lease_effects "$p"; }
   if [ "$HAVE_PY" = 1 ]; then lease_cells "$p" py; else skip "[$p] remove_at_if from Python: runner not built"; fi
 }
 
