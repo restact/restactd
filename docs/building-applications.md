@@ -622,8 +622,8 @@ A check that refuses, fails or is late on an action's answer drops the writes he
 
 | Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| `conditional` | Writes to other objects and a `set-at-if`, `update-at-if` or `remove-at-if` on any object, with the lifecycle hooks they fired |
-| Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
+| `conditional` | Writes to other objects and a `set-at-if`, `update-at-if` or `remove-at-if` on any object, with the lifecycle hooks they fired, and a published event |
+| Every level | What a finished child action wrote and published, an outbound call, and anything a native handler changed in the host |
 
 `Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
 action answers, HTTP answers, errors, stored objects, listed values and events out, if you choose to. A skipped kind is

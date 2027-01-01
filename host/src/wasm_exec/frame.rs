@@ -8,6 +8,35 @@
 
 use super::types::Limits;
 
+/// An event a frame that commits its write set together holds until then (ADR-0046, ADR-0161 D10).
+#[derive(Debug)]
+pub(crate) struct HeldEvent {
+    pub topic: String,
+    pub name: String,
+    pub data: String,
+    /// Set where nothing was stored at the topic: who to judge again after the commit (ADR-0223 D9).
+    pub second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
+    /// For the streams open at the commit only, and never kept (ADR-0233).
+    pub ephemeral: bool,
+}
+
+/// The marks such a frame takes when it starts, so a late publish is judged against the moment the
+/// frame began (ADR-0161 D10, ADR-0158 D7): the deletion mark and the reserved dispatch value `S0`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameMarks {
+    pub deletion: u64,
+    pub s0: u64,
+}
+
+/// What a frame holds for its commit, in call order, and the marks it started with.
+#[derive(Debug, Default)]
+pub(crate) struct HeldEvents {
+    pub events: Vec<HeldEvent>,
+    pub marks: Option<FrameMarks>,
+    /// On a capturing bus, how much it had captured when the frame started.
+    pub captured: usize,
+}
+
 /// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs and
 /// examples/py-runner/src/lib.rs.
 pub(crate) const FRAME_RUN: u8 = 0x01;

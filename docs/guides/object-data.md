@@ -490,6 +490,8 @@ With `atomic-invocation`:
 
 The failed transfer left account `a` at `70`. Under the default level, the same request leaves it at `-430`, because the first `setAt` had already committed.
 
+Events follow the writes. With `atomic-invocation`, what a verb publishes goes out after its writes are stored, and a verb that fails sends nothing. A verb that reports its progress is therefore heard only when it ends. An event on an object that the same call deletes is not sent. Under the default level each event goes out at the call.
+
 Keep balances in whole units, such as cents: with fractions, rounding can change one account and not the other.
 
 A transfer that loses to an overlapping one answers `409` `conflict`, or `404` `not-found` when the marker was already gone at the `deleteAt`. Neither stores anything, so the client can wait a moment and send the transfer again. Limit the number of attempts, because an account that does not exist answers `404` too.

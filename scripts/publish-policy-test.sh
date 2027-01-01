@@ -464,8 +464,8 @@ just_created() { # P composed|- : at atomic-invocation a composed frame shares t
   admit "[$p] a verb that creates its own object" "$MIA" "$p-mk/b1:make" "$p-mk/b1"
   admit "[$p] a verb that creates another object" "$MIA" "$p-mk/b1:makeat" "$p-made/1"
   admit "[$p] an HTTP verb that creates another object" "$MIA" "$p-mk/b1:makehttp" "$p-made/2"
-  # A buffered set is saved when the frame ends, after the event; at atomic-invocation setAt is buffered too.
-  forget "$p-mk/b1"; [ "$2" = composed ] || forget "$p-made/1"
+  # At the default level a buffered set is saved when the frame ends, after the event. At atomic-invocation the event waits.
+  [ "$2" = composed ] && forget "$p-mk/b1"
   for t in "$p-mk/b1" "$p-made/1" "$p-made/2"; do
     refuse "[$p] $t: someone else's verb right after" "$NOA" "$p-noa:other" "$t"
     admit  "[$p] $t: its owner, once it is saved" "$MIA" "$p-rooms/1:say" "$t"

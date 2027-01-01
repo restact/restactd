@@ -2001,6 +2001,8 @@ struct HostState {
     property_refusal: Option<PropertyRefusal>,
     /// What a publish list judges of the running definition.
     publisher: PublisherFacts,
+    /// The events of a frame that commits its write set together, until that commit.
+    held: frame::HeldEvents,
 }
 
 /// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
@@ -6941,9 +6943,10 @@ impl HostState {
             if !self.ctx.events_enabled {
                 return Ok(());
             }
-            // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
-            if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(crate::http_verb::frame::BufferedEvent { topic, name, data, second_look, ephemeral });
+            // Where the writes wait for the commit the event does too, so what drops them drops it (ADR-0046,
+            // ADR-0161 D10).
+            if self.atomic() {
+                self.held.events.push(frame::HeldEvent { topic, name, data, second_look, ephemeral });
                 return Ok(());
             }
             match second_look {
@@ -8968,20 +8971,7 @@ fn invoke_core_resolved(
                 call_stack.lock_safe().pop();
                 return Err(InvokeError::BudgetExhausted);
             }
-            // An HTTP frame that can publish dates itself before it reads anything (ADR-0161 D10): the dispatch value is
-            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
-            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
-            if http_frame.is_http()
-                && effective.event
-                && dv.kind != VerbKind::Function
-                && ctx.events_enabled
-                && !ctx.event_bus.is_capturing()
-            {
-                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
-                    deletion: ctx.event_bus.deletion_mark(),
-                    s0: ctx.event_bus.dispatch_mark(),
-                });
-            }
+            let held = ctx.hold_events(frame_atomic(ctx, Some(&http_frame)), effective.event, dv.kind);
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -9044,6 +9034,7 @@ fn invoke_core_resolved(
                     owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
                     built: None,
                 },
+                held,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -9162,12 +9153,9 @@ fn invoke_core_resolved(
                 if let Some(d) = store.data().data.as_ref() {
                     call_stack.end_frame(&d.blob_holds);
                 }
-                // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
+                // What the frame held goes out after its commit, and only a successful one (ADR-0046, ADR-0161 D10).
                 if r.is_ok() && !discarded {
-                    if let Some(h) = store.data_mut().http.as_mut() {
-                        let (events, marks) = (h.take_events(), h.marks());
-                        ctx.publish_frame_events(events, marks);
-                    }
+                    ctx.publish_held_events(std::mem::take(&mut store.data_mut().held));
                 }
                 // The one channel the edge reads for a response content type (D8).
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
@@ -9632,6 +9620,7 @@ fn invoke_native(
         return Err(InvokeError::BudgetExhausted);
     }
     call_stack.lock_safe().push(route.to_string());
+    let held = ctx.hold_events(frame_atomic(ctx, None), effective.event, dv.kind);
     let data = if effective.data {
         match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
@@ -9694,6 +9683,7 @@ fn invoke_native(
         http: None,
         property_refusal: None,
         publisher: Default::default(),
+        held,
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -9821,6 +9811,9 @@ fn invoke_native(
     if let Some(d) = nctx.committed_data() {
         call_stack.end_frame(&d.blob_holds);
     }
+    if result.is_ok() && store_fault.is_none() {
+        ctx.publish_held_events(nctx.take_held());
+    }
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
@@ -9879,16 +9872,34 @@ impl ExecCtx {
             .collect()
     }
 
-    /// Publish what an HTTP frame buffered, in call order, after its commit (ADR-0161 D10). Each topic gets
+    /// What a frame starts with to hold its events. One that commits its write set together and can publish dates
+    /// itself before it reads anything (ADR-0161 D10): the dispatch value is reserved so no event ever takes it, and
+    /// the deletion mark bounds the topics deleted meanwhile. A capturing bus (an isolation worker) leaves the
+    /// verdicts to the parent, which dated the run, and notes where the frame's own deletes will start.
+    fn hold_events(&self, atomic: bool, may_publish: bool, kind: VerbKind) -> frame::HeldEvents {
+        let dated = atomic
+            && may_publish
+            && kind != VerbKind::Function
+            && self.events_enabled
+            && !self.event_bus.is_capturing();
+        let marks = dated.then(|| frame::FrameMarks {
+            deletion: self.event_bus.deletion_mark(),
+            s0: self.event_bus.dispatch_mark(),
+        });
+        frame::HeldEvents { events: Vec::new(), marks, captured: self.event_bus.captured_len() }
+    }
+
+    /// Publish what a frame held, in call order, after its commit (ADR-0046, ADR-0161 D10). Each topic gets
     /// ADR-0158's late verdict against the marks the frame took at its start: a deleted topic's events are
     /// dropped, a topic whose authorization changed since is dropped with one sequence-0 `gap`, and the rest
-    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) publishes as is.
-    fn publish_frame_events(
-        &self,
-        events: Vec<crate::http_verb::frame::BufferedEvent>,
-        marks: Option<crate::http_verb::frame::FrameMarks>,
-    ) {
+    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) drops only the events of
+    /// a topic deleted since it started, as the verdict above does.
+    fn publish_held_events(&self, held: frame::HeldEvents) {
         use crate::replay_floor::LateVerdict;
+        let frame::HeldEvents { events, marks, captured } = held;
+        if events.is_empty() {
+            return;
+        }
         // An event held for an object that was not stored is judged again on what is stored now (ADR-0223 D9).
         let events: Vec<_> = events
             .into_iter()
@@ -9896,7 +9907,8 @@ impl ExecCtx {
             .collect();
         let bus = &self.event_bus;
         let Some(marks) = marks else {
-            for e in &events {
+            let deleted = bus.captured_deletes(captured);
+            for e in events.iter().filter(|e| !deleted.contains(&e.topic)) {
                 if e.ephemeral {
                     bus.publish_ephemeral(&e.topic, &e.name, &e.data, None);
                 } else {
@@ -11571,6 +11583,7 @@ mod llm_call_site_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -11881,6 +11894,7 @@ mod script_blob_read_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 

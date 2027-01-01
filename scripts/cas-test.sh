@@ -514,6 +514,24 @@ composed_commit_matrix() {
   body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
 }
 
+# A verb's events go out with its commit: the verb that fails sends neither the one before its write nor the one after.
+HELD_EV='function invoke(i){ publish("held/topic", String(i)==="boom" ? "lost" : "first"); obj.setAt("held/row","v",String(i)); publish("held/topic", String(i)==="boom" ? "lost" : "second"); if(String(i)==="boom") throw new Error("abort"); return "ok"; }'
+held_events_matrix() {
+  local p="$1" got="" t
+  say "[$p] events wait for the commit at atomic-invocation"
+  code "[$p] create held/topic" 201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/held/topic"
+  code "[$p] deploy held:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HELD_EV" "$B/act/modules?verb=held:run&kind=action&lang=text/javascript&event=allow&$WALL"
+  body "[$p] the failing call reached its error" "script-error" -X POST --data-binary 'boom' "$B/act/held:run"
+  code "[$p] and stored nothing (404)" 404 "$B/act/held/row"
+  exact "[$p] the good call ran" "ok" -X POST --data-binary 'go' "$B/act/held:run"
+  # The replay comes with the answer; the later tries are for a busy machine.
+  for t in 1 2 3; do
+    got="$(curl -gsN -m 5 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/held/topic" | sed -n 's/^event: *//p' | tr -d '\r' | grep -v '^on' | tr '\n' ' ')"
+    case "$got" in *second*) break ;; esac
+  done
+  [ "$got" = "first second " ] && ok "[$p] only the good call's events went out, in order" || bad "[$p] the topic's events are '$got' (want 'first second ')"
+}
+
 atomic_open_matrix() {
   local p="$1" c g
   g="$(curl -gs "$B/.well-known/restact")"
@@ -542,6 +560,7 @@ atomic_open_matrix() {
   code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
 
   composed_commit_matrix "$p"
+  held_events_matrix "$p"
   update_atomic_matrix "$p"
 }
 

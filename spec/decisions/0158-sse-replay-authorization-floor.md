@@ -266,8 +266,9 @@ predicate holds both (D8).
   An event judged before a change that follows its publish commits is delivered under the authority it was
   published under. One judged after such a change commits is withheld, whichever way the change went.
 
-  An HTTP verb's events wait for its commit ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)), and the
-  floor applies to them.
+  The events of an HTTP verb ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)), and of any verb at
+  `atomic-invocation` ([ADR-0046](0046-atomic-invocation-consistency.md)), wait for the commit, and the floor applies
+  to them.
 
   Three kinds of event are not held to the floor:
   - an `onDelete`, whose read set, taken under the delete lock (ADR-0159), already describes the authority just
@@ -309,7 +310,8 @@ predicate holds both (D8).
 
   This includes the run's own commit. A worker's `pending` mark (D11) reads as above `S0`, so a run that changes
   a property a `prop:` matcher reads loses its events, the host's own `onDelete` aside, on every topic that mark
-  governs, its own `onChange` among them. The in-process executor dates each event by its own seq instead (D10).
+  governs, its own `onChange` among them. The in-process executor dates each event by its own seq instead
+  (D10), and one that waits for its frame's commit by the value the frame reserved when it started.
 
 ### D8. Composing with ADR-0143 and ADR-0156
 
@@ -342,7 +344,7 @@ The in-process and isolation backends apply the same floor:
 - the floor is computed in the parent;
 - the republish check runs in the parent.
 
-They differ, on purpose, in what an event is dated by. The in-process executor dates each event by its seq, so a
+They differ, on purpose, in what an event is dated by. The in-process executor dates each event that goes out at the call by its seq, so a
 delivery gate that judges it before a later change delivers it, and one that judges it after withholds it. An
 isolated run's events are delivered after the run and are dated by `S0`, its dispatch, so an authorization change
 the run itself commits drops all of its events except the host's own `onDelete`, its own `onChange`
@@ -427,8 +429,8 @@ committed write that changes such a property is an authorization change under D1
   from before the edit.
 - **Storage.** Objects whose policy or owner changed carry one more reserved attribute. Each deleted
   marked anchor keeps a small key for as long as its events are retained.
-- **PostgreSQL cost.** Each `$policy` or `$owner` change costs one sequence read, and each isolated invocation
-  one `nextval`.
+- **PostgreSQL cost.** Each `$policy` or `$owner` change costs one sequence read, and each isolated invocation,
+  like each frame that may hold events for its commit, one `nextval`.
 - **Gate cost.** A delivery gate that admits an event then reads its floor: the object, and under inheritance each
   ancestor the walk reads and the tombstone at each. That roughly doubles the gate's store reads for an admitted
   event, for each subscriber, under the same read permit (ADR-0175). A refused event costs no floor read.

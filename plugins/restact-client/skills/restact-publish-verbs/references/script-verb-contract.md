@@ -183,6 +183,8 @@ scales to dozens of verbs sharing one helper file).
   `setAtIf`, `updateAtIf`, `removeAtIf` and other refusals stay catchable.
 - A write still held that the object itself refuses at the commit (its policy, a size cap, governed creation, path depth)
   ends the call with the code the same write gets when it is made, and none of the held writes are stored.
+- Where the writes are held (`atomic-invocation`, HTTP verbs), `publish` and `publishEphemeral` are too: the events go out
+  after the commit, in call order, and a call that fails sends none. Elsewhere an event goes out at the call.
 - Holding writes until success (`atomic-invocation`, HTTP verbs) does not prevent lost updates: two overlapping calls
   that read and write the same `instance` property can both succeed. A `shared` one is compared: a call that writes the
   shared record after a value it read there changed answers `409` `conflict`, stores none of its held writes, and can be

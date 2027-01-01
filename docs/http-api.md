@@ -219,7 +219,11 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
 - `conditional`: the bound object and the verb's shared scope are stored together, so a failed write stores
   neither; on the filesystem store the exceptions above hold here too. A call that also deletes its object commits
   the delete first. Each `set-at` has already committed at its call, so a retry can re-apply it.
-- Composed frames commit per frame in both modes.
+- At `atomic-invocation` the events a verb publishes wait for its commit too. They go out after it, in call order, and a
+  verb that fails or whose commit is refused sends none. At `conditional` an event goes out at the call.
+- An event that waited is not sent when the same call deletes its object. When the call changes a property that the
+  object's `$policy.read` names with `prop:`, its events on that object are withheld and the topic gets one `gap`.
+- Composed frames commit per frame in both modes, and send their events with their own commit.
 - An HTTP verb (`http=true`) commits like `atomic-invocation` at every level, and a status of 400 or more discards the
   write set, the hooks and the events it buffered. A composed HTTP verb, or one fired by a hook, schedule or subscription, that
   answers 400 or more fails with `invalid-input`, `forbidden`, `not-found` or `conflict` (the status names which), and an
@@ -674,8 +678,8 @@ It needs the same `event` grant as `publish` and makes the same checks in the sa
 [publish list](#who-may-publish-to-a-topic) included, and the host adds `$publisher`. The data is at most 4096 bytes,
 counted as sent with `$publisher`, or `RESTACT_EVENT_MAX_DATA_BYTES` where that is smaller; more is
 `413 payload-too-large`. Those bytes count toward what one invocation may publish. Success means that the server
-accepted the event, not that anyone received it. In an [HTTP verb](#http-verbs) the event waits for the commit and is
-dropped when the writes are.
+accepted the event, not that anyone received it. In an [HTTP verb](#http-verbs), and in any verb at
+`atomic-invocation`, the event waits for the commit and is dropped when the writes are.
 
 A stream asks for these events with `?ephemeral=1`; any other value is read as absent:
 
@@ -752,8 +756,8 @@ publish would be admitted, the answer is `404` `not-found`, which shows that som
 the server cannot read is `503` `unavailable`.
 
 The list governs what verbs publish. It does not apply to the server's own events (`onCreate`, `onChange`,
-`onDelete`, `gap` and the `@host` topics), and it does not decide who reads a stream. An event that an HTTP verb or
-an isolated verb still holds when the list changes is withheld. With `RESTACT_DISABLE_EVENTS` set, the token is not
+`onDelete`, `gap` and the `@host` topics), and it does not decide who reads a stream. An event that an HTTP verb, a
+verb at `atomic-invocation` or an isolated verb still holds when the list changes is withheld. With `RESTACT_DISABLE_EVENTS` set, the token is not
 advertised, and the list is stored but not judged.
 
 [Schedules and subscriptions](guides/schedules.md#who-can-publish-to-a-topic) has a worked chat room.
@@ -1580,7 +1584,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or the secrets backend is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a `readers:` matcher in a verb's policy could not be checked and no other matcher admits the caller (`Retry-After: 1`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`), or a `runs_as=owner` verb the call reaches belongs to a subject the operator [refuses](operate/storage.md#refuse-a-subject) (`unavailable`, no `Retry-After`) |
-| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a result or an error that a verb returns after the deadline is a `504` too, except that a script stopped by its memory or compute limit keeps that limit's answer; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency, or in an HTTP verb (`http=true`), a write to another object is buffered and dropped too, and so is an event that an HTTP verb published. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a result or an error that a verb returns after the deadline is a `504` too, except that a script stopped by its memory or compute limit keeps that limit's answer; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency, or in an HTTP verb (`http=true`), a write to another object is buffered and dropped too, and so is an event that the verb published. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack), or the values an object [inherits](guides/object-data.md#inherited-values) are over the bound for one read |
 | `508` | composition cycle / depth / fan-out exceeded |
 

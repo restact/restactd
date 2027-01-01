@@ -18,7 +18,7 @@
 //!   write-heavy).
 
 use crate::store::{Attrs, AttrsExt};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -1207,6 +1207,18 @@ impl EventBus {
             r.sources.push(log);
         }
         Some(r)
+    }
+
+    /// How many events this worker has captured so far: a frame's start, for [`Self::captured_deletes`].
+    pub(crate) fn captured_len(&self) -> usize {
+        self.capture.lock_safe().as_ref().map_or(0, Vec::len)
+    }
+
+    /// The topics whose `onDelete` was captured at or after position `from`.
+    pub(crate) fn captured_deletes(&self, from: usize) -> HashSet<String> {
+        let cap = self.capture.lock_safe();
+        let since = cap.iter().flatten().skip(from);
+        since.filter(|e| !e.3 && e.1 == "onDelete").map(|e| e.0.clone()).collect()
     }
 
     /// Drain the captured `(topic, name, data, by_verb)` records (worker → parent forward). `by_verb`

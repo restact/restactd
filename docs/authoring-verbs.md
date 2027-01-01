@@ -641,7 +641,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
-| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
+| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; at `atomic-invocation`, and in an HTTP verb always, it goes out after the verb's writes commit and is dropped when they are discarded |
 | `publishEphemeral(topic, name, data?)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
@@ -832,7 +832,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the effective principal's real subject as text under the [identity disclosure rules](#reading-the-caller-identity) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
-| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied |
+| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied; at `atomic-invocation`, and in an HTTP verb always, it goes out after the verb's writes commit and is dropped when they are discarded |
 | `publish_ephemeral(topic, name, data)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
