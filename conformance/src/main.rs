@@ -5681,6 +5681,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // `set-at-if` compares with what `get-at` returns (objects draft, "Object Data Access"): for an `inherit` property
+    // the object does not store, the value of the object above it or, where nothing is inherited, the declared default.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/CAS-INHERITED", "object-cas")
+        && gate(r, "OPT/CAS-INHERITED", "property-inheritance")
+    {
+        r.run("OPT/CAS-INHERITED", Optional("object-cas"), |c| {
+            let decl = r#"[{"name":"hue","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            cas_unstored(c, &format!("confcasinh{}", run_uid()), decl, Some("amber"), "amber")
+        });
+    }
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/CAS-DEFAULT", "object-cas")
+        && gate(r, "OPT/CAS-DEFAULT", "property-inheritance")
+    {
+        r.run("OPT/CAS-DEFAULT", Optional("object-cas"), |c| {
+            let decl =
+                r#"[{"name":"hue","default":"teal","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            cas_unstored(c, &format!("confcasdef{}", run_uid()), decl, None, "teal")
+        });
+    }
+
     // A verb that writes only to an object that exists (feature object-update). The data plane reads back every case,
     // so an answer that lies about what was stored fails. A server without object-cas must refuse update-at-if.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJUPDATE-01", "object-update") {
@@ -7624,6 +7644,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         }
     }
+}
+
+/// Reads `hue` with `getAt`, or swaps it with `setAtIf` and answers `swapped` or the refusal.
+const CAS_HUE_JS: &[u8] = br#"function invoke(i){ var o=JSON.parse(i);
+    if (o.op==="get") { var v=obj.getAt(o.path,"hue"); return v===null||v===undefined ? "none" : "got:"+v; }
+    try { obj.setAtIf(o.path,"hue",o.v,o.exp); return "swapped"; }
+    catch(e) { var m=String((e&&e.message)||e); return m.indexOf("precondition-failed")>=0 ? "precondition-failed" : "other:"+m; } }"#;
+
+/// `set-at-if` of `hue`, declared by `decl`, on `<base>/item`, which does not store it. `above` is what `<base>`
+/// stores, and `current` what the item therefore has. The data plane reads back what each call left.
+fn cas_unstored(c: &Client, base: &str, decl: &str, above: Option<&str>, current: &str) -> Result<(), String> {
+    let verb = format!("{base}:swap");
+    dp_deploy(c, &verb, CAS_HUE_JS)?;
+    props_exposed(c, &verb, &["PUT"])?;
+    dp_props(c, &verb, decl)?;
+    let j = &[("content-type", "application/json")];
+    if let Some(v) = above {
+        let body = serde_json::json!({"hue": v}).to_string();
+        stored(&c.send("PUT", &format!("/act/{base}"), j, Some(body.as_bytes()))?)?;
+    }
+    for name in ["item", "beside"] {
+        stored(&c.send("PUT", &format!("/act/{base}/{name}"), j, Some(br#"{"x":"1"}"#))?)?;
+    }
+    let call = |mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+        args["path"] = format!("{base}/item").into();
+        let got = c.send("POST", &format!("/act/{verb}"), &[], Some(args.to_string().as_bytes()))?;
+        status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+        match got.body == want {
+            true => Ok(()),
+            false => Err(format!("{what}: wanted {want}, got {}", truncate(&got.body))),
+        }
+    };
+    let holds = |path: &str, want: &str, what: &str| -> Result<(), String> {
+        let got = c.send("GET", &format!("/act/{path}"), &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        match v["hue"] == want {
+            true => Ok(()),
+            false => Err(format!("{what}: wanted hue={want}: {}", truncate(&got.body))),
+        }
+    };
+    let item = format!("{base}/item");
+    call(
+        serde_json::json!({"op":"get"}),
+        &format!("got:{current}"),
+        "control: getAt of the property the item does not store",
+    )?;
+    call(serde_json::json!({"v":"own"}), "precondition-failed", "expected none where there is a current value")?;
+    call(serde_json::json!({"v":"own","exp":"other"}), "precondition-failed", "a wrong expected")?;
+    holds(&item, current, "a refused call must write nothing")?;
+    call(serde_json::json!({"v":"own","exp":current}), "swapped", "expected = the current value")?;
+    holds(&item, "own", "the swap must store the value")?;
+    holds(
+        &format!("{base}/beside"),
+        current,
+        "the swap must leave the object above, so the item beside keeps its value",
+    )?;
+    call(serde_json::json!({"v":"again","exp":current}), "precondition-failed", "the value from before the swap")
 }
 
 /// An `updateAtIf` of `k` that answers `swapped`, or the host's own code taken from the error's tag.
@@ -18972,7 +19050,9 @@ mod tests {
     }
 
     /// The checks that leave state on the server, so a second run must name other objects.
-    const LASTING_STATE_IDS: [&str; 23] = [
+    const LASTING_STATE_IDS: [&str; 25] = [
+        "OPT/CAS-INHERITED",
+        "OPT/CAS-DEFAULT",
         "OPT/DATAPROP-01",
         "OPT/DATAPROP-02",
         "OPT/DATAPROP-SHARED-RACE",

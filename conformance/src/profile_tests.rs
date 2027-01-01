@@ -565,6 +565,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/ATOMICCOND-02",
     "OPT/ATOMICCOND-03",
     "OPT/CAP-01",
+    "OPT/CAS-DEFAULT",
+    "OPT/CAS-INHERITED",
     "OPT/CODE-01",
     "OPT/CODE-02",
     "OPT/CODE-03",
