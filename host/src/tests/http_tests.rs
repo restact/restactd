@@ -1874,6 +1874,8 @@ async fn bound_verb_ancestor_cases() {
         let (s, body) = get(&st, "/act/a:b:c/code").await;
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
         assert!(body.contains("nested"));
+        let (s, body) = get(&st, "/act/a:b:c").await;
+        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
     }
     async fn upload_rejects_non_component_and_disallowed_imports() {
         let st = fresh_state();
@@ -11562,6 +11564,8 @@ fn oidc_state() -> Arc<AppState> {
         header: crate::oidc::OidcConfig::default_header(),
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+        roles_claim: None,
+        groups_claim: None,
     };
     let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
@@ -19499,8 +19503,9 @@ const C1_HOOK_SRC: &str = r#"function invoke(i){ if (obj.path() !== "carolwitnes
 const C1_ROOT_SPELLINGS: [&str; 4] = ["/", "//", "/{id}", "//{id}/x"];
 
 /// Non-canonical spellings of a NON-root object path (leading, trailing, interior). A single trailing
-/// `/` before `:verb` is the `/a/:verb` alias of `a:verb`, not a non-canonical path.
-const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a//", "a//b"];
+/// `/` before `:verb` is the `/a/:verb` alias of `a:verb`, not a non-canonical path. A `:` in the object path is
+/// refused too: no request could reach the route.
+const C1_OTHER_SPELLINGS: [&str; 6] = ["/a", "a//", "a//b", "a:b", "a:b/", "x/a:b/{id}"];
 
 #[tokio::test]
 async fn non_canonical_object_path_cases() {

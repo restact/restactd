@@ -164,7 +164,7 @@ or stop your own local server first.
 | `./scripts/auth-test.sh` | HS256 bearer auth, `public`/`owner` policy matchers, runs-as-caller. |
 | `./scripts/checkpoint-test.sh` | The durable store: an uploaded verb + its module survive a host restart, checkpoints and clean-reset, both backends. |
 | `./scripts/cas-test.sh` | The object plane, both backends: CAS (`If-Match`, `obj.setAtIf`), `obj.path()`, atomic-invocation, property removal, object-capability parity, policy inheritance, governed creation, the refusal-detail identity scrub. |
-| `./scripts/verb-contract-test.sh` | The verb boundary, both backends (needs both runners): attested host codes, invocation write scope, the http switch off after a restart, fenced records, the object path cap, queued JS promise work, the playground CORS preset. |
+| `./scripts/verb-contract-test.sh` | The verb boundary, both backends (needs both runners): attested host codes, invocation write scope, the http switch off after a restart, fenced records, the object path cap, queued JS promise work, the playground CORS preset, the caller's own access to a verb (`GET …/access`). |
 | `./scripts/http-verbs-test.sh` | HTTP-shaped verbs, both backends: header ceiling, composition, the SDK world, `Idempotency-Key` claim fate (needs the py runner). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |

@@ -34,6 +34,10 @@
 //! * [`Coordinator::with_locks`] — hold exclusive locks on a SET of keys across a
 //!   write critical section (the `body` does the reload→validate→persist). This is
 //!   where cross-node mutual exclusion for object writes lives.
+//! * [`Coordinator::read_settled`] — read several records of one key as one save left
+//!   them. Where no save is beside the read, the in-process and file-lock
+//!   coordinators do it without a lock: a writer moves its
+//!   stripe's count as it starts and as it ends, and a reader compares the count.
 //! * [`Coordinator::claim_schedule`] — atomically claim the right to fire a due
 //!   schedule (advancing + persisting its `last_fired`), so it fires once cluster-wide.
 //! * [`Coordinator::claim_subscription_fire`] — claim a (subscription, event) so it
@@ -46,9 +50,12 @@
 //! [ADR-0072]: ../../spec/decisions/0072-cross-process-write-coordination.md
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::store::{RegistrationRecord, Store};
 use crate::sync::LockExt;
@@ -137,6 +144,21 @@ pub trait Coordinator: Send + Sync {
     /// connection (the body's `Store` writes go through the pool while the lock is
     /// held → cluster-wide mutual exclusion), released after `body` returns.
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError>;
+
+    /// Runs `body`, which only reads, so that what it read had no [`with_locks`](Self::with_locks) holder of `key`
+    /// beside it. `body` may run more than once and only the last run counts. `false`: `until` passed first, and
+    /// nothing `body` read may be used. The default reads under the lock and waits as `with_locks` does. An
+    /// implementation that reads without the lock must see every holder, [`with_locks_shared`](Self::with_locks_shared)
+    /// included.
+    fn read_settled(
+        &self,
+        key: &str,
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let _ = until;
+        self.with_locks(&[key], body).map(|()| true)
+    }
 
     /// [`with_locks`](Self::with_locks) on `exclusive`, also holding each key of `shared` against
     /// exclusive holders only. A key in both lists is exclusive. Both lists are one acquisition in
@@ -280,6 +302,93 @@ impl LockStripes {
     fn at(&self, i: usize) -> &Arc<Mutex<()>> {
         &self.stripes[i]
     }
+
+    /// The stripes of `keys`, each once, in the one order every holder takes them in.
+    fn ordered(&self, keys: &[&str]) -> Vec<usize> {
+        let mut stripes: Vec<usize> = keys.iter().map(|k| self.stripe_index(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        stripes
+    }
+}
+
+/// How long a reader waits on one odd count before it takes the lock. A save the disk is slow to confirm takes about
+/// 10 ms, so it is waited out on the count; the count a dead writer left costs a reader no more than this.
+pub(crate) const ODD_WAIT: Duration = Duration::from_millis(20);
+
+/// How many times a reader finds the count moved before it takes the lock.
+const CHANGES: u32 = 8;
+
+/// Runs `body` until one even count of its stripe stands both before and after a run. `look` gives the count, `None`
+/// where there is none to trust. `None`: read under the lock. `Some`: the answer of [`Coordinator::read_settled`].
+///
+/// A writer makes the count odd, fences, runs its body and then makes it even; a reader looks, runs `body`, fences
+/// and looks again. For data behind atomics or a lock, a run that saw any write of a writer therefore finds its odd
+/// count or a later one at the second look (the two fences), and an even first look comes after every write of the
+/// writers before it (the even count releases, the look acquires). Data in files is ordered by the system calls,
+/// which the language model does not cover: this relies on a local file system showing one process's writes to
+/// another in the order they were made. The fence after an even look and the one before a file count is made even keep
+/// the program's own steps in that order.
+fn read_unchanged(
+    until: Option<Instant>,
+    look: impl Fn() -> Option<u64>,
+    body: &mut dyn FnMut() -> Result<(), InvokeError>,
+) -> Option<Result<bool, InvokeError>> {
+    const FIRST_PAUSE: Duration = Duration::from_micros(50);
+    let mut pause = FIRST_PAUSE;
+    let mut changes = 0;
+    // The odd count being waited on, and since when.
+    let mut waiting: Option<(u64, Instant)> = None;
+    while changes < CHANGES {
+        let count = look()?;
+        if count % 2 == 1 {
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Some(Ok(false));
+            }
+            match waiting {
+                Some((seen, since)) if seen == count => {
+                    if since.elapsed() >= ODD_WAIT {
+                        break;
+                    }
+                }
+                other => {
+                    changes += u32::from(other.is_some());
+                    waiting = Some((count, Instant::now()));
+                    pause = FIRST_PAUSE;
+                }
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_micros(500));
+            continue;
+        }
+        waiting = None;
+        fence(Ordering::SeqCst);
+        let read = body();
+        fence(Ordering::SeqCst);
+        if look() == Some(count) {
+            return Some(read.map(|()| true));
+        }
+        if until.is_some_and(|d| Instant::now() >= d) {
+            return Some(Ok(false));
+        }
+        changes += 1;
+    }
+    None
+}
+
+/// `attempt` until it answers or `until` passes, pausing a little longer after each miss.
+fn retry_until<T>(until: Option<Instant>, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut pause = Duration::from_micros(50);
+    loop {
+        if let Some(found) = attempt() {
+            return Some(found);
+        }
+        if until.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(5));
+    }
 }
 
 /// The default single-node coordinator: a fixed array of striped per-key locks
@@ -290,6 +399,8 @@ impl LockStripes {
 pub struct InProcessCoordinator {
     /// Fixed striped lock array; bounded memory (no growth per distinct key).
     stripes: LockStripes,
+    /// One count for each stripe, odd while a writer holds it. It only grows.
+    counts: Box<[AtomicU64]>,
     /// The same durable store the executor uses, so `claim_schedule` persists the
     /// advanced `last_fired` to the one source of truth.
     store: Arc<dyn Store>,
@@ -297,12 +408,41 @@ pub struct InProcessCoordinator {
 
 impl InProcessCoordinator {
     pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, RandomSourceError> {
-        Ok(Self { stripes: LockStripes::new()?, store })
+        Ok(Self::over(LockStripes::new()?, store))
     }
 
     /// A coordinator whose stripe hash is keyed by `seed`.
     pub(crate) fn with_seed(store: Arc<dyn Store>, seed: &[u8; 32]) -> Self {
-        Self { stripes: LockStripes::with_seed(seed), store }
+        Self::over(LockStripes::with_seed(seed), store)
+    }
+
+    fn over(stripes: LockStripes, store: Arc<dyn Store>) -> Self {
+        let counts = (0..LOCK_STRIPES).map(|_| AtomicU64::new(0)).collect();
+        Self { stripes, counts, store }
+    }
+}
+
+/// The counts of the stripes a writer holds, odd for as long as this lives, a panic of the body included.
+struct Odd<'a> {
+    counts: &'a [AtomicU64],
+    stripes: &'a [usize],
+}
+
+impl<'a> Odd<'a> {
+    fn mark(counts: &'a [AtomicU64], stripes: &'a [usize]) -> Self {
+        for &i in stripes {
+            counts[i].fetch_add(1, Ordering::SeqCst);
+        }
+        fence(Ordering::SeqCst);
+        Self { counts, stripes }
+    }
+}
+
+impl Drop for Odd<'_> {
+    fn drop(&mut self) {
+        for &i in self.stripes {
+            self.counts[i].fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -320,11 +460,31 @@ impl Coordinator for InProcessCoordinator {
         // hash to the same stripe must take that stripe once, and the global sorted
         // order keeps acquisition deadlock-free even when a write set's keys collide
         // on a stripe (the `persist_atomic` pattern). Guards held across `body`.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| self.stripes.stripe_index(k)).collect();
-        stripes.sort_unstable();
-        stripes.dedup();
+        let stripes = self.stripes.ordered(keys);
         let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes.at(i).lock_safe()).collect();
+        // Declared after the locks, so the counts are even again before the locks go.
+        let _odd = Odd::mark(&self.counts, &stripes);
         body()
+    }
+
+    fn read_settled(
+        &self,
+        key: &str,
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let i = self.stripes.stripe_index(key);
+        if let Some(settled) = read_unchanged(until, || Some(self.counts[i].load(Ordering::SeqCst)), body) {
+            return settled;
+        }
+        let stripe = self.stripes.at(i);
+        let taken = retry_until(until, || match stripe.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        });
+        let Some(_guard) = taken else { return Ok(false) };
+        body().map(|()| true)
     }
 
     fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
@@ -348,13 +508,37 @@ impl Coordinator for InProcessCoordinator {
     }
 }
 
-/// Lock-file subdirectory: `<data-dir>/locks` holds the data-directory lock (workers inherit the
-/// parent's locked descriptor), `<data-dir>/store/locks` the stripe and object-index locks workers open.
+/// Lock-file subdirectory: `<data-dir>/locks` holds the data-directory lock, `<data-dir>/store/locks` the stripe
+/// and object-index locks workers open and the read marks.
 /// Not a store artifact, so neither `checkpoint` nor `wipe_all` touches it (ADR-0125 D3).
 pub(crate) const LOCK_SUBDIR: &str = "locks";
 
 /// The stripe-seed file inside the store's [`LOCK_SUBDIR`].
 const STRIPE_SEED_FILE: &str = "stripe.key";
+
+/// The read marks inside the store's [`LOCK_SUBDIR`]: one little-endian count for each stripe, odd while a writer
+/// holds it.
+const MARKS_FILE: &str = "marks";
+const MARKS_LEN: u64 = 8 * LOCK_STRIPES as u64;
+
+/// The count in a new file. It is odd, as a writer of an earlier server may still hold the stripe, and a reader
+/// takes the lock for it without waiting on it first.
+const NEW_COUNT: u64 = 1;
+
+fn read_count(marks: &fs::File, stripe: usize) -> io::Result<u64> {
+    let mut count = [0u8; 8];
+    marks.read_exact_at(&mut count, 8 * stripe as u64)?;
+    Ok(u64::from_le_bytes(count))
+}
+
+/// Writes a new marks file under another name and renames it to `path`, so no process sees a part of it.
+fn make_marks(dir: &Path, path: &Path) -> io::Result<()> {
+    let new = dir.join("marks.new");
+    let _ = fs::remove_file(&new);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    file.write_all(&NEW_COUNT.to_le_bytes().repeat(LOCK_STRIPES))?;
+    fs::rename(&new, path)
+}
 
 /// The directory of the stripe locks and the seed: inside the store root, the only part of the data
 /// directory a worker opens. The data-directory lock stays out of it, in `<data-dir>/locks`.
@@ -484,10 +668,12 @@ impl Drop for StripeLock {
 /// load-bearing here rather than merely tidy: `flock` is per open-file-description, so
 /// acquiring one stripe twice in a single write set would self-deadlock.
 ///
-/// Everything that is NOT a write critical section delegates to an inner
-/// [`InProcessCoordinator`]:
-/// * [`Coordinator::lock_for`] — the deadlock-safe SNAPSHOT READ lock. Reads
-///   deliberately take **no** file lock: `write_atomic` publishes by `rename`, which is
+/// [`Coordinator::read_settled`] compares the stripe's count in `<data_dir>/store/locks/marks`, which a save moves
+/// as it starts and as it ends, and takes the file lock only where the count cannot tell.
+///
+/// The rest delegates to an inner [`InProcessCoordinator`]:
+/// * [`Coordinator::lock_for`] — the deadlock-safe SNAPSHOT READ lock. A read of one
+///   record takes **no** file lock: `write_atomic` publishes by `rename`, which is
 ///   atomic, so a reader sees either the old file or the new one, never a mix. Making
 ///   the read path take an exclusive cross-process lock would add a syscall pair (and a
 ///   contention point) to every object read for no correctness gain.
@@ -501,6 +687,48 @@ pub struct FileLockCoordinator {
     dir: PathBuf,
     /// Delegate for the snapshot-read lock and the single-host claim/notify calls.
     inner: InProcessCoordinator,
+    #[cfg(test)]
+    hooks: LockTestHooks,
+}
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+/// Test-only: what one [`FileLockCoordinator`] counts, and which of its steps on the marks file fail.
+#[cfg(test)]
+#[derive(Default)]
+struct LockTestHooks {
+    /// The stripe file locks taken.
+    locks_taken: AtomicUsize,
+    /// How many more writes of a mark succeed before every one fails, as on a full disk. `None`: none fails.
+    mark_writes_left: Mutex<Option<usize>>,
+    /// The marks file cannot be removed.
+    mark_removal_fails: AtomicBool,
+    /// Another writer removes the marks file first.
+    mark_removal_is_second: AtomicBool,
+}
+
+#[cfg(test)]
+impl FileLockCoordinator {
+    pub(crate) fn locks_taken(&self) -> usize {
+        self.hooks.locks_taken.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn fail_mark_writes(&self) {
+        self.fail_mark_writes_after(0);
+    }
+
+    pub(crate) fn fail_mark_writes_after(&self, n: usize) {
+        *self.hooks.mark_writes_left.lock_safe() = Some(n);
+    }
+
+    pub(crate) fn remove_marks_second(&self) {
+        self.hooks.mark_removal_is_second.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_mark_removal(&self) {
+        self.hooks.mark_removal_fails.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The error for a `locks` directory that cannot be created. The data-directory lock reports it
@@ -520,7 +748,12 @@ impl FileLockCoordinator {
     /// the posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`.
     fn open_with_seed(data_dir: &Path, store: Arc<dyn Store>, seed: &[u8; 32]) -> io::Result<Self> {
         let dir = stripe_locks_dir(data_dir);
-        let me = Self { dir, inner: InProcessCoordinator::with_seed(store, seed) };
+        let me = Self {
+            dir,
+            inner: InProcessCoordinator::with_seed(store, seed),
+            #[cfg(test)]
+            hooks: LockTestHooks::default(),
+        };
         // PROVE that locking works here, at boot, instead of discovering it on the
         // first object write (when the only honest response left is a 500).
         // Directory creation succeeds on filesystems and mounts where `flock` then does
@@ -546,7 +779,120 @@ impl FileLockCoordinator {
     /// can be spawned; [`open_worker`](Self::open_worker) is the load-only counterpart.
     pub fn open_server(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
         let seed = Self::ensure_stripe_seed(data_dir)?;
-        Self::open_with_seed(data_dir, store, &seed)
+        let server = Self::open_with_seed(data_dir, store, &seed)?;
+        server.ensure_marks();
+        Ok(server)
+    }
+
+    /// Makes the marks file, and keeps a whole one. Without it the host still serves: readers take the lock.
+    fn ensure_marks(&self) {
+        let path = self.marks_path();
+        if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= MARKS_LEN) {
+            return;
+        }
+        if let Err(e) = make_marks(&self.dir, &path) {
+            // A part of a file must not stay for a reader to trust.
+            let _ = fs::remove_file(&path);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: cannot make the read marks {}: {e}; reads of two records take the stripe lock",
+                path.display()
+            );
+        }
+    }
+
+    fn marks_path(&self) -> PathBuf {
+        self.dir.join(MARKS_FILE)
+    }
+
+    /// Opens the marks file that is at the path now. Never creates one.
+    fn open_marks(&self, write: bool) -> io::Result<fs::File> {
+        fs::OpenOptions::new().read(true).write(write).open(self.marks_path())
+    }
+
+    /// The count of `stripe`, `None` where a reader has to take the lock. Every look opens by the path: an open
+    /// file that was removed would show a count no writer moves.
+    fn look(&self, stripe: usize) -> Option<u64> {
+        let count = read_count(&self.open_marks(false).ok()?, stripe).ok()?;
+        (count != NEW_COUNT).then_some(count)
+    }
+
+    fn write_count(&self, marks: &fs::File, stripe: usize, count: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(left) = self.hooks.mark_writes_left.lock_safe().as_mut() {
+            *left = left.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+        }
+        marks.write_all_at(&count.to_le_bytes(), 8 * stripe as u64)
+    }
+
+    /// Removes the marks file, after which every reader takes the lock until a server makes it again. `why`: the
+    /// count that could not be moved.
+    fn remove_marks(&self, why: &io::Error) -> io::Result<()> {
+        let path = self.marks_path();
+        match self.unlink_marks(&path) {
+            Ok(()) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: removed the read marks {} because a count could not be moved ({why}); reads of two \
+                     records take the stripe lock until the next server start",
+                    path.display()
+                );
+                Ok(())
+            }
+            // Another writer was first.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("cannot move the read mark ({why}) or remove {}: {e}", path.display()),
+            )),
+        }
+    }
+
+    fn unlink_marks(&self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.hooks.mark_removal_fails.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(test)]
+        if self.hooks.mark_removal_is_second.load(Ordering::SeqCst) {
+            fs::remove_file(path)?;
+        }
+        fs::remove_file(path)
+    }
+
+    /// Makes the counts of `stripes`, whose locks the caller holds, odd for a writer's body. `None`: it goes on
+    /// without a mark. That is only where the path holds no file of counts, and no running server makes one again:
+    /// a read that saw any of this writer's writes looks a second time after that, and finds no count. A file a
+    /// later server makes starts at [`NEW_COUNT`], which no look accepts.
+    fn mark<'a>(&'a self, stripes: &'a [usize]) -> Result<Option<Marked<'a>>, InvokeError> {
+        let Some(&first) = stripes.first() else { return Ok(None) };
+        let marks = match self.open_marks(true) {
+            Ok(marks) => marks,
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => return Ok(None),
+            Err(e) => {
+                self.remove_marks(&e).map_err(|e| stripe_unavailable(first, &e))?;
+                return Ok(None);
+            }
+        };
+        for &i in stripes {
+            // The next odd count; one a dead writer left odd stays as it is, and is written all the same.
+            if let Err(e) = read_count(&marks, i).and_then(|count| self.write_count(&marks, i, count | 1)) {
+                self.remove_marks(&e).map_err(|e| stripe_unavailable(i, &e))?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(Marked { locks: self, marks, stripes }))
+    }
+
+    /// Evens an odd count of `stripe`. The caller holds the stripe's lock, which is exclusive, and a save moves a
+    /// count only while it holds it, so no save is behind an odd count found here.
+    fn even_mark(&self, stripe: usize) {
+        let Ok(marks) = self.open_marks(true) else { return };
+        let Ok(count) = read_count(&marks, stripe) else { return };
+        if count % 2 == 1 {
+            // A failed write leaves the count odd, and the next reader takes the lock as this one did.
+            let _ = self.write_count(&marks, stripe, count.wrapping_add(1));
+        }
     }
 
     /// Load `<data_dir>/store/locks/stripe.key`, creating it (and the directory) when absent.
@@ -602,13 +948,62 @@ impl FileLockCoordinator {
         // the stripe.
         let file = self.open_stripe_file(&path)?;
         lock_file_exclusive(&file)?;
+        #[cfg(test)]
+        self.hooks.locks_taken.fetch_add(1, Ordering::SeqCst);
         Ok(StripeLock { file })
     }
+
+    /// [`acquire`](Self::acquire) that gives up at `until`, with `None`.
+    fn acquire_until(&self, i: usize, until: Option<Instant>) -> io::Result<Option<StripeLock>> {
+        let file = self.open_stripe_file(&self.stripe_path(i))?;
+        let taken = retry_until(until, || match try_lock_file_exclusive(&file) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            other => Some(other),
+        });
+        match taken {
+            Some(locked) => {
+                locked?;
+                #[cfg(test)]
+                self.hooks.locks_taken.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(StripeLock { file }))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// The odd counts of a writer's stripes, made even when this drops. It writes to the file it marked, so it never
+/// creates one.
+struct Marked<'a> {
+    locks: &'a FileLockCoordinator,
+    marks: fs::File,
+    stripes: &'a [usize],
+}
+
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        fence(Ordering::SeqCst);
+        for &i in self.stripes {
+            let moved = read_count(&self.marks, i)
+                .and_then(|count| self.locks.write_count(&self.marks, i, (count | 1).wrapping_add(1)));
+            if let Err(e) = moved {
+                // What the body wrote stands. Where the removal fails too, the count stays odd: either sends
+                // readers to the lock.
+                let _ = self.locks.remove_marks(&e);
+                return;
+            }
+        }
+    }
+}
+
+/// The error for a write lock that could not be taken at all.
+fn stripe_unavailable(i: usize, e: &io::Error) -> InvokeError {
+    InvokeError::Trap(format!("cross-process write lock (stripe {i}) unavailable: {e}"))
 }
 
 impl Coordinator for FileLockCoordinator {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        // Snapshot READS take no file lock — see the type-level docs.
+        // A read of one record takes no file lock — see the type-level docs.
         self.inner.lock_for(key)
     }
 
@@ -627,24 +1022,42 @@ impl Coordinator for FileLockCoordinator {
         // opposite order cannot deadlock, and DEDUPED because `flock` is per
         // open-file-description — one stripe taken twice would block on itself forever,
         // with no self-deadlock detection to save us.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| self.inner.stripes.stripe_index(k)).collect();
-        stripes.sort_unstable();
-        stripes.dedup();
+        let stripes = self.inner.stripes.ordered(keys);
         let mut guards: Vec<StripeLock> = Vec::with_capacity(stripes.len());
-        for i in stripes {
+        for &i in &stripes {
             match self.acquire(i) {
                 Ok(g) => guards.push(g),
                 // Fail the write rather than run `body` unprotected: an unlocked write
                 // is the corruption this coordinator exists to prevent. Guards taken so
                 // far drop here, releasing what we held.
-                Err(e) => {
-                    return Err(InvokeError::Trap(format!("cross-process write lock (stripe {i}) unavailable: {e}")))
-                }
+                Err(e) => return Err(stripe_unavailable(i, &e)),
             }
         }
+        let marked = self.mark(&stripes)?;
+        fence(Ordering::SeqCst);
         let result = body();
+        drop(marked);
         drop(guards);
         result
+    }
+
+    fn read_settled(
+        &self,
+        key: &str,
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let i = self.inner.stripe_of(key);
+        if let Some(settled) = read_unchanged(until, || self.look(i), body) {
+            return settled;
+        }
+        let Some(guard) = self.acquire_until(i, until).map_err(|e| stripe_unavailable(i, &e))? else {
+            return Ok(false);
+        };
+        let result = body();
+        self.even_mark(i);
+        drop(guard);
+        result.map(|()| true)
     }
 
     fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {

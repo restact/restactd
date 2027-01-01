@@ -19,7 +19,9 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > `mcp__restact__get_provenance` (who last changed an object and when, with the
 > delegated `actor` when a session acted on someone's behalf) and
 > `mcp__restact__get_access` (what the caller itself may do with an object; needs
-> `object-access-read`); `set_verb_policy`
+> `object-access-read`) and
+> `mcp__restact__get_verb_access` (whether the caller may read and run a verb path,
+> and which definition it runs; needs `verb-access-read`); `set_verb_policy`
 > changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
@@ -62,7 +64,7 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --locked --rev a05aa521ba71d8e00f79fd38694896edbdbb0ea6 --git https://github.com/restact/restactd restactd`.
+it with `cargo install --locked --rev d5850fd82d5e44fb9cea9eb4853ab5aaccd733d1 --git https://github.com/restact/restactd restactd`.
 
 ```sh
 export RESTACT_JWT_SECRET="<the host's secret>"   # the same value the host runs with; `openssl rand -base64 48` makes one

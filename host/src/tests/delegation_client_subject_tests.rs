@@ -75,6 +75,8 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
             header: crate::oidc::OidcConfig::default_header(),
             subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
             ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+            roles_claim: None,
+            groups_claim: None,
         };
         let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(OIDC_JWKS));
         st.oidc = Some(Arc::new(crate::oidc::OidcVerifier::new(&c, provider)));

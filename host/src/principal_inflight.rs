@@ -253,7 +253,7 @@ impl PrincipalInflight {
         }
     }
 
-    #[cfg(test)]
+    /// The caps on one principal's calls and on the anonymous callers' together, `None` for one that is off.
     pub(crate) fn caps(&self) -> (Option<u32>, Option<u32>) {
         (self.cap, self.anon_cap)
     }

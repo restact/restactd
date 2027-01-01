@@ -71,28 +71,44 @@ fn quiet_change(fx: &Fx, change: Quiet) {
 /// Store reads made by `ops`, run by bob between two gate reads; `during` runs while the first is parked. The
 /// count is the reads of the commands alone: the second gate's own read is taken off.
 fn window(fx: &Fx, verb: &str, first: &[String], ops: &[String], during: impl FnOnce()) -> (usize, Vec<String>) {
-    let reads = || fx.fault.get_attrs_log().len() + fx.fault.load_log().len();
+    let (reads, loads, out) = window_log(fx, verb, "bob", first, ops, during);
+    (reads.len() + loads, out)
+}
+
+/// As [`window`], run by `who`: the paths of the row reads, the number of page loads and the answers.
+pub(super) fn window_log(
+    fx: &Fx,
+    verb: &str,
+    who: &str,
+    first: &[String],
+    ops: &[String],
+    during: impl FnOnce(),
+) -> (Vec<String>, usize, Vec<String>) {
     let second = format!("hold {}", fx.gate2());
     let input: Vec<String> =
         first.iter().cloned().chain([fx.hold()]).chain(ops.iter().cloned()).chain([second]).collect();
     let one = fx.fault.park_next_get_attrs(&fx.gate());
     let exec = fx.exec.clone();
-    let (verb, input) = (verb.to_string(), input.join("\n").into_bytes());
-    let th = std::thread::spawn(move || exec.invoke(&verb, Some(VerbKind::Action), &principal("bob"), input));
+    let (verb, input, pr) = (verb.to_string(), input.join("\n").into_bytes(), principal(who));
+    let th = std::thread::spawn(move || exec.invoke(&verb, Some(VerbKind::Action), &pr, input));
     assert!(one.wait_reached(Duration::from_secs(60)), "the first hold did not fire");
     let parked = Instant::now();
     during();
     let two = fx.fault.park_next_get_attrs(&fx.gate2());
-    let mark = reads();
+    let (mark, loaded) = (fx.fault.get_attrs_log().len(), fx.fault.load_log().len());
     assert_still_parked(parked);
     one.release();
     assert!(two.wait_reached(Duration::from_secs(60)), "the second hold did not fire");
-    let made = reads() - mark - 1;
+    let mut reads = fx.fault.get_attrs_log().split_off(mark);
+    let gate = reads.iter().rposition(|p| *p == fx.gate2()).expect("the second gate's own read is logged");
+    reads.remove(gate);
+    let loads = fx.fault.load_log().len() - loaded;
     two.release();
     let out = th.join().expect("invocation thread").unwrap_or_else(|e| panic!("held invoke: {e:?}"));
     let out: Vec<String> = String::from_utf8_lossy(&out).lines().map(String::from).collect();
     let from = first.len() + 1;
-    (made, out[from..from + ops.len()].to_vec())
+    assert!(out[..first.len()].iter().all(|l| !l.starts_with("ERR:")), "setup: the first commands: {first:?}");
+    (reads, loads, out[from..from + ops.len()].to_vec())
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +177,7 @@ async fn reads_with_no_changed_declaration_cost_the_same_store_reads() {
                     count("get-at of a shared name", &o, Plain, format!("getat {o} {POOL}"), POOLED, 0, 2),
                     count("get-at of an unheld object", &home, Plain, format!("getat {u} {MEMBER}"), VALUE, 0, 1),
                     count("get-at of an inherited value", &home, Plain, format!("getat {sub} {MEMBER}"), VALUE, 0, 2),
-                    count("get-at of a held object", &home, Held, format!("getat {o} {MEMBER}"), VALUE, 0, 0),
+                    count("get-at of a held object", &home, Held, format!("getat {o} {MEMBER}"), VALUE, 1, 0),
                 ];
                 for row in rows {
                     let first = match row.place {

@@ -9,7 +9,8 @@ source yielding a non-anonymous principal wins:
    the proxy must remove the client's copies of all of them; appending is not
    enough.
 2. **OIDC/JWKS bearer JWT** — a cryptographically verified RS256/ES256 token
-   from a real IdP (issuer + audience validated, fail-closed). Falls through to
+   from a real IdP (issuer + audience validated, fail-closed). Roles and groups come
+   from the claims the operator names (`roles` and `groups` by default). Falls through to
    HS256 on failure.
 3. **HS256 bearer JWT** — a shared-secret token (`Authorization: Bearer <jwt>`),
    claims: `sub`, `exp` (required, and at most 7d ahead unless the server raises `RESTACT_JWT_MAX_TTL_SECS`), `roles` (array), `groups` (array), `scope`

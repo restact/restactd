@@ -1456,6 +1456,38 @@ seal_name_cells() { # <label> [KEY=VAL...]
   act "$AH" "sm/1/none/x:seal" x; want_status "[$p] where nobody deployed one it is absent" 404
 }
 
+# ---- GET <verb>/access ------------------------------------------------------------------------------
+# want_access DESC AUTH-HEADER ROUTE READ EXECUTE: a 200 with exactly the six members, marked no-store.
+want_access() {
+  req -H "$2" "$B/act/$3/access"
+  if [ "$ST" = 200 ] && printf '%s' "$BODY" | python3 -c 'import json,sys
+r, x = (v == "true" for v in sys.argv[2:4])
+sys.exit(0 if json.load(sys.stdin) == {"route": sys.argv[1], "kind": "action", "runsAs": "caller", "invoker": False, "read": r, "execute": x} else 1)' "$3" "$4" "$5" 2>/dev/null; then
+    ok "$1: read $4, execute $5"
+  else
+    bad "$1: wanted read $4 and execute $5, got $ST $BODY"
+  fi
+  tr -d '\r' <"$HDR" | grep -qi '^cache-control:.*no-store' && ok "$1: no-store" || bad "$1: no Cache-Control: no-store"
+}
+verb_access_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ] || ! command -v python3 >/dev/null 2>&1; then echo "  (skip) [$p] the verb access cells need $JS_RUNNER and python3"; return; fi
+  local route="vaccess/$p:go" ch dh meta
+  ch="Authorization: Bearer $(mint carol)"; dh="Authorization: Bearer $(mint dave)"
+  start_ws "$@" || return 1
+  dep js "$AH" "$route" action 'function invoke(i){ return "ran"; }'
+  req -H "$AH" -X PUT -H "$JA" -d '{"read":["owner","sub:bob"],"execute":["owner","sub:carol"]}' "$B/act/$route/policy"
+  want_2xx "[$p] the owner shares the verb"
+  want_access "[$p] an execute-only caller" "$ch" "$route" false true
+  act "$ch" "$route" x; want_status "[$p] ...and runs it" 200
+  req -H "$ch" "$B/act/$route/meta"; [ "$ST" != 200 ] && ok "[$p] ...and reads no meta" || bad "[$p] an execute-only caller read meta: $BODY"
+  want_access "[$p] a reader" "$BH" "$route" true false
+  act "$BH" "$route" x; want_status "[$p] ...and may not run it" 403
+  req -H "$dh" "$B/act/$route/meta"; meta="$ST"
+  req -H "$dh" "$B/act/$route/access"
+  if [ "$meta" -ge 400 ] && [ "$ST" = "$meta" ]; then ok "[$p] a stranger gets meta's refusal ($ST)"; else bad "[$p] a stranger: meta $meta, access $ST $BODY"; fi
+}
+
 # ---- PUT <verb>/code --------------------------------------------------------------------------------
 # leb N: N as an unsigned LEB128, written as printf escapes.
 leb() {
@@ -1518,13 +1550,40 @@ cp_cells() { # <label> [the host's boot variables, for the restart]
   rm -f "$big" "$bigjs"
 }
 
+# ---- a second colon in a route or a calls entry ------------------------------------------------------
+# refused_param DESC PARAM CURL-ARGS...: 400 invalid-input naming the deploy parameter at fault.
+refused_param() {
+  local d="$1" w="$2"; shift 2; local out c g
+  out="$(curl -gs -w '\n%{http_code}' "$@")"; c="${out##*$'\n'}"; g="${out%$'\n'*}"
+  if [ "$c" = 400 ] && case "$g" in *invalid-input*) true;; *) false;; esac \
+    && case "$g" in *"\"parameter\":\"$w\""*) true;; *) false;; esac; then
+    ok "$d (400 invalid-input, parameter $w)"
+  else bad "$d - wanted 400 invalid-input with parameter $w, got $c: ${g:0:200}"; fi
+}
+colon_cells() {
+  local p="$1" t q
+  t="cl$p$$"
+  local m=(-X POST -H 'Content-Type: application/wasm' --data-binary "@$PC_PROBE")
+  q="kind=action&exec=public&$WALL"
+
+  say "[$p] a route with a second colon, and a calls entry with one, are refused"
+  code "[$p] control: deploy $t:one" 201 "${m[@]}" "$B/act/modules?verb=$t:one&$q"
+  code "[$p] control: deploy $t:two" 201 "${m[@]}" "$B/act/modules?verb=$t:two&$q"
+  refused_param "[$p] deploy of $t:b:c" verb "${m[@]}" "$B/act/modules?verb=$t:b:c&$q"
+  refused_param "[$p] deploy with the calls list encoded as a whole" calls "${m[@]}" "$B/act/modules?verb=$t:enc&$q&calls=$t:one%2C$t:two"
+  code "[$p] control: calls separated by a plain comma deploys" 201 "${m[@]}" "$B/act/modules?verb=$t:both&$q&calls=$t:one,$t:two"
+  body "[$p] control: discovery lists $t:both" "\"$t:both\"" "$B/.well-known/restact"
+  nbody "[$p] the refused route is not listed" "\"$t:b:c\"" "$B/.well-known/restact"
+  nbody "[$p] the refused calls deploy is not listed" "\"$t:enc\"" "$B/.well-known/restact"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
 js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; colon_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
   if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
@@ -1582,6 +1641,10 @@ seal_name_cells isolation RESTACT_ISOLATION=process
 
 policy_graph_cells inproc
 policy_graph_cells isolation RESTACT_ISOLATION=process
+
+say "Verb access for the caller"
+verb_access_cells inproc
+verb_access_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process

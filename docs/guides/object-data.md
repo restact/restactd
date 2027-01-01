@@ -237,7 +237,7 @@ function invoke(input) {
 }
 ```
 
-It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
+It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Such a verb has no object to write: `set` and `remove` throw `forbidden`, except for a property declared with `shared` scope. It writes other objects with `setAt`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
 
 ### Query a subtree
 
@@ -416,7 +416,7 @@ async function takeNumber(url) {
 
 The host compares only the `shared` values that this verb's own code read with `get` or `getAt`, and only when they belong to the same definition as the one it writes. It does not compare a value the verb got from a composed verb, and it never refuses a write of a value the verb did not read. Below `atomic-invocation`, a `setAt` to another object has already committed when the `409` comes, so a repeat does it again. A composed verb's writes have committed too, at every level.
 
-`get` returns the value as it was when the verb started. If a verb composes another one that changes the same `shared` property, and then reads it with `get` and writes it, every attempt answers `409`. Read it with `obj.getAt(obj.path(), name)` after the composed call instead.
+`get` can return the value as it was when the verb started. If a verb composes another one that changes the same `shared` property, and then reads it with `get` and writes it, every attempt answers `409`. Read it with `obj.getAt(obj.path(), name)` after the composed call instead.
 
 A lifecycle hook, a schedule or a subscription has no caller that could send the call again. If one of them counts and gets the `409`, that count is missing. Where every count matters, count in a verb that a client calls and can call again.
 

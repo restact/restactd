@@ -317,14 +317,14 @@ async fn write_rules_char_unknown_kind_is_refused() {
 async fn write_rules_char_deploy_accepted_values_are_recorded() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let (s, body) = upload(&st, "verb=rec:v&kind=action&produces=text/html&calls=a%2F%2Fx:p,/b/:q&description=hello&compose=deny&object=deny&event=deny", WASM, component()).await;
+        let (s, body) = upload(&st, "verb=rec:v&kind=action&produces=text/html&calls=a%2F%2Fx:p,/b/:q,demo:one,demo:two,a%2Cb:x&description=hello&compose=deny&object=deny&event=deny", WASM, component()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
         let info = st.exec.verb_info("rec:v").expect("deployed");
         assert_eq!(info.produces.as_deref(), Some("text/html"), "[{}]", b.name);
         assert_eq!(info.description.as_deref(), Some("hello"), "[{}]", b.name);
         assert_eq!(
             info.allowed_calls,
-            vec!["a/x:p".to_string(), "b:q".to_string()],
+            ["a,b:x", "a/x:p", "b:q", "demo:one", "demo:two"].map(String::from).to_vec(),
             "[{}] entries are stored in the canonical spelling",
             b.name
         );
@@ -333,6 +333,10 @@ async fn write_rules_char_deploy_accepted_values_are_recorded() {
             "[{}] every deny is recorded",
             b.name
         );
+        // The '/:' spelling of one colon is not a second one.
+        let (s, body) = upload(&st, "verb=alias/:x&kind=action", WASM, component()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
+        assert!(st.exec.verb_info("alias:x").is_some(), "[{}] alias/:x deploys as alias:x", b.name);
     }
 }
 
@@ -562,7 +566,14 @@ type Want = (u16, &'static str, String, &'static str);
 /// Each deploy refusal by its full detail, and, where a request breaks two rules, the one that answers.
 async fn write_rules_char_deploy_exact_and_precedence() {
     let canonical =
-        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'";
+        "the object path must be canonical: no empty, '.', '..' or '@' segment, no ':' and no leading or trailing '/'";
+    let entry = |e: &str| {
+        format!(
+            "calls entry '{e}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a \
+             ':' or a '.', '..' or '@' segment and at most 1024 bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); \
+             entries are separated by a ',' that is not percent-encoded"
+        )
+    };
     let long_route = format!("{}:v", "r".repeat(70));
     let many: String = (0..257).map(|i| format!("c{i}:x")).collect::<Vec<_>>().join(",");
     let long_entry = format!("{}:x", "e".repeat(70));
@@ -581,6 +592,31 @@ async fn write_rules_char_deploy_exact_and_precedence() {
             "verb=a/../b:v&kind=action".into(),
             component(),
             (400, "invalid-input", canonical.into(), ":v"),
+        ),
+        ("second colon", "verb=a:b:c&kind=action".into(), component(), (400, "invalid-input", canonical.into(), ":c")),
+        (
+            "second colon, the '/:' spelling",
+            "verb=a:b/:c&kind=action".into(),
+            component(),
+            (400, "invalid-input", canonical.into(), ":c"),
+        ),
+        (
+            "second colon under an {id} route",
+            "verb=x/a:b/{id}:c&kind=action".into(),
+            component(),
+            (400, "invalid-input", canonical.into(), ":c"),
+        ),
+        (
+            "a calls entry with a second colon",
+            "verb=ok:v&kind=action&calls=a:b:c".into(),
+            component(),
+            (400, "invalid-input", entry("a:b:c"), ":v"),
+        ),
+        (
+            "a calls list encoded as a whole",
+            "verb=ok:v&kind=action&calls=demo:one%2Cdemo:two".into(),
+            component(),
+            (400, "invalid-input", entry("demo:one,demo:two"), ":v"),
         ),
         (
             "canonical before the route bound",
@@ -717,7 +753,13 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         for (label, q, body, (s, c, d, v)) in &cases {
             let got = upload(&st, q, WASM, body.clone()).await;
             check_exact(b.name, label, &got, (*s, c, d, v), &mut misses);
-            assert!(st.exec.verb_info("ok:v").is_none(), "[{}] {label}: a refused deploy registers nothing", b.name);
+            for route in ["ok:v", "a:b:c", "a:b/:c", "x/a:b/{id}:c"] {
+                // Taken out again, so one accepted row does not fail the rows after it.
+                if st.exec.verb_info(route).is_some() {
+                    misses.push(format!("[{}] {label}: a refused deploy registered {route}", b.name));
+                    let _ = st.exec.remove(route);
+                }
+            }
         }
         // The object part is capped whatever the route bound, and that refusal names no route.
         let wide = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 4096);
@@ -737,6 +779,73 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         assert_eq!(s, StatusCode::CREATED, "[{}] a calls entry whose object part is at the cap: {body}", b.name);
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+fn obj_probe() -> Option<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+    let wasm = std::fs::read(path).ok();
+    if wasm.is_none() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+    }
+    wasm
+}
+
+async fn call(st: &Arc<AppState>, route: &str, input: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/act/{route}"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(input.to_string()))
+        .expect("request");
+    send(st, req).await
+}
+
+/// A route with a second colon that is already stored still loads, and a caller that declared it still composes it.
+async fn write_rules_char_stored_second_colon_route_still_composes() {
+    let Some(probe) = obj_probe() else { return };
+    for b in backends_own_db().await {
+        let first = state(b.store.clone(), Cfg::INHERIT, None);
+        let mut opts = crate::tests::wasi_wall_tests::wait_opts();
+        opts.limits.wall_clock_ms = 30_000;
+        opts.policy = crate::policy::Policy::default_for("alice");
+        opts.grant_data = true;
+        first.exec.deploy("a:b:c", &probe, opts.clone()).expect("store a:b:c past the deploy checks");
+        opts.grant_compose = true;
+        opts.allowed_calls = ["a:b:c".to_string()].into_iter().collect();
+        first.exec.deploy("colon/caller:run", &probe, opts).expect("store the caller");
+        drop(first);
+
+        let again = state(b.store.clone(), Cfg::INHERIT, None);
+        assert!(again.exec.verb_info("a:b:c").is_some(), "[{}] the stored route did not load", b.name);
+        let (s, body) = call(&again, "colon/caller:run", "call a:b:c get k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "<none>"), "[{}]", b.name);
+
+        // The stored `calls` entry does not block a management write on the verb that holds it.
+        let policy = br#"{"read":"owner","execute":"owner","write":"owner"}"#;
+        let (s, body) = put(&again, "/act/colon/caller:run/policy", policy).await;
+        assert!(s.is_success(), "[{}] {s} {body}", b.name);
+        let (s, body) = call(&again, "colon/caller:run", "call a:b:c get k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "<none>"), "[{}] after the policy write", b.name);
+    }
+}
+
+/// The rule is about routes: a verb still stores an object whose name holds ':'.
+async fn write_rules_char_set_at_stores_a_name_with_a_colon() {
+    let Some(probe) = obj_probe() else { return };
+    for b in backends_own_db().await {
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let query = "verb=colonw/{id}:run&kind=action&object=allow&wall_ms=30000";
+        let (s, body) = upload(&st, query, WASM, probe.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
+        let (s, body) = put(&st, "/act/colonw/home", br#"{"a":"1"}"#).await;
+        assert!(s.is_success(), "[{}] {s} {body}", b.name);
+        let (s, body) = call(&st, "colonw/home:run", "multi\nsetat colonw/x:y k v\ngetat colonw/x:y k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "ok\nv"), "[{}]", b.name);
+        let (s, body) = call(&st, "colonw/home:run", "getat colonw/x:y k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "v"), "[{}] in a later call", b.name);
+    }
 }
 
 /// Each member refusal by its full detail. The '$policy' rows send an object, so each reaches its own branch
@@ -897,6 +1006,8 @@ fn write_rules_char_deploy_cases() {
         write_rules_char_deploy_accepted_values_are_recorded,
         write_rules_char_script_llm_needs_the_connector,
         write_rules_char_deploy_exact_and_precedence,
+        write_rules_char_stored_second_colon_route_still_composes,
+        write_rules_char_set_at_stores_a_name_with_a_colon,
     );
 }
 

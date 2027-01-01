@@ -404,6 +404,7 @@ pub(crate) async fn serve(
     )?;
     let compile_hold = wexec.hold_compile_cache();
     wexec.set_loaded_auth(auth_configured);
+    let pool_shares = wexec.pool_shares();
     let pinned_bytes = wexec.pinned_bytes_reader();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
@@ -625,11 +626,13 @@ pub(crate) async fn serve(
         // they reach stdout; every other field here is a short fixed/operator
         // string with no credential shape.
         println!(
-            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
+            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}', roles claim '{}', groups claim '{}')",
             crate::telemetry::redact_url(&cfg.issuer),
             cfg.audience,
             cfg.header,
-            crate::telemetry::redact_url(&cfg.jwks_url)
+            crate::telemetry::redact_url(&cfg.jwks_url),
+            cfg.roles_claim.as_ref().map_or("roles", oidc::ClaimName::as_str),
+            cfg.groups_claim.as_ref().map_or("groups", oidc::ClaimName::as_str)
         );
         std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
     });
@@ -873,6 +876,8 @@ pub(crate) async fn serve(
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    let (per_principal, anonymous) = principal_inflight.caps();
+    pool_shares.set_call_caps(per_principal, anonymous, auth_configured);
     // Junk in the registration-write cap refuses boot.
     let registration_write_cap = registrations::write_cap_from_env().map_err(boot_fatal)?;
     // ADR-0175: junk in either blocking-read variable refuses boot, even when the share would be inactive.

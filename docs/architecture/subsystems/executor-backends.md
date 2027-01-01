@@ -72,8 +72,8 @@ implementations must give clients the same observable behavior.
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
-  ordered against the delete (ADR-0156).
-  It likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
+  ordered against the delete (ADR-0156). The parent also drops, with a warning, an event of any kind on a topic that is not an object path.
+  The parent likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
   or cannot be read, where `S0` is a sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
   reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
   run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its other events
@@ -102,7 +102,7 @@ implementations must give clients the same observable behavior.
 
   **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), or it cannot open the store or build its executor (a page-token key it cannot read, a format stamp it refuses), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing` for that code, `ReadError` also for a worker that could not start on the store, `ListError` for a restore that could not list, which has a detail of its own). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases an `Idempotency-Key` claim and the webhook replay guard, so a retry is accepted. A broken spawn still ends without a reply, and its outcome is unknown: a request the worker cannot use, or a store location that is missing or that the database URL rules refuse. So does a worker that cannot take the cross-process write locks, a missing or invalid `stripe.key` included: it refuses to start.
 
-  **A worker reserves no instance pool.** `StoreRole::IsolationWorker` takes an engine on the on-demand allocator (`default_engine` in `wasm_exec/lifecycle.rs`); the server's is the pool, sized for the in-flight cap times `MAX_DEPTH`. The allocator is not part of the engine fingerprint, so an artifact of either opens in the other, except in the shapes only a pool refuses (two memories or tables in one module, a first memory over the ceiling). The parent therefore opens an entry on its own engine before it stores it, and again at the first ask for that component after a start (`ArtifactServer::vet`), since the entry can come from a start with other limits. A refused entry never reaches a worker. `HostState`'s limiter holds what one store may create, its table elements and the operator's memory ceiling, the same on both (ADR-0018).
+  **A worker reserves no instance pool.** `StoreRole::IsolationWorker` takes an engine on the on-demand allocator (`default_engine` in `wasm_exec/lifecycle.rs`); the server's is the pool, sized for the in-flight cap times `MAX_DEPTH`. The allocator is not part of the engine fingerprint, so an artifact of either opens in the other, except in the shapes only a pool refuses (two memories or tables in one module, a first memory over the ceiling). The parent therefore opens an entry on its own engine before it stores it, and again at the first ask for that component after a start (`ArtifactServer::vet`), since the entry can come from a start with other limits. A refused entry never reaches a worker. `HostState`'s limiter holds what one store may create, its table elements and the operator's memory ceiling, the same on both (ADR-0018). Only the server counts what each account's frames hold of the pool (`wasm_exec/pool_share.rs`): a frame's memories and tables are taken before it starts and given back after its store is dropped.
 
   **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
 
@@ -194,7 +194,18 @@ fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
-verb-management writes, `management::verb_section`, restact#204). A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
+verb-management writes, `management::verb_section`, restact#204).
+
+A read that needs two records as of one moment (an object's row and a `shared` record) is one statement on
+PostgreSQL, and goes through `Coordinator::read_settled` elsewhere. The in-process and file-lock coordinators keep a
+counter per stripe that `with_locks` makes odd as it starts and even as it ends; a read that finds the same even
+count before and after had no save beside it, so reads do not wait for each other. It takes the stripe lock when
+the count keeps changing or stays odd. Under the file locks the counters are `store/locks/marks`, which every look
+opens by path. The server makes a missing or short file with every count at 1, which sends reads to the lock. A
+writer that cannot move a count removes the file, and reads take the lock until the next server start; if it
+cannot remove it either, the save is refused before it writes.
+
+A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass
@@ -301,7 +312,9 @@ record in the map and never edits one. The size estimate is kept with the record
 **Access rules above an object.** `Store::get_rule` answers the part of a record that what is below it is judged by.
 `MemStore` takes it from the record without a copy of the rest. `Store::get_rules` answers all the ancestors of one walk
 in one PostgreSQL query, as of one moment. It leaves out a farther record whose rule is over 16 KiB or takes the whole
-record, and the walk asks for that one when it gets there. `FsStore` keeps the last few rules with their state files open
+record, and the walk asks for that one when it gets there. One page asks for at most 4,096 rules ahead this way, and for
+each further one when its walk gets there. `Store::get_rules_beside` adds the whole record of one more path
+to that query, and a store that cannot answers without it. `FsStore` keeps the last few rules with their state files open
 (`host/src/store/rule_files.rs`) and uses one again only while the path still names that file, unchanged. This holds
 across processes, an isolation worker's included, because every write puts a new file in the place of the old one. A
 file it has not kept is parsed whole, so a damaged record fails the read here as it does in `get_attrs`.

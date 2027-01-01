@@ -67,10 +67,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Reserve-and-drop an ephemeral port, the same TOCTOU-accepting reservation
-/// `support/c7a_host.rs::free_port` uses — needed here only for the
-/// fixed-port control pin (F-PORT's third bullet), never for the `:0` pins
-/// themselves.
+/// A port that was free a moment ago. Another process can take it before the host binds it, so a caller that needs
+/// the bind to succeed tries again with another one.
 pub fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
     l.local_addr().expect("local_addr").port()
@@ -227,6 +225,11 @@ impl BoundHost {
     /// `"127.0.0.1:<n>"` for the fixed-port control) and block (bounded)
     /// until the boot line appears on stdout.
     pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
+        Self::try_start(bind_literal, extra_env).unwrap_or_else(|exit| panic!("{exit}"))
+    }
+
+    /// Like [`BoundHost::start`], but a host that exits before its boot line is an `Err` holding its status and output.
+    pub fn try_start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Result<Self, String> {
         let data = crate::private_tempdir::private_tempdir();
         // no-first-compile-lock: BoundHost only tests port binding (never loads a script runner)
         let bin = env!("CARGO_BIN_EXE_restactd");
@@ -250,12 +253,13 @@ impl BoundHost {
                 break line.to_string();
             }
             if let Ok(Some(st)) = child.try_wait() {
+                let _ = (stdout_reader.join(), stderr_reader.join());
                 let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
                 let err = String::from_utf8_lossy(&stderr.lock().expect("stderr mutex")).into_owned();
-                panic!(
+                return Err(format!(
                     "restactd exited ({st}) before printing its boot line \
                      (RESTACT_BIND={bind_literal}); stdout:\n{out}\nstderr:\n{err}"
-                );
+                ));
             }
             if Instant::now() > deadline {
                 let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
@@ -268,7 +272,7 @@ impl BoundHost {
             std::thread::sleep(Duration::from_millis(20));
         };
         let port = boot_line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok());
-        Self {
+        Ok(Self {
             child,
             data,
             bind_literal: bind_literal.to_string(),
@@ -278,7 +282,7 @@ impl BoundHost {
             stderr,
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
-        }
+        })
     }
 
     /// The host's own data directory, unused when `extra_env` set `RESTACT_DATA_DIR`.

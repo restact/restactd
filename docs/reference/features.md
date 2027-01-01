@@ -88,6 +88,7 @@ for the feature registry.
 |---|---|---|---|
 | `object-policy` | An object carries a `$policy` record governing read, write, delete and publish. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `object-access-read` | `GET /act/<object>?meta=access` returns the caller's own `read`, `write`, `delete` and `manage` decisions for the object. | **default** | [HTTP API](../http-api.md) |
+| `verb-access-read` | `GET /act/<object>:<verb>/access` returns which definition the path runs and the caller's own `read` and `execute` decisions. | **default** | [HTTP API](../http-api.md#your-own-access-to-a-verb) |
 | `object-policy-read` | `GET /act/<object>?meta=policy` returns the policy only to whoever may set it: the object's owner, or the governing anchor's owner under inheritance. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
 | `prop-matchers` | Object `$policy` records and property ACLs accept `prop:<name>`, which admits each subject that the object's own property names: one name, or a list of names. A verb cannot change such a list where the object's own `$policy` names it. A verb policy refuses `prop:` with `400`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |

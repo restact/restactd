@@ -1590,7 +1590,7 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
             h.stop();
             // Door 2: the command, on a copy that had the same boot and stop.
             boot(b.path(), &auth_env(be, &[])).stop();
-            let booted = scrubbed(&tree(b.path(), true));
+            let mut booted = scrubbed(&tree(b.path(), true));
             let mut extra = vec!["--json"];
             if *subtree {
                 extra.push("--subtree");
@@ -1612,7 +1612,14 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
             let unfloor = |m: BTreeMap<String, Option<String>>| -> BTreeMap<String, Option<String>> {
                 m.into_iter().map(|(k, v)| (k, v.map(|x| scrub_floor(&x)))).collect()
             };
-            let (sa, sb) = (unfloor(scrubbed(&ta)), unfloor(scrubbed(&tb)));
+            let (mut sa, mut sb) = (unfloor(scrubbed(&ta)), unfloor(scrubbed(&tb)));
+            if !*dry {
+                // The counts of saves, not stored data: a server's saves move them, and the command, alone on the
+                // directory, takes no stripe lock. A dry run must leave them as they are.
+                for files in [&mut booted, &mut sa, &mut sb] {
+                    files.remove("store/locks/marks");
+                }
+            }
             if *dry {
                 assert_eq!(sa, booted, "{tag}: the HTTP dry run changed the store");
                 assert_eq!(sb, booted, "{tag}: the command's dry run changed the store");

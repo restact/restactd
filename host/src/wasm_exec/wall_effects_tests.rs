@@ -63,6 +63,9 @@ fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
         noted: u64::MAX,
         trail: Default::default(),
         swapped: HashSet::new(),
+        compared: Default::default(),
+        shared_differs: Default::default(),
+        row_asked: false,
     });
     st
 }
