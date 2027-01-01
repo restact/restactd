@@ -281,7 +281,7 @@ pub(crate) fn connect_with_bounds(url: &str, bounds: EventLogBounds) -> io::Resu
 /// [`connect`] with environment variables set around the connect, restored after it, all under the
 /// environment lock: for tests that set a variable the connect reads.
 pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<PgBackends> {
-    connect_with_env_and_bounds(url, vars, None)
+    connect_with_env_and_bounds(backend_budget(), url, vars, None)
 }
 
 /// The limits for a test that queues more writers than a test pool holds. A writer's acquire wait counts
@@ -295,15 +295,20 @@ pub(crate) const PATIENT_LIMITS: &[(&str, &str)] = &[
 
 /// [`connect_with_bounds`] under [`PATIENT_LIMITS`].
 pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
+    connect_with_env_and_bounds(backend_budget(), url, PATIENT_LIMITS, Some(bounds))
+}
+
+/// [`connect_in`] under [`PATIENT_LIMITS`].
+pub(crate) fn connect_patient_in(budget: Budget, url: &str) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(budget, url, PATIENT_LIMITS, None)
 }
 
 fn connect_with_env_and_bounds(
+    budget: Budget,
     url: &str,
     vars: &[(&str, &str)],
     bounds: Option<EventLogBounds>,
 ) -> io::Result<PgBackends> {
-    let budget = backend_budget();
     let env = allow_plaintext();
     let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
     for (k, v) in vars {
