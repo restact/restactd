@@ -89,8 +89,8 @@ advertised in the discovery document / `service.features`, and there is no confo
   arises when the strip half of the trust assumption is misconfigured.
 - **Phase 2: generic cryptographic JWT verification.** Verify a forwarded JWT, still
   vendor-neutral: config `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE`
-  (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` / `RESTACT_OIDC_SUBJECT_CLAIM`
-  (+ `RESTACT_OIDC_JWKS_TTL_SECS`). Phase 2 is the verified alternative to Phase 1's trust assumption: a deployment
+  (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` / `RESTACT_OIDC_SUBJECT_CLAIM` /
+  `RESTACT_OIDC_ROLES_CLAIM` / `RESTACT_OIDC_GROUPS_CLAIM` (+ `RESTACT_OIDC_JWKS_TTL_SECS`). Phase 2 is the verified alternative to Phase 1's trust assumption: a deployment
   runs header-trust for a demo and switches to verification for production by changing config only.
 
   Implemented in `host/src/oidc.rs` (`jsonwebtoken` for signature + JWK decode, `ureq`/rustls for the
@@ -104,8 +104,31 @@ advertised in the discovery document / `service.features`, and there is no confo
     *partial* `RESTACT_OIDC_*` config is refused at startup (never half-on). `iss`/`aud` are checked
     by `jsonwebtoken`; `exp`/`nbf`/`iat` are checked here against an injected `now` so the logic is
     deterministic + unit-testable and reproduces **SEC-M3** (a zero/unavailable clock rejects an
-    `exp`-bearing token). The subject claim → `Principal.subject`; scalar claims reuse
-    `auth.rs:scalar_claims_from_value` (shared with the HS256 path).
+    `exp`-bearing token). The subject claim → `Principal.subject`; the roles claim → `Principal.roles`;
+    the groups claim → `Principal.groups`; scalar claims reuse `auth.rs:scalar_claims_from_value`
+    (shared with the HS256 path).
+  - **The operator names one claim for roles and one for groups.** `RESTACT_OIDC_ROLES_CLAIM`
+    (`roles` by default) and `RESTACT_OIDC_GROUPS_CLAIM` (`groups` by default). A value that starts
+    with `/` is a JSON Pointer (RFC 6901), such as `/realm_access/roles`. Any other value is the
+    whole name of a top-level claim, such as `https://example.com/roles`; a dot in it is part of the
+    name. The named claim replaces the default and is not added to it, so there is one place to check
+    at the identity provider.
+    - **The claim has to be a list of strings.** With anything else, a single string and a list with
+      one other entry included, the caller has no roles (or no groups) at all. Part of a list is
+      never used and a string is never split. The caller is still signed in: in a policy a role only
+      adds access ([ADR-0224](0224-what-the-access-model-leaves-out.md)). A verb whose own code turns
+      a role away does not see that role then.
+    - **The operator is told.** The startup line names both claims. A claim of another form logs a
+      warning with the name of the variable and the JSON type found, never a value. Where the
+      variable is set, a token without the claim is logged too, until a token has carried it. Each
+      kind is logged at once and then at most once in ten minutes for each variable, with the number
+      of tokens.
+    - **Startup refuses** a value that is blank, has white space at an end or a control character,
+      is a malformed pointer or one with an empty part, or names a claim with a meaning of its own:
+      `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `scope`, `act` and the subject claim.
+    - **Not affected:** `claim:` matchers, the trusted headers and HS256 tokens, whose claims stay
+      `roles` and `groups`. A delegation grant keeps the roles and groups it recorded until it is
+      renewed ([ADR-0109](0109-delegated-tokens.md)).
   - **JWKS fetch is fail-closed, size-capped, TTL-cached, and throttled** — a flood of bogus-`kid`
     tokens can't amplify into a JWKS-fetch DoS (a minimum interval bounds refetches). The blocking
     fetch sits behind a `JwksProvider` seam (so the crypto + claim logic is unit-tested offline) and
@@ -129,6 +152,10 @@ advertised in the discovery document / `service.features`, and there is no confo
   - **Flat subject namespace.** OIDC and HS256 subjects are not issuer-namespaced, so running both on
     overlapping subject spaces lets a (leaked) HS256 token impersonate an OIDC subject. Documented as
     a one-source-per-namespace deployment rule rather than enforced in code.
+  - **Who can change the claim.** The signature proves that the provider issued the token, not who chose
+    the roles in it. Where the named claim is filled from a field that users edit themselves, each user
+    chooses their own roles. Every verb that a user calls can read the two lists, so a claim that
+    holds an address or an id would also undo pairwise subjects ([ADR-0173](0173-pairwise-caller-identity.md)).
   - **Perf:** the parsed `DecodingKey` is cached per JWKS key (restact#202).
 
 [ADR-0008]: 0008-execution-identity-runs-as-caller.md

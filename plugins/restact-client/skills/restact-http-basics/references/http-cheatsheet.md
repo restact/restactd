@@ -135,6 +135,7 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write, invokerVia?}` matchers (omitted members keep their value; `invokerVia` takes `sub:` only) → `204`; bad matcher → `400` | — |
 | `…:<verb>/meta` | the discovery entry (`route`, `verb`: kind, limits, caps, call graph, description, schemas) plus `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`; `HEAD` wherever `GET` | — | — |
+| `…:<verb>/access` | which definition the path runs and your own access: `{route,kind,runsAs,invoker,read,execute}`; feature `verb-access-read`; `no-store`, no `ETag`; `execute: true` is no promise | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,

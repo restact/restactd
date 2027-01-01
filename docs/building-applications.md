@@ -314,6 +314,19 @@ verb starts a call chain, its deadline also limits the verbs it calls.
   The host can't interrupt native code, so it sends the `504` only when the
   handler returns or the request times out. Set time limits on slow work in your handler.
 
+In the server process a native verb holds one of the server's 512 threads for blocking work until it
+returns, also while it waits in `block_on`. The future runs on the server's own runtime, so blocking work
+that it starts, such as `tokio::fs` or the DNS lookup of an HTTP client, needs a second thread from the
+same 512. If waiting native verbs hold all of them, that work cannot start and neither can any other
+blocking work in the server, until one of them returns. A verb waiting for such work waits until
+then, or until its own deadline.
+
+At the default `RESTACT_MAX_WASM_INFLIGHT` of 256, native verbs alone cannot fill the pool. With `0`, or
+from 512 up, they can, so keep it below 512 less [`RESTACT_MAX_BLOCKING_READS`](configuration.md). A
+custom route's handler uses the same 512 threads, and `RESTACT_MAX_WASM_INFLIGHT` does not count the
+handler itself. Under `RESTACT_ISOLATION=process` a called native verb's future runs in its worker, which
+has threads of its own. A lifecycle hook fired by a direct object write still runs in the server process.
+
 Native errors normally keep their code and status. Some codes, including
 `quota`, `timeout` and `request-in-flight`, require a matching failure in
 the host. Returning one yourself produces `422` `invalid-input` with the

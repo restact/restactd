@@ -3737,6 +3737,23 @@ pub(crate) mod tests {
         missing
     }
 
+    /// A worker's event on a topic PostgreSQL cannot hold does not cost the reply its other events.
+    /// Kills: the parent asking the log about a topic that is not an object path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_worker_event_on_a_topic_with_u0000_leaves_the_other_events_of_the_reply() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let n = iso_node(&pg);
+            let topic = n.fx.p("nul");
+            n.fx.must_put(&n.fx.alice, &topic, r#"{"k":"v"}"#).await;
+            let nul = format!("{topic}{}x", char::from(0u8));
+            iso_run(&n, &topic, "KEPT", serde_json::json!([[nul, "note", "{}", true]]), &[]).await;
+            let log = logged(&n, &topic).await;
+            assert!(log.contains("KEPT"), "the ordinary event is in the log: {log:?}");
+        })
+        .await;
+    }
+
     /// An online reown stamps its mark and publishes nothing after it. The next isolated run on that object
     /// is dispatched after the change, so its events are delivered, and so are the runs after it. At the
     /// dispatch the cluster's last allocated seq equals that mark, which a floor test of `at or above` reads

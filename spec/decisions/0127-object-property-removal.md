@@ -112,8 +112,9 @@ the draft's non-reader rule), so a scoped call cannot use a removal to learn whe
 its scope exists.
 
 **Compare-and-swap.** A conditional removal is `remove-at-if` (D9). A loop that uses `set-at-if`
-sees a removal correctly, because `set-at-if` compares `expected` with what `get-at` returns for that caller (`check_precondition`,
-`host/src/wasm_exec/data.rs`). After a removal that is none for an ordinary property, so
+sees a removal correctly, because `set-at-if` compares `expected` with the committed value, as `get-at` returns it to that caller when the call holds no writes
+(`check_precondition`, `host/src/wasm_exec/data.rs`). A removal that the call still holds is not seen. After a committed
+one that is none for an ordinary property, so
 `expected = none` succeeds. For an `inherit` property it is the inherited value or the default, so
 `expected = none` succeeds only when neither exists, and `expected` must otherwise name that value.
 An `expected` holding the removed value gets `precondition-failed`, unless that value is also what
@@ -257,8 +258,9 @@ A removal joins the invocation's write set like a `set` of the same name.
   its removals have no effect.
 - **Read-your-writes.** After `remove`, `get` within the invocation answers as for a property that
   was never set, including an `inherit` property's inherited value or default. Under
-  `atomic-invocation`, `get-at` of another object sees a buffered foreign removal. `get-at` and
-  `set-at-if` of the verb's own object read committed state, as they do after a bound `set`.
+  `atomic-invocation`, `get-at` of another object sees a buffered foreign removal. `get-at` of
+  the verb's own object answers as `get` does ([ADR-0080](0080-verb-self-path.md)). `set-at-if` compares
+  committed state, as it does after a bound `set`.
   `shape` and `query` read committed state: a buffered removal is invisible to them, as a buffered
   `set` is, and a committed one reads as a property never set.
 - **Effective commits only.** A commit is stored and stamped only if it carries at least one `set`
@@ -341,8 +343,8 @@ another one has taken since.
   comparison. A caller who may not read the compared property gets `precondition-failed` after step 5, whatever is
   stored and whatever `expected` is, so the answer tells it nothing.
 - **Existence** is judged on committed state, as for `update-at-if`. An object this invocation deleted is absent.
-- **The compared value** is what `get-at` returns to that caller: for an `inherit` property with no value of its own,
-  the inherited value or the default. The comparison can then hold with nothing stored to remove. The call succeeds
+- **The compared value** is the committed one, as `get-at` returns it to that caller when the call holds no writes: for
+  an `inherit` property with no value of its own, the inherited value or the default. The comparison can then hold with nothing stored to remove. The call succeeds
   and changes nothing.
 - **Commit.** At the call, in one step with the comparison, under the object's write lock (and the cross-node lock of
   [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL). This holds for the verb's own bound object too.

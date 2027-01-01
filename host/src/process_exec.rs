@@ -1948,7 +1948,12 @@ impl ProcessExecutor {
         // PostgreSQL log's answer; each publish below decides it again under the lock that allocates its seq (the
         // rings' lock in-process, the log's ledger lock with a transport).
         let verdicts = {
-            let mut topics: Vec<String> = worker_events.iter().map(|e| e.0.clone()).collect();
+            // A topic that is not an object path gets no verdict: the loop drops its events.
+            let mut topics: Vec<String> = worker_events
+                .iter()
+                .filter(|e| crate::wasm_exec::has_addressable_shape(&e.0))
+                .map(|e| e.0.clone())
+                .collect();
             topics.sort();
             topics.dedup();
             self.inner.late_verdicts(&topics, spawn_mark, s0)
@@ -2001,6 +2006,16 @@ impl ProcessExecutor {
                 if narrowed && delete_gapped.insert(topic.as_str()) {
                     bus.signal_topic_gap_to(topic, decoded);
                 }
+                continue;
+            }
+            // The worker is not trusted to have checked the topic either: `@host/…` is the server's own (ADR-0048). The
+            // length is judged below, for a verb's event only.
+            if !crate::wasm_exec::has_addressable_shape(topic) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event whose topic is not an object path (topic {})",
+                    crate::egress::escape_field(topic)
+                );
                 continue;
             }
             let mark = match own_delete.get(topic.as_str()).copied() {
@@ -6464,6 +6479,61 @@ mod tests {
             assert!(replay_names(&pe, &long).is_empty());
             assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
         }
+        /// The parent does not rely on the worker having checked that a topic is an object path: no kind of event
+        /// reaches a topic that is not one, a server topic included, and each drop is logged. The events around it
+        /// arrive.
+        fn the_parent_drops_a_worker_event_on_a_topic_that_is_no_object_path() {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let nul = format!("wk/nul{}x", char::from(0u8));
+            let read = crate::policy::PreDeleteRead::from_atoms(vec![]);
+            let set = read.encode();
+            for topic in ["@host/checkpoint", "wk/@shared/x", "", "/wk/lead", "wk//x", "wk/../x", nul.as_str()] {
+                for (name, by_verb) in [
+                    ("note", true),
+                    ("onCreate", true),
+                    ("onDelete", true),
+                    ("onCreate", false),
+                    ("onChange", false),
+                    ("onDelete", false),
+                ] {
+                    let what = format!("{topic:?} {name}");
+                    let (pe, _dir) = stub_worker(&events_reply(serde_json::json!([
+                        ["wk/before", "note", "{}", true],
+                        [topic, name, "{}", by_verb, if name == "onDelete" { Some(&set) } else { None }],
+                        ["wk/after", "onCreate", "{}", false],
+                        ["wk/after", "onChange", "{}", false],
+                        ["wk/after", "note", "{}", true],
+                        ["wk/gone", "onDelete", "{}", false, set]
+                    ])));
+                    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+                    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+                    let mut tap = pe.inner.event_bus().tap_subscribe();
+                    let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                    let mut seen = Vec::new();
+                    while let Ok(e) = tap.try_recv() {
+                        seen.push((e.topic, e.name));
+                    }
+                    let want = [
+                        ("wk/before", "note"),
+                        ("wk/after", "onCreate"),
+                        ("wk/after", "onChange"),
+                        ("wk/after", "note"),
+                        ("wk/gone", "onDelete"),
+                    ];
+                    assert_eq!(seen, want.map(|(t, n)| (t.to_string(), n.to_string())), "{what}");
+                    assert!(replay_names(&pe, topic).is_empty(), "{what}: kept for replay");
+                    let lines: Vec<String> = layer
+                        .events()
+                        .into_iter()
+                        .filter(|e| e.level == "WARN")
+                        .filter_map(|e| e.fields.get("message").cloned())
+                        .filter(|m| m.contains("is not an object path"))
+                        .collect();
+                    assert_eq!(lines.len(), 1, "{what}: one warn line: {lines:?}");
+                    assert!(!lines[0].contains('\0'), "{what}: the topic is escaped");
+                }
+            }
+        }
         /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
         /// that was not deleted keeps its events, and one warn line gives the count.
         fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
@@ -6529,6 +6599,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it,
             the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap,
+            the_parent_drops_a_worker_event_on_a_topic_that_is_no_object_path,
             the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run,
             the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned,
         );
@@ -9795,10 +9866,12 @@ mod tests {
         "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL",
         "RESTACT_MCP",
         "RESTACT_OIDC_AUDIENCE",
+        "RESTACT_OIDC_GROUPS_CLAIM",
         "RESTACT_OIDC_ISSUER",
         "RESTACT_OIDC_JWKS_TTL_SECS",
         "RESTACT_OIDC_JWKS_URL",
         "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_ROLES_CLAIM",
         "RESTACT_OIDC_SUBJECT_CLAIM",
         "RESTACT_OPENAPI_SPEC",
         "RESTACT_PARENT_DUMPABLE",
@@ -10112,10 +10185,12 @@ mod tests {
         ("RESTACT_MAX_WASM_INFLIGHT", "sizes the server's instance pool; a worker has no pool"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
         ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_GROUPS_CLAIM", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_ISSUER", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_JWKS_TTL_SECS", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_JWKS_URL", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_JWT_HEADER", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_ROLES_CLAIM", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_OIDC_SUBJECT_CLAIM", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_PY_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
         ("RESTACT_PY_RUNNER_WASM", "the runner location is resolved by the parent at boot"),

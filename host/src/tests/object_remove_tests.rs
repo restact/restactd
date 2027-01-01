@@ -1995,8 +1995,8 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     }
 }
 
-/// `set-at-if` compares `expected` with what `get-at` returns, so after a removal `expected = none` succeeds
-/// and an `expected` holding the removed value is a precondition failure.
+/// `set-at-if` compares `expected` with what `get-at` returns when the call holds no writes, so after a committed
+/// removal `expected = none` succeeds and an `expected` holding the removed value is a precondition failure.
 async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {

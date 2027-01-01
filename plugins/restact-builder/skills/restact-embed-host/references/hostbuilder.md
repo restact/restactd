@@ -158,7 +158,7 @@ or slow upstream service, return `unavailable` (503).
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only (`real_invoker` returns a `Result`, refused where `invoker` is): never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
 | `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at` (so `forbidden` on a list of names that the object's own `$policy` names); on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation; `set_content_type` has no effect in a lifecycle hook |
-| `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
+| `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler; in-process it shares the server's 512 blocking threads, so keep `RESTACT_MAX_WASM_INFLIGHT` plus `RESTACT_MAX_BLOCKING_READS` below 512, and never `0` |
 
 **The query cursor is an opaque, host-sealed token — always paginate via it, and never build one.** A cursor the host did not issue for this query and caller is `InvocationError { code: "invalid-input" }`. A `next` of `Some(cursor)`
 means "call again from here" even when fewer than `limit` rows came back (the query caps the

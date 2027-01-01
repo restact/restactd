@@ -224,6 +224,11 @@ a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
 
+`obj.set_at_if`, `obj.update_at_if` and `obj.remove_at_if` compare with committed data too.
+After `obj.set("status", "closed")`, a comparison on the verb's own object still sees the
+old status, although `obj.get_at` shows the new one. Do not set or remove a property and then
+compare it in the same call.
+
 On the bound object, the host holds `set`, `remove`, `delete` and `remove_bytes`
 until the call succeeds. On another object, `set_at`, `update_at`, `remove_at`, `delete_at`
 and `remove_bytes_at` normally commit immediately, so a later `query` can see

@@ -33,7 +33,8 @@ pub struct Principal {
     pub scopes: Vec<String>,
     /// Roles the credential carries.
     pub roles: Vec<String>,
-    /// Groups the caller belongs to (`groups` claim / trusted groups header), for
+    /// Groups the caller belongs to (`groups` claim, or the one the operator
+    /// names for OIDC / trusted groups header), for
     /// the `group:<g>` matcher. A multi-valued claim, so it gets its own field
     /// rather than the scalar `claims` map.
     pub groups: Vec<String>,

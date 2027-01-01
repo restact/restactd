@@ -238,7 +238,7 @@ function invoke(input) {
 }
 ```
 
-It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
+It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Such a verb has no object to write: `set` and `remove` throw `forbidden`, except for a property declared with `shared` scope. It writes other objects with `setAt`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
 
 ### Query a subtree
 
@@ -335,7 +335,7 @@ In Python the call is `obj.query_select("docs/", ["title"], limit=100, cursor=cu
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The comparison uses committed data. It does not see a `set` or `remove` that the call still holds, although `getAt` shows it, so on the verb's own object do not set or remove a property and then compare it in the same call. The same goes for `updateAtIf` and `removeAtIf`. The host advertises it as `object-cas`.
 
 ### Write only to an object that exists
 
