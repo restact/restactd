@@ -512,6 +512,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-UPDATEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVE" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVEAT" Core "Invocation write scope";
+    "OPT/WSCOPE-REMOVEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTES" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTESAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETSUBJECT" Core "Invocation write scope";
@@ -676,6 +677,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";
     "OPT/OBJUPDATE-01" Objects "Object Data Access";
+    "OPT/OBJREMOVEIF-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";

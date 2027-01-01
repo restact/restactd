@@ -397,6 +397,8 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
     ("object-update", "object-data-access"),
+    ("object-remove-if", "object-cas"),
+    ("object-remove-if", "object-remove"),
     ("verb-object-query-select", "verb-object-query"),
 ];
 
@@ -5771,6 +5773,74 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 true => Ok(()),
                 false => Err(format!("compare must name the property tested, not the one written: {v}")),
             }
+        });
+    }
+
+    // A removal that compares first (feature object-remove-if). The data plane reads back every case.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVEIF-01", "object-remove-if") {
+        r.run("OPT/OBJREMOVEIF-01", Optional("object-remove-if"), |c| {
+            let base = format!("confrmif{}", run_uid());
+            let src = br#"function invoke(i){ var o=JSON.parse(i); obj.removeAtIf(o.path,o.name,o.expected,o.compare); return "ok"; }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:rm"), src)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/host"), j, Some(br#"{"h":"1"}"#))?)?;
+            let call = |mut args: serde_json::Value, path: &str| -> Result<Resp, String> {
+                args["path"] = serde_json::Value::String(format!("{base}/{path}"));
+                c.send("POST", &format!("/act/{base}/host:rm"), &[], Some(args.to_string().as_bytes()))
+            };
+            let refused = |got: Resp, want: u16, code: &str| -> Result<(), String> {
+                status(&got, want).and_then(|_| contains(&got.body, code))
+            };
+            let read = |path: &str| -> Result<serde_json::Value, String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let put = |path: &str, body: &[u8]| -> Result<(), String> {
+                stored(&c.send("PUT", &format!("/act/{base}/{path}"), j, Some(body))?).map(|_| ())
+            };
+            put("rec", br#"{"k":"held-by-a","owner":"ann","other":"2"}"#)?;
+
+            let take = serde_json::json!({"name":"k","expected":"held-by-b"});
+            refused(call(take, "rec")?, 412, "precondition-failed")?;
+            refused(call(serde_json::json!({"name":"k"}), "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["k"] != "held-by-a" {
+                return Err("a refused removeAtIf must leave the value".to_string());
+            }
+            status(&call(serde_json::json!({"name":"k","expected":"held-by-a"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v.get("k").is_some() || v["other"] != "2" {
+                return Err(format!("removeAtIf must remove k and keep the rest: {v}"));
+            }
+            refused(call(serde_json::json!({"name":"k","expected":"held-by-a"}), "rec")?, 412, "precondition-failed")?;
+            status(&call(serde_json::json!({"name":"k"}), "rec")?, 200)
+                .map_err(|e| format!("expected not set matches a property that is not set: {e}"))?;
+
+            let other = serde_json::json!({"name":"other","expected":"bob","compare":"owner"});
+            refused(call(other, "rec")?, 412, "precondition-failed")?;
+            status(&call(serde_json::json!({"name":"other","expected":"ann","compare":"owner"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v.get("other").is_some() || v["owner"] != "ann" {
+                return Err(format!("compare must name the property tested, not the one removed: {v}"));
+            }
+
+            for args in [serde_json::json!({"name":"k"}), serde_json::json!({"name":"k","expected":"x"})] {
+                refused(call(args, "gone")?, 404, "not-found")?;
+            }
+            let locked = br#"{"k":"old","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            put("hidden", locked)?;
+            refused(call(serde_json::json!({"name":"k","expected":"old"}), "hidden")?, 404, "not-found")
+                .map_err(|e| format!("an object the caller may neither read nor write must look absent: {e}"))?;
+            let readable = br#"{"k":"old","$policy":{"read":["public"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            put("readonly", readable)?;
+            for expected in ["old", "wrong"] {
+                let args = serde_json::json!({"name":"k","expected":expected});
+                refused(call(args, "readonly")?, 403, "forbidden")?;
+            }
+            if read("readonly")?["k"] != "old" {
+                return Err("a refused removeAtIf must leave the value".to_string());
+            }
+            refused(call(serde_json::json!({"name":"$policy"}), "rec")?, 403, "forbidden")
         });
     }
 

@@ -28,6 +28,7 @@ const IDS: &[&str] = &[
     "OPT/WSCOPE-UPDATEATIF",
     "OPT/WSCOPE-REMOVE",
     "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-REMOVEATIF",
     "OPT/WSCOPE-SETBYTES",
     "OPT/WSCOPE-SETBYTESAT",
     "OPT/WSCOPE-SETSUBJECT",
@@ -170,6 +171,7 @@ const JS_PROBE: &str = r#"function invoke(i){ var w = i.split(" "), c = w[0];
   else if (c === "updatif") obj.updateAtIf(w[1], w[2], w[3], null);
   else if (c === "rm") obj.remove(w[1]);
   else if (c === "rmat") obj.removeAt(w[1], w[2]);
+  else if (c === "rmatif") obj.removeAtIf(w[1], w[2], w[3], null);
   else if (c === "subj") obj.setSubject(w[1]);
   else if (c === "subjat") obj.setSubjectAt(w[1], w[2]);
   else throw new Error("bad command");
@@ -229,6 +231,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // has nothing to scope there.
     let object_cas = r.features.contains("object-cas");
     let object_update = r.features.contains("object-update");
+    let object_remove_if = r.features.contains("object-remove-if");
     let accessor_dispatch = r.features.contains("bare-path-accessor-dispatch");
     let accessor_verbs = r.features.contains("active-properties");
 
@@ -403,6 +406,24 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
                 "wsupdatif/t",
                 || lacks(c, &a, "wsupdatif/t", r#""k":"v1""#, "update-at-if"),
                 || has(c, &a, "wsupdatif/t", r#""k":"v1""#, "update-at-if"),
+            )
+        });
+    }
+    if !object_remove_if {
+        r.absent("OPT/WSCOPE-REMOVEATIF", "object-remove-if");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-REMOVEATIF") {
+        r.run("OPT/WSCOPE-REMOVEATIF", opt, |c| {
+            deploy_js(c, &b, "wsrmatif:act", "action", JS_PROBE, "")?;
+            seed(c, &a, "wsrmatif/t", r#"{"k":"v0"}"#)?;
+            deny_then_allow(
+                c,
+                &a,
+                "wsrmatif:act",
+                "rmatif wsrmatif/t k v0",
+                "wsrmatif-elsewhere",
+                "wsrmatif/t",
+                || has(c, &a, "wsrmatif/t", r#""k":"v0""#, "remove-at-if"),
+                || lacks(c, &a, "wsrmatif/t", r#""k":"v0""#, "remove-at-if"),
             )
         });
     }
