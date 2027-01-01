@@ -833,7 +833,7 @@ run_verb_admin_round() {
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
       and ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.items
-            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","name","scope","type"])
+            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","maxBytes","name","scope","type"])
               and (.properties.default | has("type") | not) and (.properties.acl.additionalProperties == false)] == [true])
       and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
       and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | all)

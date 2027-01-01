@@ -3917,7 +3917,10 @@ mod tests {
         assert_eq!(item["additionalProperties"], false);
         let mut members: Vec<&str> = item["properties"].as_object().unwrap().keys().map(String::as_str).collect();
         members.sort_unstable();
-        assert_eq!(members, ["acl", "default", "final", "inherit", "name", "scope", "type"]);
+        assert_eq!(members, ["acl", "default", "final", "inherit", "maxBytes", "name", "scope", "type"]);
+        let max = &item["properties"]["maxBytes"];
+        assert_eq!((&max["type"], &max["minimum"], &max["maximum"]), (&json!("integer"), &json!(1), &json!(1_048_576)));
+        assert!(max["description"].as_str().unwrap().contains("property-max-bytes"), "{max}");
         assert_eq!(item["properties"]["acl"]["additionalProperties"], false);
         assert!(item["properties"]["default"].get("type").is_none());
 
