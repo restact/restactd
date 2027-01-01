@@ -25,7 +25,7 @@
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
 //! `obj.query(opts)`/`obj.querySelect(opts)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.remove(k)`/`obj.removeAt(path, k)`/`obj.removeAtIf(…)`, `obj.delete()`/`obj.deleteAt(path)`,
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
@@ -584,6 +584,17 @@ fn js_to_pv<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<object::Prop
     }
 }
 
+/// The `compare` of `updateAtIf` and `removeAtIf`: a string, or `null`, `undefined` or left out for the name itself.
+fn js_to_compare<'js>(ctx: &Ctx<'js>, v: Opt<Value<'js>>) -> rquickjs::Result<Option<String>> {
+    match v.0 {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            let s = v.as_string().ok_or_else(|| throw(ctx, "invalid-input", "`compare` must be a string or null"))?;
+            s.to_string().map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// An `expected` for `setAtIf`: `null`/`undefined` is "iff absent".
 fn js_to_expected<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Option<object::PropertyValue>> {
     if v.is_undefined() || v.is_null() {
@@ -1102,6 +1113,29 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.removeAtIf → feature `object-remove-if`: removeAt with the comparison of updateAtIf.
+    member(
+        &obj,
+        "removeAtIf",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             path: String,
+             key: String,
+             expected: Opt<Value<'js>>,
+             compare: Opt<Value<'js>>|
+             -> rquickjs::Result<()> {
+                let expected = match expected.0 {
+                    Some(v) => js_to_expected(&ctx, v)?,
+                    None => None,
+                };
+                let compare = js_to_compare(&ctx, compare)?;
+                live(&ctx)?;
+                object::remove_at_if(&path, &key, expected.as_ref(), compare.as_deref())
+                    .map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
+    )?;
     // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
     // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
     // value only. Same errors as remove.
@@ -1233,14 +1267,7 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
                     Some(v) => js_to_expected(&ctx, v)?,
                     None => None,
                 };
-                let compare = match compare.0 {
-                    Some(v) if !v.is_undefined() && !v.is_null() => Some(
-                        v.as_string()
-                            .ok_or_else(|| throw(&ctx, "invalid-input", "`compare` must be a string or null"))?
-                            .to_string()?,
-                    ),
-                    _ => None,
-                };
+                let compare = js_to_compare(&ctx, compare)?;
                 live(&ctx)?;
                 object::update_at_if(&path, &key, &val, expected.as_ref(), compare.as_deref())
                     .map_err(|e| throw(&ctx, &e.code, &e.message))

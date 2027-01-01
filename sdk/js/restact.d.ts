@@ -170,6 +170,8 @@ interface RestactObj {
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
+  /** `removeAt` with a comparison: throws precondition-failed when the value differs. `expected` null or left out means "not set yet", and `compare` names the property it is compared with, by default `name`. Needs the object-remove-if feature. */
+  removeAtIf(path: string, name: string, expected?: RestactValue | null, compare?: string | null): void;
   /** Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Throws not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding. */
   delete(): void;
   /** Delete another object by path, as `delete` does. Throws not-found when no object is stored at `path`. */

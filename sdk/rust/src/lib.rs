@@ -415,6 +415,18 @@ pub mod object {
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
     }
+    /// `remove_at` with a comparison (feature `object-remove-if`): remove `name` only if the object exists and
+    /// its property `compare` (`None` = `name`) equals `expected` (`None` = not set), else `not-found` or
+    /// `precondition-failed`. It commits at the call, so at the `atomic-invocation` level and in the call
+    /// tree of an `http=true` verb it is `unsupported-consistency`.
+    pub fn remove_at_if(
+        path: &str,
+        name: &str,
+        expected: Option<PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), Error> {
+        raw::remove_at_if(path, name, expected.as_ref(), compare)
+    }
     /// Delete the bound object `this` (feature `object-delete`), with the authority a data-plane `DELETE` of it
     /// needs. A component that calls it links only on a host that advertises `object-delete`, and a
     /// `function` verb gets `forbidden-side-effect`.

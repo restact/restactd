@@ -136,6 +136,18 @@ class Obj:
         """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
         ...
 
+    def remove_at_if(
+        self,
+        path: str,
+        name: str,
+        expected: Optional[PropertyValue] = None,
+        compare: Optional[str] = None,
+    ) -> None:
+        """`remove_at` with a comparison: raises `precondition-failed` when the value differs. `expected` None
+        or left out means "not set yet", and `compare` names the property it is compared with, by default
+        `name`. Needs the `object-remove-if` feature."""
+        ...
+
     def delete(self) -> None:
         """Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Raises not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding."""
         ...
