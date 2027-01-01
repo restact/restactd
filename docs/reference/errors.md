@@ -58,7 +58,9 @@ Check the response headers before retrying.
 - A `429` for a call that met a limit of its own carries no retry delay. The
   call, or its whole call tree, used up its compute budget (`cpu-budget`) or
   made more model calls than one request may (`llm-calls-exceeded`), and the
-  same call does so again. Give the verb more fuel, or make the call smaller.
+  same call does so again. For `cpu-budget`, give the verb more fuel or make
+  the call smaller. For `llm-calls-exceeded`, make fewer model calls in one
+  request.
 - Repeat a `429` only when it carries `Retry-After`.
 
 A body over a size limit is always a `413` problem document on the REST routes.

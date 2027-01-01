@@ -537,9 +537,8 @@ fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
-    // A `429` and a body-read cut (`408`) carry an advisory `Retry-After` (RFC 9110 §10.2.3), except where the
-    // same call meets the same limit again: its own compute budget or model-call cap (ADR-0057), and a deadline
-    // the server enforced (`504`).
+    // A `429` and a body-read cut (`408`) carry an advisory `Retry-After` (RFC 9110 §10.2.3). A call that met its
+    // own compute budget or model-call cap gets none, for it meets the limit again (ADR-0057). Nor does a `504`.
     let own_limit = matches!(body["restact_code"].as_str(), Some("cpu-budget" | crate::llm::LLM_CALLS_EXCEEDED));
     if (status == StatusCode::TOO_MANY_REQUESTS && !own_limit) || status == StatusCode::REQUEST_TIMEOUT {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
