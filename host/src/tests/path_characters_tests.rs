@@ -29,6 +29,9 @@ const OBJECT_TEXT: &str =
     "a new object's path may hold no control, format or blank character, and no segment may start or end with a space";
 const ROUTE_TEXT: &str =
     "a verb's object path may hold no control, format or blank character, and no segment may start or end with a space";
+const COMMIT_TEXT: &str =
+    "a write this call held would create an object whose path is too deep, holds a hidden character or has a \
+                           segment that starts or ends with a space; none of the writes it still held were stored";
 const DEPTH_TEXT: &str = "a new object's path may have at most 32 segments";
 const HIDING: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 /// Characters that no verb script line splits on.
@@ -591,7 +594,7 @@ async fn a_held_write_does_not_create_a_hidden_object_deleted_since_the_call() {
                 }
                 if got.status != StatusCode::UNPROCESSABLE_ENTITY
                     || !got.text.contains("invalid-input")
-                    || !got.text.contains("hidden character")
+                    || !got.text.contains(COMMIT_TEXT)
                 {
                     failures.push(format!("{n}: answered {} {}", got.status, got.text));
                 }

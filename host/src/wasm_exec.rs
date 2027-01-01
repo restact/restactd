@@ -2628,9 +2628,9 @@ fn gone_update() -> InvokeError {
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it, a
-/// refusal by the object itself too (its `$policy`, a member list it names, the size caps, the path depth, governed
-/// creation), which [`refused_at_commit`] words. All of them but the store's own object count are decided before the
-/// first write. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
+/// refusal by the object itself too (its `$policy`, a member list it names, the size caps, the path depth, the rule on
+/// hidden characters in a new path, governed creation), which [`refused_at_commit`] words. All of them but the store's
+/// own object count are decided before the first write. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -3115,8 +3115,8 @@ fn refused_at_commit(refusal: InvokeError) -> InvokeError {
         // A verb's write at a path that takes no new object is the code alone at the call, never the data plane's `400`.
         InvokeError::BadRequest(_) => InvokeError::Refused {
             code: "invalid-input".into(),
-            detail: "a write this call held would create an object whose path is too deep or holds a hidden character; \
-                     none of the writes it still held were stored"
+            detail: "a write this call held would create an object whose path is too deep, holds a hidden character or \
+                     has a segment that starts or ends with a space; none of the writes it still held were stored"
                 .into(),
         },
         other => other,

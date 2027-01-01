@@ -236,9 +236,10 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
 - A held write that the object itself refuses at the commit ends the call with the code the same write gets when it is
   made: `403` `forbidden` (its `$policy`, or governed creation), `404` `not-found` for a caller who may not read the
-  object, `413` `object-too-large` (a size cap) or `422` `invalid-input` (the path is too deep or holds a hidden
-  character). The detail is fixed and names neither the object nor a size. None of the writes the call still held are stored, and a delete held with them deletes
-  nothing. Writes to other objects that were already stored at the call stay.
+  object, `413` `object-too-large` (a size cap) or `422` `invalid-input` (the path is too deep, holds a hidden
+  character or has a segment that starts or ends with a space). The detail is fixed and names neither the object nor a
+  size. None of the writes the call still held are stored, and a delete held with them deletes nothing. Writes to other
+  objects that were already stored at the call stay.
 
 ## Data plane (the noun)
 

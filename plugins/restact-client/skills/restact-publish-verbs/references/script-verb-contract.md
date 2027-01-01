@@ -178,7 +178,8 @@ scales to dozens of verbs sharing one helper file).
   HTTP verbs commit them at the call). The rule is checked again when the held writes commit, so a change made by another
   call can still end this one with the same refusal and none of them stored. A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
   `setAtIf`, `updateAtIf` and other refusals stay catchable.
-- A write still held that the object itself refuses at the commit (its policy, a size cap, governed creation, a path too deep or with a hidden character)
+- A write still held that the object itself refuses at the commit (its policy, a size cap, governed creation, a path
+  that is too deep, holds a hidden character or has a segment that starts or ends with a space)
   ends the call with the code the same write gets when it is made, and none of the held writes are stored.
 - Holding writes until success (`atomic-invocation`, HTTP verbs) does not prevent lost updates: two overlapping calls
   that read and write the same `instance` property can both succeed. A `shared` one is compared: a call that writes the
