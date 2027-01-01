@@ -2,7 +2,8 @@
 //! `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`) and `get_policy`.
 //!
 //! Every verb tool here goes through `route::verb_route` (validate, drop empty segments) and,
-//! but for `get_verb_access` (which asks the host what a path resolves to), then `resolve_route` (the route discovery names, matched by `forge::canonical_route`), so
+//! but for `get_verb_access` (which asks the host what a path resolves to), then
+//! `resolve_route` (the route discovery names, matched by `forge::canonical_route`), so
 //! an alias spelling of an existing route is that route and an unlisted route is refused with
 //! only the discovery fetch sent. The URL itself is built, and re-checked, by `host.rs`.
 //!
