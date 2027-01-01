@@ -1793,7 +1793,7 @@ These routes are brief here; the guides carry the worked examples.
 | Route | Purpose |
 |---|---|
 | `POST`/`GET /act/schedules`, `GET`/`DELETE /act/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped (with authentication configured an anonymous caller owns none: empty list, `404` on an item). See [Schedules and subscriptions](guides/schedules.md). |
-| `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
+| `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on events published to a topic object; an event inside the [minimum gap](#subscription-minimum-gap) is dropped. Owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. A request that sends `Mcp-Session-Id` or `MCP-Protocol-Version` more than once is an HTTP `400`. A body that cannot be read holds no JSON-RPC message to answer, so its refusal is an HTTP problem document: `400` `invalid-input` when it breaks off or has invalid chunked framing, `413` `payload-too-large` when it is over the size limit. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. For a failed verb that object carries [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) under the same test as over HTTP, and `get_operation` reads a failed operation as the poll does. Once the credential is accepted, the endpoint's answer to a `POST` is `Cache-Control: no-store`. A `408`, `429` or `503` made before the endpoint has the whole body and the request-deadline `504` come without that header and with nothing of a verb's failure. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token, and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. The two call tools check a route's path as HTTP does: a `.`, `..` or `@` segment before the verb, or an object path over 1024 bytes, is `400` `invalid-input`, and a second verb `501` `unsupported-feature`. A call with an argument that the tool's input schema does not list is a `400` `invalid-input` tool error that names one such argument, and nothing runs; what goes inside `input` is the verb's to judge. A tool that takes no arguments ignores one named `random_string`, a filler parameter that a client may show a model on such a tool. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. |
@@ -1869,11 +1869,21 @@ ends the first; the shadow case ends when the registrant deletes the registratio
 for a failure that arose in the verb with a code of its own, or `internal` for any other host-side failure
 (a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
 queue is full, or because its registration was deleted while it waited, records nothing, and neither
-does a delivery refused by the read gate below. A record changes only when its outcome does: the first
+does an event dropped inside the [minimum gap](#subscription-minimum-gap) or a delivery refused by the read gate below. A record changes only when its outcome does: the first
 firing, any failure, a skip that differs from the last one, and the first `ok` after a non-`ok`. A run of `ok` firings
 writes nothing, and a repeated identical skip leaves `lastError.at` at the first skip of the run.
 When firings of one registration finish out of order, an outcome older than the newest one recorded
 is normally ignored.
+
+### Subscription minimum gap
+
+On one node a subscription fires at most once per minimum gap (`RESTACT_SUB_MIN_GAP_MS`, 1,000 ms by default), counted from
+the moment the host takes the firing. An event that arrives inside the gap is dropped: it is not queued, not
+delivered when the gap ends, and not retried. No outcome member records the drop. The host logs one `warn` line. Each node keeps its own gap, so with several nodes on one
+PostgreSQL database another node can still deliver the event.
+
+A target should therefore read the current state of the object and not count events. The last event of a burst can be
+the dropped one, and then the target does not run for it; a schedule that compares the states covers that case.
 
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
 

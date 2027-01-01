@@ -72,9 +72,9 @@ curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer 
   --data-binary '{"topic":"rooms/lobby","target":"npc:react"}' "$BASE/act/subscriptions"
 ```
 
-Fires your action with the event as input whenever `rooms/lobby` publishes
+Fires your action with the event as input when `rooms/lobby` publishes
 (optionally filtered by `"event"`). Anti-loop: a minimum gap between firings of
-one subscription. The topic object must already exist and be readable by you (else `404`; a
+one subscription; a server may drop an event inside it, so read current state and do not count events. The topic object must already exist and be readable by you (else `404`; a
 topic readable only through a role/group matcher is `403`), and every delivery re-checks your
 read access (feature `verb-subscriptions-read-gate`). Details: `references/schedules-subscriptions.md`.
 
