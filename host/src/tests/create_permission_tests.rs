@@ -30,7 +30,7 @@ use crate::wasm_exec::secret_records::record_key;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const PROBE_WASM: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
-const JS_RUNNER: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+pub(super) const JS_RUNNER: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
 /// The callers of the creation table.
 const CALLERS: [&str; 6] = ["ops", "mo", "mia", "rita", "sam", ""];
@@ -45,26 +45,26 @@ fn roles(who: &str) -> &'static [&'static str] {
 }
 
 /// The bearer of `who`. `ops+` is `ops` with the member role, which setup uses.
-fn bearer(who: &str) -> Option<String> {
+pub(super) fn bearer(who: &str) -> Option<String> {
     let sub = who.trim_end_matches('+');
     (!who.is_empty()).then(|| token_with(sub, json!({ "roles": roles(who), "scope": "identity:disclose" })))
 }
 
 #[derive(Debug)]
-struct Out {
-    status: StatusCode,
+pub(super) struct Out {
+    pub(super) status: StatusCode,
     etag: String,
     ctype: String,
-    text: String,
+    pub(super) text: String,
 }
 
 impl Out {
-    fn brief(&self) -> String {
+    pub(super) fn brief(&self) -> String {
         format!("{} {}", self.status.as_u16(), self.text.chars().take(200).collect::<String>())
     }
 }
 
-async fn send(
+pub(super) async fn send(
     st: Arc<AppState>,
     method: &'static str,
     uri: String,
@@ -72,9 +72,25 @@ async fn send(
     ctype: &'static str,
     body: Vec<u8>,
 ) -> Out {
+    send_as(st, method, uri, bearer(&who), &[], ctype, body).await
+}
+
+/// As [`send`], with the bearer itself and further request fields.
+pub(super) async fn send_as(
+    st: Arc<AppState>,
+    method: &'static str,
+    uri: String,
+    token: Option<String>,
+    fields: &[(&'static str, String)],
+    ctype: &'static str,
+    body: Vec<u8>,
+) -> Out {
     let mut b = Request::builder().method(method).uri(uri);
-    if let Some(t) = bearer(&who) {
+    if let Some(t) = token {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    for (name, value) in fields {
+        b = b.header(*name, value);
     }
     if !ctype.is_empty() {
         b = b.header(header::CONTENT_TYPE, ctype);
@@ -90,7 +106,7 @@ async fn send(
 
 /// One way to write a value at a path.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Site {
+pub(super) enum Site {
     Put,
     Patch,
     PutBinary,
@@ -101,7 +117,7 @@ enum Site {
     BoundSet,
 }
 
-const SITES: [Site; 8] = [
+pub(super) const SITES: [Site; 8] = [
     Site::Put,
     Site::Patch,
     Site::PutBinary,
@@ -113,7 +129,7 @@ const SITES: [Site; 8] = [
 ];
 
 /// The members a folder's `$policy` hands down here: every role reads, `owner` and the moderator change.
-fn folder_policy(create: Option<&[&str]>) -> Value {
+pub(super) fn folder_policy(create: Option<&[&str]>) -> Value {
     let mut p = json!({
         "inherit": true,
         "read": ["owner", "role:member", "role:viewer", "role:moderator"],
@@ -126,19 +142,19 @@ fn folder_policy(create: Option<&[&str]>) -> Value {
     p
 }
 
-const MEMBERS: Option<&[&str]> = Some(&["role:member"]);
+pub(super) const MEMBERS: Option<&[&str]> = Some(&["role:member"]);
 
-struct World {
-    name: String,
-    atomic: bool,
-    st: Arc<AppState>,
-    store: Arc<dyn Store>,
+pub(super) struct World {
+    pub(super) name: String,
+    pub(super) atomic: bool,
+    pub(super) st: Arc<AppState>,
+    pub(super) store: Arc<dyn Store>,
     /// The executor, where it runs in this process.
     exec: Option<Arc<WasmtimeExecutor>>,
     fault: Option<Arc<FaultStore>>,
     /// The workers' stderr.
     log: Option<PathBuf>,
-    tag: String,
+    pub(super) tag: String,
     _scratch: Option<Scratch>,
     /// Holds the directory of a file store.
     _backend: Option<Backend>,
@@ -146,19 +162,19 @@ struct World {
 }
 
 #[derive(Clone, Copy)]
-struct Cfg {
-    atomic: bool,
-    inherit: bool,
+pub(super) struct Cfg {
+    pub(super) atomic: bool,
+    pub(super) inherit: bool,
     /// Every store of `backends()`, where the memory store alone is not enough.
-    all_stores: bool,
-    js: bool,
+    pub(super) all_stores: bool,
+    pub(super) js: bool,
 }
 
-const PLAIN: Cfg = Cfg { atomic: false, inherit: true, all_stores: false, js: false };
-const ATOMIC: Cfg = Cfg { atomic: true, ..PLAIN };
-const STORES: Cfg = Cfg { all_stores: true, ..PLAIN };
+pub(super) const PLAIN: Cfg = Cfg { atomic: false, inherit: true, all_stores: false, js: false };
+pub(super) const ATOMIC: Cfg = Cfg { atomic: true, ..PLAIN };
+pub(super) const STORES: Cfg = Cfg { all_stores: true, ..PLAIN };
 
-fn artifact(rel: &str, class: Artifact) -> Option<PathBuf> {
+pub(super) fn artifact(rel: &str, class: Artifact) -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     if !path.exists() {
         missing(class, rel);
@@ -217,7 +233,7 @@ fn state(
 }
 
 /// One world per store, in process.
-fn local(cfg: Cfg) -> Option<Vec<World>> {
+pub(super) fn local(cfg: Cfg) -> Option<Vec<World>> {
     let mut out = Vec::new();
     for b in backends() {
         if !cfg.all_stores && b.name != "mem" {
@@ -248,7 +264,7 @@ fn local(cfg: Cfg) -> Option<Vec<World>> {
 }
 
 /// A world whose verbs run in worker processes over an `FsStore`.
-fn isolated(cfg: Cfg) -> Option<World> {
+pub(super) fn isolated(cfg: Cfg) -> Option<World> {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> =
         Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("open the store"));
@@ -284,6 +300,11 @@ fn isolated(cfg: Cfg) -> Option<World> {
 async fn worlds(cfg: Cfg) -> Option<Vec<World>> {
     let mut all = local(cfg)?;
     all.push(isolated(cfg)?);
+    with_probe(all).await
+}
+
+/// `all`, each with the probe verbs deployed.
+pub(super) async fn with_probe(all: Vec<World>) -> Option<Vec<World>> {
     let wasm = std::fs::read(artifact(PROBE_WASM, Artifact::Demo)?).unwrap();
     for w in &all {
         // Deployed before any folder exists, so no setup depends on what a folder admits.
@@ -301,32 +322,39 @@ async fn worlds(cfg: Cfg) -> Option<Vec<World>> {
 
 impl World {
     /// The sites this server admits: `set-at-if` is refused under `atomic-invocation`.
-    fn sites(&self) -> impl Iterator<Item = Site> + '_ {
+    pub(super) fn sites(&self) -> impl Iterator<Item = Site> + '_ {
         SITES.into_iter().filter(|s| !(self.atomic && *s == Site::SetAtIf))
     }
 
-    fn path(&self, rel: &str) -> String {
+    pub(super) fn path(&self, rel: &str) -> String {
         format!("{}/{rel}", self.tag)
     }
 
-    fn stored(&self, path: &str) -> Attrs {
+    pub(super) fn stored(&self, path: &str) -> Attrs {
         self.store.get_attrs(path).expect("store read")
     }
 
-    async fn send(&self, who: &str, method: &'static str, uri: String, ctype: &'static str, body: Vec<u8>) -> Out {
+    pub(super) async fn send(
+        &self,
+        who: &str,
+        method: &'static str,
+        uri: String,
+        ctype: &'static str,
+        body: Vec<u8>,
+    ) -> Out {
         send(self.st.clone(), method, uri, who.to_string(), ctype, body).await
     }
 
-    async fn put(&self, who: &str, path: &str, body: &Value) -> Out {
+    pub(super) async fn put(&self, who: &str, path: &str, body: &Value) -> Out {
         self.send(who, "PUT", format!("/act/{path}"), "application/json", body.to_string().into_bytes()).await
     }
 
     /// Runs one command of the probe, bound at `on`.
-    async fn probe(&self, who: &str, on: &str, command: String) -> Out {
+    pub(super) async fn probe(&self, who: &str, on: &str, command: String) -> Out {
         self.send(who, "POST", format!("/act/{on}:run"), "text/plain", command.into_bytes()).await
     }
 
-    async fn write(&self, who: &str, site: Site, path: &str) -> Out {
+    pub(super) async fn write(&self, who: &str, site: Site, path: &str) -> Out {
         let tool = self.path("tool/x");
         let uri = format!("/act/{path}");
         match site {
@@ -343,7 +371,7 @@ impl World {
 
     /// Stores a folder, or a policy below one, through the data plane. Where the server refuses it, the refusal is noted
     /// and the row is stored without `create`, so the rows that follow still say what the callers get.
-    async fn folder(&self, rel: &str, policy: Value, wrong: &mut Vec<String>) -> String {
+    pub(super) async fn folder(&self, rel: &str, policy: Value, wrong: &mut Vec<String>) -> String {
         let path = self.path(rel);
         let r = self.put("ops+", &path, &json!({ "$policy": policy })).await;
         if !r.status.is_success() {
@@ -355,7 +383,7 @@ impl World {
         path
     }
 
-    fn plant(&self, path: &str, owner: Option<&str>, policy: Option<Value>, members: &[(&str, &str)]) {
+    pub(super) fn plant(&self, path: &str, owner: Option<&str>, policy: Option<Value>, members: &[(&str, &str)]) {
         let mut attrs = Attrs::new();
         if let Some(o) = owner {
             attrs.insert("$owner".into(), o.into());
@@ -370,7 +398,14 @@ impl World {
     }
 
     /// Notes a write that did not end as it should: `admitted` stores something, `refusal` stores and changes nothing.
-    async fn expect(&self, who: &str, site: Site, path: &str, refusal: Option<StatusCode>, wrong: &mut Vec<String>) {
+    pub(super) async fn expect(
+        &self,
+        who: &str,
+        site: Site,
+        path: &str,
+        refusal: Option<StatusCode>,
+        wrong: &mut Vec<String>,
+    ) {
         let before = self.stored(path);
         let r = self.write(who, site, path).await;
         let after = self.stored(path);
@@ -386,7 +421,7 @@ impl World {
     }
 }
 
-fn verdict(wrong: Vec<String>) {
+pub(super) fn verdict(wrong: Vec<String>) {
     assert!(wrong.is_empty(), "{} wrong answers:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -453,18 +488,18 @@ async fn create_decides_a_creation_at_every_site_atomic() {
 
 /// One way to change or remove what is stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Change {
+pub(super) enum Change {
     Write(Site),
     Delete,
     DeleteAt,
     RemoveBytesAt,
 }
 
-const REMOVALS: [Change; 3] = [Change::Delete, Change::DeleteAt, Change::RemoveBytesAt];
+pub(super) const REMOVALS: [Change; 3] = [Change::Delete, Change::DeleteAt, Change::RemoveBytesAt];
 
 impl World {
     /// A stored object of `owner` below a folder, with a binary value where asked.
-    async fn object(&self, path: &str, owner: &str, blob: bool) {
+    pub(super) async fn object(&self, path: &str, owner: &str, blob: bool) {
         if blob {
             // Made outside any folder, then moved, so a change below a folder is the only thing the site asks.
             let loose = self.path(&uniq("loose"));
@@ -478,7 +513,7 @@ impl World {
         }
     }
 
-    async fn change(&self, who: &str, change: Change, path: &str) -> Out {
+    pub(super) async fn change(&self, who: &str, change: Change, path: &str) -> Out {
         let tool = self.path("tool/x");
         match change {
             Change::Write(site) => self.write(who, site, path).await,
