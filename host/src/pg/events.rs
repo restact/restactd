@@ -758,7 +758,7 @@ fn trimmed_past(after: u64, mark: Option<(u64, u64)>, floor: u64) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn connect() -> Option<crate::pg::PgBackends> {
