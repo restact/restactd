@@ -11,6 +11,7 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 This is what changed for users, operators and embedding programs since that candidate.
 
+- A declared property may carry `maxBytes`, the largest size in bytes of a value that a write stores in it (feature `property-max-bytes`). A larger value is refused `413` `object-too-large`, and stored values stay readable. The bridge's `set_verb_props` takes the member ([HTTP API](docs/http-api.md#property-size-limits)).
 - With `RESTACT_ISOLATION=process` the server checks again that an event from a worker is on an object path, and drops it with a warning if it is not.
 - No verb changes a list of names that only the `list` member of the object's own `$policy` names with `prop:`. Such a write or removal is refused `403` `forbidden`, as it already was for the policy's other lists. Change the list with a `PUT` of the object.
 - **Breaking:** a write that the object itself refuses only at commit, because its `$policy`, its size or its parents changed during the call, now fails the call with the code the same write gets when it is made: `403` `forbidden`, `404` `not-found`, `413` `object-too-large` or `422` `invalid-input`. None of the writes the call still held are stored. Before, the write was dropped, or under `atomic-invocation` and in an HTTP verb the whole set, and the call still answered success. A set that held a delete now answers that code too, where it answered `409` `conflict`.

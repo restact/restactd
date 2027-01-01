@@ -96,6 +96,7 @@
         "object-list-policy",
         "policy-deny-rules",
         "property-inheritance",
+        "property-max-bytes",
         "caller-identity",
         "caller-groups",
         "identity-invoker",
@@ -240,7 +241,7 @@
       }
     },
     "dataProperty": {
-      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `inherit` opts into value inheritance up the object ancestry (ADR-0031); `acl` gates per-property read/write.",
+      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `inherit` opts into value inheritance up the object ancestry (ADR-0031); `acl` gates per-property read/write; `maxBytes` limits the size of a written value (ADR-0238).",
       "type": "object",
       "additionalProperties": false,
       "required": ["name"],
@@ -266,6 +267,11 @@
           "type": "string"
         },
         "default": { "description": "Optional default value; also the base-case fallback when `inherit` is set and no ancestor holds a value (ADR-0031)." },
+        "maxBytes": {
+          "description": "Feature `property-max-bytes` (ADR-0238): the largest size in bytes of a value written to the property, counted in UTF-8 for a string and in RFC 8785 canonical form for any other value. A larger one is refused `413` `object-too-large`.",
+          "type": "integer",
+          "minimum": 1
+        },
         "acl": { "$ref": "#/$defs/propertyAcl" }
       }
     },

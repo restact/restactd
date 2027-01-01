@@ -339,7 +339,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 
 A [data property](http-api.md#verb-properties) may be `instance`-scoped (one value per concrete
 object, the default) or `shared` (one value on the definition ancestor). A declaration can also
-set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
+set `final` to make a property write-once, limit the size of its values with
+[`maxBytes`](http-api.md#property-size-limits) and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
@@ -371,7 +372,8 @@ whether it is still declared.
 ### A refused write of a declared property ends the call
 
 A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
-the verb's call, on every tier and also when the verb catches the error:
+the verb's call, on every tier and also when the verb catches the error. A value over the property's
+[`maxBytes`](http-api.md#property-size-limits) is not such a refusal: a verb may catch it and go on.
 
 - The verb still receives the error and may finish, but the call answers with that refusal, whatever the
   verb returns or throws. The first such refusal is the answer.

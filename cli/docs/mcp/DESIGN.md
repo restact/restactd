@@ -1722,7 +1722,7 @@ bridge-side, so one rule holds on every path-shaped argument.
   its value on the host (`invokerVia: []` clears that list). A non-object policy is `invalid_params`. An `owner` key (any case) is
   refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
-- **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there).
+- **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there). A declaration's `maxBytes` (feature `property-max-bytes`) goes through as given.
 - **`if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb` and `delete_verb` needs
   `verb-conditional-requests`. A host without it ignores `If-Match` on those routes, so there the
   option is refused at call time (D22) and left out of the schema.

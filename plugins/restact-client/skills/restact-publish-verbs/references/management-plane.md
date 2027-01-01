@@ -129,8 +129,8 @@ signature. No `ETag`; never cache it.
 
 `GET …/props` reads the verb's data-property profile, a JSON object whose only member is
 `dataProperties`, the array of declarations; `PUT …/props` takes that same object (a bare array is `400`, and so is a declaration or `acl` that is not an object) and replaces
-every declaration (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` 1 to 64 known matchers of at most 512 bytes (an unknown matcher, an empty name such as `role:`, or `[]` is refused; leave a list out for its default), `default` at most 64 KiB (measured as a stored value), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+every declaration (name, `scope: instance|shared`, `final`, `maxBytes`, per-property read/write
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` 1 to 64 known matchers of at most 512 bytes (an unknown matcher, an empty name such as `role:`, or `[]` is refused; leave a list out for its default), `default` at most 64 KiB (measured as a stored value), `maxBytes` (feature `property-max-bytes`) an integer from 1 to 1,048,576 that a `default` beside it does not exceed (smallest of one level applies; UTF-8 bytes of a string, canonical JSON otherwise), the whole array at most 2 MiB once parsed, else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `maxBytes`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 A name can be declared by another verb too, on a pattern that matches the same objects (`notes/{id}` and `notes/7`).
@@ -138,7 +138,7 @@ The `PUT` is `409` `conflict`, storing nothing, when the other rule's owner owns
 patterns share, when neither owner owns one there (the later save loses), when your rule is `shared`, or when both
 verbs sit on the same pattern. The detail lists the names:
 rename them, or ask the other owner. Otherwise it is `204` with `Restact-Warning: property-overlap`, and both rules
-apply: every read or write list must admit the caller, one `final` is enough, one `instance` rule makes the value the
+apply: every read or write list must admit the caller, one `final` is enough, the smallest `maxBytes` applies, one `instance` rule makes the value the
 object's own, and `default`, `inherit` and `type` come from the more specific rule of that scope. A pattern with more
 segments replaces them instead. `GET …/history` (needs `write`) lists the overlaps in `propertyOverlaps`
 (`name`, `kind`: `same-level`, `instance-over-shared` or `deeper`, and `route` if you may read that verb; at most 256, with
