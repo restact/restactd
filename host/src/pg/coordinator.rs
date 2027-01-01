@@ -257,6 +257,8 @@ impl PgCoordinator {
         // `run_blocking` idiom; review 4A-M1).
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        #[cfg(test)]
+        crate::wasm_exec::holder_task();
         self.backend.spawn(async move {
             let mut conn = match pool.acquire().await {
                 Ok(c) => c,

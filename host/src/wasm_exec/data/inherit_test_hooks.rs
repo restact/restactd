@@ -149,6 +149,64 @@ impl Drop for HeldRecord {
     }
 }
 
+thread_local! {
+    static INHERITED_NOW: Cell<usize> = const { Cell::new(0) };
+    static SHARED_NOW: Cell<usize> = const { Cell::new(0) };
+    static VALUES_PEAK: Cell<usize> = const { Cell::new(0) };
+    static HELD_AT_JUDGEMENT: Cell<usize> = const { Cell::new(0) };
+    static HOLDER_TASKS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn bytes_of<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> usize {
+    values.map(crate::strict_json::parsed_size).sum()
+}
+
+fn note_values(bytes: usize) {
+    VALUES_PEAK.set(VALUES_PEAK.get().max(bytes));
+}
+
+/// The `shared` values a read of several holds kept, as its load takes each record.
+pub(crate) fn shared_kept<'a>(kept: impl Iterator<Item = &'a serde_json::Value>) {
+    let bytes = bytes_of(kept);
+    SHARED_NOW.set(bytes);
+    HELD_PEAK.set(HELD_PEAK.get().max(HELD.get() + bytes));
+    note_values(INHERITED_NOW.get() + bytes);
+}
+
+/// The load is done and judgement begins: what is held decoded now, kept values included.
+pub(crate) fn judging<'a>(kept: impl Iterator<Item = &'a serde_json::Value>) {
+    HELD_AT_JUDGEMENT.set(HELD.get() + bytes_of(kept));
+}
+
+/// Judgement is done: the values still kept and the counted ones given.
+pub(crate) fn judged<'a>(values: impl Iterator<Item = &'a serde_json::Value>) {
+    note_values(bytes_of(values));
+}
+
+pub(crate) fn held_at_judgement() -> usize {
+    HELD_AT_JUDGEMENT.get()
+}
+
+/// The most inherited and `shared` values held together since the last `reset_values`.
+pub(crate) fn values_peak() -> usize {
+    VALUES_PEAK.get()
+}
+
+pub(crate) fn reset_values() {
+    INHERITED_NOW.set(0);
+    SHARED_NOW.set(0);
+    VALUES_PEAK.set(0);
+}
+
+/// A task that takes advisory locks is about to be started by this thread.
+pub(crate) fn holder_task() {
+    HOLDER_TASKS.set(HOLDER_TASKS.get() + 1);
+}
+
+pub(crate) fn holder_tasks() -> usize {
+    HOLDER_TASKS.get()
+}
+
 /// The most held at once on this thread since the last `reset_held`.
 pub(crate) fn held_peak() -> usize {
     HELD_PEAK.get()
@@ -161,6 +219,8 @@ pub(crate) fn reset_held() {
 /// The parsed size of the inherited values the pass holds now.
 pub(crate) fn note_kept(bytes: usize) {
     KEPT.set(KEPT.get().max(bytes));
+    INHERITED_NOW.set(bytes);
+    note_values(bytes + SHARED_NOW.get());
 }
 
 /// The most inherited values the pass held at once since the last `reset`.

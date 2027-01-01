@@ -65,6 +65,8 @@ mod clocks;
 pub(crate) mod component_charge;
 mod creation;
 mod data;
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) use data::inherit_test_hooks::holder_task;
 mod deploy;
 mod governor_hold;
 use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};

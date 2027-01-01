@@ -895,14 +895,15 @@ const DEFINITIONS: usize = 24;
 /// However many large records a call reads, it holds at once no more than the object's record, one chunk of
 /// records and the values it may return.
 fn large_shared_records_are_not_held_together(stores: Stores) {
-    use super::data::inherit_test_hooks::{held_peak, reset_held};
+    use super::data::inherit_test_hooks::{held_at_judgement, held_peak, reset_held};
     let _bound = LimitOverride::set(SMALL_BOUND);
     let r = rig(stores(), vec![]);
     let mut reads = vec![Subject::Owner; DEFINITIONS];
     reads[0] = Subject::Public;
     let (leaf, names, records) = definitions(&r.exec, &r.root, &reads);
     for (i, (name, record)) in names.iter().zip(&records).enumerate() {
-        let value = if i == 0 { json!("v") } else { json!("x".repeat(BIG)) };
+        // The first value fits under the bound and is kept; each later one is past it.
+        let value = if i == 0 { part() } else { json!("x".repeat(BIG)) };
         r.put(record, &Attrs::from([(name.clone(), value)]));
     }
     let asked: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -923,6 +924,9 @@ fn large_shared_records_are_not_held_together(stores: Stores) {
     let e = r.many(&principal("alice"), &leaf, &asked).expect_err("the owner's values are past the bound");
     assert_eq!(refusal(e).1, "memory-limit");
     within("the owner");
+    // Past the bound no value stays kept while the answer is judged.
+    let held = held_at_judgement();
+    assert!(held > 0 && held <= 1024, "{held} bytes held at the judgement of a read past the bound");
 }
 
 fn an_unreadable_record_among_several_ends_the_call(stores: Stores) {
@@ -1297,6 +1301,412 @@ fn a_row_changed_before_the_later_records_is_read_again(stores: Stores) {
     }
 }
 
+// ---- a written name that a rule reads by ----
+
+fn by_editor(name: &str, inherit: bool) -> PropertyDef {
+    prop(name, PropScope::Instance, inherit, Subject::Prop("editor".into()), None)
+}
+
+fn numbered(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("n{i:02}")).collect()
+}
+
+const SEVERAL: usize = 20;
+
+/// What one `get-many-at` of `path` by bob made of a call that first wrote `editor` at `target`.
+struct AfterEditor {
+    got: Vec<(String, Value)>,
+    by_one: Vec<(String, Value)>,
+    target_reads: usize,
+}
+
+/// `armed` runs after the first read of `target` that `get-many-at` makes.
+fn read_after_editor(r: &Rig, target: &str, path: &str, armed: Option<Attrs>) -> AfterEditor {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let bound = format!("{}/v{}", r.root, N.fetch_add(1, SeqCst));
+    r.public(&bound, &[]);
+    let out = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicBool::new(false));
+    let (o, f, store, t, p) = (out.clone(), fired.clone(), r.store.clone(), target.to_string(), path.to_string());
+    let change = armed.is_some();
+    r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+        ctx.set_at(&t, "editor", "bob")?;
+        let names = numbered(SEVERAL);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some(next) = armed.clone() {
+            let (f, writer, at) = (f.clone(), store.clone(), t.clone());
+            store.after_next_get_attrs(
+                &t,
+                Box::new(move || {
+                    writer.put_attrs(&at, &next).expect("another writer's save");
+                    f.store(true, SeqCst);
+                }),
+            );
+        }
+        let mark = store.get_attrs_log().len();
+        let got = ctx.get_many_at(&p, &names)?;
+        let target_reads = store.get_attrs_log()[mark..].iter().filter(|x| **x == t).count();
+        let by_one = native_one_by_one(ctx, &p, &names)?;
+        *o.lock().unwrap() = Some(AfterEditor { got, by_one, target_reads });
+        Ok(())
+    });
+    r.call(&format!("{bound}:go"), &principal("bob")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(fired.load(SeqCst), change, "the other writer saved during the read");
+    let read = out.lock().unwrap().take().expect("the verb read");
+    read
+}
+
+fn versioned(editor: &str, value: &str) -> Attrs {
+    let mut values: Vec<(String, Value)> = numbered(SEVERAL).into_iter().map(|n| (n, json!(value))).collect();
+    values.push(("editor".into(), json!(editor)));
+    record(&["public"], &values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect::<Vec<_>>())
+}
+
+/// The object and the path asked: one object, or a holder above the leaf that is read.
+fn editor_rig(stores: Stores, held: bool) -> (Rig, String, String) {
+    let props = numbered(SEVERAL).iter().map(|n| by_editor(n, held)).collect();
+    let r = rig_at(stores(), props, true);
+    if held {
+        let leaf = format!("{}/a/leaf", r.root);
+        r.public(&leaf, &[]);
+        let root = r.root.clone();
+        (r, root, leaf)
+    } else {
+        let x = format!("{}/x", r.root);
+        (r, x.clone(), x)
+    }
+}
+
+fn a_written_prop_name_compares_the_object_once(stores: Stores) {
+    let (r, target, path) = editor_rig(stores, false);
+    r.put(&target, &versioned("carol", "v1"));
+    let read = read_after_editor(&r, &target, &path, None);
+    assert_eq!(read.got.len(), SEVERAL, "the written editor reads each: {:?}", read.got);
+    assert_eq!(read.got, read.by_one);
+    assert_eq!(read.target_reads, 1, "reads of the object for {SEVERAL} names");
+}
+
+fn a_written_prop_name_compares_a_holder_once(stores: Stores) {
+    let (r, target, path) = editor_rig(stores, true);
+    r.put(&target, &versioned("carol", "v1"));
+    let read = read_after_editor(&r, &target, &path, None);
+    assert_eq!(read.got.len(), SEVERAL, "the written editor reads each: {:?}", read.got);
+    assert_eq!(read.got, read.by_one);
+    // The walk's read and one comparison.
+    assert!(read.target_reads <= 2, "{} reads of the holder for {SEVERAL} names", read.target_reads);
+}
+
+/// Another writer's save during the read: every name answers from the version before it or the one after.
+fn a_save_during_a_read_by_a_written_prop_name_gives_one_version(stores: Stores) {
+    for held in [false, true] {
+        let (r, target, path) = editor_rig(stores, held);
+        r.put(&target, &versioned("bob", "v1"));
+        let read = read_after_editor(&r, &target, &path, Some(versioned("bob", "v2")));
+        assert_eq!(read.got.len(), SEVERAL, "held {held}: {:?}", read.got);
+        let versions: std::collections::BTreeSet<String> = read.got.iter().map(|(_, v)| v.to_string()).collect();
+        assert_eq!(versions.len(), 1, "held {held}: values of two versions: {:?}", read.got);
+    }
+}
+
+/// The wall is looked at between two names that a held object answers.
+fn the_wall_ends_the_read_of_a_held_objects_names(stores: Stores) {
+    const WALL: Duration = Duration::from_secs(2);
+    let (r, x, _) = editor_rig(stores, false);
+    r.put(&x, &versioned("carol", "v1"));
+    let bound = format!("{}/w", r.root);
+    r.public(&bound, &[]);
+    let seen = Arc::new(Mutex::new(None));
+    let (out, store, t) = (seen.clone(), r.store.clone(), x.clone());
+    r.verb_walled(&format!("{bound}:go"), VerbKind::Action, WALL.as_millis() as u64, vec![], &[], move |ctx| {
+        let wall = Instant::now() + WALL;
+        ctx.set_at(&t, "editor", "bob")?;
+        let names = numbered(SEVERAL);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let slept = Arc::new(AtomicBool::new(false));
+        let s = slept.clone();
+        store.after_next_get_attrs(
+            &t,
+            Box::new(move || {
+                std::thread::sleep(wall.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+                s.store(true, SeqCst);
+            }),
+        );
+        let got = ctx.get_many_at(&t, &names);
+        *out.lock().unwrap() = Some((slept.load(SeqCst), got.is_err()));
+        got.map(drop)
+    });
+    let ended = r.call(&format!("{bound}:go"), &principal("bob"));
+    let (slept, refused) = seen.lock().unwrap().take().expect("the verb ran");
+    assert!(slept, "the object was read during the call");
+    assert!(refused, "the names were answered past the wall");
+    assert!(matches!(ended, Err(InvokeError::Timeout)), "{ended:?}");
+}
+
+// ---- names of the bound object that its copy no longer answers for ----
+
+/// A stored object under `root/s`, which holds `names` locally and inherits each from the root.
+fn local_and_inherited(stores: Stores, names: &[String]) -> (Rig, String) {
+    let props = names.iter().map(|n| inherited(n, Subject::Public)).collect();
+    let r = rig(stores(), props);
+    let held: Vec<(&str, Value)> = names.iter().map(|n| (n.as_str(), json!("held"))).collect();
+    r.public(&r.root, &held);
+    r.public(&format!("{}/s", r.root), &[]);
+    let own = format!("{}/s/own", r.root);
+    (r, own)
+}
+
+fn reads_and_decisions(store: &FaultStore, layer: &crate::telemetry::test_capture::CaptureLayer) -> (usize, usize) {
+    (store.get_attrs_log().len(), crate::tests::spans_tests::policy_spans(layer).len())
+}
+
+/// However many names the call removed from an object that another writer has changed, what shows in their place
+/// is resolved once for them all.
+fn removed_names_of_a_changed_object_are_resolved_once(stores: Stores) {
+    let names = numbered(10);
+    let (r, own) = local_and_inherited(stores, &names);
+    let local: Vec<(&str, Value)> = names.iter().map(|n| (n.as_str(), json!("local"))).collect();
+    r.public(&own, &local);
+    let (layer, _guard) = crate::tests::spans_tests::install_capture();
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, store, above, asked) =
+        (ran.clone(), r.store.clone(), [r.root.clone(), format!("{}/s", r.root)], names.clone());
+    let (writer, seed) = (r.exec.ctx.store.clone(), local.iter().map(|(n, v)| (*n, v.clone())).collect::<Vec<_>>());
+    let mut next = record(&["public"], &seed);
+    next.insert("other".into(), json!("changed"));
+    r.verb(&format!("{}/s/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        for name in &asked {
+            ctx.remove(name)?;
+        }
+        writer.put_attrs(&own, &next).expect("another writer's save");
+        assert_eq!(ctx.get("other")?.as_deref(), Some("changed"), "the copy no longer answers");
+        let (mark, decided) = reads_and_decisions(&store, &layer);
+        let got = ctx.get_many_at(&own, &asked)?;
+        let reads = store.get_attrs_log()[mark..].to_vec();
+        let decisions = reads_and_decisions(&store, &layer).1 - decided;
+        assert_eq!(got.len(), asked.len(), "{got:?}");
+        assert_eq!(got, native_one_by_one(ctx, &own, &asked)?);
+        for path in &above {
+            let count = reads.iter().filter(|p| *p == path).count();
+            assert!(count <= 2, "{count} reads of {path}: {reads:?}");
+        }
+        assert!((1..=4).contains(&decisions), "{decisions} policy decisions");
+        done.store(true, SeqCst);
+        Ok(())
+    });
+    r.call(&format!("{own}:go"), &principal("alice")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(ran.load(SeqCst));
+}
+
+/// A removed inherited name beside an inherited one the call did not write: both answer as `get-at` does, each
+/// ancestor is read at most twice and four policy decisions are made.
+fn a_removed_and_an_unwritten_inherited_name_cost_two_walks(stores: Stores) {
+    let names = strings(&["gone", "p"]);
+    let (r, own) = local_and_inherited(stores, &names);
+    r.public(&own, &[("gone", json!("local"))]);
+    let (layer, _guard) = crate::tests::spans_tests::install_capture();
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, store, above) = (ran.clone(), r.store.clone(), [r.root.clone(), format!("{}/s", r.root)]);
+    r.verb(&format!("{}/s/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        ctx.remove("gone")?;
+        let (mark, decided) = reads_and_decisions(&store, &layer);
+        let got = ctx.get_many_at(&own, &["gone", "p"])?;
+        let reads = store.get_attrs_log()[mark..].to_vec();
+        let decisions = reads_and_decisions(&store, &layer).1 - decided;
+        assert_eq!(got, native_one_by_one(ctx, &own, &["gone", "p"])?);
+        assert_eq!(got.len(), 2, "{got:?}");
+        for path in &above {
+            let count = reads.iter().filter(|p| *p == path).count();
+            assert!((1..=2).contains(&count), "{count} reads of {path}: {reads:?}");
+        }
+        assert_eq!(decisions, 4, "policy decisions");
+        done.store(true, SeqCst);
+        Ok(())
+    });
+    r.call(&format!("{own}:go"), &principal("alice")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(ran.load(SeqCst));
+}
+
+/// Another writer stores an object the call is creating while its ancestors are walked: the names answer as
+/// `get-at` does from what is stored.
+fn an_object_stored_during_the_walk_answers_from_the_store(stores: Stores) {
+    use super::data::inherit_test_hooks::{once_at, Point};
+    let r = rig(stores(), vec![inherited("p", Subject::Public)]);
+    r.public(&r.root, &[("p", json!("held"))]);
+    let own = format!("{}/new", r.root);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, root) = (ran.clone(), r.exec.ctx.store.clone(), r.root.clone());
+    r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        ctx.set("mine", "w")?;
+        let fired = Arc::new(AtomicBool::new(false));
+        let (f, store, at) = (fired.clone(), writer.clone(), own.clone());
+        once_at(
+            Point::AskAncestor,
+            &root,
+            "",
+            Box::new(move || {
+                store.put_attrs(&at, &record(&["public"], &[("p", json!("theirs"))])).expect("the other writer");
+                f.store(true, SeqCst);
+            }),
+        );
+        let got = ctx.get_many_at(&own, &["mine", "p"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the walk");
+        let want = [("mine".to_string(), json!("w")), ("p".to_string(), json!("theirs"))];
+        assert_eq!(got, want);
+        assert_eq!(got, native_one_by_one(ctx, &own, &["mine", "p"])?);
+        done.store(true, SeqCst);
+        // The creation is refused at commit, which this cell does not judge.
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{own}:go"), &principal("alice"));
+    assert!(ran.load(SeqCst), "the verb compared");
+}
+
+// ---- values held together ----
+
+/// `p` and `q` inherited, and one `shared` name at each of two definitions above the leaf.
+fn inherited_and_two_shared(stores: Stores) -> (Rig, String) {
+    let r = rig(stores(), vec![inherited("p", Subject::Public), inherited("q", Subject::Public), shared("sha")]);
+    r.verb(&format!("{}/l1:decl", r.root), VerbKind::Action, vec![shared("shb")], &[], |_| Ok(()));
+    let leaf = format!("{}/l1/leaf", r.root);
+    r.public(&r.root, &[("p", part()), ("q", part())]);
+    r.public(&leaf, &[]);
+    for name in ["sha", "shb"] {
+        r.put(&r.shared_record(&leaf, name), &Attrs::from([(name.to_string(), part())]));
+    }
+    assert_ne!(r.shared_record(&leaf, "sha"), r.shared_record(&leaf, "shb"), "control: two records");
+    (r, leaf)
+}
+
+fn inherited_and_shared_values_are_held_under_one_total(stores: Stores) {
+    use super::data::inherit_test_hooks::{reset_values, values_peak};
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = inherited_and_two_shared(stores);
+    reset_values();
+    let asked = ["p", "q", "sha", "shb"];
+    let e = r.many(&principal("bob"), &leaf, &asked).expect_err("four values are past the bound");
+    assert_eq!(refusal(e).1, "memory-limit");
+    let peak = values_peak();
+    assert!(peak >= PART, "the gauge saw no value, only {peak} bytes");
+    assert!(peak <= SMALL_BOUND, "{peak} bytes of values held together, at most {SMALL_BOUND}");
+}
+
+/// Two `shared` values that fit the bound are not held twice.
+fn a_shared_value_is_held_once(stores: Stores) {
+    use super::data::inherit_test_hooks::{reset_values, values_peak};
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = inherited_and_two_shared(stores);
+    reset_values();
+    let got = r.many(&principal("bob"), &leaf, &["sha", "shb"]).expect("two values fit");
+    assert_eq!(names_of(&got), ["sha", "shb"]);
+    let peak = values_peak();
+    assert!(peak >= 2 * PART, "the gauge saw only {peak} bytes");
+    assert!(peak <= SMALL_BOUND, "{peak} bytes held of two values of {PART}");
+}
+
+/// Records near the size of a statement's bound are asked for a few times each at most.
+#[cfg(feature = "postgres")]
+fn large_records_are_not_asked_for_over_and_over(stores: Stores) {
+    use crate::pg::take_statement_sizes;
+    const COUNT: usize = 100;
+    let exec = Arc::new(WasmtimeExecutor::new(stores()).expect("executor"));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos();
+    let mut reads = vec![Subject::Owner; COUNT];
+    reads[0] = Subject::Public;
+    let (leaf, names, records) = definitions(&exec, &format!("gmaask{nanos:x}"), &reads);
+    for (name, record) in names.iter().zip(&records) {
+        exec.ctx.store.put_attrs(record, &Attrs::from([(name.clone(), json!("x".repeat(BIG)))])).expect("seed");
+    }
+    let mut st = frame(&exec, "alice");
+    st.principal = principal("bob");
+    take_statement_sizes();
+    let got = st.get_many_at(leaf, names.clone()).expect("get-many-at");
+    assert_eq!(names_of(&got), [names[0].as_str()]);
+    let sizes = take_statement_sizes();
+    let asked: usize = sizes.iter().sum();
+    assert!(asked >= COUNT, "the statements were not seen: {sizes:?}");
+    assert!(asked <= 3 * COUNT + 64, "{asked} records asked for to load {COUNT}: {sizes:?}");
+}
+
+/// A row that changes before the last record is read at each try without the lock is read under it.
+#[cfg(feature = "postgres")]
+fn a_row_that_keeps_changing_is_read_under_its_lock(
+    stores: Stores,
+    coordinator: Arc<dyn crate::coordinator::Coordinator>,
+) {
+    use super::data::inherit_test_hooks::{once_at, Point};
+    struct Changes {
+        exec: Arc<WasmtimeExecutor>,
+        leaf: String,
+        /// Per try: whether a second reader could take the object's lock.
+        free: Arc<Mutex<Vec<bool>>>,
+    }
+    fn arm(c: Changes) {
+        let path = c.leaf.clone();
+        once_at(
+            Point::BetweenRowAndShared,
+            &path,
+            "",
+            Box::new(move || {
+                let (coordinator, leaf) = (c.exec.ctx.coordinator.clone(), c.leaf.clone());
+                let other = std::thread::spawn(move || {
+                    let soon = Some(Instant::now() + Duration::from_millis(200));
+                    coordinator.read_settled(&leaf, soon, &mut || Ok(())).expect("the probe")
+                });
+                let tries = {
+                    let mut free = c.free.lock().unwrap();
+                    free.push(other.join().expect("probe"));
+                    free.len()
+                };
+                if tries <= 3 {
+                    let next = record(&["public"], &[("note", json!(format!("v{tries}")))]);
+                    c.exec.ctx.store.put_attrs(&c.leaf, &next).expect("the change");
+                    arm(c);
+                }
+            }),
+        );
+    }
+    let mut r = rig(stores(), vec![]);
+    Arc::get_mut(&mut r.exec).expect("the executor is not yet shared").set_coordinator(coordinator);
+    let (leaf, names, records) = definitions(&r.exec, &r.root, &vec![Subject::Public; 100]);
+    for (name, record) in names.iter().zip(&records) {
+        r.put(record, &Attrs::from([(name.clone(), json!("held"))]));
+    }
+    let mut asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    asked.push("note");
+    let free = Arc::new(Mutex::new(Vec::new()));
+    arm(Changes { exec: r.exec.clone(), leaf: leaf.clone(), free: free.clone() });
+    let got = r.many(&principal("bob"), &leaf, &asked).expect("get-many-at");
+    assert_eq!(*free.lock().unwrap(), [true, true, true, false], "three tries without the lock, then one under it");
+    assert_eq!(got.len(), asked.len());
+    let note = got.iter().find(|(name, _)| name == "note").map(|(_, value)| value.clone());
+    assert!(matches!(&note, Some(PropertyValue::Text(text)) if text == "v3"), "{note:?}");
+}
+
+/// A wait that is over before it starts takes nothing and starts no task for a lock.
+#[cfg(feature = "postgres")]
+fn a_passed_deadline_starts_no_lock_task(coordinator: Arc<dyn crate::coordinator::Coordinator>) {
+    use super::data::inherit_test_hooks::holder_tasks;
+    let mut ran = 0;
+    let before = holder_tasks();
+    let open = coordinator.read_settled("gmalock/o", None, &mut || {
+        ran += 1;
+        Ok(())
+    });
+    assert!(open.expect("control") && ran == 1 && holder_tasks() == before + 1, "control: a read starts one task");
+    let passed = Some(Instant::now());
+    let late = coordinator.read_settled("gmalock/o", passed, &mut || {
+        ran += 1;
+        Ok(())
+    });
+    assert!(!late.expect("a passed deadline is no error"), "nothing was held");
+    assert_eq!(ran, 1, "the read did not run");
+    assert_eq!(holder_tasks(), before + 1, "a task was started for a wait that was already over");
+}
+
 /// Runs each cell over the memory and the filesystem store.
 macro_rules! local {
     ($($cell:ident => $mem:ident, $fs:ident;)*) => {$(
@@ -1375,6 +1785,24 @@ local! {
     the_wall_ends_the_read_between_two_shared_records =>
         the_wall_ends_the_read_between_two_shared_records_mem,
         the_wall_ends_the_read_between_two_shared_records_fs;
+    a_written_prop_name_compares_the_object_once =>
+        a_written_prop_name_compares_the_object_once_mem, a_written_prop_name_compares_the_object_once_fs;
+    a_written_prop_name_compares_a_holder_once =>
+        a_written_prop_name_compares_a_holder_once_mem, a_written_prop_name_compares_a_holder_once_fs;
+    a_save_during_a_read_by_a_written_prop_name_gives_one_version =>
+        a_save_during_a_read_by_a_written_prop_name_gives_one_version_mem, a_save_during_a_read_by_a_written_prop_name_gives_one_version_fs;
+    the_wall_ends_the_read_of_a_held_objects_names =>
+        the_wall_ends_the_read_of_a_held_objects_names_mem, the_wall_ends_the_read_of_a_held_objects_names_fs;
+    removed_names_of_a_changed_object_are_resolved_once =>
+        removed_names_of_a_changed_object_are_resolved_once_mem, removed_names_of_a_changed_object_are_resolved_once_fs;
+    a_removed_and_an_unwritten_inherited_name_cost_two_walks =>
+        a_removed_and_an_unwritten_inherited_name_cost_two_walks_mem, a_removed_and_an_unwritten_inherited_name_cost_two_walks_fs;
+    an_object_stored_during_the_walk_answers_from_the_store =>
+        an_object_stored_during_the_walk_answers_from_the_store_mem, an_object_stored_during_the_walk_answers_from_the_store_fs;
+    inherited_and_shared_values_are_held_under_one_total =>
+        inherited_and_shared_values_are_held_under_one_total_mem, inherited_and_shared_values_are_held_under_one_total_fs;
+    a_shared_value_is_held_once =>
+        a_shared_value_is_held_once_mem, a_shared_value_is_held_once_fs;
 }
 
 #[cfg(feature = "postgres")]
@@ -1505,6 +1933,62 @@ mod pg {
         a_rule_narrowed_during_the_read_is_obeyed(&store);
         prop_rules_see_the_calls_writes_as_in_get_at(&store);
         the_wall_ends_the_read_between_two_shared_records(&store);
+    }
+
+    /// One node over its own scratch database, with the PostgreSQL coordinator, which takes locks to read.
+    fn pg_node() -> Option<(crate::pg::PgBackends, crate::pg::test_support::DropScratch)> {
+        use crate::pg::test_support::{connect_in, reserve, scope, scratch_database, POOLS_WEIGHT};
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty())?;
+        let mut all = reserve(POOLS_WEIGHT + 2);
+        let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+        let (own_url, own) = {
+            let _admin = scope(admin_unit);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            rt.block_on(scratch_database(&url, "gmac", drop_unit))
+        };
+        Some((connect_in(all, &own_url).expect("connect the scratch database"), own))
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_compares_written_objects_once() {
+        let Some(store) = pg_stores() else { return };
+        a_written_prop_name_compares_the_object_once(&store);
+        a_written_prop_name_compares_a_holder_once(&store);
+        a_save_during_a_read_by_a_written_prop_name_gives_one_version(&store);
+        the_wall_ends_the_read_of_a_held_objects_names(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_resolves_names_that_do_not_stand() {
+        let Some(store) = pg_stores() else { return };
+        removed_names_of_a_changed_object_are_resolved_once(&store);
+        a_removed_and_an_unwritten_inherited_name_cost_two_walks(&store);
+        an_object_stored_during_the_walk_answers_from_the_store(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_holds_values_once() {
+        let Some(store) = pg_stores() else { return };
+        inherited_and_shared_values_are_held_under_one_total(&store);
+        a_shared_value_is_held_once(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_asks_for_large_records_a_few_times() {
+        let Some(store) = pg_stores() else { return };
+        large_records_are_not_asked_for_over_and_over(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_reads_under_the_lock_when_the_row_keeps_changing() {
+        let Some((node, _own)) = pg_node() else { return };
+        a_row_that_keeps_changing_is_read_under_its_lock(&|| node.store.clone(), node.coordinator.clone());
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_passed_deadline_starts_no_lock_task() {
+        let Some((node, _own)) = pg_node() else { return };
+        a_passed_deadline_starts_no_lock_task(node.coordinator.clone());
     }
 
     #[test]

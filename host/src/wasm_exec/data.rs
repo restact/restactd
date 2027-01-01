@@ -133,6 +133,8 @@ impl<'n> Kept<'n> {
             } else {
                 self.values.insert(name, value.clone());
             }
+            #[cfg(test)]
+            inherit_test_hooks::shared_kept(self.values.values());
         }
     }
 
@@ -5083,6 +5085,10 @@ impl ExecCtx {
         let ask = ManyAsk { path, principal, rules: self.rules_of(path, names), until, views: &views };
         let mut judge = |views: Vec<JudgedView<'n>>, shared: Shared<'_, 'n>| {
             let mut out = Vec::new();
+            #[cfg(test)]
+            if let Shared::Kept(kept) = shared {
+                inherit_test_hooks::judging(kept.values.values());
+            }
             for (attrs, pending_create, group) in views {
                 let rules = &ask.rules;
                 let given = self.object_get_many_in(
@@ -5098,6 +5104,11 @@ impl ExecCtx {
                     until,
                 )?;
                 out.extend(group.into_iter().zip(given).filter_map(|(name, given)| Some((name, given?))));
+            }
+            #[cfg(test)]
+            if let Shared::Kept(kept) = shared {
+                let given = out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value);
+                inherit_test_hooks::judged(kept.values.values().chain(given));
             }
             Ok(out)
         };
