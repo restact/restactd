@@ -206,6 +206,26 @@ interface object {
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    /// `remove-at` with a comparison (feature `object-remove-if`): remove `name` ONLY IF an
+    /// object is stored at `path` AND one of its properties equals `expected`. `compare`
+    /// names that property; with none it is `name` itself. `expected = none` means that
+    /// the property is not set. Returns `not-found` for an absent object and
+    /// `precondition-failed` for a value that differs. Existence is judged on committed
+    /// state, except that an object this invocation deleted is absent.
+    ///
+    /// The authority and the refusals are those of `remove-at`. When the comparison holds
+    /// and `name` is not set, the call succeeds and changes nothing. It compares and
+    /// commits as `set-at-if` does: by stored form, against committed state, in one step
+    /// with the removal, and always at the call, for the verb's OWN bound object too. For
+    /// a property the runs-as-caller may not read on an object that exists, `expected` is
+    /// not compared and the call fails with `precondition-failed`. A reserved or
+    /// `shared`-scoped name in `name` or `compare` is `forbidden`. At the
+    /// `atomic-invocation` level, and in the call tree of a verb deployed with
+    /// `http=true`, it is refused with `unsupported-consistency`, as `set-at-if` is.
+    remove-at-if: func(path: string, name: string, expected: option<property-value>,
+                       compare: option<string>)
+        -> result<_, invocation-error>;
+
     /// Delete the bound object `this` (feature `object-delete`), as a data-plane
     /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
     /// authorization, the same `onDelete` event and hook. Actions only (a
