@@ -3069,11 +3069,6 @@ async fn assert_absent(fx: &Fx, path: &str, n: &str) {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {path} was not created: {}", r.body);
 }
 
-async fn delete_object(fx: &Fx, path: &str) {
-    let r = fx.call("DELETE", path, Some(&fx.alice), None, "").await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "DELETE {path}: {}", r.body);
-}
-
 /// Advertised exactly where `object-cas` is; the atomic half is black-box, where the level is the host's.
 #[tokio::test(flavor = "multi_thread")]
 async fn remove_at_if_is_advertised_where_object_cas_is() {

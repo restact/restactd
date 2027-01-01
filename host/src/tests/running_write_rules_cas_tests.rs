@@ -76,6 +76,7 @@ enum At {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::enum_variant_names)] // each is the host function's name
 enum Swap {
     SetAtIf,
     UpdateAtIf,
