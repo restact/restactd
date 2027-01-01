@@ -106,7 +106,7 @@ pub(crate) fn rig_with(
 }
 
 impl Rig {
-    async fn http(&self, method: &str, uri: &str, ctype: &str, body: &str) -> R {
+    pub(crate) async fn http(&self, method: &str, uri: &str, ctype: &str, body: &str) -> R {
         let ctype = (!body.is_empty()).then_some(ctype);
         raw(&self.st, method, &format!("/act/{uri}"), Some(&self.token), ctype, body).await
     }
@@ -119,7 +119,7 @@ impl Rig {
         self.st.store.get_attrs(path).expect("get_attrs")
     }
     /// Straight to the store, past every creation rule.
-    fn seed(&self, path: &str, extra: &[(&str, &str)]) {
+    pub(crate) fn seed(&self, path: &str, extra: &[(&str, &str)]) {
         let mut a = Attrs::new();
         a.insert("k".into(), Value::from("v"));
         a.insert("$owner".into(), Value::from(self.owner.clone()));
@@ -335,7 +335,7 @@ pub(crate) enum Verb<'a> {
 
 impl Verb<'_> {
     /// Put this verb at `<pattern>:run`, owned by the rig's owner.
-    async fn deploy(self, r: &Rig, pattern: &str) {
+    pub(crate) async fn deploy(self, r: &Rig, pattern: &str) {
         self.deploy_as(r, pattern, "run", spec(&r.owner)).await;
     }
 
@@ -374,7 +374,7 @@ async fn run(r: &Rig, path: &str, ops: &str) -> R {
 }
 
 /// Every creating operation on ANOTHER object, `{p}` standing for its path.
-fn foreign_ops(verb: Verb<'_>) -> Vec<&'static str> {
+pub(crate) fn foreign_ops(verb: Verb<'_>) -> Vec<&'static str> {
     match verb {
         Verb::Native => vec!["setat {p} k v", "setsubjectat {p} k"],
         Verb::Guest(_) => vec![
@@ -389,7 +389,7 @@ fn foreign_ops(verb: Verb<'_>) -> Vec<&'static str> {
 }
 
 /// Every creating operation on the BOUND object.
-fn bound_ops(verb: Verb<'_>) -> Vec<&'static str> {
+pub(crate) fn bound_ops(verb: Verb<'_>) -> Vec<&'static str> {
     match verb {
         Verb::Native => vec!["set k v", "setsubject k"],
         Verb::Guest(_) => vec!["set k v", "setj k \"v\"", "setbytes text/plain x", "setsubject k"],
@@ -719,13 +719,25 @@ async fn a_deleted_deeper_object_cannot_be_created_again() {
     report(failures);
 }
 
-/// The verb writes a stored object, which is deleted before the commit. A bound write is held until then,
-/// and in an atomic invocation a write to another object is too.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
-    let logs = CaptureLayer::new();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
-    tracing::callsite::rebuild_interest_cache();
+/// What a verb's held write left behind once its target was deleted before the commit.
+pub(crate) struct Held {
+    pub(crate) status: StatusCode,
+    pub(crate) text: String,
+    pub(crate) created: bool,
+    pub(crate) events: usize,
+    pub(crate) fired: usize,
+    pub(crate) logged: usize,
+}
+
+/// A native verb writes the stored object at `path` (its bound one, or `foreign` from `<home>/x`), then deletes
+/// it from the store, then commits. `logs` counts the dropped-create warnings.
+pub(crate) async fn held_write_then_delete(
+    r: &Rig,
+    logs: &CaptureLayer,
+    home: &str,
+    path: &str,
+    foreign: bool,
+) -> Held {
     let dropped = || {
         let dropped = ["dropped bound object.set create", "atomic-invocation commit DISCARDED (creating"];
         logs.events()
@@ -734,6 +746,50 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
             .filter(|e| e.fields.get("message").is_some_and(|m| dropped.iter().any(|d| m.contains(d))))
             .count()
     };
+    let bound = if foreign { format!("{home}/x") } else { path.to_string() };
+    let (store, gone) = (r.st.store.clone(), path.to_string());
+    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        let wrote = if foreign { ctx.set_at(&gone, "k2", "v") } else { ctx.set("k2", "v") };
+        wrote.expect("held write");
+        store.delete_attrs(&gone).expect("delete");
+        Ok(b"ok".to_vec())
+    });
+    let (parent, _) = bound.rsplit_once('/').expect("a parent");
+    r.exec.register_native_verb(&format!("{parent}/{{id}}:drop"), spec(&r.owner), handler);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (parent, _) = path.rsplit_once('/').expect("a parent");
+    for hook in ["onCreate", "onChange"] {
+        let fired = fired.clone();
+        let count: NativeHandler = Arc::new(move |_: &mut NativeCtx| {
+            fired.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+        r.exec.register_native_verb(&format!("{parent}/{{id}}:{hook}"), spec(&r.owner), count);
+    }
+    let before = dropped();
+    let uri: String = bound.chars().map(|c| if c.is_ascii() { c.to_string() } else { percent(c) }).collect();
+    let got = r.http("POST", &format!("{uri}:drop"), "text/plain", "").await;
+    Held {
+        status: got.status,
+        text: got.text,
+        created: !r.stored(path).is_empty(),
+        events: r.exec.event_bus().subscribe(path, 0).0.len(),
+        fired: fired.load(Ordering::SeqCst),
+        logged: dropped() - before,
+    }
+}
+
+fn percent(c: char) -> String {
+    c.to_string().bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// The verb writes a stored object, which is deleted before the commit. A bound write is held until then,
+/// and in an atomic invocation a write to another object is too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
+    let logs = CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
     let mut failures = Vec::new();
     for b in backends() {
         for (atomic, foreign) in [(false, false), (true, false), (true, true)] {
@@ -744,34 +800,10 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
                 let (_scratch, _home) = (scratch(&b, &root), scratch(&b, &home));
                 let path = deep(&root, segments);
                 r.seed(&path, &[]);
-                let bound = if foreign { format!("{home}/x") } else { path.clone() };
-                let (store, gone) = (r.st.store.clone(), path.clone());
-                let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
-                    let wrote = if foreign { ctx.set_at(&gone, "k2", "v") } else { ctx.set("k2", "v") };
-                    wrote.expect("held write");
-                    store.delete_attrs(&gone).expect("delete");
-                    Ok(b"ok".to_vec())
-                });
-                let (parent, _) = bound.rsplit_once('/').expect("a parent");
-                r.exec.register_native_verb(&format!("{parent}/{{id}}:drop"), spec(&r.owner), handler);
-                let fired = Arc::new(AtomicUsize::new(0));
-                let (parent, _) = path.rsplit_once('/').expect("a parent");
-                for hook in ["onCreate", "onChange"] {
-                    let fired = fired.clone();
-                    let count: NativeHandler = Arc::new(move |_: &mut NativeCtx| {
-                        fired.fetch_add(1, Ordering::SeqCst);
-                        Ok(Vec::new())
-                    });
-                    r.exec.register_native_verb(&format!("{parent}/{{id}}:{hook}"), spec(&r.owner), count);
-                }
-                let before = dropped();
-                let got = r.http("POST", &format!("{bound}:drop"), "text/plain", "").await;
-                let created = !r.stored(&path).is_empty();
-                let events = r.exec.event_bus().subscribe(&path, 0).0.len();
-                let fired = fired.load(Ordering::SeqCst);
-                let logged = dropped() - before;
+                let Held { status, text, created, events, fired, logged } =
+                    held_write_then_delete(&r, &logs, &home, &path, foreign).await;
                 if segments == LIMIT {
-                    assert!(got.status == StatusCode::OK && created, "{n} control: {} {}", got.status, got.text);
+                    assert!(status == StatusCode::OK && created, "{n} control: {status} {text}");
                     assert!(events > 0 && fired > 0 && logged == 0, "{n} control: {events} {fired} {logged}");
                     continue;
                 }
@@ -782,8 +814,8 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
                     failures.push(format!("{n}: the object was created again"));
                 }
                 // A policy discard at commit: the call answers as it would without the write.
-                if got.status != StatusCode::OK {
-                    failures.push(format!("{n}: answered {} {}", got.status, got.text));
+                if status != StatusCode::OK {
+                    failures.push(format!("{n}: answered {status} {text}"));
                 }
             }
         }
@@ -791,18 +823,30 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
     report(failures);
 }
 
-/// An isolation worker drops the same write. Its verb deletes the bound object at the call, then commits.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_call() {
+pub(crate) fn have_remove_probe() -> Option<Vec<u8>> {
     let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
-    let Ok(wasm) = std::fs::read(probe) else {
+    let wasm = std::fs::read(probe).ok();
+    if wasm.is_none() {
         crate::tests::require_artifact::missing(
             crate::tests::require_artifact::Artifact::Demo,
             "obj_remove_probe.wasm",
         );
-        return;
-    };
+    }
+    wasm
+}
+
+/// A state whose verbs run in a worker process, over a filesystem store.
+pub(crate) struct Isolated {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) store: Arc<dyn Store>,
+    bus: Arc<crate::events::EventBus>,
+    owner: String,
+    pub(crate) token: String,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn isolated() -> Isolated {
     let host = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore");
@@ -814,34 +858,55 @@ async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_c
     pe.set_confinement(None);
     pe.with_test_compile_child();
     pe.set_exe(host);
-    let pe = Arc::new(pe);
-    let st = crate::tests::http_tests::mk_state(pe.clone(), Some(SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
     let owner = name("alice");
-    let who = token(&owner);
-    for segments in [LIMIT, OVER] {
-        let path = deep(&name("iso"), segments);
-        let (parent, _) = path.rsplit_once('/').expect("a parent");
-        let route = format!(
-            "/act/modules?verb={parent}/{{id}}:wrun&kind=action&exec=public&object=allow&calls=*:wrun&wall_ms=30000"
-        );
+    let token = token(&owner);
+    Isolated { st, store, bus, owner, token, _dir: dir }
+}
+
+impl Isolated {
+    /// Deploy a public action over HTTP with object access; `extra` is more query.
+    pub(crate) async fn deploy(&self, wasm: &[u8], route: &str, extra: &str) {
+        let uri = format!("/act/modules?verb={route}&kind=action&exec=public&object=allow&wall_ms=30000{extra}")
+            .replace('{', "%7B")
+            .replace('}', "%7D");
         let req = axum::http::Request::builder()
             .method("POST")
-            .uri(route)
-            .header(axum::http::header::AUTHORIZATION, format!("Bearer {who}"))
+            .uri(uri)
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(axum::http::header::CONTENT_TYPE, "application/wasm")
-            .body(axum::body::Body::from(wasm.clone()))
+            .body(axum::body::Body::from(wasm.to_vec()))
             .expect("request");
-        let got = crate::tests::anchored_definitions_tests::raw_send(&st, req).await;
+        let got = crate::tests::anchored_definitions_tests::raw_send(&self.st, req).await;
         assert_eq!(got.status, StatusCode::CREATED, "deploy: {}", got.text);
-        let mut row = Attrs::new();
-        row.insert("$owner".to_string(), json!(owner));
-        store.put_attrs(&path, &row).expect("seed");
-        let ops = format!("set k2 v\ncall {parent}/other:wrun delat {path}");
-        let got = raw(&st, "POST", &format!("/act/{path}:wrun"), Some(&who), Some("text/plain"), &ops).await;
-        assert_eq!(got.status, StatusCode::OK, "at {segments}: {}", got.text);
-        assert_eq!(got.text, "ok\nok", "at {segments}: control: both calls answered");
-        let stored = store.get_attrs(&path).expect("get_attrs");
-        let names = bus.subscribe(&path, 0).0.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    }
+}
+
+/// The remove probe at `path` sets `k2`, which is held, then composes a verb that deletes the object. Answers
+/// what is stored after the commit and the object's event names.
+pub(crate) async fn isolated_write_then_delete(iso: &Isolated, wasm: &[u8], path: &str) -> (Attrs, Vec<String>) {
+    let (parent, _) = path.rsplit_once('/').expect("a parent");
+    iso.deploy(wasm, &format!("{parent}/{{id}}:wrun"), "&calls=*:wrun").await;
+    let mut row = Attrs::new();
+    row.insert("$owner".to_string(), json!(iso.owner));
+    iso.store.put_attrs(path, &row).expect("seed");
+    let ops = format!("set k2 v\ncall {parent}/other:wrun delat {path}");
+    let uri: String = path.chars().map(|c| if c.is_ascii() { c.to_string() } else { percent(c) }).collect();
+    let got = raw(&iso.st, "POST", &format!("/act/{uri}:wrun"), Some(&iso.token), Some("text/plain"), &ops).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text);
+    assert_eq!(got.text, "ok\nok", "control: both calls answered");
+    let stored = iso.store.get_attrs(path).expect("get_attrs");
+    (stored, iso.bus.subscribe(path, 0).0.into_iter().map(|e| e.name).collect())
+}
+
+/// An isolation worker drops the same write. Its verb deletes the bound object at the call, then commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_call() {
+    let Some(wasm) = have_remove_probe() else { return };
+    let iso = isolated();
+    for segments in [LIMIT, OVER] {
+        let path = deep(&name("iso"), segments);
+        let (stored, names) = isolated_write_then_delete(&iso, &wasm, &path).await;
         if segments == LIMIT {
             assert_eq!(stored.get("k2"), Some(&json!("v")), "control: the write creates the object again");
             assert_eq!(names, ["onDelete", "onCreate"], "control");

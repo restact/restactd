@@ -143,6 +143,27 @@ pub(crate) fn refuse_new_object_depth(path: &str) -> std::result::Result<(), Inv
     Ok(())
 }
 
+/// Whether `path` breaks the character rule for a new path (ADR-0234).
+#[allow(dead_code)]
+pub(crate) fn hidden_path_char(_path: &str) -> bool {
+    false
+}
+
+/// The refusal text for a new object at `path`, if any.
+#[allow(dead_code)]
+pub(crate) fn new_object_path_refusal(path: &str) -> Option<String> {
+    past_new_object_depth(path).then(new_object_depth_detail)
+}
+
+/// Call only where nothing is stored at `path`.
+#[allow(dead_code)]
+pub(crate) fn refuse_new_object_path(path: &str) -> std::result::Result<(), InvokeError> {
+    match new_object_path_refusal(path) {
+        Some(detail) => Err(InvokeError::BadRequest(detail)),
+        None => Ok(()),
+    }
+}
+
 /// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
 pub(crate) fn path_cap_detail() -> String {
     format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
