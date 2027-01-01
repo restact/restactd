@@ -12,10 +12,11 @@ use restact::route::{check_data_path, drop_empty_segments};
 pub(crate) use restact::route::{check_route, UnsafeRoute};
 
 /// The verb-property facets a route suffix can name.
-const VERB_FACETS: [&str; 6] = ["meta", "code", "history", "policy", "props", "rollback"];
+const VERB_FACETS: [&str; 7] = ["meta", "code", "history", "policy", "props", "rollback", "access"];
 
 /// What the model should use instead of a facet-shaped path or route.
 const DEDICATED_TOOLS: &str = "get_verb (descriptor, source, policy), verb_history, \
+     get_verb_access (which definition a path runs and whether the caller may run it), \
      rollback_verb, set_verb_policy, set_verb_props, deploy_verb, delete_verb, \
      call_function or call_action \
      for a verb, get_policy for an object's access policy, get_provenance for who changed it and get_access for the caller's own access";

@@ -626,11 +626,13 @@ pub(crate) async fn serve(
         // they reach stdout; every other field here is a short fixed/operator
         // string with no credential shape.
         println!(
-            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
+            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}', roles claim '{}', groups claim '{}')",
             crate::telemetry::redact_url(&cfg.issuer),
             cfg.audience,
             cfg.header,
-            crate::telemetry::redact_url(&cfg.jwks_url)
+            crate::telemetry::redact_url(&cfg.jwks_url),
+            cfg.roles_claim.as_ref().map_or("roles", oidc::ClaimName::as_str),
+            cfg.groups_claim.as_ref().map_or("groups", oidc::ClaimName::as_str)
         );
         std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
     });

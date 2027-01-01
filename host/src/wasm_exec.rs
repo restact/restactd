@@ -4410,16 +4410,24 @@ impl HostState {
 
     /// [`Self::target_refusal`] for a write of `name` on the bound object. A `shared`-scoped member lands on its
     /// definition object (the registry says, no stored state is read), which the scope judges and the connector prefix
-    /// does not. An unbound frame has no target, which no scope holds.
+    /// does not. An unbound frame has no target: no scope holds it, and only its `shared` names can be written
+    /// (ADR-0160 D1).
     fn bound_target_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
-        if self.write_scope.is_none() && self.ctx.egress_connector_prefix.is_none() {
+        let Some(d) = self.data.as_ref() else { return self.scope_refusal("") };
+        let unbound = d.object_path.is_empty();
+        if !unbound && self.write_scope.is_none() && self.ctx.egress_connector_prefix.is_none() {
             return Ok(());
         }
-        let Some(d) = self.data.as_ref() else { return self.scope_refusal("") };
         let rule = self.ctx.registry.resolve_property(&d.object_path, name);
         match rule.as_ref().and_then(PropertyRule::shared_path) {
             Some(definition) => self.scope_refusal(definition),
-            None => self.target_refusal(&d.object_path),
+            None => {
+                self.target_refusal(&d.object_path)?;
+                if unbound {
+                    return Err(ie("forbidden", "a verb called at the service root has no object to write".into()));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -12122,6 +12130,9 @@ mod write_scope_site_tests;
 
 #[cfg(test)]
 mod connector_write_tests;
+
+#[cfg(test)]
+mod unbound_write_tests;
 
 #[cfg(test)]
 mod blob_repair_site_tests;

@@ -237,7 +237,7 @@ function invoke(input) {
 }
 ```
 
-It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
+It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Such a verb has no object to write: `set` and `remove` throw `forbidden`, except for a property declared with `shared` scope. It writes other objects with `setAt`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
 
 ### Query a subtree
 

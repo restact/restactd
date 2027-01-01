@@ -874,6 +874,8 @@ fn auth_cells() -> Vec<(&'static str, crate::auth::TrustedHeaders, Option<crate:
         header: header.to_ascii_lowercase(),
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+        roles_claim: None,
+        groups_claim: None,
     };
     vec![
         ("subject_header", TrustedHeaders { subject_header: h(), ..Default::default() }, None),
