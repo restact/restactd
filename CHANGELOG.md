@@ -7,6 +7,12 @@ All notable changes to this project are recorded here. The format follows
 
 Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.5
+
+This is what changed for users, operators and embedding programs since that candidate.
+
+- A `429` for a call that used up its own compute budget, or its call tree's (`cpu-budget`), or that made more model calls than one request may (`llm-calls-exceeded`), no longer carries `Retry-After`: the same call meets the same limit again. Repeat a `429` only when it carries `Retry-After`.
+
 ### Changed since v0.1.0-rc.4
 
 This is what changed for users, operators and embedding programs since that candidate.
@@ -179,7 +185,6 @@ Other new limits and refusals are marked **Breaking**, above and below. Two entr
 - **Breaking:** a WebAssembly component that replaces a script verb with no declared `produces` answers `application/octet-stream`, not `application/json`. Declare `produces` to keep a type. A verb record stored by v0.1.0-rc.1 holds `application/json` as a declared type until the verb is redeployed.
 - **Breaking:** a stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
-- A `429` for a call that used up its own compute budget, or its call tree's (`cpu-budget`), or that made more model calls than one request may (`llm-calls-exceeded`), no longer carries `Retry-After`: the same call meets the same limit again. Repeat a `429` only when it carries `Retry-After`.
 - **Breaking:** one account can hold at most a quarter of a node's event streams (64 by default), and unauthenticated callers together at most half when authentication is configured. A subscribe past that answers `429` `quota` with `Retry-After: 1`. `RESTACT_MAX_SSE_STREAMS_PER_PRINCIPAL` and `RESTACT_MAX_SSE_STREAMS_ANONYMOUS` change or disable the shares; raise the first for a gateway that holds many users' streams under one account. `RESTACT_MAX_SSE_STREAMS` now refuses to start on a value that is not a whole number, where it used the default before, and its `503` carries `Retry-After: 1`.
 - **Breaking:** the runtime is Wasmtime 52.0.1, which refuses some components that earlier releases accepted: such an upload is `400` `invalid-component`, and a stored one no longer runs. Each stored WebAssembly verb is compiled again the first time it runs after the upgrade. An upload that uses the component model's `map` type is refused, as before.
 - **Breaking:** an `llm` connector whose `budget` is not a valid object path is refused `422` `egress-connector-invalid` before the budget is read or anything is sent. A trailing `/` is still accepted.
