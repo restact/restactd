@@ -61,7 +61,7 @@ lesson is recorded as a `PROVENANCE` comment in `scripts/cas-test.sh`.
 `FileLockCoordinator` (`host/src/coordinator.rs`) is a `Coordinator` whose `with_locks` mutual
 exclusion spans **processes**:
 
-- Lock files live in `<RESTACT_DATA_DIR>/locks/stripe-<n>.lock`, one per stripe, zero-length (the
+- Lock files live in `<RESTACT_DATA_DIR>/store/locks/stripe-<n>.lock`, one per stripe, zero-length (the
   file is a name for the kernel's lock, never a data carrier).
 - **The same `stripe_index` as `InProcessCoordinator`** (delegated), so parent and every worker hash
   a storage key to the same lock file.
@@ -146,7 +146,7 @@ path was rejected: a syscall pair and a contention point on every read for no co
   verb latencies; a read of one row is untouched; non-isolation deployments take no syscall.
 - PostgreSQL is untouched: its branches return before coordinator selection, keeping
   `PgCoordinator` and its advisory locks.
-- A lock directory appears at `<data_dir>/locks/` (up to 4096 zero-length files and one 32 KiB file of counters). It is not an
+- A lock directory appears at `<data_dir>/store/locks/` (up to 4096 zero-length files and one 32 KiB file of counters). It is not an
   `FsStore` artifact: `checkpoint` never snapshots it and `wipe_all` (ADR-0047) never deletes live
   locks.
 - `WasmtimeExecutor::new` is `#[cfg(test)]`: its coordinator is an `InProcessCoordinator`, which
@@ -186,7 +186,7 @@ unchanged.
   to the stripe count) whose key is scoped to the data directory. The server creates the key and
   every worker uses the server's; a worker never generates one. The stripe count, the lock files
   and the acquisition order are unchanged.
-- Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/locks/stripe.key` (mode 0600).
+- Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/store/locks/stripe.key` (mode 0600).
   The server creates it at boot when absent and otherwise loads it. It also refuses to boot on
   an invalid file and never rewrites one. A worker only loads it and refuses to start on the
   same conditions. The file is invalid when it is absent (for a worker), not exactly 32 bytes,
@@ -195,9 +195,9 @@ unchanged.
   requires.
 - Without process isolation, and on PostgreSQL, the stripes never leave the process, so the host
   draws a random seed per process and writes no file.
-- Deleting `stripe.key` is safe while no process holds the data-directory lock (ADR-0125 D1): the
-  next boot creates a new seed. Workers inherit that lock, so the leftover workers of a killed
-  server still hold it, and a new boot cannot start until they have exited.
+- Deleting `stripe.key` is safe while no server and no worker runs on the directory: the next boot
+  creates a new seed. A worker holds no handle on the data-directory lock (ADR-0125 D1). On Linux the
+  kernel kills a worker when its server dies; elsewhere a leftover worker must exit first.
 
 ## References
 
