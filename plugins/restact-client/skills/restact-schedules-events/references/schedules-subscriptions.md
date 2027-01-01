@@ -64,7 +64,9 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   A busy host can answer the create `503` + `Retry-After: 1`; nothing was
   registered, so retry. Without `Retry-After` the outcome is unknown: list your subscriptions first, after the same wait.
 - Servers enforce a minimum gap between two firings of one subscription — a
-  publish→fire→publish loop won't spin.
+  publish→fire→publish loop won't spin. A server may drop an event inside the gap, and no outcome
+  records the drop. Write a target that reads the object's current state instead of counting events. The last event of a
+  burst can be the dropped one, so where the end state must be right, add a schedule that compares.
 
 ## Last firing outcome (both kinds)
 
@@ -79,7 +81,7 @@ A record shows how its last firing went; read it with `GET /act/schedules/$ID` o
 - `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.
 - `nextFireAt`: schedules only, one interval after the last firing (or creation); computed on read.
 - `skipped` = the host did not run the target: over quota (`quota`) or a dead or read-only
-  delegation (`delegation-bound`), or a target (or a verb it composes) whose owner wrote the code under a delegation (`delegation-bound`). A full queue, a deleted registration and a read-gate refusal
+  delegation (`delegation-bound`), or a target (or a verb it composes) whose owner wrote the code under a delegation (`delegation-bound`). A full queue, a deleted registration, an event inside the minimum gap and a read-gate refusal
   record nothing. A target whose code another principal wrote records `error` with `lastError.code` `unavailable` and does not run until its owner saves the code again; so does a target another principal has shadowed since the registration was created (the create records the target's owner). To find the verb, look at the target and what it composes: `ownedByCaller` `false` in discovery on a verb you own and `deployedBy`/`deployedVia` in `GET <route>/history` are signs, neither complete (a verb reowned to its writer and an agent re-saving unchanged bytes show neither), so when in doubt save each verb you own that the firing reaches again with your own credential. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. For a shadow, first find who owns the verb the route reaches: deleting the registration and creating it again records that owner and lends it your authority, so delete it and create one for a different route unless you chose that verb.
 
 ## Managing registrations (both kinds)
