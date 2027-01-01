@@ -43,6 +43,11 @@ pub(crate) fn chain_component_late(
     write: bool,
     late: Late,
 ) -> Vec<u8> {
+    wat::parse_str(chain_wat(pre_ms, repeat, child, write, late)).expect("fixture is valid WAT")
+}
+
+/// The text of [`chain_component_late`].
+pub(crate) fn chain_wat(pre_ms: u64, repeat: usize, child: Option<&str>, write: bool, late: Late) -> String {
     let compose_import = if child.is_some() {
         r#"(import "rest-act:plugin/compose@0.1.0" (instance $comp
     (type $e (record (field "code" string) (field "message" string)))
@@ -128,7 +133,7 @@ pub(crate) fn chain_component_late(
     } else {
         String::new()
     };
-    let src = format!(
+    format!(
         r#"(component
   (import "wasi:io/poll@0.2.0" (instance $poll
     (export "pollable" (type $p (sub resource)))
@@ -172,8 +177,7 @@ pub(crate) fn chain_component_late(
   (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
   (func (export "invoke") (type $f)
     (canon lift (core func $i "invoke") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc")))))"#
-    );
-    wat::parse_str(&src).expect("fixture is valid WAT")
+    )
 }
 
 /// (route, wall_ms, pre-sleep ms, child route)

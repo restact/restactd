@@ -85,6 +85,7 @@ pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
 mod member_list;
+mod pool_share;
 mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -408,6 +409,8 @@ pub(crate) struct ExecCtx {
     linker: Arc<Linker<HostState>>,
     /// How far the engine's epoch lags behind the time, for the deadline of a call that starts now.
     epoch: Arc<lifecycle::EpochClock>,
+    /// What each account's live frames hold of the engine's instance pool.
+    pool_shares: Arc<pool_share::PoolShares>,
     /// The loaded-component cache (ADR-0168): byte-bounded, fair-share evicting; runner shas are pinned.
     pre_cache: Arc<Mutex<pre_cache::PreCache<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
@@ -3715,6 +3718,19 @@ struct LimitTally {
 const STORE_CORE_INSTANCES: usize = 1000;
 const STORE_MEMORIES: usize = 256;
 const STORE_TABLES: usize = 256;
+
+/// The detail of the `503` for a frame that found no slot in the instance pool.
+pub(crate) const POOL_EMPTY_DETAIL: &str =
+    "the server's instance pool has no free slot; retry when other verbs have finished";
+
+/// The memories and tables one frame of `pre` takes from the pool, which the component declares.
+fn frame_slots(pre: &VerbPre) -> (u32, u32) {
+    match pre.instance_pre().component().resources_required() {
+        Some(r) => (r.num_memories, r.num_tables),
+        // Only a component that imports a core module, which no host interface is.
+        None => (STORE_MEMORIES as u32, STORE_TABLES as u32),
+    }
+}
 
 impl wasmtime::ResourceLimiter for HostState {
     fn instances(&self) -> usize {
@@ -7040,6 +7056,9 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
             _ => InvokeError::Trap(e.to_string()),
         };
     }
+    if err.downcast_ref::<wasmtime::PoolConcurrencyLimitError>().is_some() {
+        return InvokeError::Busy { detail: POOL_EMPTY_DETAIL.into(), retry_after_secs: 1 };
+    }
     if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
         return match trap {
             wasmtime::Trap::Interrupt => InvokeError::Timeout,
@@ -8267,6 +8286,15 @@ fn invoke_core_resolved(
             // unburned remainder is refunded on return, and the trampoline
             // lends/reclaims across each compose boundary; the tree is therefore
             // bounded to one budget for every burn/compose ordering.
+            // Declared before the store, so the slots are free again when they stop counting.
+            let account = call_stack.billing(invoker);
+            let _slots = match ctx.pool_shares.take(&account, || frame_slots(&pre)) {
+                Ok(held) => held,
+                Err(hit) => {
+                    call_stack.lock_safe().pop();
+                    return Err(InvokeError::Quota(crate::quota::QuotaHit { pre_run: is_root, ..hit }));
+                }
+            };
             let grant = reserve_fuel(pool, dv.limits.fuel);
             if grant == 0 {
                 // A concurrent sibling drained the pool after the load above.
@@ -11572,6 +11600,8 @@ mod runner_limit_tests;
 #[cfg(test)]
 mod late_guest_script_tests;
 
+#[cfg(test)]
+mod pool_share_tests;
 #[cfg(test)]
 mod pre_cache_tests;
 
