@@ -125,6 +125,10 @@ run() { # $1 = runner, $2 = label
   QUICKJS_DIFFERENTIAL_WASM="$1" RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_differential
 }
 
+# cargo-component adds this target when it is missing, and the two builds below start at once: both would download it
+# to the same file, and one would fail.
+rustup target add wasm32-wasip1 || { echo "quickjs-differential: the wasm32-wasip1 target could not be added" >&2; exit 1; }
+
 first=1
 prev_off=""
 start=$(mono_s)
