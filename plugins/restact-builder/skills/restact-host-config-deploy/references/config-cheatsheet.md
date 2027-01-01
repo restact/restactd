@@ -35,6 +35,7 @@ when discovery advertises `verb-http-handler` (on by default); the request-heade
 | `RESTACT_IDENTITY_CLAIMS` | *(unset)* | Comma-separated claims `claim()` may still read while pairwise. Naming `sub`, `act`, `grant`, the OIDC subject claim, or an empty entry refuses boot. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Header carrying the JWT (`Bearer ` stripped). |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Claim → `Principal.subject`. |
+| `RESTACT_OIDC_ROLES_CLAIM` / `_GROUPS_CLAIM` | `roles` / `groups` | The one claim for roles / groups: a whole top-level name, or a JSON Pointer (`/realm_access/roles` for Keycloak; `realm_access.roles` does not nest). Replaces the default. Must be a list of strings, else none and a log warning. Blank, malformed or a reserved claim refuses boot. Never a claim users can edit. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | JWKS cache TTL; a non-numeric value refuses boot. Keep below the issuer's key-rotation cadence. |
 
 **M3 posture:** once ANY auth is configured, an anonymous caller may not MUTATE (deploy,

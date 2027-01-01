@@ -96,6 +96,8 @@ fn config(url: &str, ttl: u64) -> OidcConfig {
         header: OidcConfig::default_header(),
         subject_claim: OidcConfig::default_subject_claim(),
         ttl_secs: ttl,
+        roles_claim: None,
+        groups_claim: None,
     }
 }
 

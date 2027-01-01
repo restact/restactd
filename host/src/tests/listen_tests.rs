@@ -154,6 +154,9 @@ fn p5_refusal_log_is_throttled() {
     }
     assert_eq!(log.note(10), Some(10), "the next line carries every refusal since the last one");
     assert_eq!(log.note(11), None);
+    // Token verification passes wall-clock time, so a clock set back must not silence the log.
+    assert_eq!(log.note(5), None, "a step back inside the window");
+    assert_eq!(log.note(0), Some(3), "a step back by the window");
 }
 
 async fn p6_send_stall_guard_forwards_vectored_writes() {
