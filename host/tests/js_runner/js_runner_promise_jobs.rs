@@ -122,13 +122,15 @@ fn run_with_heap(sh: &Shared, script: &str, ticks: Option<u32>, mode: u8, heap: 
     })
     .unwrap();
     let mut event = linker.instance("rest-act:plugin/event@0.1.0").unwrap();
-    event
-        .func_new("publish", |mut c, _ty, args, res| {
-            c.data_mut().calls.push(format!("publish {args:?}"));
-            res[0] = ok_unit();
-            Ok(())
-        })
-        .unwrap();
+    for name in ["publish", "publish-ephemeral"] {
+        event
+            .func_new(name, move |mut c, _ty, args, res| {
+                c.data_mut().calls.push(format!("{name} {args:?}"));
+                res[0] = ok_unit();
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut compose = linker.instance("rest-act:plugin/compose@0.1.0").unwrap();
     compose
         .func_new("invoke", |mut c, _ty, args, res| {
@@ -468,6 +470,7 @@ fn each_host_import_called_after_a_stop_in_a_job_is_refused() {
         "obj.setAt('p/q', 'k', 'after-stop');",
         "obj.setAtIf('p/q', 'k', 'after-stop');",
         "publish('t', 'after-stop', '1');",
+        "publishEphemeral('t', 'after-stop', '1');",
         "log('after-stop');",
         "try { compose('v:after-stop', '1'); } catch (e) {}",
         "try { llm.complete({ connector: 'c', messages: [{ role: 'user', content: 'after-stop' }] }); } catch (e) {}",

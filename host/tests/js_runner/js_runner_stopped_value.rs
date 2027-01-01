@@ -122,13 +122,15 @@ fn run_with_heap(sh: &Shared, script: &str, ticks: Option<u32>, mode: u8, heap: 
     })
     .unwrap();
     let mut event = linker.instance("rest-act:plugin/event@0.1.0").unwrap();
-    event
-        .func_new("publish", |mut c, _ty, args, res| {
-            c.data_mut().calls.push(format!("publish {args:?}"));
-            res[0] = ok_unit();
-            Ok(())
-        })
-        .unwrap();
+    for name in ["publish", "publish-ephemeral"] {
+        event
+            .func_new(name, move |mut c, _ty, args, res| {
+                c.data_mut().calls.push(format!("{name} {args:?}"));
+                res[0] = ok_unit();
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut compose = linker.instance("rest-act:plugin/compose@0.1.0").unwrap();
     compose
         .func_new("invoke", |mut c, _ty, args, res| {
@@ -302,6 +304,7 @@ trip_value_cases! {
     set_after_a_trip_in_the_resolve_path => INVOKE, "TRIP obj.set('k', 'after-trip-' + n); return 'done';", &["after-trip"];
     set_at_if_after_a_trip_in_the_resolve_path => INVOKE, "TRIP obj.setAtIf('p/q', 'k', 'after-trip-' + n); return 'done';", &["after-trip"];
     publish_after_a_trip_in_the_resolve_path => INVOKE, "TRIP publish('t', 'after-trip', '' + n); return 'done';", &["after-trip"];
+    publish_ephemeral_after_a_trip_in_the_resolve_path => INVOKE, "TRIP publishEphemeral('t', 'after-trip', '' + n); return 'done';", &["after-trip"];
     compose_after_a_trip_in_the_resolve_path => INVOKE, "TRIP try { compose('v:after-trip', '' + n); } catch (e) {} return 'done';", &["after-trip"];
     llm_after_a_trip_in_the_resolve_path => INVOKE, "TRIP try { llm.complete({ connector: 'c', messages: [{ role: 'user', content: 'after-trip-' + n }] }); } catch (e) {} return 'done';", &["after-trip"];
     log_after_a_trip_in_the_resolve_path => INVOKE, "TRIP log('after-trip-' + n); return 'done';", &["after-trip"];
@@ -406,6 +409,7 @@ fn js_runner_stopped_value_batch_01() {
 fn js_runner_stopped_value_batch_02() {
     batch!(
         publish_after_a_trip_in_the_resolve_path,
+        publish_ephemeral_after_a_trip_in_the_resolve_path,
         compose_after_a_trip_in_the_resolve_path,
         llm_after_a_trip_in_the_resolve_path,
         log_after_a_trip_in_the_resolve_path,
