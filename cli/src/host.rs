@@ -985,6 +985,8 @@ pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /act/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// ADR-0108 D15: `If-Match` on `POST /act/modules`, compared with the verb's deployment tag.
+pub const VERB_CONDITIONAL_DEPLOYMENT: &str = "verb-conditional-deployment";
 /// Declared query parameters on an HTTP verb (ADR-0161, restactd#2206).
 pub const VERB_HTTP_QUERY: &str = "verb-http-query";
 /// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
@@ -1258,9 +1260,33 @@ impl HostCall<'_> {
     ) -> anyhow::Result<Invocation> {
         let mut options = self.options.clone();
         options.if_none_match = Some("*".to_string());
+        self.post_module_params_with(params, language, source, &options).await
+    }
+
+    /// `post_module_params` with `If-Match: <tag>` added for this one request. The caller has
+    /// checked the host advertises `verb-conditional-deployment`.
+    pub async fn post_module_params_if_match(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+        tag: &str,
+    ) -> anyhow::Result<Invocation> {
+        let mut options = self.options.clone();
+        options.if_match = Some(tag.to_string());
+        self.post_module_params_with(params, language, source, &options).await
+    }
+
+    async fn post_module_params_with(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+        options: &RequestOptions,
+    ) -> anyhow::Result<Invocation> {
         let ctx = CallCtx {
             bearer: self.bearer,
-            options: &options,
+            options,
             max_body: self.max_body,
             write_scope: self.write_scope.as_deref(),
             plain_read: self.plain_read,

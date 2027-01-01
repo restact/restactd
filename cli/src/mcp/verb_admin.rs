@@ -121,22 +121,34 @@ async fn resolve_route(
     resolve_in(host, bearer, &doc, &route).await
 }
 
-/// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
-/// (the one fact `get_verb` needs from the same discovery fetch to decide on `etags`).
-async fn resolve_route_conditional(
+/// What the host offers that shapes `get_verb`'s answer.
+#[derive(Clone, Copy)]
+struct Offered {
+    /// `verb-conditional-requests`: the facet ETags are returned.
+    etags: bool,
+    props: bool,
+    /// `verb-conditional-deployment`: the deployment tag is returned.
+    deployment_tag: bool,
+}
+
+/// `resolve_route`, also saying what the same discovery fetch offers `get_verb`.
+async fn resolve_route_offered(
     host: &HostClient,
     bearer: Option<&str>,
     object: &str,
     verb: &str,
-) -> Result<Result<(String, bool, bool), CallToolResult>, McpError> {
+) -> Result<Result<(String, Offered), CallToolResult>, McpError> {
     let route = crate::mcp::route::verb_route(object, verb)?;
     let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    let conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    let props = doc.service.has_feature(DATA_PROPERTIES);
-    resolve_in(host, bearer, &doc, &route).await.map(|found| found.map(|r| (r, conditional, props)))
+    let offered = Offered {
+        etags: doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS),
+        props: doc.service.has_feature(DATA_PROPERTIES),
+        deployment_tag: doc.service.has_feature(restact::host::VERB_CONDITIONAL_DEPLOYMENT),
+    };
+    resolve_in(host, bearer, &doc, &route).await.map(|found| found.map(|r| (r, offered)))
 }
 
 /// The route discovery names for `route`, else the builder's own route when an
@@ -202,12 +214,11 @@ pub(crate) async fn call(
     match name {
         crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
-            let (route, etags, read_props) =
-                match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
-                    Ok(found) => found,
-                    Err(result) => return Ok(result),
-                };
-            get_verb(&call, &route, etags, read_props, args.source == Some(true), server.max_source_bytes()).await
+            let (route, offered) = match resolve_route_offered(host, bearer, &args.object, &args.verb).await? {
+                Ok(found) => found,
+                Err(result) => return Ok(result),
+            };
+            get_verb(&call, &route, offered, args.source == Some(true), server.max_source_bytes()).await
         }
         crate::mcp::admin_tools::VERB_HISTORY => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
@@ -458,8 +469,7 @@ fn insert_facet(out: &mut serde_json::Map<String, Value>, name: &str, body: Valu
 async fn get_verb(
     call: &restact::host::HostCall<'_>,
     route: &str,
-    want_etags: bool,
-    read_props: bool,
+    offered: Offered,
     want_source: bool,
     max_source_bytes: usize,
 ) -> Result<CallToolResult, McpError> {
@@ -494,6 +504,11 @@ async fn get_verb(
     // The facet validators `if_match` needs (ADR-0108 D8/D12), only when the host honours
     // them; a facet whose read returned no ETag is simply absent.
     let mut etags = serde_json::Map::new();
+    // Not a facet ETag, but it goes back as `if_match` too (ADR-0108 D15).
+    let deployment = out.get("deploymentTag").and_then(Value::as_str).filter(|_| offered.deployment_tag);
+    if let Some(tag) = deployment {
+        etags.insert("deployment".to_string(), json!(tag));
+    }
     let mut put_etag = |facet: &str, etag: Option<String>| {
         if let Some(e) = etag {
             etags.insert(facet.to_string(), Value::String(e));
@@ -507,7 +522,7 @@ async fn get_verb(
     match reply {
         Ok(Invocation::Ok { body, etag, .. }) => {
             insert_facet(&mut out, "policy", body);
-            if want_etags {
+            if offered.etags {
                 put_etag("policy", etag);
             }
         }
@@ -524,7 +539,7 @@ async fn get_verb(
     // `meta` carries no data-property default/acl and no other tool reads them, so the body
     // is returned here; the same GET supplies the `if_match` validator.
     // Read only where the host offers data properties; else the feature is absent.
-    if read_props {
+    if offered.props {
         let reply = call.verb_get(route, "props").await;
         if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/props"), false, &reply) {
             return Ok(result);
@@ -532,7 +547,7 @@ async fn get_verb(
         match reply {
             Ok(Invocation::Ok { body, etag, .. }) => {
                 insert_facet(&mut out, "props", body);
-                if want_etags {
+                if offered.etags {
                     put_etag("props", etag);
                 }
             }
@@ -546,7 +561,7 @@ async fn get_verb(
         }
     }
 
-    if want_etags && !want_source {
+    if offered.etags && !want_source {
         // The code ETag rides on the source read, which is bounded and discarded here.
         if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
             call.verb_get_code(route, max_source_bytes).await
@@ -558,7 +573,7 @@ async fn get_verb(
     if want_source {
         match call.verb_get_code(route, max_source_bytes).await {
             Ok(CodeReply::Text { text, etag }) => {
-                if want_etags {
+                if offered.etags {
                     put_etag("code", etag);
                 }
                 out.insert("source".to_string(), Value::String(text));

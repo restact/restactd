@@ -1350,7 +1350,7 @@ fn deploy_verb_tool(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /act/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
+            "description": "A tag sent as If-Match on a redeploy of an existing route: refused with 412, nothing written, unless it still matches. With only `source`, pass `etags.code` from get_verb (needs `conditional-requests` or `verb-conditional-requests`). With any option, pass `etags.deployment` from get_verb (needs `verb-conditional-deployment`; not with `exec`, set that in a second call). A new route takes none."
         }),
     );
     if verb_conditional {

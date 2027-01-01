@@ -334,34 +334,56 @@ pub async fn deploy_impl(
     };
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
+    let conditional_deployment = doc.service.has_feature(restact::host::VERB_CONDITIONAL_DEPLOYMENT);
     let advertised_reference = doc.service.has_feature(restact::host::VERB_REFERENCE_DEPLOYMENT);
     let options_redeploy = route_exists && !create_only && has_option_arguments(&args);
-    // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement, which
-    // `POST /act/modules` refuses (ADR-0108 D10): they contradict each other, so naming both
-    // is a refusal rather than a guess at which was meant.
+    // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement: they
+    // contradict each other, so naming both is a refusal rather than a guess.
     if create_only && host.if_match_set() {
         return Ok((
             refusal(
                 "'if_none_match' (create-only) and 'if_match' (conditional replacement) cannot \
                  be combined: create-only creates the verb or changes nothing, and a conditional \
-                 replacement is a plain source redeploy with if_match. Nothing was sent."
+                 replacement is a redeploy with if_match. Nothing was sent."
                     .to_string(),
             ),
             false,
         ));
     }
-    // `POST /act/modules` (a new route, or an options redeploy) refuses If-Match (400 under
-    // `verb-conditional-requests`, ignored without it); only `PUT :code` enforces it. Never
-    // send an option the host will not honour (D22).
+    // Never send an option the host will not honour (D22): a create takes no If-Match here,
+    // and the two redeploys are honoured under different tokens.
     if host.if_match_set() {
         if !route_exists {
             return Ok((crate::mcp::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"), false));
         }
         if options_redeploy {
+            let token = restact::host::VERB_CONDITIONAL_DEPLOYMENT;
+            if !conditional_deployment {
+                return Ok((
+                    refusal(format!(
+                        "'if_match' on a redeploy that names an option needs the host's `{token}` \
+                         feature, which this host does not advertise. Nothing was sent."
+                    )),
+                    false,
+                ));
+            }
+            // The deployment tag does not cover the policy that `exec` sets (ADR-0108 D15).
+            if args.exec.is_some() {
+                return Ok((
+                    refusal(
+                        "'if_match' cannot be combined with 'exec': redeploy without 'exec', then \
+                         set 'exec' in a second call. Nothing was sent."
+                            .to_string(),
+                    ),
+                    false,
+                ));
+            }
+        } else if !verb_conditional && !doc.service.has_feature(restact::host::CONDITIONAL_REQUESTS) {
             return Ok((
-                crate::mcp::admin_tools::if_match_unenforced(
-                    "deploy_verb redeploying an existing route with options (it goes through \
-                     POST /act/modules)",
+                tools::option_refusal(
+                    "'if_match' on a redeploy of only the source needs the host's `conditional-requests` \
+                     or `verb-conditional-requests` feature, which this host does not advertise; the \
+                     write was not sent",
                 ),
                 false,
             ));
@@ -416,8 +438,8 @@ pub async fn deploy_impl(
         // override `execute` alone (ADR-0108 D2/D3), so this is ONE request with no window and
         // nothing to read or put back. Every other declaration is re-declared from the upload,
         // so rebuild them from the verb's own descriptor and override only what was given.
-        let descriptor = match read_descriptor(host, &route).await {
-            Ok(d) => d,
+        let (descriptor, read_tag) = match read_descriptor(host, &route).await {
+            Ok(read) => read,
             Err(refused) => return Ok((refused, false)),
         };
         let language = args.language.clone().unwrap_or_else(|| {
@@ -432,7 +454,13 @@ pub async fn deploy_impl(
             return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
-        let invocation = host.post_module_params(&params, &language, &args.source).await;
+        // Send the tag of what was just read, so a deploy that landed in between is never undone.
+        // The caller's own `if_match` wins, and `exec` takes none.
+        let automatic = read_tag.filter(|_| conditional_deployment && !host.if_match_set() && args.exec.is_none());
+        let invocation = match &automatic {
+            Some(tag) => host.post_module_params_if_match(&params, &language, &args.source, tag).await,
+            None => host.post_module_params(&params, &language, &args.source).await,
+        };
         // The host keeps the stored grant when the flag is omitted, so read it off the descriptor.
         let stated = params.iter().find(|(k, _)| k == "llm").map(|(_, v)| v.as_str());
         let held = descriptor
@@ -557,6 +585,13 @@ pub async fn deploy_impl(
             }
             if let Some(note) = unsupported {
                 result.content.push(ContentBlock::text(note));
+            }
+            if options_redeploy && problem_status == Some(412) {
+                result.content.push(ContentBlock::text(
+                    "The verb changed since it was read, so nothing was replaced. Read it again with \
+                     `get_verb` and repeat the deploy."
+                        .to_string(),
+                ));
             }
             if sent_create_only && problem_status == Some(412) {
                 result.content.push(ContentBlock::text(
@@ -879,16 +914,19 @@ fn refusal(message: String) -> CallToolResult {
     result
 }
 
-/// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
-/// redeploy: a replacement that could not carry the verb's declarations would drop them.
-async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
+/// `GET <route>/meta` -> the verb descriptor and the deployment tag, if any. Unreadable is a refusal,
+/// never a lossy redeploy: a replacement that could not carry the verb's declarations would drop them.
+async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<(Value, Option<String>), CallToolResult> {
     let reply = host.verb_get(route, "meta").await;
     let path = format!("/act/{route}/meta");
     let unreadable = reply.as_ref().ok().and_then(|i| tools::not_json_reason("GET", &path, false, i));
     let why = match reply {
         Ok(Invocation::Ok { body, .. }) => match unreadable {
             Some(why) => why,
-            None => return Ok(body.get("verb").cloned().unwrap_or(body)),
+            None => {
+                let tag = body.get("deploymentTag").and_then(Value::as_str).map(str::to_string);
+                return Ok((body.get("verb").cloned().unwrap_or(body), tag));
+            }
         },
         Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
         Err(err) => tools::host_err_text(&err),
