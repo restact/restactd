@@ -5106,6 +5106,10 @@ impl ExecCtx {
                 inherit_test_hooks::judging(kept.values.borrow().values());
             }
             for (attrs, pending_create, group) in views {
+                #[cfg(test)]
+                inherit_test_hooks::view_begins(
+                    out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value),
+                );
                 let rules = &ask.rules;
                 let given = self.object_get_many_in(
                     path,

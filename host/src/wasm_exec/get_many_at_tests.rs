@@ -1693,8 +1693,14 @@ fn a_row_that_keeps_changing_is_read_under_its_lock(
             "",
             Box::new(move || {
                 let (coordinator, leaf) = (c.exec.ctx.coordinator.clone(), c.leaf.clone());
+                // The first three tries expect a free lock, which a loaded machine may be slow to give; the
+                // fourth expects it held and waits out its limit.
+                let limit = match c.free.lock().unwrap().len() {
+                    0..3 => Duration::from_secs(10),
+                    _ => Duration::from_millis(200),
+                };
                 let other = std::thread::spawn(move || {
-                    let soon = Some(Instant::now() + Duration::from_millis(200));
+                    let soon = Some(Instant::now() + limit);
                     coordinator.read_settled(&leaf, soon, &mut || Ok(())).expect("the probe")
                 });
                 let tries = {
@@ -1746,6 +1752,185 @@ fn a_passed_deadline_starts_no_lock_task(coordinator: Arc<dyn crate::coordinator
     assert!(!late.expect("a passed deadline is no error"), "nothing was held");
     assert_eq!(ran, 1, "the read did not run");
     assert_eq!(holder_tasks(), before + 1, "a task was started for a wait that was already over");
+}
+
+// ---- a redeclared name beside one that is not ----
+
+/// Registers `route` again with `props`, as a redeploy does.
+fn redeclare(exec: &WasmtimeExecutor, route: &str, props: Vec<PropertyDef>) {
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+    spec.data_properties = props;
+    let handler: NativeHandler = Arc::new(|_: &mut NativeCtx| Ok(Vec::new()));
+    exec.register_native_verb(route, spec, handler);
+}
+
+/// `a` and `b`, with another declaration of `b` only where `changed`.
+fn a_and_b(changed: bool) -> Vec<PropertyDef> {
+    let default = changed.then(|| json!("d"));
+    vec![
+        prop("a", PropScope::Instance, false, Subject::Public, None),
+        prop("b", PropScope::Instance, false, Subject::Public, default),
+    ]
+}
+
+/// One of two names is redeclared after a comparison was kept and before another writer's save: both answer from
+/// one version, and a name the call wrote answers with what it wrote.
+fn a_redeclared_name_and_its_neighbour_give_one_version(stores: Stores) {
+    let r = rig_at(stores(), a_and_b(false), true);
+    let x = format!("{}/x", r.root);
+    r.public(&x, &[("a", json!("v1")), ("b", json!("v1"))]);
+    let bound = format!("{}/w", r.root);
+    r.public(&bound, &[]);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, exec, t, route) =
+        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), x, format!("{}:decl", r.root));
+    r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+        ctx.set_at(&t, "mine", "w")?;
+        assert_eq!(ctx.get_at(&t, "a")?.as_deref(), Some("v1"));
+        redeclare(&exec, &route, a_and_b(true));
+        let next = record(&["public"], &[("a", json!("v2")), ("b", json!("v2"))]);
+        writer.put_attrs(&t, &next).expect("another writer's save");
+        let got = ctx.get_many_at(&t, &["a", "b", "mine"])?;
+        assert_eq!(got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a", "b", "mine"], "{got:?}");
+        assert_eq!(got[2].1, json!("w"), "the written name");
+        assert_eq!(got[0].1, got[1].1, "values of two versions: {got:?}");
+        done.store(true, SeqCst);
+        Ok(())
+    });
+    r.call(&format!("{bound}:go"), &principal("bob")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(ran.load(SeqCst));
+}
+
+/// The same of an object the call is creating, stored by another writer while the read is under way: its unwritten
+/// names answer all from the stored object or none does.
+fn a_redeclared_name_of_a_created_object_answers_like_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::{once_at, Point};
+    // The inherited `p` has the read ask the ancestors, which is when the other writer comes.
+    let declared = |changed| {
+        let mut props = a_and_b(changed);
+        props.push(inherited("p", Subject::Public));
+        props
+    };
+    let r = rig(stores(), declared(false));
+    r.public(&r.root, &[("p", json!("held"))]);
+    let own = format!("{}/new", r.root);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, exec, route, root) =
+        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), format!("{}:decl", r.root), r.root.clone());
+    r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        ctx.set("mine", "w")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        let fired = Arc::new(AtomicBool::new(false));
+        let (f, store, exec, route, at) = (fired.clone(), writer.clone(), exec.clone(), route.clone(), own.clone());
+        once_at(
+            Point::AskAncestor,
+            &root,
+            "",
+            Box::new(move || {
+                redeclare(&exec, &route, declared(true));
+                let next = record(&["public"], &[("a", json!("theirs")), ("b", json!("theirs"))]);
+                store.put_attrs(&at, &next).expect("the other writer");
+                f.store(true, SeqCst);
+            }),
+        );
+        let got = ctx.get_many_at(&own, &["a", "b", "mine", "p"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the read");
+        let mine = ("mine".to_string(), json!("w"));
+        assert!(got.contains(&mine), "the written name: {got:?}");
+        let unwritten: Vec<&(String, Value)> = got.iter().filter(|(n, _)| n == "a" || n == "b").collect();
+        let all_stored = unwritten.len() == 2 && unwritten.iter().all(|(_, v)| *v == json!("theirs"));
+        assert!(unwritten.is_empty() || all_stored, "the unwritten names differ: {got:?}");
+        done.store(true, SeqCst);
+        // The creation is refused at commit, which this cell does not judge.
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{own}:go"), &principal("alice"));
+    assert!(ran.load(SeqCst), "the verb compared");
+}
+
+// ---- two judged views of one object ----
+
+fn inherited_values_of_two_views_are_held_under_one_bound(stores: Stores) {
+    use super::data::inherit_test_hooks::{given_before_a_view, reset_values, values_peak};
+    let (written, plain) = (["p1", "p2"], ["q1", "q2"]);
+    let mut props: Vec<PropertyDef> = written.iter().map(|n| by_editor(n, true)).collect();
+    props.extend(plain.iter().map(|n| inherited(n, Subject::Public)));
+    let r = rig_at(stores(), props, true);
+    let names: Vec<&str> = written.iter().chain(&plain).copied().collect();
+    let mut held: Vec<(&str, Value)> = names.iter().map(|n| (*n, part())).collect();
+    held.push(("editor", json!("bob")));
+    r.public(&r.root, &held);
+    let x = format!("{}/x", r.root);
+    let mut local: Vec<(&str, Value)> = names.iter().map(|n| (*n, json!("old"))).collect();
+    local.push(("editor", json!("carol")));
+    r.public(&x, &local);
+    let bound = format!("{}/w", r.root);
+    r.public(&bound, &[]);
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, t) = (ran.clone(), r.exec.ctx.store.clone(), x);
+    r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+        ctx.set_at(&t, "editor", "bob")?;
+        // Another writer takes the local values away, so each name is read from the store, through the ancestor.
+        writer.put_attrs(&t, &record(&["public"], &[("editor", json!("carol"))])).expect("another writer's save");
+        reset_values();
+        let got = ctx.get_many_at(&t, &["p1", "p2", "q1", "q2"]);
+        let (peak, before) = (values_peak(), given_before_a_view());
+        let code = got.as_ref().err().map(|e| e.code.clone());
+        assert_eq!(code.as_deref(), Some("memory-limit"), "{got:?}");
+        assert!(before >= 2 * PART, "the gauge saw one view only: {before} bytes given before a view");
+        assert!(peak >= 2 * PART, "the gauge saw only {peak} bytes");
+        assert!(peak <= SMALL_BOUND + PART, "{peak} bytes held together, at most {}", SMALL_BOUND + PART);
+        done.store(true, SeqCst);
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{bound}:go"), &principal("bob"));
+    assert!(ran.load(SeqCst), "the verb compared");
+}
+
+// ---- a name that becomes `shared` during the read ----
+
+fn a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(stores: Stores) {
+    use super::data::inherit_test_hooks::{once_at, Point};
+    let names = strings(&["p"]);
+    let (r, own) = local_and_inherited(stores, &names);
+    r.public(&own, &[("p", json!("local"))]);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, exec, route) =
+        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), format!("{}/s:more", r.root));
+    r.verb(&format!("{}/s/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        ctx.remove("p")?;
+        // Another writer changes the object, and a `get` sees it: the copy no longer answers for a removed name.
+        writer
+            .put_attrs(&own, &record(&["public"], &[("p", json!("local")), ("other", json!("changed"))]))
+            .expect("another writer's save");
+        assert_eq!(ctx.get("other")?.as_deref(), Some("changed"), "the copy no longer answers");
+        let fired = Arc::new(AtomicBool::new(false));
+        let (f, store, exec, route, at) = (fired.clone(), writer.clone(), exec.clone(), route.clone(), own.clone());
+        once_at(
+            Point::RemovedName,
+            &own,
+            "p",
+            Box::new(move || {
+                redeclare(&exec, &route, vec![shared("p")]);
+                let rule = exec.ctx.registry.resolve_property(&at, "p").expect("declared");
+                let record = format!("@shared/{}", rule.shared_path().expect("a shared rule"));
+                store.put_attrs(&record, &Attrs::from([("p".to_string(), json!("shared"))])).expect("the value");
+                f.store(true, SeqCst);
+            }),
+        );
+        let got = ctx.get_many_at(&own, &["p"])?;
+        assert!(fired.load(SeqCst), "the name was redeclared during the read");
+        let by_one = native_one_by_one(ctx, &own, &["p"])?;
+        assert_eq!(by_one, [("p".to_string(), json!("shared"))], "control: get-at");
+        assert_eq!(got, by_one);
+        done.store(true, SeqCst);
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{own}:go"), &principal("alice"));
+    assert!(ran.load(SeqCst), "the verb compared");
 }
 
 /// Runs each cell over the memory and the filesystem store.
@@ -1847,6 +2032,14 @@ local! {
         inherited_and_shared_values_are_held_under_one_total_mem, inherited_and_shared_values_are_held_under_one_total_fs;
     a_shared_value_is_held_once =>
         a_shared_value_is_held_once_mem, a_shared_value_is_held_once_fs;
+    a_redeclared_name_and_its_neighbour_give_one_version =>
+        a_redeclared_name_and_its_neighbour_give_one_version_mem, a_redeclared_name_and_its_neighbour_give_one_version_fs;
+    a_redeclared_name_of_a_created_object_answers_like_its_neighbour =>
+        a_redeclared_name_of_a_created_object_answers_like_its_neighbour_mem, a_redeclared_name_of_a_created_object_answers_like_its_neighbour_fs;
+    inherited_values_of_two_views_are_held_under_one_bound =>
+        inherited_values_of_two_views_are_held_under_one_bound_mem, inherited_values_of_two_views_are_held_under_one_bound_fs;
+    a_removed_name_redeclared_shared_during_the_read_answers_as_get_at =>
+        a_removed_name_redeclared_shared_during_the_read_answers_as_get_at_mem, a_removed_name_redeclared_shared_during_the_read_answers_as_get_at_fs;
 }
 
 #[cfg(feature = "postgres")]
@@ -2034,6 +2227,30 @@ mod pg {
     fn pg_sf_get_many_at_a_passed_deadline_starts_no_lock_task() {
         let Some((node, _own)) = pg_node() else { return };
         a_passed_deadline_starts_no_lock_task(node.coordinator.clone());
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_redeclared_names_give_one_version() {
+        let Some(store) = pg_stores() else { return };
+        a_redeclared_name_and_its_neighbour_give_one_version(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_redeclared_names_of_a_created_object_answer_alike() {
+        let Some(store) = pg_stores() else { return };
+        a_redeclared_name_of_a_created_object_answers_like_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_two_views_share_one_bound() {
+        let Some(store) = pg_stores() else { return };
+        inherited_values_of_two_views_are_held_under_one_bound(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_name_that_became_shared_answers_as_get_at() {
+        let Some(store) = pg_stores() else { return };
+        a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(&store);
     }
 
     #[test]

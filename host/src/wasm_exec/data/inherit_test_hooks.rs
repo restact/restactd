@@ -154,6 +154,8 @@ thread_local! {
     static SHARED_NOW: Cell<usize> = const { Cell::new(0) };
     static VALUES_PEAK: Cell<usize> = const { Cell::new(0) };
     static HELD_AT_JUDGEMENT: Cell<usize> = const { Cell::new(0) };
+    static GIVEN_NOW: Cell<usize> = const { Cell::new(0) };
+    static GIVEN_BEFORE_A_VIEW: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "postgres")]
     static HOLDER_TASKS: Cell<usize> = const { Cell::new(0) };
 }
@@ -172,6 +174,19 @@ pub(crate) fn shared_kept<'a>(kept: impl Iterator<Item = &'a serde_json::Value>)
     SHARED_NOW.set(bytes);
     HELD_PEAK.set(HELD_PEAK.get().max(HELD.get() + bytes));
     note_values(INHERITED_NOW.get() + bytes);
+}
+
+/// A view of a read of several is about to be judged; `given` are the counted values the views before it gave.
+pub(crate) fn view_begins<'a>(given: impl Iterator<Item = &'a serde_json::Value>) {
+    let bytes = bytes_of(given);
+    GIVEN_NOW.set(bytes);
+    GIVEN_BEFORE_A_VIEW.set(GIVEN_BEFORE_A_VIEW.get().max(bytes));
+    INHERITED_NOW.set(0);
+}
+
+/// The most that was given before a view was judged, since the last `reset_values`.
+pub(crate) fn given_before_a_view() -> usize {
+    GIVEN_BEFORE_A_VIEW.get()
 }
 
 /// The load is done and judgement begins: what is held decoded now, kept values included.
@@ -197,6 +212,8 @@ pub(crate) fn reset_values() {
     INHERITED_NOW.set(0);
     SHARED_NOW.set(0);
     VALUES_PEAK.set(0);
+    GIVEN_NOW.set(0);
+    GIVEN_BEFORE_A_VIEW.set(0);
 }
 
 /// A task that takes advisory locks is about to be started by this thread.
@@ -223,7 +240,7 @@ pub(crate) fn reset_held() {
 pub(crate) fn note_kept(bytes: usize) {
     KEPT.set(KEPT.get().max(bytes));
     INHERITED_NOW.set(bytes);
-    note_values(bytes + SHARED_NOW.get());
+    note_values(bytes + SHARED_NOW.get() + GIVEN_NOW.get());
 }
 
 /// The most inherited values the pass held at once since the last `reset`.
