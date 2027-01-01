@@ -10,7 +10,7 @@ use crate::store::AttrsExt;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::store::{
     deadline_check, loaded_row_size, nameable, page_from_sorted, prefix_upper_bound, sha256_hex, sort_value, Attrs,
@@ -205,12 +205,26 @@ thread_local! {
 thread_local! {
     static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WHOLE_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROWS_BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RULES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The requests for rules on this thread that asked for an object's row too.
+#[cfg(test)]
+pub(crate) fn rows_beside() -> usize {
+    ROWS_BESIDE.get()
 }
 
 /// The whole records read on this thread for their rules.
 #[cfg(test)]
 pub(crate) fn whole_rules() -> usize {
     WHOLE_RULES.get()
+}
+
+/// How many paths this thread has asked for the access rules of.
+#[cfg(test)]
+pub(crate) fn rules_asked() -> usize {
+    RULES_ASKED.get()
 }
 
 /// The record and rule reads this thread has sent.
@@ -264,6 +278,14 @@ const RULE_SQL: &str = "SELECT r.object_path, m.later, \
     OR strpos(r.attrs->>'$policy', chr(92)) > 0, false) AS whole OFFSET 0) w \
     CROSS JOIN LATERAL (SELECT r.object_path <> $2 AND (w.whole OR COALESCE(octet_length(r.attrs->>'$policy'), 0) \
     + COALESCE(octet_length(r.attrs->>'$owner'), 0) > $3) AS later OFFSET 0) m";
+
+/// [`RULE_SQL`], and the whole record of `$4` as a row without a path. One statement, so all of it is from one snapshot.
+static RULE_BESIDE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{RULE_SQL} UNION ALL SELECT NULL::text, false, NULL::jsonb, NULL::jsonb, attrs, NULL::jsonb \
+         FROM object_attrs WHERE object_path = $4"
+    )
+});
 
 /// The longest rule that is read before the walk reaches its record.
 const MAX_AHEAD_BYTES: i32 = 16 * 1024;
@@ -1155,6 +1177,69 @@ impl RegRow {
     }
 }
 
+impl PgStore {
+    /// The rules of `paths`, and the whole record of `beside` where one is asked for and a statement is sent.
+    fn read_rules(
+        &self,
+        paths: &mut dyn Iterator<Item = String>,
+        beside: Option<&str>,
+    ) -> io::Result<crate::store::RulesBeside> {
+        let mut paths = paths.peekable();
+        let Some(first) = paths.peek().cloned() else { return Ok((BTreeMap::new(), None)) };
+        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
+        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
+        if keys.is_empty() {
+            return Ok((rules, None));
+        }
+        let first = if has_nul(&first) { String::new() } else { first };
+        #[cfg(test)]
+        {
+            note_read_trip();
+            ROWS_BESIDE.set(ROWS_BESIDE.get() + usize::from(beside.is_some()));
+            RULES_ASKED.set(RULES_ASKED.get() + keys.len());
+        }
+        let pool = self.backend.pool();
+        let row_path = beside.map(String::from);
+        let rows = self.backend.block(async move {
+            let asked = match row_path {
+                None => sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES),
+                Some(path) => {
+                    let both = sqlx::query(RULE_BESIDE_SQL.as_str());
+                    both.bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES).bind(path)
+                }
+            };
+            asked.fetch_all(&pool).await.map_err(to_io)
+        })?;
+        let whole = |row: &sqlx::postgres::PgRow| -> io::Result<Option<Attrs>> {
+            let record: Option<serde_json::Value> = row.try_get(4).map_err(to_io)?;
+            record.map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object"))).transpose()
+        };
+        // No row: nothing is stored at the path.
+        let mut found = beside.map(|_| Ok(Attrs::new()));
+        for row in rows {
+            let Some(path) = row.try_get::<Option<String>, _>(0).map_err(to_io)? else {
+                found = Some(whole(&row).map(Option::unwrap_or_default));
+                continue;
+            };
+            if row.try_get(1).map_err(to_io)? {
+                rules.remove(&path);
+                continue;
+            }
+            let record = match whole(&row) {
+                Err(e) => Err(e),
+                Ok(None) => rule_row(&row),
+                Ok(Some(record)) => {
+                    #[cfg(test)]
+                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
+                    Ok(record)
+                }
+            };
+            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
+        }
+        Ok((rules, found))
+    }
+}
+
 impl Store for PgStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
         let pool = self.backend.pool();
@@ -1633,39 +1718,15 @@ impl Store for PgStore {
     }
 
     fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
-        let mut paths = paths.peekable();
-        let Some(first) = paths.peek().cloned() else { return Ok(BTreeMap::new()) };
-        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
-        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
-        if keys.is_empty() {
-            return Ok(rules);
-        }
-        let first = if has_nul(&first) { String::new() } else { first };
-        #[cfg(test)]
-        note_read_trip();
-        let pool = self.backend.pool();
-        let rows = self.backend.block(async move {
-            let asked = sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES);
-            asked.fetch_all(&pool).await.map_err(to_io)
-        })?;
-        for row in rows {
-            let path: String = row.try_get(0).map_err(to_io)?;
-            if row.try_get(1).map_err(to_io)? {
-                rules.remove(&path);
-                continue;
-            }
-            let record = match row.try_get::<Option<serde_json::Value>, _>(4).map_err(to_io) {
-                Err(e) => Err(e),
-                Ok(None) => rule_row(&row),
-                Ok(Some(whole)) => {
-                    #[cfg(test)]
-                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
-                    serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object"))
-                }
-            };
-            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
-        }
-        Ok(rules)
+        self.read_rules(paths, None).map(|(rules, _)| rules)
+    }
+
+    fn get_rules_beside(
+        &self,
+        paths: &mut dyn Iterator<Item = String>,
+        row: &str,
+    ) -> io::Result<crate::store::RulesBeside> {
+        self.read_rules(paths, Some(row).filter(|path| !has_nul(path)))
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
@@ -3052,7 +3113,7 @@ mod tests {
                 "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "get_attrs_pair" | "get_rules" | "query" | "load_rows" => {
+                "get_attrs" | "get_attrs_pair" | "read_rules" | "query" | "load_rows" => {
                     ("map_stored_row_err", &[], &["\"object\""])
                 }
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
