@@ -877,6 +877,10 @@ enum Cas {
     Compliant,
     /// Compares with what the object stores: none matches, the current value does not.
     ComparesStored,
+    /// Refuses none where there is a current value, but compares a given `expected` with what the object stores.
+    ComparesGivenWithStored,
+    /// Refuses none where there is a current value, and takes any given `expected`.
+    TakesAnyGiven,
     /// Writes whatever `expected` is, and answers that it swapped.
     Unconditional,
     /// Refuses, but writes all the same.
@@ -925,10 +929,15 @@ fn cas_server(mode: Cas, features: &'static [&'static str]) -> stub::Stub {
                     return say(now.as_str().map_or("none".into(), |v| format!("got:{v}")));
                 }
                 let compared = match mode {
-                    Cas::ComparesStored => objects[&at].get("hue").cloned().unwrap_or(Value::Null),
+                    Cas::ComparesGivenWithStored if body["exp"].is_null() => now,
+                    Cas::ComparesStored | Cas::ComparesGivenWithStored => {
+                        objects[&at].get("hue").cloned().unwrap_or(Value::Null)
+                    }
                     _ => now,
                 };
-                let matched = body["exp"] == compared || mode == Cas::Unconditional;
+                let matched = body["exp"] == compared
+                    || mode == Cas::Unconditional
+                    || (mode == Cas::TakesAnyGiven && !body["exp"].is_null());
                 let target = match mode {
                     Cas::WritesAbove => at.rsplit_once('/').unwrap().0.to_string(),
                     _ => at,
@@ -965,10 +974,12 @@ fn a_swap_that_does_not_follow_the_current_value_fails() {
     for id in CAS_IDS {
         for (mode, word) in [
             (Cas::ComparesStored, "expected none"),
+            (Cas::ComparesGivenWithStored, "expected = the current value"),
+            (Cas::TakesAnyGiven, "a wrong expected"),
             (Cas::Unconditional, "expected none"),
             (Cas::WritesOnRefusal, "must write nothing"),
             (Cas::StoresNothing, "must store the value"),
-            (Cas::WritesAbove, "must"),
+            (Cas::WritesAbove, "must leave the object above"),
         ] {
             assert_fail_naming(&run(&cas_server(mode, CAS_FEATURES), id), id, &[word], &format!("{id} {mode:?}"));
         }

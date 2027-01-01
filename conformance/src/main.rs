@@ -7664,7 +7664,9 @@ fn cas_unstored(c: &Client, base: &str, decl: &str, above: Option<&str>, current
         let body = serde_json::json!({"hue": v}).to_string();
         stored(&c.send("PUT", &format!("/act/{base}"), j, Some(body.as_bytes()))?)?;
     }
-    stored(&c.send("PUT", &format!("/act/{base}/item"), j, Some(br#"{"x":"1"}"#))?)?;
+    for name in ["item", "beside"] {
+        stored(&c.send("PUT", &format!("/act/{base}/{name}"), j, Some(br#"{"x":"1"}"#))?)?;
+    }
     let call = |mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
         args["path"] = format!("{base}/item").into();
         let got = c.send("POST", &format!("/act/{verb}"), &[], Some(args.to_string().as_bytes()))?;
@@ -7694,9 +7696,11 @@ fn cas_unstored(c: &Client, base: &str, decl: &str, above: Option<&str>, current
     holds(&item, current, "a refused call must write nothing")?;
     call(serde_json::json!({"v":"own","exp":current}), "swapped", "expected = the current value")?;
     holds(&item, "own", "the swap must store the value")?;
-    if let Some(v) = above {
-        holds(base, v, "the swap must leave the object above")?;
-    }
+    holds(
+        &format!("{base}/beside"),
+        current,
+        "the swap must leave the object above, so the item beside keeps its value",
+    )?;
     call(serde_json::json!({"v":"again","exp":current}), "precondition-failed", "the value from before the swap")
 }
 
@@ -18975,7 +18979,9 @@ mod tests {
     }
 
     /// The checks that leave state on the server, so a second run must name other objects.
-    const LASTING_STATE_IDS: [&str; 23] = [
+    const LASTING_STATE_IDS: [&str; 25] = [
+        "OPT/CAS-INHERITED",
+        "OPT/CAS-DEFAULT",
         "OPT/DATAPROP-01",
         "OPT/DATAPROP-02",
         "OPT/DATAPROP-SHARED-RACE",
