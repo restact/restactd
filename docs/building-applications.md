@@ -89,9 +89,12 @@ is `anyhow::Result<ExitCode>`.
 `run_default()` is shorthand for `run(configure_host())`, which uses the default
 extensions. Both it and `run` return `Result<(), restactd::BootError>` and
 print the build information to stdout before startup, except in isolation
-workers. The host logs startup failures (bad settings, unusable stores or
-failed safety checks) and runtime failures (such as a failed bind) once.
-It returns an error with `exit_code()` 1. Your application decides when to exit.
+workers. They also log it as one event, and exported telemetry carries
+restactd's version as `service.version`; set `service.version` in
+`OTEL_RESOURCE_ATTRIBUTES` to report your application's own. The host logs
+startup failures (bad settings, unusable stores or failed safety checks) and
+runtime failures (such as a failed bind) once. It returns an error with
+`exit_code()` 1. Your application decides when to exit.
 
 In your own binary, map that error to an exit code as shown in
 `fn main() -> ExitCode` above. Returning a `Result` from `main` would make

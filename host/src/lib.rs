@@ -624,6 +624,7 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // The build line: the first stdout line of a serving host (ADR-0100 D3 banner). After the
     // worker branch so a worker's stdout carries only its response.
     println!("{}", crate::cli::VERSION_LINE);
+    crate::cli::log_build_info();
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     //

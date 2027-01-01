@@ -3283,9 +3283,13 @@ mod otlp {
                 }
             }
 
-            // `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` are honoured
-            // through the SDK's default resource detectors.
-            let resource = opentelemetry_sdk::Resource::builder().build();
+            // `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` are honoured through the SDK's default
+            // resource detectors. The environment detector runs once more after `service.version`, so an
+            // operator's own value wins.
+            let resource = opentelemetry_sdk::Resource::builder()
+                .with_attribute(opentelemetry::KeyValue::new("service.version", crate::cli::version()))
+                .with_detector(Box::new(opentelemetry_sdk::resource::EnvResourceDetector::new()))
+                .build();
 
             let tracer_provider = match signal_endpoint(TRACES_ENDPOINT, "/v1/traces") {
                 Some((endpoint, var)) => {

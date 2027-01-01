@@ -29,4 +29,5 @@ mod adr0100_b6_sec_log_hygiene;
 mod adr0100_rmcp_trace;
 mod adr0100_span_stderr_unchanged;
 mod adr0100_telemetry_boot;
+mod build_info_event;
 mod seed_log;

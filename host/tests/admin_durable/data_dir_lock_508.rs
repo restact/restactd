@@ -867,9 +867,10 @@ fn m4_busy_line_is_one_line_without_control_characters() {
     assert!(err.contains("is in use"), "busy line expected: {err:?}");
     let bad: Vec<char> = err.chars().filter(|c| c.is_control() && *c != '\n').collect();
     assert!(bad.is_empty(), "raw control characters in stderr: {err:?}");
-    // Every boot also prints the ADR-0100 `telemetry:` banner; the refusal is every other line.
+    // Every boot also prints the `telemetry:` and `build:` lines; the refusal is every other line.
+    let boot = |l: &str| l.starts_with("telemetry:") || l.starts_with("build: ");
     assert_eq!(
-        err.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("telemetry:")).count(),
+        err.lines().filter(|l| !l.trim().is_empty() && !boot(l)).count(),
         1,
         "the refusal must be exactly one line: {err:?}"
     );
