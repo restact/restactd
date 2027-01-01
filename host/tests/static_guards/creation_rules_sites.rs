@@ -32,9 +32,11 @@ const CHECKS: [&str; 21] = [
 ];
 
 /// (file under host/src, check, calls).
-const PINNED: [(&str, &str, usize); 28] = [
+const PINNED: [(&str, &str, usize); 29] = [
     // A startup seed is sized when it is planned, before there is an executor.
     ("seed.rs", "check_object_size_stamped", 1),
+    // The plan refuses a hidden character before any entry is written, with the text a write gets.
+    ("write_rules.rs", "new_object_path_refusal", 1),
     // Commit rechecks, under the locks, of writes already admitted at the call; and the shared scope, which
     // creates no object.
     ("wasm_exec.rs", "NO_SUBJECT_REFUSAL", 1),
