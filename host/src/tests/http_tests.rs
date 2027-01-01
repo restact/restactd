@@ -8107,9 +8107,9 @@ async fn inherited_code_read_names_cases() {
         assert!(cc.contains("private"), "function response is private: {cc}");
         assert!(h.get(header::VARY).is_some(), "function response varies on Authorization");
     }
-    /// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
-    /// rejection (`429`) carries an advisory `Retry-After`.
-    async fn deploy_location_and_budget_retry_after_headers() {
+    /// A `201` deploy carries `Location` for the created verb, and a used-up compute budget (`429`) carries no
+    /// `Retry-After`: the same call needs the same compute again (ADR-0057).
+    async fn deploy_location_and_cpu_budget_headers() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         let req = Request::builder()
@@ -8122,17 +8122,18 @@ async fn inherited_code_read_names_cases() {
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(h.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/act/loc:run"));
 
-        // An infinite loop trips the compute budget → 429 with Retry-After.
+        // An infinite loop trips the compute budget.
         let req = Request::builder().method("POST").uri("/act/loc:run").body(Body::from(&b"loop"[..])).unwrap();
-        let (s, h, _) = send(&st, req).await;
+        let (s, h, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-        assert!(h.get(header::RETRY_AFTER).is_some(), "429 carries Retry-After");
+        assert!(String::from_utf8_lossy(&b).contains("cpu-budget"), "{b:?}");
+        assert!(h.get(header::RETRY_AFTER).is_none(), "{h:?}");
     }
     crate::tests::test_support::run_async_cases!(
         inherited_code_read_names_defining_object,
         conditional_delete_honors_if_match,
         function_response_is_privately_cacheable,
-        deploy_location_and_budget_retry_after_headers,
+        deploy_location_and_cpu_budget_headers,
     );
 }
 
