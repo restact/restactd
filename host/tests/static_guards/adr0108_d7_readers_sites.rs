@@ -24,7 +24,7 @@
 //!
 //! The verified inventory (16 sites), by `git grep -n 'allows(' -- host/src`:
 //!   invoke.rs            x1  HTTP-verb route selection (webhook step 3): the real caller's `execute` check before the verb runs as anonymous
-//!   management.rs        x3  verb-replacement `write` gate, and the check that skips preparing a write it will refuse; `deny()` (every management read/write gate) x1; `verb_access` (the caller's own `read` and `execute`) x2
+//!   management.rs        x5  verb-replacement `write` gate, and the check that skips preparing a write it will refuse; `deny()` (every management read/write gate) x1; `verb_access` (the caller's own `read` and `execute`) x2
 //!   process_exec.rs      x2  observability pre-check (real enforcement runs in the worker's wasm_exec.rs); the HTTP-verb header-selection gate (`HttpRun::new`)
 //!   registrations.rs     x1  `execute_refusal` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
