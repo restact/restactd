@@ -55,9 +55,9 @@ threaded through `InvokeError::Quota` into the response:
 
 - **`Retry-After` is honest.** A windowed fuel/calls 429 carries the tenant's actual remaining
   window (DB-clock-derived on PostgreSQL, cold-path only). Where waiting genuinely won't help —
-  lifetime caps, the storage dimension — the header is **omitted** rather than lying; the
-  generic advisory `Retry-After: 1` still applies to transient
-  compute-budget (`cpu-budget`) 429s.
+  lifetime caps, the storage dimension — the header is **omitted** rather than lying. A 429
+  for a used-up compute budget (`cpu-budget`), one verb's or the whole call tree's, carries none
+  either: waiting does not make the same call cheaper.
 - **The problem `detail` names the dimension** (`fuel` / `calls` / `storage`) and, when
   windowed, the rollover ("window resets in ~Ns"). A storage 429 says stored bytes don't
   expire and deleting objects/blobs is the remedy. `restact_code` stays `quota` (frozen).
