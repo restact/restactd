@@ -349,6 +349,8 @@ pub struct VerbInfo {
     pub action_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
+    /// The hash `GET :verb/code` serves: of the source for a source-language verb, else of the component.
+    pub code_sha256: String,
     /// Effective (granted) capability flags. For a source-language verb these are
     /// the EFFECTIVE caps (the shared runner imports the superset), so discovery
     /// can advertise the attenuated manifest rather than the runner's world.
@@ -1613,6 +1615,7 @@ fn verb_info_of(e: &Entry) -> VerbInfo {
         action_calls: sorted_set(&e.dv.action_calls),
         limits: e.dv.limits,
         source_media_type: e.dv.source_media_type.clone(),
+        code_sha256: e.dv.source_sha256.as_ref().unwrap_or(&e.dv.sha256).clone(),
         granted_compose: e.dv.granted_compose,
         granted_data: e.dv.granted_data,
         granted_event: e.dv.granted_event,
