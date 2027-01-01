@@ -202,6 +202,9 @@ pub(crate) mod blocking_offload_tests;
 pub(crate) mod blocking_task_detail_1820_tests;
 #[cfg(test)]
 pub(crate) mod bootstrap_allowlist_tests;
+/// A default-level save stores its object and the shared values beside it together.
+#[cfg(test)]
+mod default_save_tests;
 /// A closed read rule is not dropped while objects it may cover are stored.
 #[cfg(test)]
 mod declared_read_rules_tests;

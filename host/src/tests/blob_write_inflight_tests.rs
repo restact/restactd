@@ -1426,10 +1426,10 @@ async fn a_capped_commit_reads_no_row_back_after_its_hook() {
     }
 }
 
-/// A child's blob lands and its `@shared` write then fails: the store holds the bytes, so the tree must
-/// not count them a second time.
+/// A child's `@shared` write fails, so its blob is not stored either: the tree counts the bytes at most once and
+/// the owner holds none of them.
 #[tokio::test]
-async fn a_frame_that_failed_after_storing_its_blob_is_not_counted_twice() {
+async fn a_frame_whose_shared_write_failed_stores_no_blob_and_is_not_counted_twice() {
     let Some(wasm) = have_probe() else { return };
     for b in capped(100) {
         let n = b.name;
@@ -1447,8 +1447,9 @@ async fn a_frame_that_failed_after_storing_its_blob_is_not_counted_twice() {
         let out = go(&fx, &fx.a, "caller", &a, &call);
         assert_eq!(fx.fault.injected(), 1, "[{n}] the shared write was failed: {out:?}");
         assert_eq!(code(&out[0]), "unavailable", "[{n}] {out:?}");
-        assert!(fx.blob_ref(&child).is_some(), "[{n}] the child's bytes landed");
-        assert_eq!(out[1], "ok", "[{n}] 40 stored + 50 fits under 100: {out:?}");
-        assert_eq!(held(&fx, &fx.a), 90, "[{n}]");
+        // The reference is stored with the shared row or not at all.
+        assert!(fx.blob_ref(&child).is_none(), "[{n}] the child's bytes did not land");
+        assert_eq!(out[1], "ok", "[{n}] 40 staged + 50 fits under 100: {out:?}");
+        assert_eq!(held(&fx, &fx.a), 50, "[{n}] only the caller's own write is charged");
     }
 }
