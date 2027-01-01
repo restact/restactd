@@ -57,8 +57,8 @@ const PINNED: [(&str, &str, usize); 28] = [
     ("wasm_exec/data.rs", "check_object_size_stamped", 1),
     ("wasm_exec/data.rs", "check_object_size_with", 1),
     ("wasm_exec/data.rs", "storage_over_cap", 1),
-    // The refusal of a hidden row asks whether the path is past the depth.
-    ("wasm_exec/data.rs", "past_new_object_depth", 3),
+    // One in `depth_answers_first`, which the refusal of a hidden row asks.
+    ("wasm_exec/data.rs", "past_new_object_depth", 2),
     ("wasm_exec/data.rs", "creation_gate_at_call", 2),
     ("wasm_exec/data.rs", "connector_birth_check", 1),
     // A permission query, which writes nothing, and the wrapper of the bound `set`.

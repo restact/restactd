@@ -89,6 +89,7 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "judge_names", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "ask_commit", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "decide_instance_gates", calls: &["write_policy"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "refused_unseen", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "atomic_write_rules", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_value", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "judged_view", calls: &["resolve_property"], why: VERB },

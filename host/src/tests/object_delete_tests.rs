@@ -1255,9 +1255,9 @@ mod atomic {
         }
     }
 
-    /// A delete whose co-written put is refused at commit does not vanish: the invocation answers 409, and the
+    /// A delete whose co-written put is refused at commit does not vanish: the invocation answers the put's 403, and the
     /// object, the put and the event all stay unapplied.
-    pub(super) async fn od_atomic_delete_with_a_put_refused_at_commit_conflicts() {
+    pub(super) async fn od_atomic_delete_with_a_put_refused_at_commit_is_refused() {
         for b in backends() {
             let n = b.name;
             let fx = Fx::new(b.store.clone(), Cfg::implicit().atomic()).await;
@@ -1275,7 +1275,7 @@ mod atomic {
                 })
                 .await;
             let err = res.expect_err(&format!("[{n}] the commit refused a put, so the invocation fails"));
-            assert_eq!(answer(&home, err).await.0, 409, "[{n}]");
+            assert_eq!(answer(&home, err).await.0, 403, "[{n}]");
             assert!(fx.exists(&p), "[{n}] the delete was not applied");
             assert_eq!(fx.members(&q).await["a"], "1", "[{n}] nor was the refused put");
             assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
@@ -1344,7 +1344,7 @@ fn od_atomic_anchor_cases() {
         atomic::od_atomic_bound_delete_with_pending_create_under_anchor_refused,
         atomic::od_atomic_anchor_with_a_surviving_child_is_refused,
         atomic::od_atomic_children_then_anchor_succeeds,
-        atomic::od_atomic_delete_with_a_put_refused_at_commit_conflicts,
+        atomic::od_atomic_delete_with_a_put_refused_at_commit_is_refused,
         atomic::od_atomic_delete_then_create_under_anchor_refused,
         atomic::od_atomic_nested_anchor_delete_then_create_refused,
         atomic::od_atomic_create_under_staying_anchor_then_delete_parent_succeeds,

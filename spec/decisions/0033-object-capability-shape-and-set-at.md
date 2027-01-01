@@ -66,7 +66,7 @@ merges only if the whole invocation succeeds, ADR-0023). A foreign-object write 
 external effect, performed under the target's lock with its own atomic RMW (no lock held across a
 nested invocation, so the deadlock-safety rule holds). The returned `result` is therefore
 authoritative — the guest learns the true outcome synchronously, rather than a buffered write that
-might silently fail at merge. The cost is that foreign writes are not rolled back if the invocation
+can still be refused at the commit. The cost is that foreign writes are not rolled back if the invocation
 later traps; this is acceptable (each write was independently authorized for the caller). Under
 `RESTACT_CONSISTENCY=atomic-invocation` ([ADR-0046](0046-atomic-invocation-consistency.md)) a foreign
 `set-at` is instead buffered (`buffer_foreign_set`) and commits with the frame, all-or-nothing.
