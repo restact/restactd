@@ -8588,6 +8588,48 @@ mod tests {
         }
     }
 
+    /// An ephemeral event dropped where it takes its number, for a delete that landed after the verdicts, is counted.
+    #[cfg(unix)]
+    #[test]
+    fn an_ephemeral_event_dropped_for_a_late_delete_is_counted() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        /// Answers the verdicts "not deleted" and then drops what is sent on a topic ending in `/gone`.
+        struct Late;
+        impl crate::events::EventTransport for Late {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                1
+            }
+            fn publish_ephemeral(&self, t: &str, _n: &str, _d: &str, _m: Option<u64>) -> bool {
+                !t.ends_with("/gone")
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                (Vec::new(), false)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 0))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let events = serde_json::json!([
+            ["wk/late/gone", "typing", "{}", true, null, true],
+            ["wk/late/kept", "typing", "{}", true, null, true]
+        ]);
+        let (pe, _dir) = stub_worker(&events_reply(events));
+        pe.inner.event_bus().set_transport(Arc::new(Late));
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let lines: Vec<String> = logs.events().into_iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+        let counted = "dropped 1 worker events on topics deleted while the worker ran";
+        assert!(lines.iter().any(|l| l.ends_with(counted)), "{lines:?}");
+    }
+
     /// The overrun line names the killed worker, so an operator can match it to that worker's other lines.
     #[test]
     fn the_commit_overrun_line_names_the_worker() {

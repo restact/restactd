@@ -2988,6 +2988,18 @@ mod tests {
     ///
     /// `a_catch_up_gap_is_refused_only_below_the_head_the_stream_is_measured_against`: A catch-up gap is dropped only when every row it reports trimmed sits at or below the head the stream
     /// was measured against; one reaching past it, or one with no trim point, is delivered.
+    /// `false` is a drop for the deletion mark alone: a topic nobody streams is not one.
+    #[test]
+    fn publish_ephemeral_says_when_the_deletion_mark_dropped_it() {
+        let bus = EventBus::new();
+        let before = bus.deletion_mark();
+        bus.publish_delete("eph/old", "onDelete", "{}", read_set(vec![]));
+        assert!(!bus.publish_ephemeral("eph/old", "typing", "{}", Some(before)));
+        assert!(bus.publish_ephemeral("eph/old", "typing", "{}", Some(bus.deletion_mark())));
+        assert!(bus.publish_ephemeral("eph/none", "typing", "{}", Some(before)));
+        assert!(bus.publish_ephemeral("eph/old", "typing", "{}", None));
+    }
+
     /// Kills: dropping every catch-up gap; `<` for `<=`; measuring a gap against the replay's head, which an
     /// `onDelete` committed after the receiver existed is not covered by.
     #[test]
