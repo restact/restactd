@@ -11,6 +11,7 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 - A verb can publish an event that only the streams open on the topic with `?ephemeral=1` receive, and that is never stored, with `publishEphemeral` in JavaScript and `publish_ephemeral` in Python and the Rust SDK (feature `ephemeral-events`). See [Events for open streams only](docs/http-api.md#events-for-open-streams-only).
 - A verb can remove a property only while a property of the object still has an expected value (`object.remove-at-if`, feature `object-remove-if`). A stored JavaScript or Python verb gets it when it is deployed again.
+- On PostgreSQL, a server whose event connection was lost for a moment delivers the stored events it missed once it is connected again. They could wait until the next stored event.
 - An event stream with `?scope=subtree` ends when an admin reset clears the topic while the stream opens, so the client connects again. It could stay open without the topic's own events.
 
 ### Changed since v0.1.0-rc.4

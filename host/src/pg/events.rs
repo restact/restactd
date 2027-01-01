@@ -96,8 +96,9 @@ impl PgEventTransport {
 
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
     /// new `event_log` rows onto `event_bus` (`publish_local`). Reconnects on error and
-    /// catches up via the `seq > last_seen` drain (covers the reconnect gap), so a
-    /// missed notification never drops an event from a still-connected node. The same
+    /// catches up via the `seq > last_seen` drain (covers the reconnect gap, also when the
+    /// driver reconnects by itself), so a missed notification never drops an event from a
+    /// still-connected node. The same
     /// session hears the ephemeral events, which nothing catches up (ADR-0233 D8).
     pub(crate) fn spawn_listener(&self, event_bus: Arc<EventBus>) {
         let pool = self.backend.pool();
@@ -133,13 +134,24 @@ impl PgEventTransport {
                 deliver_since(&pool, &bus, &mut last_seen).await;
                 drop(bus);
                 loop {
-                    let received = listener.recv().await;
+                    let received = listener.try_recv().await;
                     let Some(bus) = event_bus.upgrade() else { return };
                     match received {
+                        // The driver lost the connection, reconnected and re-LISTENed on its own: what was
+                        // notified in the gap is gone.
+                        Ok(None) => {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "event LISTEN connection re-established; catching up"
+                            );
+                            deliver_since(&pool, &bus, &mut last_seen).await;
+                        }
                         // Drain all new rows (not just this seq) — idempotent + covers
                         // any notification coalescing/loss.
-                        Ok(n) if n.channel() != EPHEMERAL_CHANNEL => deliver_since(&pool, &bus, &mut last_seen).await,
-                        Ok(n) => match ephemeral_event(n.payload()) {
+                        Ok(Some(n)) if n.channel() != EPHEMERAL_CHANNEL => {
+                            deliver_since(&pool, &bus, &mut last_seen).await
+                        }
+                        Ok(Some(n)) => match ephemeral_event(n.payload()) {
                             Some(ev) => bus.publish_local_ephemeral(ev),
                             None => tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_STORE_PG,
