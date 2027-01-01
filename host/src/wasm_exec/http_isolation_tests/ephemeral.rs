@@ -204,13 +204,16 @@ fn recreate(r: &Rig, topic: &str) {
     r.seed(topic, None);
 }
 
+/// Something done to a topic while a worker runs.
+type Change = fn(&Rig, &str);
+
 /// A change of who may read the topic, or its deletion, that lands after the server reserved the run's number and
 /// before the worker starts: the event is dropped and no gap says so. A topic that did not change keeps its event, and
 /// a run that starts after the change delivers.
 #[test]
 fn a_workers_ephemeral_event_is_dropped_across_a_policy_change_or_a_deletion() {
     for http in [false, true] {
-        let changes: [(&str, fn(&Rig, &str)); 2] = [("$policy", policy_change), ("deletion", recreate)];
+        let changes: [(&str, Change); 2] = [("$policy", policy_change), ("deletion", recreate)];
         for (change, apply) in changes {
             let what = format!("{change}, http {http}");
             let r = Rig::held(Be::Proc, "conditional");

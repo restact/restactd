@@ -237,6 +237,7 @@ mod event_to_sse_frame_tests {
 ///
 /// `ephemeral` (ADR-0233, `?ephemeral=1`) also merges in `topic`'s own ephemeral events, from now on and with no
 /// `id:`. One the gate refuses is left out with no `gap`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sse_subscribe(
     state: &Arc<AppState>,
     topic: &str,

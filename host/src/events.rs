@@ -1525,7 +1525,7 @@ impl EventBus {
     }
 
     /// An ephemeral event the shared log numbered, for this node's streams (PostgreSQL's listen loop).
-    #[cfg(any(test, feature = "postgres"))]
+    #[cfg(feature = "postgres")]
     pub fn publish_local_ephemeral(&self, ev: Event) {
         self.send_ephemeral(ev, false, None);
     }
