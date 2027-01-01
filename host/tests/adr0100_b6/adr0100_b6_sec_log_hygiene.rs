@@ -715,6 +715,8 @@ fn assert_refused_at_the_call_and_unlogged(
 // A new path may hold no control character (ADR-0234), so a pin that needs one stored puts it into the
 // store directly. Every rule but creation still applies to it.
 
+/// The store keeps a `$policy` as JSON text, so the files written here do too.
+///
 /// A stored object with neither `$owner` nor `$policy`: a write to it meets the creation gate.
 const UNOWNED: &[u8] = br#"{"a":"b"}"#;
 /// `FORGED_PATH_RAW` as a JSON problem body spells it.
@@ -801,7 +803,7 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     write_state_file(
         &host.data_dir,
         FORGED_PATH_RAW,
-        br#"{"$owner":"alice","$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+        br#"{"$owner":"alice","$policy":"{\"inherit\":true,\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}"}"#,
     );
     write_state_file(&host.data_dir, &format!("{FORGED_PATH_RAW}/c"), UNOWNED);
     assert_eq!(
@@ -1016,7 +1018,7 @@ fn hook_over_quota(owner: &str, raw_path: &str, stored: Option<&str>) -> String 
         201
     );
     if let Some(path) = stored {
-        write_state_file(&host.data_dir, path, br#"{"$owner":"writer","$policy":{"read":["public"]},"a":"a"}"#);
+        write_state_file(&host.data_dir, path, br#"{"$owner":"writer","$policy":"{\"read\":[\"public\"]}","a":"a"}"#);
     }
     // The hook runs as its registrant, who must be able to read the object.
     let body = r#"{"a":"b","$policy":{"read":["public"]}}"#;
