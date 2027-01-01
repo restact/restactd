@@ -595,6 +595,7 @@ async fn a_plain_get_and_head_take_no_parameter() {
             ("raw=1", "raw"),
             ("after=1", "after"),
             ("scope=subtree", "scope"),
+            ("ephemeral=1", "ephemeral"),
             ("Meta=policy", "Meta"),
         ] {
             let what = format!("[{}] ?{q}", be.name);
@@ -748,14 +749,21 @@ async fn a_meta_read_takes_only_its_own_names() {
 }
 
 #[tokio::test]
-async fn an_event_stream_takes_only_scope_and_after() {
+async fn an_event_stream_takes_only_scope_after_and_ephemeral() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
         let hidden = fx.hidden("hid1").await;
         let readable = fx.readable("pub1").await;
         let absent = fx.p("abs1");
-        for q in ["after=1&scope=subtree", "scope=bogus", "after=1&after=2"] {
+        for q in [
+            "after=1&scope=subtree",
+            "scope=bogus",
+            "after=1&after=2",
+            "ephemeral=1",
+            "ephemeral=0",
+            "after=1&scope=subtree&ephemeral=1",
+        ] {
             let r = fx.sse(&format!("{readable}?{q}"), &fx.alice).await;
             assert_eq!(r.status, StatusCode::OK, "[{}] ?{q}: {}", be.name, r.body);
             let ct = r.header("content-type").unwrap_or_default();
@@ -773,14 +781,14 @@ async fn an_event_stream_takes_only_scope_and_after() {
     }
 }
 
-/// With events off the request is a plain `GET`, which takes neither stream name.
+/// With events off the request is a plain `GET`, which takes none of the stream's names.
 #[tokio::test]
 async fn with_events_off_a_stream_request_is_a_plain_get() {
     for be in backends() {
         let fx = Fx::new(be.store.clone(), Cfg { events_off: true, ..Cfg::default() });
         let _s = be.scratch(&fx.root);
         let hidden = fx.hidden("hid1").await;
-        for q in ["after=1", "scope=subtree"] {
+        for q in ["after=1", "scope=subtree", "ephemeral=1"] {
             let name = q.split('=').next().unwrap_or("");
             assert_names(&fx.sse(&format!("{hidden}?{q}"), &fx.alice).await, name, &format!("[{}] ?{q}", be.name));
             let r = fx.sse(&format!("{hidden}?{q}"), &fx.bob).await;
@@ -821,6 +829,7 @@ async fn the_listing_takes_only_its_six_names() {
             ("input=x", "input"),
             ("pagesize=1", "pagesize"),
             ("after=1", "after"),
+            ("ephemeral=1", "ephemeral"),
             ("access_token=s3cr3t-tok", "access_token"),
             ("_=1", "_"),
         ] {
