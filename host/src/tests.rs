@@ -242,6 +242,9 @@ pub(crate) mod fenced_record_tests;
 pub(crate) mod grants_exchange_tests;
 #[cfg(test)]
 pub(crate) mod grants_tests;
+/// A write of a property some readers do not see is an event like any other.
+#[cfg(test)]
+pub(crate) mod hidden_write_event_tests;
 /// restact#984: a hook runs the definition its authority was resolved from.
 #[cfg(test)]
 pub(crate) mod hook_definition_tests;

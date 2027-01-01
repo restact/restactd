@@ -18,7 +18,7 @@ egress-test.sh 124 1
 http-verbs-test.sh 530 16
 isolation-test.sh 136 5
 lent-authority-test.sh 331 2
-lifecycle-test.sh 190 6
+lifecycle-test.sh 236 7
 llm-test.sh 22 0
 native-test.sh 120 2
 object-binding-test.sh 501 9
@@ -26,7 +26,7 @@ object-delete-test.sh 167 8
 oidc-test.sh 36 0
 pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
-postgres-test.sh 802 9
+postgres-test.sh 820 9
 publish-policy-test.sh 351 2
 py-parity-test.sh 348 2
 query-test.sh 360 5
