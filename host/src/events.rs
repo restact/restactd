@@ -926,10 +926,18 @@ struct PendingMarks {
     paths: Vec<String>,
 }
 
-/// A captured publish: `(topic, name, data, by_verb, read_set)`. `read_set` is the encoded pre-delete read set
-/// of an `onDelete` (ADR-0159) and absent for every other event.
+/// A captured publish: `(topic, name, data, by_verb, read_set, ephemeral)`. `read_set` is the encoded pre-delete
+/// read set of an `onDelete` (ADR-0159) and absent for every other event. `ephemeral` marks a `publish-ephemeral`
+/// (ADR-0233 D9) and is left off the wire when false, so a kept event's bytes do not change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CapturedEvent(pub String, pub String, pub String, pub bool, #[serde(default)] pub Option<String>);
+pub struct CapturedEvent(
+    pub String,
+    pub String,
+    pub String,
+    pub bool,
+    #[serde(default)] pub Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bool,
+);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
@@ -1204,14 +1212,19 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
+        ephemeral: bool,
         who: std::sync::Arc<crate::policy::Publishing>,
     ) {
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             self.held.lock_safe().push((cap.len(), who));
-            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None));
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None, ephemeral));
             return;
         }
-        self.publish_by_verb(topic, name, data);
+        if ephemeral {
+            self.publish_ephemeral(topic, name, data, None);
+        } else {
+            self.publish_by_verb(topic, name, data);
+        }
     }
 
     /// Drop each held event `admits` refuses, before the capture is drained.
@@ -1306,7 +1319,7 @@ impl EventBus {
         // descendants of a marked anchor, whose pending tombstone fails closed (ADR-0180).
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             let read_set = pre_delete_read.as_deref().map(|s| s.encode().to_string());
-            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set));
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set, false));
             return (
                 Event {
                     seq: 0,
@@ -1460,10 +1473,14 @@ impl EventBus {
     }
 
     /// Send an event to the streams open on `topic` and keep it nowhere (ADR-0233): no ring, log, gap, subscription
-    /// or hook. With a mark, one whose topic was deleted after it is dropped.
+    /// or hook. With a mark, one whose topic was deleted after it is dropped. A worker hands it to its parent.
     pub fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) {
-        // Neither a worker's capture nor the shared log carries one, and it must never arrive as a kept event.
-        if self.is_capturing() || self.transport.get().is_some() {
+        if let Some(cap) = self.capture.lock_safe().as_mut() {
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None, true));
+            return;
+        }
+        // The shared log carries none, and it must never arrive as a kept event.
+        if self.transport.get().is_some() {
             return;
         }
         {
@@ -2157,7 +2174,7 @@ mod tests {
         assert!(cbus.subscribe("rooms/1", 0).0.is_empty(), "capture mode must not populate ring");
         let drained = cbus.drain_captured();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None));
+        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None, false));
         cbus.start_capture();
         cbus.publish_by_verb("rooms/4", "say", "v");
         assert!(cbus.drain_captured()[0].3, "verb publish recorded as verb's");
