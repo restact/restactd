@@ -1443,7 +1443,8 @@ async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
                 *before.lock().unwrap() = Some(fx.trace(&gone).await);
             })
             .await;
-        assert!(matches!(res, Err(InvokeError::Forbidden(_))), "[{n}] the refused removal ends the call: {res:?}");
+        let refused = crate::http_util::invoke_error_parts(res.expect_err("the refused removal ends the call"));
+        assert_eq!((refused.0, refused.1.as_str()), (StatusCode::FORBIDDEN, "forbidden"), "[{n}] {}", refused.2);
         assert_eq!(fx.members(&gone).await, json!({"a":"1","k":"v0"}), "[{n}] nothing was removed");
         assert_eq!(
             Some(fx.trace(&gone).await),
