@@ -68,6 +68,8 @@ fn base_cmd(data: &std::path::Path, isolation: bool, env: &[(&str, &str)]) -> Co
         "RESTACT_OIDC_JWKS_URL",
         "RESTACT_OIDC_AUDIENCE",
         "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_ROLES_CLAIM",
+        "RESTACT_OIDC_GROUPS_CLAIM",
         "RESTACT_MCP",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_EXTERNAL_SUBJECT_ALLOW",

@@ -247,9 +247,9 @@ pub enum Subject {
     Owner,
     /// A specific token subject (`sub:` claim).
     Sub(String),
-    /// A role the token carries (`roles` claim).
+    /// A role the token carries (`roles` claim, or the one the operator names for OIDC).
     Role(String),
-    /// A group the token carries (`groups` claim / trusted groups header).
+    /// A group the token carries (`groups` claim, or the one the operator names for OIDC / trusted groups header).
     Group(String),
     /// An OAuth scope the token carries (`scope` claim).
     Scope(String),

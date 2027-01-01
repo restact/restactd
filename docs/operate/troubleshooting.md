@@ -163,6 +163,7 @@ If an authentication setting is invalid, the host stops before serving requests.
 
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
+- `RESTACT_OIDC_ROLES_CLAIM` or `RESTACT_OIDC_GROUPS_CLAIM` is blank, has white space at an end, holds a control character, is a malformed JSON Pointer, or names a claim with its own meaning, such as `sub` or `scope`.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
 - `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 48`.
 - `RESTACT_JWT_SECRET` is `replace-with-at-least-32-random-bytes`, the example value from the docs, which anyone can read. The message reads `RESTACT_JWT_SECRET is a published example value`. `restactd token mint` refuses it too. Generate a secret with `openssl rand -base64 48`.
