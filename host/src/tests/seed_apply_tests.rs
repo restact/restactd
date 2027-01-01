@@ -31,6 +31,9 @@ use crate::tests::wasi_wall_tests::wait_opts;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 use crate::write_rules::WriteRules;
 
+#[path = "property_max_bytes_seed_tests.rs"]
+mod max_bytes;
+
 // ------------------------------------------------------------------------------------------ rig
 
 pub(super) type Stop = Mutex<Option<Box<dyn FnOnce() + Send>>>;

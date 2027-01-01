@@ -110,6 +110,59 @@ async fn cells(atomic: bool) {
     }
 }
 
+/// `own` takes at most `max` bytes; the limit is lowered while a worker runs.
+async fn limit_cells(atomic: bool) {
+    let (Some(probe), Some(runner)) = (guest::have_probe(), guest::have_runner()) else { return };
+    if std::env::var_os("RESTACT_DATABASE_URL").is_some() {
+        crate::tests::require_artifact::skip("process isolation with RESTACT_DATABASE_URL set");
+        return;
+    }
+    let cfg = guest::Cfg { atomic, ..Default::default() };
+    let lanes = guest::lanes(&probe, &runner, true, cfg).await;
+    assert!(!lanes.is_empty(), "the host binary that runs as the worker was not built");
+    for (name, fx) in lanes {
+        let limit = |max: u64| {
+            let acl = json!({ "read": ["public"], "write": ["public"] });
+            json!([{ "name": "own", "acl": acl, "maxBytes": max }])
+        };
+        deploy(&fx, &name, "keep", "", r#"function invoke(i){ return "ok"; }"#).await;
+        put_props(&fx, &name, limit(6)).await;
+        deploy(&fx, &name, "meet", "&calls=*:run", MEET).await;
+        let (other, flag) = (fx.p("m"), fx.p("flag"));
+        fx.seed(&other, &owner_only(), json!({ "x": "1" })).await;
+        fx.seed(&flag, &owner_only(), json!({ "x": "1" })).await;
+        let path = format!("{other}:meet");
+        let call = fx.call("POST", &path, Some(&fx.alice), Some("text/plain"), flag.clone().into_bytes());
+        let change = async {
+            let until = Instant::now() + Duration::from_secs(25);
+            while !fx.attrs(&flag).contains_key("started") {
+                assert!(Instant::now() < until, "[{name}] the call never got to the flag");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            put_props(&fx, &name, limit(3)).await;
+            fx.seed(&flag, &owner_only(), json!({ "go": "1" })).await;
+        };
+        let (r, ()) = tokio::join!(call, change);
+        assert_eq!(r.status, StatusCode::OK, "[{name}] the limit the worker loaded: {}", r.text);
+        assert_eq!(fx.attrs(&other).get("own"), Some(&json!("during")), "[{name}] stored");
+
+        let lines = fx.run(Some(&fx.alice), "run", &other, "set own during\nset own abc").await;
+        let codes: Vec<String> = lines.iter().map(|l| guest::split(l).0).collect();
+        assert_eq!(codes, ["object-too-large", "ok"], "[{name}] the next call follows the new limit");
+        assert_eq!(fx.attrs(&other).get("own"), Some(&json!("abc")), "[{name}] stored");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_follows_the_limit_it_loaded() {
+    limit_cells(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_of_the_atomic_level_follows_the_limit_it_loaded() {
+    limit_cells(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_follows_the_declarations_it_loaded() {
     cells(false).await;
