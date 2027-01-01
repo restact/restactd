@@ -43,8 +43,14 @@ the route is free. An existing verb at that route (an empty segment is refused `
 replacement) gives `412 precondition-failed` and nothing changes, or the replacement's `401`/`403`
 if you could not have replaced it; of concurrent create-only deploys at most one wins (on PostgreSQL across all nodes, via a cluster-wide
 lock; a failed re-read of the route answers `503` and writes nothing).
-Any other `If-None-Match`, or an `If-Match`, on this endpoint is `400`. Without the feature the
+Any other `If-None-Match` on this endpoint is `400`. Without the feature the
 header is ignored, so check discovery first.
+
+**Replace only what you read** (feature `verb-conditional-deployment`): a redeploy states every option again, so it
+can undo a change made since you read the verb. Take `deploymentTag` (quotes included) from `GET …/meta` or the last
+`201` and send it in `If-Match`. A stale tag is `412` and nothing changes: read `…/meta` again, redo the edit, retry.
+`If-Match: *` replaces but never creates; no verb of its own at the route is `412`. The code `ETag` is a different tag
+and is `412` here. `exec` with `If-Match`, or both preconditions, is `400`. Without the feature any `If-Match` here is `400`.
 
 **Is this endpoint there?** A host advertising `verb-reference-deployment` (ADR-0108) accepts
 `POST /act/modules` as documented here. Older hosts accept it without advertising it, so you may
@@ -55,11 +61,11 @@ not accept deployment this way, and do not retry.
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (an unrecognised query parameter, `request_headers`/`http_produces`/`redirects` without `http=true`, a header name outside the ceiling, named in `detail`; unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, `calls` over 256 entries, an entry over `RESTACT_MAX_ROUTE_BYTES` or one no call can match, `produces` over 256 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (an unrecognised query parameter, `request_headers`/`http_produces`/`redirects` without `http=true`, a header name outside the ceiling, named in `detail`; unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, an `If-None-Match` other than `*`, a malformed `If-Match`, `If-Match` with `If-None-Match` or with `exec`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, `calls` over 256 entries, an entry over `RESTACT_MAX_ROUTE_BYTES` or one no call can match, `produces` over 256 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `400` | `verify` refused: not an action, a pattern route, a reserved accessor or lifecycle leaf, `redirects` other than none, an anonymous owner, `exec` not public, no `http=true`, `requires=object-cas` on any HTTP verb, `llm` granted (deploy a receiver with `llm=deny`), or `verify=none` on an owner-run verb without `runs_as`; `403` `secret-denied`, `secret-not-bound` or `secret-too-short` for the secret (see `references/verifiers.md`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object, or an owner the object's `$policy.write` leaves out (`strict`); or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
-| `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
+| `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`), or an `If-Match` that is not the verb's current `deploymentTag` (feature `verb-conditional-deployment`) |
 | `409` | object-binding `strict`: the target object doesn't exist, or it isn't yours and you may not read it (a redeploy or a rollback that the verb's rules refuse you gets this too) — `PUT /act/<obj>` first |
 | `413` | module/source over the size cap (`payload-too-large`) |
 | `415` | `unsupported-language` — no runner registered for the language in `lang` or the `Content-Type`, or the upload has neither |

@@ -430,12 +430,11 @@ fn a_repair_refused_by_a_later_gate_changes_no_row_and_the_next_one_succeeds() {
             let route = "rl1:go";
             let back = lost_verb(&fs, &a, &b, route, loss, false);
             let label = format!("{op:?} {loss:?} stale tag");
-            // A deploy takes no If-Match at all; the others compare it with the stored code's tag.
-            let want = if matches!(op, Op::Post) { StatusCode::BAD_REQUEST } else { StatusCode::PRECONDITION_FAILED };
+            // A deploy compares it with the deployment tag, the others with the stored code's tag.
             let (row, before) = (row_json(&a, route), fs.injected());
             let r = run_bearer(&b.st, &token("alice"), op, route, &back, &[("if-match", "\"stale\"")]);
             assert!(fs.injected() > before, "{label}: B never read the lost code");
-            assert_eq!(r.status, want, "{label}: {}", r.body);
+            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{label}: {}", r.body);
             assert_eq!(row_json(&a, route), row, "{label}: the refused write changed the row");
             assert_owner_repairs(&b.st, &a, op, route, &back, &label);
         }

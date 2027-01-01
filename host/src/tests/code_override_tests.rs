@@ -757,6 +757,9 @@ async fn the_201_carries_etag_location_and_the_deployment_body() {
         let keys =
             |r: &Resp| -> Vec<String> { r.json.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default() };
         assert_eq!(keys(&r), keys(&post), "{} / {}", r.text, post.text);
+        let meta = w.req("GET", &format!("/act/{}/meta", enc(&route)), Some(&bt), None).await;
+        assert!(r.json["deploymentTag"].is_string(), "{}", r.text);
+        assert_eq!(r.json["deploymentTag"], meta.json["deploymentTag"], "{} / {}", r.text, meta.text);
         assert_eq!(r.json["verb"], route.as_str());
     });
 }
