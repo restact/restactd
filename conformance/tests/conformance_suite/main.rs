@@ -8,6 +8,7 @@ mod binding_default;
 mod coupled_grantee;
 mod dot_segments;
 mod draft_rule_checks;
+mod hidden_characters;
 mod listing_checks;
 mod prefix_checks;
 mod read_tier;
