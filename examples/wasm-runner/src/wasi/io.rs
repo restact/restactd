@@ -6,7 +6,10 @@ use wasmtime::component::{Linker, Resource, WasmList};
 use wasmtime::{AsContextMut, StoreContextMut};
 
 use super::bindings::wasi::io::{error, poll, streams};
-use super::{outer, Deadline, InertWasi, InputStream, IoError, OutputStream, Pollable, MAX_BLOCKING_WRITE, MAX_POLL_LIST, MAX_STREAM_WRITE};
+use super::{
+    outer, Deadline, InertWasi, InputStream, IoError, OutputStream, Pollable, MAX_BLOCKING_WRITE, MAX_POLL_LIST,
+    MAX_STREAM_WRITE,
+};
 use super::{refused, VERSION};
 
 type Written = wasmtime::Result<Result<(), streams::StreamError>>;
@@ -93,7 +96,11 @@ fn poll_list(w: &mut InertWasi, list: &[Resource<Pollable>]) -> wasmtime::Result
     debug_assert_eq!(waits.len(), groups.len());
     let mut out = Vec::new();
     for j in outer::poll(&waits)? {
-        out.extend_from_slice(groups.get(usize::try_from(j)?).ok_or_else(|| wasmtime::Error::msg("the host's poll named a pollable not in the list"))?);
+        out.extend_from_slice(
+            groups
+                .get(usize::try_from(j)?)
+                .ok_or_else(|| wasmtime::Error::msg("the host's poll named a pollable not in the list"))?,
+        );
     }
     Ok(out)
 }
@@ -104,13 +111,21 @@ impl streams::HostInputStream for InertWasi {
     fn read(&mut self, _: Resource<InputStream>, _: u64) -> wasmtime::Result<Result<Vec<u8>, streams::StreamError>> {
         Ok(Err(streams::StreamError::Closed))
     }
-    fn blocking_read(&mut self, _: Resource<InputStream>, _: u64) -> wasmtime::Result<Result<Vec<u8>, streams::StreamError>> {
+    fn blocking_read(
+        &mut self,
+        _: Resource<InputStream>,
+        _: u64,
+    ) -> wasmtime::Result<Result<Vec<u8>, streams::StreamError>> {
         Ok(Err(streams::StreamError::Closed))
     }
     fn skip(&mut self, _: Resource<InputStream>, _: u64) -> wasmtime::Result<Result<u64, streams::StreamError>> {
         Ok(Err(streams::StreamError::Closed))
     }
-    fn blocking_skip(&mut self, _: Resource<InputStream>, _: u64) -> wasmtime::Result<Result<u64, streams::StreamError>> {
+    fn blocking_skip(
+        &mut self,
+        _: Resource<InputStream>,
+        _: u64,
+    ) -> wasmtime::Result<Result<u64, streams::StreamError>> {
         Ok(Err(streams::StreamError::Closed))
     }
     fn subscribe(&mut self, rep: Resource<InputStream>) -> wasmtime::Result<Resource<Pollable>> {
@@ -159,10 +174,20 @@ impl streams::HostOutputStream for InertWasi {
         Ok(Ok(()))
     }
     // The only input stream is at end-of-file, so a splice from it has nothing to move.
-    fn splice(&mut self, _: Resource<OutputStream>, _: Resource<InputStream>, len: u64) -> wasmtime::Result<Result<u64, streams::StreamError>> {
+    fn splice(
+        &mut self,
+        _: Resource<OutputStream>,
+        _: Resource<InputStream>,
+        len: u64,
+    ) -> wasmtime::Result<Result<u64, streams::StreamError>> {
         Ok(if len == 0 { Ok(0) } else { Err(streams::StreamError::Closed) })
     }
-    fn blocking_splice(&mut self, _: Resource<OutputStream>, _: Resource<InputStream>, len: u64) -> wasmtime::Result<Result<u64, streams::StreamError>> {
+    fn blocking_splice(
+        &mut self,
+        _: Resource<OutputStream>,
+        _: Resource<InputStream>,
+        len: u64,
+    ) -> wasmtime::Result<Result<u64, streams::StreamError>> {
         Ok(if len == 0 { Ok(0) } else { Err(streams::StreamError::Closed) })
     }
     fn drop(&mut self, rep: Resource<OutputStream>) -> wasmtime::Result<()> {
@@ -173,12 +198,17 @@ impl streams::HostOutputStream for InertWasi {
 
 /// Re-define the calls whose argument is a guest-sized list so the length is checked before the list is
 /// lifted into the runner's own memory; the typed trait methods above would lift it first.
-pub fn shadow_list_calls<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> &mut InertWasi) -> wasmtime::Result<()> {
+pub fn shadow_list_calls<T: 'static>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut InertWasi,
+) -> wasmtime::Result<()> {
     linker.allow_shadowing(true);
     let mut streams = linker.instance(&format!("wasi:io/streams@{VERSION}"))?;
     streams.func_wrap(
         "[method]output-stream.write",
-        |c: StoreContextMut<'_, T>, (_, list): (Resource<OutputStream>, WasmList<u8>)| -> wasmtime::Result<(Result<(), streams::StreamError>,)> {
+        |c: StoreContextMut<'_, T>,
+         (_, list): (Resource<OutputStream>, WasmList<u8>)|
+         -> wasmtime::Result<(Result<(), streams::StreamError>,)> {
             let _ = c;
             over("output-stream.write", list.len() as u64, MAX_STREAM_WRITE)?;
             Ok((Ok(()),))
@@ -186,7 +216,9 @@ pub fn shadow_list_calls<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> 
     )?;
     streams.func_wrap(
         "[method]output-stream.blocking-write-and-flush",
-        |c: StoreContextMut<'_, T>, (_, list): (Resource<OutputStream>, WasmList<u8>)| -> wasmtime::Result<(Result<(), streams::StreamError>,)> {
+        |c: StoreContextMut<'_, T>,
+         (_, list): (Resource<OutputStream>, WasmList<u8>)|
+         -> wasmtime::Result<(Result<(), streams::StreamError>,)> {
             let _ = c;
             over("output-stream.blocking-write-and-flush", list.len() as u64, MAX_BLOCKING_WRITE)?;
             Ok((Ok(()),))
@@ -195,7 +227,9 @@ pub fn shadow_list_calls<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> 
     let mut polls = linker.instance(&format!("wasi:io/poll@{VERSION}"))?;
     polls.func_wrap(
         "poll",
-        move |mut c: StoreContextMut<'_, T>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
+        move |mut c: StoreContextMut<'_, T>,
+              (list,): (WasmList<Resource<Pollable>>,)|
+              -> wasmtime::Result<(Vec<u32>,)> {
             poll_cap(list.len())?;
             let mut v = Vec::with_capacity(list.len());
             for p in list.iter(c.as_context_mut())? {
@@ -237,7 +271,11 @@ mod tests {
         let ready = w.subscribe_stream(&stream).unwrap();
         let one = |r: &Resource<Pollable>| Resource::<Pollable>::new_borrow(r.rep());
         assert_eq!(poll_list(&mut w, &[one(&fresh), one(&ready)]).unwrap(), [1], "only the ready one answers");
-        assert_eq!(poll_list(&mut w, &[one(&fresh)]).unwrap(), [0], "a zero that has yielded is ready on the next poll");
+        assert_eq!(
+            poll_list(&mut w, &[one(&fresh)]).unwrap(),
+            [0],
+            "a zero that has yielded is ready on the next poll"
+        );
     }
 
     // A pair run cannot tell this refusal from the handle cap's, which the lift reaches at the same

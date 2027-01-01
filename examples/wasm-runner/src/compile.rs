@@ -1,10 +1,10 @@
 //! `FRAME_VALIDATE`, in order: size, restactd's compiled-unit count and instance cap, section walk, import
 //! allowlist (before any compile), compile, restactd's pool limits (`pool_parity.rs`), world check, the imported-function list, then serialize and hash.
 use sha2::{Digest, Sha256};
-use wasmtime::component::{Component, types::ComponentItem};
+use wasmtime::component::{types::ComponentItem, Component};
 
-use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
 use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, COMPILE_MEMORY, INTERNAL, INVALID_COMPONENT};
+use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 use crate::policy;
@@ -32,7 +32,9 @@ fn or_memory(e: wasmtime::Error, otherwise: impl FnOnce(wasmtime::Error) -> Fail
 
 /// restactd's `unlinked_import`: the instance (and member) Wasmtime's linker error names.
 fn unlinked_import(text: &str) -> String {
-    let quoted = |after: &str| text.find(after).and_then(|i| text[i + after.len()..].strip_prefix(" `")?.split('`').next()).map(str::to_string);
+    let quoted = |after: &str| {
+        text.find(after).and_then(|i| text[i + after.len()..].strip_prefix(" `")?.split('`').next()).map(str::to_string)
+    };
     match quoted("component imports instance") {
         Some(iface) => match quoted("instance export") {
             Some(f) => format!("{iface} (function '{f}')"),
@@ -48,7 +50,11 @@ fn unlinked_import(text: &str) -> String {
 ///
 /// The walk and Wasmtime's type name imports independently; if they disagree on an instance the
 /// list could omit a callable function, so any mismatch is refused.
-fn imported_functions(engine: &wasmtime::Engine, component: &Component, import_order: &[&str]) -> Result<Vec<String>, Failure> {
+fn imported_functions(
+    engine: &wasmtime::Engine,
+    component: &Component,
+    import_order: &[&str],
+) -> Result<Vec<String>, Failure> {
     let ty = component.component_type();
     let mut all = Vec::new();
     let mut instances = std::collections::HashMap::new();
@@ -81,7 +87,10 @@ fn names_agree(walked: &[&str], typed: &[&str], typed_instances: &[&str]) -> boo
 
 pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     if bytes.len() > MAX_COMPONENT_BYTES {
-        return Err(err(INVALID_COMPONENT, format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len())));
+        return Err(err(
+            INVALID_COMPONENT,
+            format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len()),
+        ));
     }
     // The count runs before anything else reads the upload, as restactd's deploy does.
     check_component_count(bytes, DEFAULT_MAX_COMPONENT_FUNCTIONS).map_err(|(_, e)| invalid(e))?;
@@ -105,10 +114,14 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     // naming the instance, a component without the world's `invoke` is `invalid-component`, as in
     // restactd's `link_check`.
     let linker = stub_host::world_linker(&engine).map_err(invalid)?;
-    let pre = linker.instantiate_pre(&component).map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
-    crate::inner::PluginObjectComposeEventLlmHttpHandlerPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
+    let pre = linker
+        .instantiate_pre(&component)
+        .map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
+    crate::inner::PluginObjectComposeEventLlmHttpHandlerPre::new(pre)
+        .map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
 
-    let functions = imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>())?;
+    let functions =
+        imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>())?;
     let artifact = component.serialize().map_err(compile_error)?;
     drop(component);
     let sha: [u8; 32] = Sha256::digest(&artifact).into();
@@ -194,7 +207,13 @@ mod count_tests {
     /// Not refused by the count; a later check may still refuse it.
     fn not_the_count(got: Result<Vec<u8>, Failure>) {
         if let Err(f) = got {
-            assert!(!f.message.contains("functions, types and trampolines") && !f.message.contains("nested component instances"), "{}: {}", f.code, f.message);
+            assert!(
+                !f.message.contains("functions, types and trampolines")
+                    && !f.message.contains("nested component instances"),
+                "{}: {}",
+                f.code,
+                f.message
+            );
         }
     }
 
@@ -213,10 +232,12 @@ mod count_tests {
     /// Every level instantiates the one below twice; the leaf has two canonical entries. Depth 10 is the root
     /// plus 2^11 - 1 instances, which is 2048.
     fn chain(depth: usize, extra_root: &str) -> String {
-        let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+        let leaf =
+            "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
         let mut w = format!("(component (component $m0 {leaf})");
         for k in 1..=depth {
-            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+            w +=
+                &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
         }
         w + &format!(" (instance (instantiate $m{depth})){extra_root})")
     }
@@ -235,27 +256,43 @@ mod count_tests {
 
     #[test]
     fn a_component_typed_import_is_refused_like_restactd() {
-        let wasm = wat::parse_str("(component (import \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
-        refused("invalid-component", "component declares a component-typed import; define nested components inside the component", validate(&wasm));
+        let wasm =
+            wat::parse_str("(component (import \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
+        refused(
+            "invalid-component",
+            "component declares a component-typed import; define nested components inside the component",
+            validate(&wasm),
+        );
     }
 
     #[test]
     fn an_instance_export_alias_of_a_component_is_refused_like_restactd() {
         let wasm = wat::parse_str("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
-        refused("invalid-component", "component aliases a component out of an instance; define nested components inside the component", validate(&wasm));
+        refused(
+            "invalid-component",
+            "component aliases a component out of an instance; define nested components inside the component",
+            validate(&wasm),
+        );
     }
 
     // The count runs before the import allowlist.
     #[test]
     fn the_count_outranks_a_disallowed_import() {
-        let w = funcs_component(50_000).replacen("(component ", "(component (import \"wasi:sockets/tcp@0.2.0\" (instance)) ", 1);
+        let w = funcs_component(50_000).replacen(
+            "(component ",
+            "(component (import \"wasi:sockets/tcp@0.2.0\" (instance)) ",
+            1,
+        );
         refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(w).expect("wat")));
     }
 
     // The count runs before Cranelift: this body parses but does not validate.
     #[test]
     fn the_count_outranks_a_body_that_fails_validation() {
-        let w = format!("(component (core module (type $t (func)){} (func (type $t) i32.const 1)))", " (func (type $t))".repeat(49_999));
+        let w = format!(
+            "(component (core module (type $t (func)){} (func (type $t) i32.const 1)))",
+            " (func (type $t))".repeat(49_999)
+        );
         let wasm = wat::parse_str(w).expect("wat");
         refused("invalid-component", UNITS_REFUSAL, validate(&wasm));
     }

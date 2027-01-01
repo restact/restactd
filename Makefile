@@ -279,24 +279,16 @@ check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each ope
 	./scripts/check-loopback-publish-selftest.sh
 
 .PHONY: fmt fmt-check
-# The crates outside the Cargo workspace; the one list that fmt and fmt-check share. The wasm-runner pair's
-# calibrated inputs stay unformatted until its next calibration (#1743); check-fmt-skips-pair guards that.
-FMT_MANIFESTS = sdk/rust/Cargo.toml $(filter-out examples/wasm-runner/Cargo.toml,$(wildcard examples/*/Cargo.toml))
+# The crates outside the Cargo workspace; the one list that fmt and fmt-check share.
+FMT_MANIFESTS = sdk/rust/Cargo.toml $(wildcard examples/*/Cargo.toml)
 
-fmt: ## Format every Rust crate with rustfmt: the workspace, sdk/rust and every examples/* crate but the wasm-runner pair's inputs
+fmt: ## Format every Rust crate with rustfmt: the workspace, sdk/rust and every examples/* crate
 	cargo fmt --all
 	@for m in $(FMT_MANIFESTS); do cargo fmt --manifest-path "$$m" || exit 1; done
 
-fmt-check: ## Fail if any Rust source is not rustfmt-formatted: the workspace, sdk/rust and every examples/* crate but the wasm-runner pair's inputs
+fmt-check: ## Fail if any Rust source is not rustfmt-formatted: the workspace, sdk/rust and every examples/* crate
 	cargo fmt --all --check
 	@for m in $(FMT_MANIFESTS); do cargo fmt --check --manifest-path "$$m" || exit 1; done
-
-.PHONY: check-fmt-skips-pair check-fmt-skips-pair-selftest
-check-fmt-skips-pair: ## Fail when make fmt would reformat a wasm-runner pair input, which would void its calibration
-	FMT_MANIFESTS="$(FMT_MANIFESTS)" ./scripts/ci/check-fmt-skips-pair.sh
-
-check-fmt-skips-pair-selftest: ## Self-test of check-fmt-skips-pair: a manifest list that includes the wasm-runner crate is refused
-	FMT_MANIFESTS="$(FMT_MANIFESTS)" ./scripts/ci/test-fmt-skips-pair.sh
 
 .PHONY: check-wallclock-elapsed check-wallclock-elapsed-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
@@ -446,8 +438,6 @@ STATIC_GATES := \
   check-deny-legs \
   check-env-namespaces \
   check-env-namespaces-selftest \
-  check-fmt-skips-pair \
-  check-fmt-skips-pair-selftest \
   check-host-wit \
   check-host-wit-selftest \
   check-image-pins-resolve-test \

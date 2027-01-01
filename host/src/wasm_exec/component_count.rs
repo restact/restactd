@@ -155,7 +155,9 @@ fn val_edge(v: &wasmparser::ComponentValType, ids: &[u32], edges: &mut Vec<u32>)
 /// Add one component type to `g` and return its node. An instance or component type is a node of its
 /// declaration count; its own declarations are walked for their core function types and function types.
 fn add_component_type(g: &mut TypeGraph, ids: &[u32], ct: &wasmparser::ComponentType<'_>, fixed: &mut u64) -> u32 {
-    use wasmparser::{ComponentDefinedType as D, ComponentType as T, ComponentTypeDeclaration as C, InstanceTypeDeclaration as I};
+    use wasmparser::{
+        ComponentDefinedType as D, ComponentType as T, ComponentTypeDeclaration as C, InstanceTypeDeclaration as I,
+    };
     let mut edges = Vec::new();
     match ct {
         T::Defined(d) => {
@@ -244,7 +246,8 @@ fn decl_alias(g: &mut TypeGraph, local: &mut Vec<u32>, a: &wasmparser::Component
     use wasmparser::{ComponentAlias, ComponentExternalKind, ComponentOuterAliasKind};
     if matches!(
         a,
-        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Type, .. } | ComponentAlias::Outer { kind: ComponentOuterAliasKind::Type, .. }
+        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Type, .. }
+            | ComponentAlias::Outer { kind: ComponentOuterAliasKind::Type, .. }
     ) {
         let n = g.leaf();
         local.push(n);
@@ -290,7 +293,9 @@ pub(crate) fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileU
         let Ok(payload) = payload else { break };
         match payload {
             Payload::Version { encoding, .. } => stack.push(match encoding {
-                Encoding::Component => Some(CompFrame { units: 0, instances: 1, comps: Vec::new(), types: Vec::new(), funcs: Vec::new() }),
+                Encoding::Component => {
+                    Some(CompFrame { units: 0, instances: 1, comps: Vec::new(), types: Vec::new(), funcs: Vec::new() })
+                }
                 Encoding::Module => None,
             }),
             Payload::End(_) => {
@@ -460,7 +465,13 @@ pub(crate) fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileU
 pub(crate) fn check_component_count(bytes: &[u8], limit: usize) -> std::result::Result<(), (bool, String)> {
     let c = count_compiled_units(bytes).map_err(|e| (true, e))?;
     if c.instances > MAX_COMPONENT_INSTANCES {
-        return Err((false, format!("component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}", c.instances)));
+        return Err((
+            false,
+            format!(
+                "component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}",
+                c.instances
+            ),
+        ));
     }
     if c.units > limit as u64 {
         return Err((false, format!("component compiles {} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)", c.units)));

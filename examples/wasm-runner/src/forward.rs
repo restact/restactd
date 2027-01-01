@@ -6,8 +6,8 @@
 use crate::codes::Handed;
 use crate::inner::rest_act::plugin::{event, host, identity, llm, object, request, response, types};
 use crate::rest_act::plugin::{
-    event as o_event, host as o_host, identity as o_identity, llm as o_llm, object as o_object,
-    request as o_request, response as o_response,
+    event as o_event, host as o_host, identity as o_identity, llm as o_llm, object as o_object, request as o_request,
+    response as o_response,
 };
 use crate::rest_act::plugin::{llm as ollm, object as oobj, types as otypes};
 
@@ -107,14 +107,27 @@ impl object::Host for ForwardHost {
     fn set_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Reply<()> {
         self.reply(o_object::set_at(&path, &name, &value_out(value)))
     }
-    fn set_at_if(&mut self, path: String, name: String, value: object::PropertyValue, expected: Option<object::PropertyValue>) -> Reply<()> {
+    fn set_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: object::PropertyValue,
+        expected: Option<object::PropertyValue>,
+    ) -> Reply<()> {
         let expected = expected.map(value_out);
         self.reply(o_object::set_at_if(&path, &name, &value_out(value), expected.as_ref()))
     }
     fn update_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Reply<()> {
         self.reply(o_object::update_at(&path, &name, &value_out(value)))
     }
-    fn update_at_if(&mut self, path: String, name: String, value: object::PropertyValue, expected: Option<object::PropertyValue>, compare: Option<String>) -> Reply<()> {
+    fn update_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: object::PropertyValue,
+        expected: Option<object::PropertyValue>,
+        compare: Option<String>,
+    ) -> Reply<()> {
         let expected = expected.map(value_out);
         self.reply(o_object::update_at_if(&path, &name, &value_out(value), expected.as_ref(), compare.as_deref()))
     }
@@ -170,7 +183,14 @@ impl object::Host for ForwardHost {
         cursor: Option<object::QueryCursor>,
     ) -> wasmtime::Result<object::QueryPage> {
         let cursor = cursor.map(cursor_out);
-        let page = o_object::query(&prefix, order_by.as_deref(), descending, predicate.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), limit, cursor.as_ref());
+        let page = o_object::query(
+            &prefix,
+            order_by.as_deref(),
+            descending,
+            predicate.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+            limit,
+            cursor.as_ref(),
+        );
         Ok(page_in(page))
     }
     fn query_select(
@@ -185,7 +205,15 @@ impl object::Host for ForwardHost {
     ) -> wasmtime::Result<object::QueryPage> {
         let cursor = cursor.map(cursor_out);
         let predicate = predicate.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-        Ok(page_in(o_object::query_select(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref(), &properties)))
+        Ok(page_in(o_object::query_select(
+            &prefix,
+            order_by.as_deref(),
+            descending,
+            predicate,
+            limit,
+            cursor.as_ref(),
+            &properties,
+        )))
     }
 }
 

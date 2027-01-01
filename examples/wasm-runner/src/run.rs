@@ -7,8 +7,8 @@ use wasmtime::{Engine, Store, Trap};
 use crate::artifact;
 use crate::codes::{self, err, Failure, Handed, CPU_BUDGET, INTERNAL, MEMORY_LIMIT, TRAP};
 use crate::config;
-use crate::frame;
 use crate::forward::ForwardHost;
+use crate::frame;
 use crate::fuel;
 use crate::inner::rest_act::plugin::{event, host, identity, llm, object, request, response, types};
 use crate::inner::PluginObjectComposeEventLlmHttpHandler;
@@ -74,9 +74,16 @@ pub fn run(mut frame: Vec<u8>, input_at: usize, http: bool) -> Result<Vec<u8>, F
     // The host chose the mode, so an HTTP artifact in a plain frame is the host's mistake, not the verb's.
     // Refusing here keeps it from surfacing as a verb trap at instantiate.
     if !http {
-        let declared = component.component_type().imports(&engine).map(|(name, _)| name.to_string()).find(|n| policy::is_http_interface(n));
+        let declared = component
+            .component_type()
+            .imports(&engine)
+            .map(|(name, _)| name.to_string())
+            .find(|n| policy::is_http_interface(n));
         if let Some(name) = declared {
-            return Err(err(INTERNAL, codes::cut(format!("the artifact imports '{name}', which runs only in an HTTP frame (mode 0x03)"))));
+            return Err(err(
+                INTERNAL,
+                codes::cut(format!("the artifact imports '{name}', which runs only in an HTTP frame (mode 0x03)")),
+            ));
         }
     }
     let (grant, memory) = (header.fuel, header.memory);
@@ -85,7 +92,14 @@ pub fn run(mut frame: Vec<u8>, input_at: usize, http: bool) -> Result<Vec<u8>, F
     let input = frame;
 
     let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
-    let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() }, wasi: InertWasi::new() });
+    let mut store = Store::new(
+        &engine,
+        RunState {
+            limiter: Limiter::new(max_memory),
+            host: ForwardHost { handed: Handed::default() },
+            wasi: InertWasi::new(),
+        },
+    );
     // From here a store exists, so every path ends in one settle: the host charges the grant of a frame
     // that never settles, and what the frame did not use is how it gives the rest back.
     let outcome = execute(&mut store, &engine, &component, &input, grant, http).map_err(|e| match e {
@@ -103,7 +117,14 @@ enum Stop {
 
 // The generated `call_invoke` takes the payload as `&Vec<u8>`.
 #[allow(clippy::ptr_arg)]
-fn execute(store: &mut Store<RunState>, engine: &wasmtime::Engine, component: &wasmtime::component::Component, input: &Vec<u8>, grant: u64, http: bool) -> Result<Vec<u8>, Stop> {
+fn execute(
+    store: &mut Store<RunState>,
+    engine: &wasmtime::Engine,
+    component: &wasmtime::component::Component,
+    input: &Vec<u8>,
+    grant: u64,
+    http: bool,
+) -> Result<Vec<u8>, Stop> {
     store.limiter(|s| &mut s.limiter);
     // One live handle is the store's own, so the cap leaves the guest MAX_HANDLES - 1.
     store.set_max_component_handles(MAX_HANDLES - 1);
