@@ -4751,22 +4751,24 @@ impl ExecCtx {
         if self.store.reads_pairs_whole() {
             return self.store.get_attrs_pair(path, beside).map_err(|e| store_fault(path, "read", &e));
         }
-        let mut rows = Default::default();
-        let mut entered = false;
-        let taken = self.coordinator.with_locks_until(&[path], until, &mut || {
-            entered = true;
+        let read = || -> std::result::Result<_, InvokeError> {
             let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             #[cfg(test)]
             inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, path, name);
-            rows = (row, self.store.get_attrs(beside).map_err(|e| store_fault_def_key(beside, "read", &e))?);
+            Ok((row, self.store.get_attrs(beside).map_err(|e| store_fault_def_key(beside, "read", &e))?))
+        };
+        // The read may run more than once, so each run replaces the one before, its error included.
+        let mut last = None;
+        let taken = self.coordinator.read_settled(path, until, &mut || {
+            last = Some(read());
             Ok(())
         });
         match taken {
-            Ok(true) => Ok(rows),
+            // A coordinator that ran no read has nothing to answer with.
+            Ok(true) => last.unwrap_or(Err(InvokeError::Timeout)),
             Ok(false) => Err(InvokeError::Timeout),
-            // The lock itself failed: the store could not be read.
-            Err(e) if !entered => Err(store_fault(path, "read", &std::io::Error::other(lock_error_text(&e)))),
-            Err(e) => Err(e),
+            // The body answers `Ok`, so the lock itself failed: the store could not be read.
+            Err(e) => Err(store_fault(path, "read", &std::io::Error::other(lock_error_text(&e)))),
         }
     }
 

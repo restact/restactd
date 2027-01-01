@@ -9809,6 +9809,12 @@ impl WasmtimeExecutor {
         self.ctx.atomic_invocation = on;
     }
 
+    /// Replaces the coordinator the executor was built with.
+    #[cfg(test)]
+    pub(crate) fn set_coordinator(&mut self, coordinator: Arc<dyn Coordinator>) {
+        self.ctx.coordinator = coordinator;
+    }
+
     /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
     pub fn set_max_component_functions(&mut self, n: usize) {
         self.ctx.max_component_functions = n;

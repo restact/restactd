@@ -72,9 +72,13 @@ exclusion spans **processes**:
   process as well as other processes (re-locking one shared OFD is an upgrade, not a wait).
 - **Release is by fd close, therefore by process death.** A worker killed by
   `RESTACT_WORKER_TIMEOUT_MS` (even `SIGKILL`) cannot wedge the host: no lease, no cleanup.
-- **Reads take no file lock.** `lock_for` (the deadlock-safe snapshot read) delegates to the inner
+- **A read of one row takes no file lock.** `lock_for` (the deadlock-safe snapshot read) delegates to the inner
   in-process coordinator, as `PgCoordinator` does; `write_atomic` publishes by atomic `rename`, so a
-  reader sees the old file or the new one, never a mix.
+  reader sees the old file or the new one, never a mix. A read that needs two rows as of one moment compares a
+  counter: `with_locks` moves the stripe's counter in `store/locks/marks` when it starts and when it ends, so a
+  read that finds the same even count before and after had no writer beside it. It takes the stripe's file lock
+  when the count keeps changing, stays odd because a writer died or the file is new, or cannot be read; a writer
+  that cannot move the count removes the file.
 - `claim_schedule` / `claim_subscription_fire` / the notify hooks delegate: schedules and
   subscription delivery fire in the parent only. Spanning multiple *hosts* remains PostgreSQL's job;
   a filesystem data dir is not a cluster backend.
@@ -138,11 +142,11 @@ path was rejected: a syscall pair and a contention point on every read for no co
 - `atomic-conditional` and `object-cas` are true under process isolation. A `$policy` write storm
   cannot open a gate: with a restrictive `$policy` committed, no concurrent write leaves a reader
   resolving the public default.
-- Cost is one `open` + `flock` + `close` per stripe per write critical section, microseconds against
-  verb latencies; reads are untouched; non-isolation deployments take no syscall.
+- Cost is one `open` + `flock` + `close` and two 8-byte writes per stripe per write critical section, microseconds against
+  verb latencies; a read of one row is untouched; non-isolation deployments take no syscall.
 - PostgreSQL is untouched: its branches return before coordinator selection, keeping
   `PgCoordinator` and its advisory locks.
-- A lock directory appears at `<data_dir>/locks/` (up to 4096 zero-length files). It is not an
+- A lock directory appears at `<data_dir>/locks/` (up to 4096 zero-length files and one 32 KiB file of counters). It is not an
   `FsStore` artifact: `checkpoint` never snapshots it and `wipe_all` (ADR-0047) never deletes live
   locks.
 - `WasmtimeExecutor::new` is `#[cfg(test)]`: its coordinator is an `InProcessCoordinator`, which

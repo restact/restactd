@@ -194,7 +194,18 @@ fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
-verb-management writes, `management::verb_section`, restact#204). A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
+verb-management writes, `management::verb_section`, restact#204).
+
+A read that needs two records as of one moment (an object's row and a `shared` record) is one statement on
+PostgreSQL, and goes through `Coordinator::read_settled` elsewhere. The in-process and file-lock coordinators keep a
+counter per stripe that `with_locks` makes odd as it starts and even as it ends; a read that finds the same even
+count before and after had no save beside it, so reads do not wait for each other. It takes the stripe lock when
+the count keeps changing or stays odd. Under the file locks the counters are `store/locks/marks`, which every look
+opens by path. The server makes a missing or short file with every count at 1, which sends reads to the lock. A
+writer that cannot move a count removes the file, and reads take the lock until the next server start; if it
+cannot remove it either, the save is refused before it writes.
+
+A verb's snapshot takes its stripes once each, in ascending order, through `lock_set_for`, and holds them until it has read the ancestors for inherited values. It takes none where they exclude no writer (`Coordinator::snapshot_locks_exclude_writers`, true in-process, false on PostgreSQL and under the file locks).
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass

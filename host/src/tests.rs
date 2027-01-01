@@ -838,3 +838,9 @@ mod registration_allow_tests;
 pub(crate) mod secrets_rig;
 #[cfg(test)]
 pub(crate) mod secrets_tests;
+
+/// A read of two rows takes both from one save, on every coordinator.
+#[cfg(test)]
+mod lock_mark_read_tests;
+#[cfg(test)]
+mod lock_mark_tests;
