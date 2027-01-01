@@ -707,12 +707,60 @@ get_many_cells() {
   gma_is "[$p] $lang object=deny reads nothing" 'same [] k=undefined' "$lang" "$r" '"names":["k"]' nogrant
 }
 
+# A value over maxBytes is not parsed, and is named wherever it comes from (ADR-0240).
+GMB_JS='function invoke(i){ var a=JSON.parse(i), big=Array(8193).join("y"), m;
+  if (a.share) { obj.set("sh",big); return "shared"; }
+  if (a.write) { obj.setAt(a.path,"k",big); obj.setAt(a.path,"small","s"); }
+  if (!a.max) return Object.keys(obj.getManyAt(a.path,a.names)).join(",");
+  m=obj.getManyAt(a.path,a.names,{maxBytes:a.max});
+  return "["+Object.keys(m.properties).join(",")+"] tooLarge=["+m.tooLarge.join(",")+"]"; }'
+GMB_PY='import json
+def invoke(i):
+    a = json.loads(i)
+    big = "y" * 8192
+    if a.get("share"):
+        obj.set("sh", big)
+        return "shared"
+    if a.get("write"):
+        obj.set_at(a["path"], "k", big)
+        obj.set_at(a["path"], "small", "s")
+    if not a.get("max"):
+        return ",".join(list(obj.get_many_at(a["path"], a["names"])))
+    m = obj.get_many_at(a["path"], a["names"], max_bytes=a["max"])
+    return "[" + ",".join(list(m.properties)) + "] tooLarge=[" + ",".join(m.too_large) + "]"'
+
+get_big_cells() {
+  local p="$1" lang="$2" g="gmb$2" t=text/javascript src="$GMB_JS" r d="$RUN_DIR/gmb.$$" one many inh
+  [ "$lang" = py ] && { t=text/x-python; src="$GMB_PY"; }
+  r="$g/rec"
+  code "[$p] deploy $g:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:run&kind=action&lang=$t&$WALL"
+  code "[$p] deploy $g:tight (fuel=10000000)" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:tight&kind=action&lang=$t&fuel=10000000&$WALL"
+  python3 -c 'import json,sys; json.dump({"title": [123456789] * 100000, "k": "v"}, open(sys.argv[1], "w"), separators=(",", ":"))' "$d"
+  code "[$p] $lang: seed a small object" 201 -X PUT -H "$JA" --data '{"title":"t","k":"v"}' "$B/act/$g/small"
+  code "[$p] $lang: seed an object with a 1 MB list" 201 -X PUT -H "$JA" --data-binary "@$d" "$B/act/$g/big"
+  rm -f "$d"
+  one="{\"path\":\"$g/small\",\"names\":[\"title\",\"k\"]}"; many="{\"path\":\"$g/big\",\"names\":[\"title\",\"k\"]}"
+  exact "[$p] $lang control: 10000000 fuel is enough for a small read" 'k,title' -X POST --data "$one" "$B/act/$g:tight"
+  rw_call "[$p] $lang control: without the option the large value ends the call" 429 cpu-budget -X POST --data "$many" "$B/act/$g:tight"
+  exact "[$p] $lang maxBytes answers on 10000000 fuel, so the value was not parsed" '[k] tooLarge=[title]' -X POST --data "${many%\}},\"max\":4096}" "$B/act/$g:tight"
+
+  code "[$p] $lang: declare an inherited and a shared property" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"inh","inherit":true,"acl":{"read":["public"],"write":["public"]}},{"name":"sh","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$g:run/props"
+  inh="$(printf 'x%.0s' $(seq 1 8192))"
+  code "[$p] $lang: seed the holder of a large inherited value" 201 -X PUT -H "$JA" --data "{\"inh\":\"$inh\"}" "$B/act/$g"
+  code "[$p] $lang: seed the record" 201 -X PUT -H "$JA" --data '{"k":"old"}' "$B/act/$r"
+  exact "[$p] $lang: set a large shared value" shared -X POST --data "{\"path\":\"$r\",\"share\":true}" "$B/act/$g:run"
+  one="\"path\":\"$r\",\"names\":[\"inh\",\"sh\",\"k\"]"
+  exact "[$p] $lang control: without the option all three are read" 'inh,k,sh' -X POST --data "{$one}" "$B/act/$g:run"
+  exact "[$p] $lang a large inherited and a large shared value are named" '[k] tooLarge=[inh,sh]' -X POST --data "{$one,\"max\":4096}" "$B/act/$g:run"
+  exact "[$p] $lang a value the call has set and holds is measured" '[small] tooLarge=[k]' -X POST --data "{\"path\":\"$r\",\"write\":true,\"names\":[\"k\",\"small\"],\"max\":4096}" "$B/act/$g:run"
+}
+
 get_many_matrix() {
   local p="$1"
   say "[$p] several properties in one read (feature object-get-many)"
   body "[$p] discovery advertises object-get-many" '"object-get-many"' "$B/.well-known/restact"
-  need_js "[$p] get-many-at from JS" && get_many_cells "$p" js
-  if [ "$HAVE_PY" = 1 ]; then get_many_cells "$p" py; else skip "[$p] get_many_at from Python: runner not built"; fi
+  need_js "[$p] get-many-at from JS" && { get_many_cells "$p" js; get_big_cells "$p" js; }
+  if [ "$HAVE_PY" = 1 ]; then get_many_cells "$p" py; get_big_cells "$p" py; else skip "[$p] get_many_at from Python: runner not built"; fi
 }
 
 # ---- A removal that compares first (feature object-remove-if): a lease is taken, held and released ----------

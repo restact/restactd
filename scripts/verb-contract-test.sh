@@ -1577,6 +1577,64 @@ colon_cells() {
   nbody "[$p] the refused calls deploy is not listed" "\"$t:enc\"" "$B/.well-known/restact"
 }
 
+# ---- options a function does not have (ADR-0240) ---------------------------------------------------
+# The input picks the call. The answer is "accepted", or what the script caught.
+OPT_JS='function invoke(i){ var calls={
+    "many": function(){ obj.getManyAt("opt/1",["a"],{maxBytes:4}); },
+    "many-bad": function(){ obj.getManyAt("opt/1",["a"],{maxBytes:4,maxbytes:4}); },
+    "query": function(){ obj.query({prefix:"opt/",maxBytes:4}); },
+    "query-bad": function(){ obj.query({prefix:"opt/",maxByte:4}); },
+    "select": function(){ obj.querySelect({prefix:"opt/",properties:["a"],maxBytes:4}); },
+    "select-bad": function(){ obj.querySelect({prefix:"opt/",properties:["a"],max_bytes:4}); },
+    "compose": function(){ composeLimited("opt:child","x",{wallMs:10000}); },
+    "compose-bad": function(){ composeLimited("opt:child","x",{wall_ms:10000}); } };
+  try { calls[i](); return "accepted"; } catch (e) { return String(e && e.message); } }'
+OPT_PY='def invoke(i):
+    try:
+        if i == "many":
+            obj.get_many_at("opt/1", ["a"], max_bytes=4)
+        elif i == "many-bad":
+            obj.get_many_at("opt/1", ["a"], maxbytes=4)
+        elif i == "query":
+            obj.query(prefix="opt/", max_bytes=4)
+        elif i == "query-bad":
+            obj.query(prefix="opt/", max_byte=4)
+        elif i == "select":
+            obj.query_select("opt/", ["a"], max_bytes=4)
+        elif i == "select-bad":
+            obj.query_select("opt/", ["a"], maxBytes=4)
+        return "accepted"
+    except Exception as e:
+        return str(e)'
+opt_call() { curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$2" "$B/act/$1"; }
+# opt_refused DESC ROUTE CASE NAME...: the script catches invalid-input, and the text holds each NAME.
+opt_refused() {
+  local d="$1" g n; g="$(opt_call "$2" "$3")"; shift 3
+  for n in invalid-input "$@"; do case "$g" in *"$n"*) ;; *) bad "$d: wanted *$n*, got '${g:0:300}'"; return;; esac; done
+  ok "$d"
+}
+opt_cells() {
+  local p="$1" js="optjs:go" py="optpy:go" c
+  say "[$p] a misspelled option is invalid-input"
+  code "[$p] deploy opt:child" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ return i; }' "$B/act/modules?verb=opt:child&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy $js" 201 -X POST -H "$JSCT" --data-binary "$OPT_JS" "$B/act/modules?verb=$js&kind=action&calls=opt:child&event=deny&lang=text/javascript&$WALL"
+  for c in many query select compose; do
+    want "[$p] js control: $c with the options it has is accepted" accepted "$(opt_call "$js" "$c")"
+  done
+  opt_refused "[$p] js getManyAt refuses an option it does not have" "$js" many-bad getManyAt maxbytes
+  opt_refused "[$p] js query refuses an option it does not have" "$js" query-bad query maxByte
+  opt_refused "[$p] js querySelect refuses an option it does not have" "$js" select-bad querySelect max_bytes
+  opt_refused "[$p] js composeLimited refuses a limit it does not have" "$js" compose-bad composeLimited wall_ms
+  if [ ! -f "$PY_RUNNER" ]; then bad "[$p] the Python runner is not built (scripts/build-py-runner.sh)"; return; fi
+  code "[$p] deploy $py" 201 -X POST -H 'Content-Type: text/x-python' --data-binary "$OPT_PY" "$B/act/modules?verb=$py&kind=action&event=deny&lang=text/x-python&$WALL"
+  for c in many query select; do
+    want "[$p] py control: $c with the options it has is accepted" accepted "$(opt_call "$py" "$c")"
+  done
+  opt_refused "[$p] py get_many_at refuses a keyword it does not have" "$py" many-bad get_many_at
+  opt_refused "[$p] py query refuses a keyword it does not have" "$py" query-bad query
+  opt_refused "[$p] py query_select refuses a keyword it does not have" "$py" select-bad query_select
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
@@ -1584,7 +1642,7 @@ js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad
 noauth_cells() { # <label>
   local p="$1"
   if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; colon_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
-  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
+  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; opt_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 
