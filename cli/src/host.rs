@@ -979,6 +979,8 @@ pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
 pub const DELETE_REFUSE_CASCADE: &str = "delete-refuse-cascade";
 /// The feature token for the `?meta=access` facet (`get_access`); the host always advertises it.
 pub const OBJECT_ACCESS_READ: &str = "object-access-read";
+/// The feature token for `GET <verb>/access` (`get_verb_access`); the host always advertises it.
+pub const VERB_ACCESS_READ: &str = "verb-access-read";
 /// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
 /// always advertises it, and it is never tied to `delegated-tokens`.
 pub const OBJECT_PROVENANCE: &str = "object-provenance";

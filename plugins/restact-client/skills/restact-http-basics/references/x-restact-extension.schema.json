@@ -138,6 +138,7 @@
         "identity-actor",
         "object-provenance",
         "object-access-read",
+        "verb-access-read",
         "verb-schemas",
         "verb-owned-by-caller",
         "verb-http-handler",

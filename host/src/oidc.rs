@@ -44,6 +44,10 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 
 use crate::auth::Principal;
 
+mod claims;
+pub(crate) use claims::ClaimName;
+use claims::MappedClaim;
+
 /// Clock-skew tolerance (seconds) for `nbf`/`iat`. Applied only in the *lenient*
 /// direction (accepting a token whose clock is slightly off); `exp` stays strict
 /// and un-leewayed, mirroring the HS256 path's fail-closed expiry. The HS256 verifier shares it
@@ -80,6 +84,10 @@ pub(crate) struct OidcConfig {
     pub subject_claim: String,
     /// JWKS cache TTL in seconds.
     pub ttl_secs: u64,
+    /// The claim mapped to `Principal.roles`; `None` is `roles`.
+    pub roles_claim: Option<ClaimName>,
+    /// The claim mapped to `Principal.groups`; `None` is `groups`.
+    pub groups_claim: Option<ClaimName>,
 }
 
 impl OidcConfig {
@@ -521,6 +529,8 @@ thread_local! {
 /// A cryptographic OIDC verifier: config + a key source.
 pub(crate) struct OidcVerifier {
     subject_claim: String,
+    roles: MappedClaim,
+    groups: MappedClaim,
     header: String,
     provider: Arc<dyn JwksProvider>,
     /// A detached refresh is running (see [`Self::refresh_detached`]).
@@ -538,6 +548,8 @@ impl OidcVerifier {
     pub(crate) fn new(cfg: &OidcConfig, provider: Arc<dyn JwksProvider>) -> Self {
         Self {
             subject_claim: cfg.subject_claim.clone(),
+            roles: MappedClaim::roles(cfg.roles_claim.as_ref()),
+            groups: MappedClaim::groups(cfg.groups_claim.as_ref()),
             header: cfg.header.to_ascii_lowercase(),
             provider,
             refreshing: Arc::new(AtomicBool::new(false)),
@@ -727,18 +739,18 @@ impl OidcVerifier {
         }
     }
 
-    /// Signature and claims against the key the source returned. `evict_absent` drops a parsed key
-    /// the source no longer carries (the classifier's cached lookup leaves the parsed keys alone).
+    /// Signature and claims against the key the source returned. `live` is false for the classifier's
+    /// cached lookup, which sees each token first: it leaves the parsed keys alone and logs no claim.
     fn verify_with_jwk(
         &self,
         token: &str,
         kid: &str,
         found: Option<Jwk>,
         now: u64,
-        evict_absent: bool,
+        live: bool,
     ) -> Result<Principal, OidcError> {
         let jwk = found.ok_or_else(|| {
-            if evict_absent {
+            if live {
                 self.forget_key(kid);
             }
             OidcError::UnknownKid
@@ -758,16 +770,19 @@ impl OidcVerifier {
         if crate::auth::aud_names_delegated(&claims) {
             return Err(OidcError::DelegatedAudience);
         }
-        self.principal_from_claims(&claims)
+        let principal = self.principal_from_claims(&claims)?;
+        if live {
+            self.roles.report(&claims, now);
+            self.groups.report(&claims, now);
+        }
+        Ok(principal)
     }
 
     /// Map the verified claims to a `Principal`: the configured subject claim →
-    /// subject (rejecting an absent/empty one), `scope` (space-split), `roles`/
-    /// `groups` (top-level JSON string arrays), and the scalar claims. Split out
+    /// subject (rejecting an absent/empty one), `scope` (space-split), the named
+    /// roles and groups claims (lists of strings), and the scalar claims. Split out
     /// from `verify` so the claim→principal mapping is unit-testable without
-    /// minting a signed token. `roles`/`groups` emitted as a delimited string or
-    /// under a nested path (e.g. Keycloak `realm_access.roles`) are not mapped — a
-    /// deliberate vendor-neutral scope cut (claim-mapping config is future work).
+    /// minting a signed token.
     fn principal_from_claims(&self, claims: &serde_json::Value) -> Result<Principal, OidcError> {
         let subject = claims
             .get(&self.subject_claim)
@@ -780,15 +795,8 @@ impl OidcVerifier {
             .and_then(|v| v.as_str())
             .map(|s| s.split_whitespace().map(String::from).collect())
             .unwrap_or_default();
-        let string_array = |key: &str| -> Vec<String> {
-            claims
-                .get(key)
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default()
-        };
-        let roles = string_array("roles");
-        let groups = string_array("groups");
+        let roles = self.roles.values(claims);
+        let groups = self.groups.values(claims);
         let extra = crate::auth::scalar_claims_from_value(claims);
         // OIDC-verified principals are always ordinary (never a sub-token — that
         // credential type is HS256-only, ADR-0092 D2).
@@ -940,6 +948,9 @@ pub(crate) const TEST_ES256_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsI
 pub(crate) const TEST_NOW: u64 = 1_500_000_000;
 
 #[cfg(test)]
+mod claim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::test_support::TlsListener;
@@ -958,6 +969,8 @@ mod tests {
             header: OidcConfig::default_header(),
             subject_claim: OidcConfig::default_subject_claim(),
             ttl_secs: DEFAULT_JWKS_TTL_SECS,
+            roles_claim: None,
+            groups_claim: None,
         }
     }
 

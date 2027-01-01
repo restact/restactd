@@ -136,6 +136,7 @@ connectors and webhook receivers may use it. An agent can then name the secret i
 | `get_policy` | An object's policy; its response has no ETag. To edit a policy without a race: `get_object` and keep `_meta.etag`, `get_policy`, then `put_object` the new `$policy` with `if_match` set to that tag, and on a `412` start again (ADR-0148). Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
 | `get_access` | The caller's own `read`, `write`, `delete` and `manage` decisions for an object (`?meta=access`); advisory. | `object-access-read` |
+| `get_verb_access` | Which definition a verb path runs (`route`, `kind`, `runsAs`, `invoker`) and whether the caller may `read` and `execute` it (`GET …/access`). `execute: true` is no promise that a call succeeds; a webhook-signed verb also needs a valid signature. | `verb-access-read` |
 | `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
 | `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
@@ -318,7 +319,7 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 | Class | Tools | With the variable set |
 |---|---|---|
 | Send | `call_function`, `call_action` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
-| Plain | `list_objects`, `get_verb`, `verb_history`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
+| Plain | `list_objects`, `get_verb`, `verb_history`, `get_verb_access`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
 | Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
 | Local | `host_features` | reads discovery only |
 

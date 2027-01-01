@@ -448,6 +448,8 @@ pub(crate) fn identity_headers(
         audience: _,
         subject_claim: _,
         ttl_secs: _,
+        roles_claim: _,
+        groups_claim: _,
     }) = oidc
     {
         out.push(IdentityHeader { name: header.clone(), source: "RESTACT_OIDC_JWT_HEADER" });

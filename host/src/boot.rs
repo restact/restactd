@@ -510,7 +510,7 @@ pub(crate) fn events_enabled() -> bool {
 /// Read an optional string env var, treating unset *or* empty as absent.
 /// restactd#998: every variable whose presence `check_auth_env` or `build_oidc_config` takes as an
 /// intent to configure authentication.
-pub(crate) const AUTH_ENV: [&str; 11] = [
+pub(crate) const AUTH_ENV: [&str; 13] = [
     "RESTACT_JWT_SECRET",
     "RESTACT_TRUSTED_IDENTITY_HEADER",
     "RESTACT_TRUSTED_ROLES_HEADER",
@@ -521,6 +521,8 @@ pub(crate) const AUTH_ENV: [&str; 11] = [
     "RESTACT_OIDC_AUDIENCE",
     "RESTACT_OIDC_JWT_HEADER",
     "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_ROLES_CLAIM",
+    "RESTACT_OIDC_GROUPS_CLAIM",
     "RESTACT_OIDC_JWKS_TTL_SECS",
 ];
 
@@ -533,17 +535,19 @@ pub(crate) fn env_opt(key: &str) -> Option<String> {
 /// Setting any of them, even to an empty or whitespace value, is an intent to
 /// configure OIDC, so the three required values (issuer, JWKS URL, audience:
 /// audience validation is mandatory and never implied) must then all be
-/// non-blank, the JWKS URL secure, the token header a legal header name, and the
-/// TTL a number. Anything else is an `Err` (the host refuses to boot), never a
-/// host with OIDC silently off. Messages name variables, never their values
-/// (apart from the already-redacted JWKS URL and the offending header name).
+/// non-blank, the JWKS URL secure, the token header a legal header name, the roles
+/// and groups claims ones that can be named, and the TTL a number. Anything else
+/// is an `Err` (the host refuses to boot), never a host with OIDC silently off.
+/// Messages name variables, never their values (apart from the already-redacted JWKS URL and the offending header name).
 pub(crate) fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
-    const VARS: [&str; 6] = [
+    const VARS: [&str; 8] = [
         "RESTACT_OIDC_ISSUER",
         "RESTACT_OIDC_JWKS_URL",
         "RESTACT_OIDC_AUDIENCE",
         "RESTACT_OIDC_JWT_HEADER",
         "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_ROLES_CLAIM",
+        "RESTACT_OIDC_GROUPS_CLAIM",
         "RESTACT_OIDC_JWKS_TTL_SECS",
     ];
     let mut any_set = false;
@@ -595,13 +599,18 @@ pub(crate) fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
             .parse::<u64>()
             .map_err(|_| "RESTACT_OIDC_JWKS_TTL_SECS is not a whole number of seconds".to_string())?,
     };
+    let subject_claim = nonblank("RESTACT_OIDC_SUBJECT_CLAIM")?.unwrap_or_else(oidc::OidcConfig::default_subject_claim);
+    let claim = |k: &str| env_set(k)?.map(|v| oidc::ClaimName::parse(k, &v, &subject_claim)).transpose();
+    let (roles_claim, groups_claim) = (claim("RESTACT_OIDC_ROLES_CLAIM")?, claim("RESTACT_OIDC_GROUPS_CLAIM")?);
     Ok(Some(oidc::OidcConfig {
         issuer,
         jwks_url,
         audience,
         header,
-        subject_claim: nonblank("RESTACT_OIDC_SUBJECT_CLAIM")?.unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+        subject_claim,
         ttl_secs,
+        roles_claim,
+        groups_claim,
     }))
 }
 

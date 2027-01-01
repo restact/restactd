@@ -4627,7 +4627,8 @@ mod m9_verb_admin_tests {
 
     const ROUTE: &str = "demo:shout";
     const DISCOVERY: &str = "/.well-known/restact";
-    const ALL_FEATURES: [&str; 3] = ["conditional-requests", "object-policy-read", "object-query"];
+    const ALL_FEATURES: [&str; 4] =
+        ["conditional-requests", "object-policy-read", "object-query", restact::host::VERB_ACCESS_READ];
 
     struct VerbRec {
         descriptor: Value,
@@ -5630,6 +5631,7 @@ mod m9_verb_admin_tests {
         vec![
             (admin_tools::GET_VERB, base(json!({"source": true}))),
             (admin_tools::VERB_HISTORY, base(json!({}))),
+            (admin_tools::GET_VERB_ACCESS, base(json!({}))),
             (admin_tools::ROLLBACK_VERB, base(json!({"sha256": "sha-v1"}))),
             (admin_tools::SET_VERB_POLICY, base(json!({"policy": {"execute": ["owner"]}}))),
             (admin_tools::SET_VERB_PROPS, base(json!({"dataProperties": []}))),
@@ -11155,7 +11157,7 @@ mod non_json_reply_tests {
 
     const DISCOVERY: &str = "/.well-known/restact";
     const BINARY: &[u8] = b"\xff\xfe\x00BINARY-MARKER";
-    const FEATURES: [&str; 11] = [
+    const FEATURES: [&str; 12] = [
         "binary-values",
         "data-properties",
         "verb-private-default",
@@ -11164,6 +11166,7 @@ mod non_json_reply_tests {
         "object-policy-read",
         "object-provenance",
         "object-access-read",
+        "verb-access-read",
         "schedules",
         "verb-subscriptions",
         "async-operations",
@@ -11258,6 +11261,7 @@ mod non_json_reply_tests {
             (admin_tools::GET_VERB, verb(), "GET", "/act/demo:shout/policy"),
             (admin_tools::GET_VERB, verb(), "GET", "/act/demo:shout/props"),
             (admin_tools::VERB_HISTORY, verb(), "GET", "/act/demo:shout/history"),
+            (admin_tools::GET_VERB_ACCESS, verb(), "GET", "/act/demo:shout/access"),
             (admin_tools::GET_POLICY, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
             (admin_tools::GET_PROVENANCE, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
             (admin_tools::GET_ACCESS, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
@@ -13033,5 +13037,119 @@ mod long_url_tests {
         assert_message("resources/list", &err.message);
         assert!(err.message.contains("pageToken"), "resources/list names the field");
         assert!(sent(&h).is_empty(), "resources/list: {} requests sent", sent(&h).len());
+    }
+}
+
+/// `get_verb_access`: what one verb route resolves to for the caller (`GET …/access`, feature `verb-access-read`).
+#[cfg(test)]
+mod get_verb_access_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const ACCESS: &str = "/act/demo:shout/access";
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    async fn host(features: &'static [&'static str], status: u16) -> MockHost {
+        mock_router(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", DISCOVERY) => json_reply(
+                200,
+                &json!({"service": {"features": features},
+                    "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]}),
+            ),
+            ("GET", ACCESS) if status == 200 => json_reply(
+                200,
+                &json!({"route": "demo:shout", "kind": "function", "runsAs": "caller", "invoker": false,
+                    "read": false, "execute": true}),
+            ),
+            _ => problem_reply(404, "not-found"),
+        })
+        .await
+    }
+
+    async fn call(srv: &BridgeServer) -> Result<CallToolResult, rmcp::ErrorData> {
+        let args = json!({"object": "demo", "verb": "shout"}).as_object().cloned();
+        bounded(srv.call_admin_tool_impl("get_verb_access", args, None)).await
+    }
+
+    fn said(result: &Result<CallToolResult, rmcp::ErrorData>) -> String {
+        match result {
+            Err(e) => e.message.to_string(),
+            Ok(r) => r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    fn sent_access(host: &MockHost) -> usize {
+        host.requests().iter().filter(|r| r.path.ends_with("/access")).count()
+    }
+
+    #[tokio::test]
+    async fn get_verb_access_reads_the_property_and_passes_the_body_through() {
+        let h = host(&["verb-access-read"], 200).await;
+        let result = call(&server(&h.url)).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{:?}", result);
+        assert_eq!(
+            result.structured_content.unwrap_or(Value::Null),
+            json!({"route": "demo:shout", "kind": "function", "runsAs": "caller", "invoker": false,
+                "read": false, "execute": true})
+        );
+        assert_eq!(sent_access(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn get_verb_access_is_refused_without_the_token_and_sends_nothing() {
+        let h = host(&["data-plane"], 200).await;
+        let result = call(&server(&h.url)).await;
+        assert!(result.as_ref().map_or(true, |r| r.is_error == Some(true)), "{result:?}");
+        assert!(said(&result).contains("verb-access-read"), "{}", said(&result));
+        assert_eq!(sent_access(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn get_verb_access_reports_the_host_s_refusal_as_a_tool_error() {
+        let h = host(&["verb-access-read"], 404).await;
+        let result = call(&server(&h.url)).await;
+        let result = result.unwrap_or_else(|e| panic!("a host refusal is a tool result: {e:?}"));
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(sent_access(&h), 1, "the request must have reached the host");
+    }
+
+    /// A path that a listed template covers is sent as written: the answer names the template.
+    #[tokio::test]
+    async fn get_verb_access_sends_a_concrete_path_under_a_listed_template() {
+        let answer = json!({"route": "demo/{id}:shout", "kind": "function", "runsAs": "caller", "invoker": false,
+            "read": false, "execute": true});
+        let body = answer.clone();
+        let h = mock_router(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", DISCOVERY) => json_reply(
+                200,
+                &json!({"service": {"features": ["verb-access-read"]},
+                    "verbs": [{"route": "demo/{id}:shout", "verb": {"name": "shout", "kind": "function"}}]}),
+            ),
+            ("GET", "/act/demo/7:shout/access") => json_reply(200, &body),
+            _ => problem_reply(404, "not-found"),
+        })
+        .await;
+        let args = json!({"object": "demo/7", "verb": "shout"}).as_object().cloned();
+        let result = bounded(server(&h.url).call_admin_tool_impl("get_verb_access", args, None)).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.structured_content.unwrap_or(Value::Null), answer);
+        assert_eq!(sent_access(&h), 1);
     }
 }
