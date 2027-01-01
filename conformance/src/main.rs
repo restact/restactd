@@ -4283,7 +4283,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.
     r.run_cond("CORE/VPROP-HEAD", |c| {
         let mut compared = 0;
-        for prop in ["code", "policy", "meta", "props", "history", "rollback"] {
+        for prop in ["code", "policy", "meta", "access", "props", "history", "rollback"] {
             let path = format!("/act/conf:wc/{prop}");
             let o = c.send("OPTIONS", &path, &[], None)?;
             if o.status == 404 {
@@ -7565,6 +7565,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
+    verb_access_checks(r, alice.clone(), bob.clone());
     code_override_checks(r, alice.clone(), bob.clone());
     secrets::absent_check(r);
     match (alice, bob) {
@@ -10182,6 +10183,94 @@ fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result
     Ok(())
 }
 
+/// `AUTHZ/VERB-ACCESS`: which verb a route runs and what the caller may do with it (`GET …:verb/access`). Each
+/// answer is compared with the real call and with `meta`.
+fn verb_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
+    const TOK: &str = "verb-access-read";
+    let (Some(alice), Some(bob)) = (alice, bob) else {
+        r.skip("AUTHZ/VERB-ACCESS", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
+        return;
+    };
+    let ah = format!("Bearer {alice}");
+    let bh = format!("Bearer {bob}");
+
+    r.run("AUTHZ/VERB-ACCESS", Level::Optional(TOK), |c| {
+        let ns = format!("confvacc{}", run_uid());
+        let route = format!("{ns}/{{id}}:v");
+        let definition = format!("/act/{ns}/%7Bid%7D:v");
+        let at = format!("/act/{ns}/1:v");
+        let (a_only, b_only) = ([("authorization", ah.as_str())], [("authorization", bh.as_str())]);
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let deploy = format!("/act/modules?verb={ns}/%7Bid%7D:v&kind=function");
+        let wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        deploy_replaced(&c.send("POST", &deploy, &wasm, Some(&wc))?)?;
+
+        let res = (|| {
+            let policy = |read: &str, execute: &str| {
+                let body = format!(r#"{{"read":{read},"execute":{execute}}}"#);
+                succeeded(&c.send("PUT", &format!("{definition}/policy"), &aj, Some(body.as_bytes()))?)
+            };
+            let want = |who: &[(&str, &str)], read: bool, execute: bool, what: &str| {
+                let got = c.send("GET", &format!("{at}/access"), who, None)?;
+                status(&got, 200).map_err(|e| format!("{what}: {e}"))?;
+                let wanted = serde_json::json!({
+                    "route": route, "kind": "function", "runsAs": "caller", "invoker": false,
+                    "read": read, "execute": execute,
+                });
+                if json_of(&got) != wanted {
+                    return Err(format!("{what}: {} (wanted {wanted})", truncate(&got.body)));
+                }
+                if got.etag.is_some() || !got.header_values("etag").is_empty() {
+                    return Err(format!("{what}: the answer depends on the credential and carries an ETag"));
+                }
+                let cc = got.cache_control.as_deref().unwrap_or("");
+                if !cc.to_ascii_lowercase().contains("no-store") {
+                    return Err(format!("{what}: Cache-Control {cc:?} (wanted no-store)"));
+                }
+                let call = c.send("GET", &qin(&at, "a"), who, None)?;
+                if (call.status == 200) != execute {
+                    return Err(format!("{what}: execute is {execute} but the call answered {}", call.status));
+                }
+                let meta = c.send("GET", &format!("{at}/meta"), who, None)?;
+                if (meta.status == 200) != read {
+                    return Err(format!("{what}: read is {read} but meta answered {}", meta.status));
+                }
+                Ok(())
+            };
+            let refused = |who: &[(&str, &str)], path: &str, what: &str| {
+                let meta = c.send("GET", &format!("{path}/meta"), who, None)?;
+                let got = c.send("GET", &format!("{path}/access"), who, None)?;
+                if meta.status < 400 {
+                    return Err(format!("{what}, control: meta answered {}", meta.status));
+                }
+                if got.status != meta.status || problem_code(&got) != problem_code(&meta) {
+                    return Err(format!(
+                        "{what}: {} {} but meta answered {} {}",
+                        got.status,
+                        truncate(&got.body),
+                        meta.status,
+                        truncate(&meta.body)
+                    ));
+                }
+                Ok(())
+            };
+
+            policy(r#"["owner"]"#, r#"["owner","sub:bob"]"#)?;
+            want(&a_only, true, true, "the owner")?;
+            want(&b_only, false, true, "a caller who may only run it")?;
+            refused(&[], &at, "an anonymous caller who may neither read nor run it")?;
+            refused(&a_only, &format!("/act/{ns}/1:absent"), "a route nothing is defined at")?;
+            policy(r#"["owner","sub:bob"]"#, r#"["owner"]"#)?;
+            want(&b_only, true, false, "a caller who may only read it")?;
+            policy(r#"["owner"]"#, r#"["owner"]"#)?;
+            refused(&b_only, &at, "a caller who may neither read nor run it")
+        })();
+        remove_fixtures(c, &a_only, &[&format!("{definition}/code")]);
+        res
+    });
+}
+
 /// `OPT/CODE-OVERRIDE-*`: saving code at a path that only inherits its verb creates the caller's own definition there.
 fn code_override_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
     const TOK: &str = "code-management";
@@ -10812,7 +10901,7 @@ fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
 fn property_query_check(c: &Client, deploys: bool) -> Result<Should, String> {
     let mut asked = false;
     let mut unnamed = None;
-    for property in ["code", "policy", "meta", "props", "history"] {
+    for property in ["code", "policy", "meta", "access", "props", "history"] {
         let path = format!("/act/conf:wc/{property}");
         if !property_offers(c, "conf:wc", property, "GET")? || c.send("GET", &path, &[], None)?.status != 200 {
             continue;

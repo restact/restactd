@@ -259,6 +259,44 @@ run_access_round() {
     bad "a stranger's get_access differs from get_provenance's refusal: [$(m10_tool_text)] vs [$PROV_REFUSAL]: $BODY"
   fi
   mcp_stop
+
+  # get_verb_access: alice's verb, which bob may run and not read
+  deploy_js "vdesk:peek" function "" "$ALICE" 'function invoke(i){ return "ok"; }'
+  local DEPLOY_RC="$RC"
+  req PUT "$BASE/act/vdesk:peek/policy" '{"read":["owner"],"execute":["owner","sub:bob"]}' "$ALICE"
+  case "$DEPLOY_RC/$RC" in 2??/2??) ok "alice deploys vdesk:peek and lets bob run it" ;; *) bad "seed vdesk:peek ($DEPLOY_RC/$RC): $BODY" ;; esac
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_req tools/list '{}'
+  m10_has_tool get_verb_access && ok "against the reference host (advertises verb-access-read), get_verb_access is listed" \
+    || bad "get_verb_access missing from tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  m10_call get_verb_access '{"object":"vdesk","verb":"peek"}'
+  if m10_tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent
+      == {route:"vdesk:peek",kind:"function",runsAs:"caller",invoker:false,read:true,execute:true}' >/dev/null 2>&1; then
+    ok "get_verb_access as the owner: the verb's facts, read and execute true"
+  else
+    bad "get_verb_access as the owner wrong: $BODY"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB"
+  m10_call get_verb_access '{"object":"vdesk","verb":"peek"}'
+  if m10_tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.read == false) and (.execute == true)' >/dev/null 2>&1; then
+    ok "get_verb_access as an execute-only caller: read false, execute true"
+  else
+    bad "get_verb_access as an execute-only caller wrong: $BODY"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$CAROL"
+  m10_call get_verb_access '{"object":"vdesk","verb":"peek"}'
+  if ! m10_tool_ok && ! printf '%s' "$BODY" | jq -e '.result.structuredContent | has("execute")' >/dev/null 2>&1 \
+      && printf '%s' "$BODY" | grep -q 'vdesk:peek'; then
+    ok "a stranger's get_verb_access is refused, with no access members"
+  else
+    bad "a stranger's get_verb_access was not refused: $BODY"
+  fi
+  mcp_stop
   stop_host
   section_done run_access_round
 }
@@ -1733,5 +1771,5 @@ cleanup_m17
 run_m11
 cleanup_m11
 MCP_SECTIONS="run_listing_gate_round run_provenance_round run_access_round run_write_scope_round run_delegation_round m10 m15 m16 m17 m11"
-MCP_EXPECT_ROWS=256
+MCP_EXPECT_ROWS=261
 summary
