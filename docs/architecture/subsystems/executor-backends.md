@@ -90,7 +90,9 @@ implementations must give clients the same observable behavior.
   A boundary sent without its body gets it back from the parent; one sent without its read set is the missing-set case
   above. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
   admits no one; every other event of that reply is dropped. A later event of the run on that topic is measured against the
-  `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
+  `onDelete`'s own seq. A `publish-ephemeral` crosses in the same list, marked as ephemeral: it reaches the parent with the
+  run's other events, the parent holds it to its smaller data cap and takes it only from a verb on an object's topic, and
+  one it withholds causes no gap (ADR-0233 D9). The request carries whether the parent's bus keeps history, so a delete under
   `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
   `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). A worker that ends with no usable
   reply reports nothing, so the parent dates the objects its `mark` frames named instead. The boundary

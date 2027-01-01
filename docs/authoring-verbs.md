@@ -480,7 +480,7 @@ composed yours gets an ordinary `forbidden` error.
 
 ### When the caller scopes your writes
 
-A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
+A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation, `event.publish` and `event.publish-ephemeral` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
 
 ### Publishing to a topic
 
@@ -489,6 +489,11 @@ a [publish list](http-api.md#who-may-publish-to-a-topic) only the owner and code
 before you publish to it. A redeploy with a delegated token stops the code from matching a `code:` entry until its
 owner saves it again. A verb that publishes a topic and a payload taken from its input lets anyone who may run it
 publish wherever its code is admitted, so fix the topic in the code and check the payload.
+
+For a signal that is worthless a moment later, such as "someone is typing", publish with `publishEphemeral` (Python and
+Rust `publish_ephemeral`, feature `ephemeral-events`). Only the streams open on the topic with `?ephemeral=1` receive it,
+nothing is stored, and its data is at most 4096 bytes. See
+[Events for open streams only](http-api.md#events-for-open-streams-only).
 
 ## Link to an object or a verb
 
@@ -618,6 +623,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
+| `publishEphemeral(topic, name, data?)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
@@ -807,16 +813,17 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied |
+| `publish_ephemeral(topic, name, data)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
-The `obj` and `caller` methods, `compose`, `compose_limited`, `publish` and `llm.complete` check
+The `obj` and `caller` methods, `compose`, `compose_limited`, `publish`, `publish_ephemeral` and `llm.complete` check
 their arguments before they call the host. A missing argument, a value that is not a string where
 one is required (`None` included), an extra positional argument or an unknown keyword raises
 `invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`, `verb`,
 `input`, `topic`, `data`; `req` for `llm.complete`). The `input` of `compose` and `compose_limited`
-and the `data` of `publish` may be left out, and then read as empty. If one is given it must be a
+and the `data` of `publish` and `publish_ephemeral` may be left out, and then read as empty. If one is given it must be a
 string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
 wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `query`
 and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. The

@@ -111,7 +111,7 @@ Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/
 `update-at` and `update-at-if` (ADR-0230) are the same cross-object writes with an existence test added, never a creation. A held `update-at` marks its path, and the commit tests the mark under the write lock before every other gate: a row that is gone fails the whole write set with `conflict`.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
-state: `object.set`/`set-at`/`update-at`/`update-at-if`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-bytes`/`remove-bytes-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
+state: `object.set`/`set-at`/`update-at`/`update-at-if`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-bytes`/`remove-bytes-at` and `event.publish`/`publish-ephemeral` refuse with `403 forbidden-side-effect`, and
 `compose.invoke` refuses a function→action edge, judged by the kind recorded for the edge when the caller was written
 (`DeploymentRecord.action_calls`, ADR-0043). Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
@@ -133,6 +133,7 @@ under the object's lock at commit; the data plane, seeds and the host's own rows
 **The publish list (ADR-0223).** The `event` grant does not say on which topics a verb may publish. The `publish`
 list of the `$policy` that governs the topic's object does, and `RESTACT_EVENT_PUBLISH_DEFAULT` where it has none.
 Beside the subject matchers, its `code:` entries judge who wrote the running code, the fact lent authority records.
+`publish` and `publish-ephemeral` run the same checks in the same order (`HostState::publish_event`, ADR-0233).
 `PublishList` in `host/src/policy.rs` is the one validator for the stored list and the default.
 
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the

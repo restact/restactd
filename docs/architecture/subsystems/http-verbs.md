@@ -247,12 +247,12 @@ commits them together when it returns. A frame whose stored status is 400 or mor
 (`HttpFrame::discards_commit`) commits nothing, fires no hook and publishes nothing, and its body
 is still served. A trap or a returned error discards the same way.
 
-`event.publish` in an HTTP frame is checked at the call and appended to the frame's buffer. A frame
+`event.publish` and `event.publish-ephemeral` in an HTTP frame are checked at the call and appended to the frame's buffer. A frame
 that can publish reserves `S0` with `EventBus::dispatch_mark` and takes `deletion_mark` when it
 starts (`FrameMarks`). After a successful commit `ExecCtx::publish_frame_events` asks
 `late_verdicts` for each topic, in call order: a deleted topic's events are dropped, a topic whose
 `$policy` or `$owner` floor reached `S0` since is dropped with one sequence-0 `gap`, and the rest
-are published. A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
+are published. An ephemeral event follows the same verdicts but causes no `gap` (ADR-0233 D6). A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
 capturing bus (an isolation worker) takes no marks and publishes as is, since the parent dates the
 run.
 

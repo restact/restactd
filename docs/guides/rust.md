@@ -123,7 +123,7 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | `compose` | the above, plus `restact_sdk::compose` and `compose_limited` |
 | `object` | `log`, `api_root`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
-| `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
+| `event` | everything in `object`, plus `restact_sdk::publish` and `publish_ephemeral`; implies `object` |
 
 The `json` feature adds no capability. With `object` it gives `TryFrom` conversions between `PropertyValue` and `serde_json::Value`, so a verb can read and write typed values without handling the JSON text itself.
 
