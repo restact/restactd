@@ -8633,6 +8633,39 @@ mod tests {
         assert!(lines.iter().any(|l| l.ends_with(counted)), "{lines:?}");
     }
 
+    /// The mark the parent dates a worker's `prop:` change with is past the ephemeral numbers, and a restart
+    /// resumes at or above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_dated_mark_past_ephemeral_numbers_survives_a_restart() {
+        let (mut pe, _dir) = stub_worker(
+            &serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": [], "pending_marks": ["wk/named"]
+            })
+            .to_string(),
+        );
+        let log = Arc::new(crate::store::MemStore::new());
+        pe.inner.set_event_bus(Arc::new(crate::events::EventBus::with_store(log.clone())));
+        let bus = pe.inner.event_bus();
+        bus.publish("wk/named", "note", "{}");
+        let _stream = bus.subscribe_ephemeral("wk/named");
+        for _ in 0..1000 {
+            bus.publish_ephemeral("wk/named", "typing", "{}", None);
+        }
+        let epoch = bus.floor_basis().expect("an in-process bus has an epoch").0;
+        let mut attrs = crate::store::Attrs::new();
+        let pending = format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX);
+        attrs.insert(crate::replay_floor::ATTR.to_string(), pending.into());
+        pe.inner.store().put_attrs("wk/named", &attrs).unwrap();
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let stored = pe.inner.store().get_attrs("wk/named").unwrap();
+        let mark = stored.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays");
+        let mark: u64 = mark.rsplit(':').next().and_then(|n| n.parse().ok()).expect("a dated mark");
+        assert!(mark > 1001, "control: the mark is past the ephemeral numbers: {mark}");
+        let next = crate::events::EventBus::with_store(log);
+        assert!(next.replay_mark().expect("mark").1 >= mark, "the counter resumes below the mark {mark}");
+    }
+
     /// The overrun line names the killed worker, so an operator can match it to that worker's other lines.
     #[test]
     fn the_commit_overrun_line_names_the_worker() {

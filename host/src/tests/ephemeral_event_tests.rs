@@ -869,3 +869,32 @@ async fn a_reset_between_the_two_subscriptions_ends_the_stream() {
         asked.ends().await;
     }
 }
+
+// ---- a restart --------------------------------------------------------------------------------------
+
+/// A reown stamps a mark past the ephemeral numbers and publishes nothing; a restart resumes at or above it, so the
+/// object's later events are not withheld.
+#[tokio::test]
+async fn a_reown_after_ephemeral_events_does_not_outrun_a_restart() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let durable = store.clone();
+    let set = move |e: &mut WasmtimeExecutor| e.set_event_bus(Arc::new(EventBus::with_store(durable)));
+    let rig = Rig::over(store.clone(), set, |_| {});
+    let t = rig.topic("room").await;
+    let kept = rig.fx.publish(&t, "KEPT");
+    let _stream = rig.bus().subscribe_ephemeral(&t);
+    for _ in 0..1000 {
+        rig.bus().publish_ephemeral(&t, TYPING, "{}", None);
+    }
+    rig.fx.reown("alice", "carol", &t).await;
+    let stored = rig.fx.stored(&t);
+    let mark = stored.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark");
+    let mark: u64 = mark.rsplit(':').next().and_then(|n| n.parse().ok()).expect("a number");
+    assert!(mark >= kept + 1000, "control: the mark is past the ephemeral numbers: {mark}");
+
+    let next = EventBus::with_store(store.clone());
+    assert!(next.replay_mark().expect("mark").1 >= mark, "the counter resumes below the mark");
+    assert!(next.floor_basis().expect("basis").1 >= mark);
+    assert!(crate::events::durable_mark(&*store).expect("readable").expect("a log").1 >= mark);
+    assert!(next.publish(&t, "note", "{}").seq > mark);
+}

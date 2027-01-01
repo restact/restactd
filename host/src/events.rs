@@ -3004,6 +3004,49 @@ mod tests {
         assert!(bus.publish_ephemeral("eph/old", "typing", "{}", None));
     }
 
+    /// A mark stores the counter only when ephemeral events took numbers above the stored one, and an append keeps
+    /// it: the durable log holds no ephemeral event, so a boot would otherwise resume below the mark.
+    #[test]
+    fn a_mark_past_ephemeral_numbers_stores_the_counter() {
+        let mem = std::sync::Arc::new(crate::store::MemStore::new());
+        let fault = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let bus = EventBus::with_store(fault.clone());
+        let writes = || fault.put_attrs_log().iter().filter(|p| *p == DURABLE_KEY).count();
+        for _ in 0..5 {
+            bus.publish("ctr/a", "note", "{}");
+        }
+        let before = writes();
+        // No stream is open, so no number is taken.
+        bus.publish_ephemeral("ctr/a", "typing", "{}", None);
+        assert_eq!(bus.replay_mark().expect("mark").1, 5);
+        assert_eq!(writes(), before, "a mark with no ephemeral number writes nothing");
+
+        let _stream = bus.subscribe_ephemeral("ctr/a");
+        for _ in 0..1000 {
+            bus.publish_ephemeral("ctr/a", "typing", "{}", None);
+        }
+        assert_eq!(writes(), before, "publishing writes nothing");
+        fault.refuse_next_put_attrs(DURABLE_KEY);
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005, "a failed write does not fail the mark");
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(writes(), before + 2, "a failed write is tried again");
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(writes(), before + 2, "a stored counter is not written again");
+
+        // A number taken before the mark and appended after it.
+        let late = Event { seq: 3, topic: "ctr/late".into(), name: "note".into(), ..Default::default() };
+        bus.publish_local(late);
+        let next = EventBus::with_store(fault.clone());
+        assert_eq!(next.replay_mark().expect("mark").1, 1005, "the counter resumes at the stored one");
+        assert_eq!(next.floor_basis().expect("basis").1, 1005, "and so does the boot high-water");
+        assert_eq!(durable_mark(&*fault).expect("readable").expect("a log").1, 1005);
+
+        // The wipe drops the stored counter; the running counter goes on, so the next mark stores it again.
+        bus.reset();
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(EventBus::with_store(fault.clone()).replay_mark().expect("mark").1, 1005);
+    }
+
     /// Kills: dropping every catch-up gap; `<` for `<=`; measuring a gap against the replay's head, which an
     /// `onDelete` committed after the receiver existed is not covered by.
     #[test]
