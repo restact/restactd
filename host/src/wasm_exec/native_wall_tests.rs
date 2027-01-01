@@ -33,6 +33,7 @@ fn handler() -> NativeHandler {
                 "set" => ctx.set("title", "v"),
                 "set_at" => ctx.set_at("latef/1", "title", "v"),
                 "remove_at" => ctx.remove_at("latef/1", "gone"),
+                "remove_at_if" => ctx.remove_at_if("latef/1", "gone", Some("here"), None),
                 "publish" => ctx.publish("latef/1", "ping", ""),
                 "compose" => ctx.compose("late/m:mark", Vec::new()).map(|_| ()),
                 // A future the handler starts: polled only when the wall is still ahead, and cut at the wall.
@@ -199,6 +200,18 @@ fn a_late_remove_at_is_a_timeout_and_removes_nothing() {
         assert!(timed_out(&l.result), "atomic={atomic}: want a timeout, got {:?}", l.result);
         assert!(l.gone_present, "atomic={atomic}: a removal started after the wall took effect");
     }
+}
+
+/// 3b: a remove-at-if started after the wall is refused and removes nothing. The atomic level refuses the call
+/// itself, so only the conditional level has a cell.
+#[test]
+fn a_late_remove_at_if_is_a_timeout_and_removes_nothing() {
+    let ctl = run(false, in_time("remove_at_if"));
+    assert!(ctl.result.is_ok(), "control: {:?}", ctl.result);
+    assert!(!ctl.gone_present, "control: the in-time removal must land");
+    let l = run(false, late("remove_at_if"));
+    assert!(timed_out(&l.result), "want a timeout, got {:?}", l.result);
+    assert!(l.gone_present, "a removal started after the wall took effect");
 }
 
 /// 4: a publish started after the wall reaches no bus.
