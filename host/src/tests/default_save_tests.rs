@@ -540,7 +540,8 @@ fn owned(owner: &str, v: &str) -> Attrs {
     Attrs::from([("$owner".to_string(), owner.into()), ("k".to_string(), v.into())])
 }
 
-/// A list that holds a row of an unchanged owner and charge beside one that is not stored whole or not at all.
+/// A list that holds a row of an unchanged owner and charge beside a row that is refused, new or of another owner is
+/// stored whole or not at all.
 async fn ds_a_list_of_rows_is_stored_whole_or_not_at_all() {
     for b in capped(Some(1), Some(10)) {
         let (n, s, t) = (b.name, &b.store, uniq("dslist"));
@@ -605,6 +606,89 @@ async fn ds_a_repeat_list_takes_three_round_trips() {
     assert_eq!(ran.len(), 3, "round trips of a list of two stored rows: {}", brief(&ran));
 }
 
+/// Two to four stored rows are one update. A fifth row, or a blob that changes under an equal charge, takes the
+/// upsert, which locks the blobs' rows too.
+#[cfg(feature = "postgres")]
+async fn ds_a_short_list_with_its_blobs_unchanged_is_one_update() {
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url("ds_a_short_list_with_its_blobs_unchanged_is_one_update") else { return };
+    let ((tap, s), t) = (tapped(&url), uniq("dsshort"));
+    let upserts = || tap.take("INSERT INTO object_attrs").len();
+    let list = |len: usize, v: &str| (0..len).map(|i| (format!("{t}/r{i}"), owned(&t, v))).collect::<Vec<_>>();
+    s.put_attrs_batch(&list(5, "1")).unwrap();
+    assert_eq!(upserts(), 1, "control: new rows are upserted");
+    for (len, want) in [(2, 0), (3, 0), (4, 0), (5, 1)] {
+        let v = format!("of {len}");
+        s.put_attrs_batch(&list(len, &v)).unwrap();
+        assert_eq!(upserts(), want, "upserts of {len} stored rows");
+        for (path, _) in list(len, "") {
+            assert_eq!(s.get_attrs(&path).unwrap().str_of("k"), Some(v.as_str()), "{path} in a list of {len}");
+        }
+    }
+
+    let (one, two) = (sc::blob(&t, "h1"), sc::blob(&t, "h2"));
+    assert_eq!(one.bytes.len(), two.bytes.len(), "control: both blobs charge the same");
+    for b in [&one, &two] {
+        s.put_data_blob(&b.sha, &b.bytes, &sc::pin(&t, "t")).unwrap();
+    }
+    let (held, beside) = (format!("{t}/blob"), format!("{t}/r0"));
+    let pair = |b: &sc::Blob, v: &str| [(held.clone(), sc::owned_row(b, &t)), (beside.clone(), owned(&t, v))];
+    s.put_attrs_batch(&pair(&one, "a")).unwrap();
+    upserts();
+    s.put_attrs_batch(&pair(&one, "b")).unwrap();
+    assert_eq!(upserts(), 0, "upserts while the blob stays");
+    s.put_attrs_batch(&pair(&two, "c")).unwrap();
+    assert_eq!(upserts(), 1, "upserts when the blob changes");
+    assert_eq!(s.get_attrs(&held).unwrap().str_of("$blob"), Some(two.sha.as_str()));
+}
+
+/// A row of the list changes hands while the list waits for it: the list is stored whole and each owner is charged
+/// for what is stored.
+// Held across awaits: the guard only keeps the tests that reset the database out.
+#[allow(clippy::await_holding_lock)]
+#[cfg(feature = "postgres")]
+async fn ds_a_list_that_waited_for_an_owner_change_keeps_the_tallies_right() {
+    use sqlx::Connection;
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = pg_url("ds_a_list_that_waited_for_an_owner_change_keeps_the_tallies_right") else { return };
+    let _units = crate::pg::test_support::scope_for(1, 1);
+    let ((tap, s), t) = (tapped(&url), uniq("dswait"));
+    let (one, next) = (format!("{t}-o"), format!("{t}-n"));
+    let (a, shared) = (format!("{t}/a"), format!("@shared/{t}/{{id}}"));
+    let list =
+        |v: &str| vec![(a.clone(), owned(&one, v)), (shared.clone(), Attrs::from([("k".to_string(), v.into())]))];
+    let tally = |who: &str| (s.owner_object_count(who).unwrap(), s.owner_stored_bytes(who).unwrap());
+    s.put_attrs_batch(&list("1")).unwrap();
+    assert_eq!(tally(&one), (1, 0), "control: the owner's charge");
+
+    let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+    let mut tx = conn.begin().await.expect("begin");
+    for (sql, args) in [
+        (
+            "UPDATE object_attrs SET attrs = attrs || jsonb_build_object('$owner', $2::text) WHERE object_path = $1",
+            [&a, &next],
+        ),
+        ("UPDATE object_counts SET n = n - 1 WHERE owner = $1 AND $2::text IS NOT NULL", [&one, &next]),
+        ("INSERT INTO object_counts (owner, n, bytes) SELECT $1, 1, 0 WHERE $2::text IS NOT NULL", [&next, &one]),
+    ] {
+        let done = sqlx::query(sql).bind(args[0]).bind(args[1]).execute(&mut *tx).await.expect("the owner change");
+        assert_eq!(done.rows_affected(), 1, "control: {sql}");
+    }
+    tap.take("");
+    let (store, rows) = (s.clone(), list("2"));
+    let save = tokio::task::spawn_blocking(move || store.put_attrs_batch(&rows));
+    let waited = crate::pg::test_support::waits_on_held_rows(&mut tx, || save.is_finished()).await;
+    let waiting = tap.take("WITH held AS MATERIALIZED").len();
+    tx.commit().await.expect("commit the owner change");
+    save.await.expect("join").expect("the list is stored");
+    assert_eq!((waited, waiting), (Some(true), 1), "control: the one update waited for the owner change");
+
+    let k = |p: &str| s.get_attrs(p).unwrap().str_of("k").map(String::from);
+    assert_eq!((k(&a), k(&shared)), (Some("2".into()), Some("2".into())), "the list is stored whole");
+    assert_eq!(s.get_attrs(&a).unwrap().str_of("$owner"), Some(one.as_str()));
+    assert_eq!((tally(&one), tally(&next)), ((1, 0), (0, 0)), "each owner is charged for the stored row");
+}
+
 /// The start of each statement, for a failure's text.
 #[cfg(feature = "postgres")]
 fn brief(ran: &[String]) -> String {
@@ -655,6 +739,10 @@ cases! {
     default_save_delete => ds_a_delete_beside_a_shared_write_does_both,
     default_save_owner_change => ds_an_owner_change_during_a_save_keeps_the_tallies_right,
     default_save_list => ds_a_list_of_rows_is_stored_whole_or_not_at_all,
+    #[cfg(feature = "postgres")]
+    default_save_list_short => ds_a_short_list_with_its_blobs_unchanged_is_one_update,
+    #[cfg(feature = "postgres")]
+    default_save_list_waited => ds_a_list_that_waited_for_an_owner_change_keeps_the_tallies_right,
     #[cfg(feature = "postgres")]
     default_save_list_trips => ds_a_repeat_list_takes_three_round_trips,
     #[cfg(feature = "postgres")]

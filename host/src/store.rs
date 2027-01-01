@@ -3018,8 +3018,8 @@ pub trait Store: Send + Sync {
     /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
     /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046) and for
     /// a default save of an object with its shared record, each holding all the keys' write locks across
-    /// this call. `MemStore` and `FsStore` check the owners' caps over the whole set before any row is written; `FsStore` rolls its
-    /// rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
+    /// this call. `MemStore` and `FsStore` check the owners' caps over the whole set before any row is
+    /// written; `FsStore` rolls its rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
     /// exception: it writes each key in turn, best-effort, so a store that keeps it can leave part
     /// of the set written when a key fails.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {

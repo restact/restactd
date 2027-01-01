@@ -617,8 +617,8 @@ impl PgStore {
         *self.release_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some((point, kill));
     }
 
-    /// One write set in one transaction, the counts moving with the rows. A write that moves no count and no blob is
-    /// tried first without that work ([`short_list_sql`] for a small list). Otherwise the old owners are read
+    /// One write set in one transaction, the counts moving with the rows. A write that moves no count is
+    /// tried first without that work ([`short_list_sql`] for a small list, whose blobs must stay too). Otherwise the old owners are read
     /// with the rows locked, the net per-owner change is checked against the object and storage caps
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
