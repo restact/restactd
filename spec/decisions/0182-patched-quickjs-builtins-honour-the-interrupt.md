@@ -296,8 +296,8 @@ Patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB (
   2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 ([named rows](#named-cost-rows-and-controls)). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
   moves a row's overhead by 1 to 1.5 points with no change to the code. The number of names in the runner moves the controls
-  and the `json_parse` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps of 32, at each
-  offset, and a `json_parse` row's medians are taken over all of them. The script builds both runners at each offset (0 to 112
+  and the `json_parse` and `fast_slice` rows too, so those are measured with 32 counts of added names, 0 to 992 in steps
+  of 32, at each offset, and the medians of a `json_parse` or `fast_slice` row are taken over all of them. The script builds both runners at each offset (0 to 112
   bytes in steps of 16, a zero-initialised array appended to `quickjs.c` in both, which moves the heap start), takes each
   side's median fuel and gates (patched minus pristine) over pristine. The sides are not paired (uncorrelated at one offset),
   and the offsets stay contiguous because pristine costs more at odd multiples of 16. `QUICKJS_DIFF_OFFSETS` sets the list; a
