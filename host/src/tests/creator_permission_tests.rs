@@ -444,7 +444,7 @@ async fn a_creator_sets_no_policy() {
         }
         Act::Probe(Change::Write(Site::Put)).expect(w, "mia", &own, true, &mut wrong).await;
         let r = w.put("ops", &own, &json!({ "$policy": closed })).await;
-        if !r.status.is_success() || w.stored(&own).get("$policy").is_none() {
+        if !r.status.is_success() || !w.stored(&own).contains_key("$policy") {
             wrong.push(format!("[{}] control: the folder's owner sets a $policy: {}", w.name, r.brief()));
         }
     }
@@ -574,7 +574,7 @@ async fn hook_and_schedule(place: Place) {
         crate::registrations::fire_due_schedules(&w.st, later).await;
         w.st.regs.firings_idle().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while w.stored(&hook_mark).get("k").is_none() && tokio::time::Instant::now() < deadline {
+        while !w.stored(&hook_mark).contains_key("k") && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         for (frame, lent, mark) in [("a hook", &hooked, &hook_mark), ("a schedule", &ticked, &tick_mark)] {

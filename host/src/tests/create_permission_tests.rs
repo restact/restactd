@@ -1084,6 +1084,51 @@ async fn the_seeder_and_the_hosts_own_rows_ask_write() {
     verdict(wrong);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_policy_read_back_shows_create() {
+    let mut wrong = Vec::new();
+    for w in local(STORES).expect("no artifact is needed") {
+        let with = w.folder("board", folder_policy(MEMBERS), &mut wrong).await;
+        let without = w.folder("plain", folder_policy(None), &mut wrong).await;
+        for (folder, want) in [(with, json!(["role:member"])), (without, Value::Null)] {
+            let post = format!("{folder}/post");
+            w.plant(&post, Some("mia"), None, &[("k", "old")]);
+            for uri in [
+                format!("/act/{folder}?meta=policy"),
+                format!("/act/{folder}?meta=policy&raw=1"),
+                format!("/act/{post}?meta=policy"),
+            ] {
+                let r = w.send("ops", "GET", uri.clone(), "", Vec::new()).await;
+                let body = serde_json::from_str::<Value>(&r.text).unwrap_or(Value::Null);
+                if !r.status.is_success() || body["create"] != want {
+                    wrong.push(format!("[{}] {uri}: {} {body}", w.name, r.status));
+                }
+            }
+        }
+    }
+    verdict(wrong);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_folder_rules_the_policy_in_force_shows_no_create() {
+    let mut wrong = Vec::new();
+    for w in local(Cfg { inherit: false, ..PLAIN }).expect("no artifact is needed") {
+        let folder = w.path("board");
+        w.plant(&folder, Some("ops"), Some(folder_policy(MEMBERS)), &[("k", "old")]);
+        for (uri, want) in [
+            (format!("/act/{folder}?meta=policy"), Value::Null),
+            (format!("/act/{folder}?meta=policy&raw=1"), json!(["role:member"])),
+        ] {
+            let r = w.send("ops", "GET", uri.clone(), "", Vec::new()).await;
+            let body = serde_json::from_str::<Value>(&r.text).unwrap_or(Value::Null);
+            if !r.status.is_success() || body["create"] != want {
+                wrong.push(format!("[{}] {uri}: {} {body}", w.name, r.status));
+            }
+        }
+    }
+    verdict(wrong);
+}
+
 #[tokio::test]
 async fn object_create_policy_is_advertised_with_folder_rules_alone() {
     let mut wrong = Vec::new();

@@ -1039,8 +1039,8 @@ pub(crate) fn closed_by_seeding(p: &Principal, attrs: &crate::store::Attrs) -> b
     p.is_anonymous() && !p.is_seeder() && attrs.contains_key(SEEDED_ATTR)
 }
 
-/// Whether a `write` or `delete` list of the record `attrs` admits `p`.
-fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+/// Whether a `create`, `write` or `delete` list of the record `attrs` admits `p`.
+pub(crate) fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
     let closed = attrs.is_some_and(|a| closed_by_seeding(p, a));
     list.iter().any(|s| !(closed && matches!(s, Subject::Owner)) && s.matches_ctx(p, owner, attrs))
 }
@@ -1209,8 +1209,16 @@ fn bounded(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+/// Whether `word` is `creator`, which no list here takes: the refusal says to use `owner`.
+pub(crate) fn is_creator_word(word: &str) -> bool {
+    word.trim() == "creator"
+}
+
 /// A matcher as `write` reads it, refusing one that names nobody.
 fn publish_principal(text: &str) -> Result<Subject, String> {
+    if is_creator_word(text) {
+        return Err("'creator' is not taken here; use 'owner'".to_string());
+    }
     match Subject::parse(text) {
         Subject::Never(_) => Err(format!("'{}' is not a subject matcher", quoted(text))),
         subject if subject.has_blank_name() => Err(format!("'{}' has no name", quoted(text))),

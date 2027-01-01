@@ -527,6 +527,10 @@ impl WasmtimeExecutor {
                 record.list = list.map(|list| crate::policy::render_subjects(list));
                 record
             };
+            // Without folder rules the list decides nothing, so only the stored view shows it.
+            if !raw && self.ctx.policy_inheritance {
+                record.create = eff.create_list().map(|create| crate::policy::render_subjects(&create));
+            }
             // The effective view names who may publish only where there is a topic (ADR-0223 D10).
             if !raw && self.ctx.events_enabled {
                 let Ok(list) = eff.publish_list() else {
@@ -5114,8 +5118,8 @@ impl ExecCtx {
     }
 
     /// Creation admission for a bound write, decided AT THE CALL so the guest sees the
-    /// refusal and no refused creation is lost at commit. A marked anchor's `write` policy
-    /// must admit the caller, and with the governed-creation gate on and no anchor a verb's
+    /// refusal and no refused creation is lost at commit. A marked anchor must admit the
+    /// caller ([`Self::creation_gate_anchor`]), and with the governed-creation gate on and no anchor a verb's
     /// creating write is refused (a verb never writes `$policy`). A creation is answered as a
     /// foreign `set-at` is: `not-found` where the caller may not even read under the anchor,
     /// else `forbidden`. The same gate governs a write to a stored object with neither `$owner` nor
@@ -6620,8 +6624,8 @@ impl ExecCtx {
 
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by
     /// ADR-0085's governed-creation gate: a FIRST write (object creation) at a
-    /// path under a marked anchor requires that anchor's `write` policy to admit
-    /// the writer, BEFORE first-writer-owns assigns `$owner`. `current` is the
+    /// path under a marked anchor requires that anchor's `create` list, or its `write` list where it has none, to
+    /// admit the writer, BEFORE first-writer-owns assigns `$owner`. `current` is the
     /// object's pre-merge attrs (empty on a first write).
     /// `incoming_has_policy` is whether the creating write's OWN incoming attrs
     /// (not `current`) contain a `$policy` key — the self-anchoring test ADR-0085
@@ -6655,8 +6659,8 @@ impl ExecCtx {
     /// against (`None` where no anchor governs, and for a write not decided as a creation, which it does not
     /// walk) and, for a creation the ancestor-creation guard covers, the parents below it with nothing stored.
     ///
-    /// `server_write` is the server's own write (a startup seed, a host-managed row), which the creation list is not
-    /// asked about (ADR-0085 D8). A request or a verb frame never passes it.
+    /// `server_write` is the server's own write (a startup seed, a host-managed row). Neither the operator's creation
+    /// list nor an anchor's `create` is asked about it (ADR-0085 D8). A request or a verb frame never passes it.
     pub(crate) fn creation_gate_anchor(
         &self,
         object_path: &str,
@@ -6699,8 +6703,14 @@ impl ExecCtx {
         };
         // ADR-0136 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
         let owner = acl_owner_of(&a_attrs, None);
-        let policy = crate::store::object_policy_from_attrs(&a_attrs);
-        if policy.allows_write_ctx(principal, &owner, Some(&a_attrs)) {
+        // The walk took it for an anchor, so it parses; one that did not would admit its owner alone.
+        let rule = a_attrs.str_of("$policy").and_then(crate::store::parse_object_policy).unwrap_or_default();
+        // A `create` list decides a creation alone: nothing stored, and not the server's own write, which asks `write`.
+        let admitted = match rule.create_subjects().filter(|_| current.is_empty() && !server_write) {
+            Some(create) => crate::policy::changes_admit(&create, principal, &owner, Some(&a_attrs)),
+            None => rule.to_policy().allows_write_ctx(principal, &owner, Some(&a_attrs)),
+        };
+        if admitted {
             return Ok((Some(anchor), missing));
         }
         // Denied. Mirror the read gate's oracle-avoidance: if the writer also may
@@ -6922,6 +6932,16 @@ impl<'a> EffectivePolicy<'a> {
                 .ok_or(UnreadablePolicy),
             PolicySource::Default => Ok(None),
             PolicySource::Unresolvable => Err(UnreadablePolicy),
+        }
+    }
+
+    /// The governing record's `create` list, `None` where it has none.
+    fn create_list(&self) -> Option<Vec<Subject>> {
+        match self.source {
+            PolicySource::SelfPolicy | PolicySource::Inherited(_) => {
+                self.ctx_attrs.str_of("$policy").and_then(crate::store::parse_object_policy)?.create_subjects()
+            }
+            PolicySource::Default | PolicySource::Unresolvable => None,
         }
     }
 

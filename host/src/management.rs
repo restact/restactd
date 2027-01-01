@@ -3909,6 +3909,9 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
+            if policy::is_creator_word(t) {
+                return Err(format!("'{key}' does not take 'creator'; use 'owner'"));
+            }
             match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
@@ -4093,6 +4096,9 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                         "property '{}': readers: matchers apply only to verb policy, not property ACLs",
                         p.name
                     ));
+                }
+                if policy::is_creator_word(m) {
+                    return Err(format!("property '{}': 'acl.{key}' does not take 'creator'; use 'owner'", p.name));
                 }
                 let known = Subject::try_parse(m);
                 if known.as_ref().is_some_and(Subject::has_blank_name) {
