@@ -565,6 +565,51 @@ typed_matrix() {
   case "$g$g2" in ok*ok*) ok "[$p] control: 12000 plus 6000 objects stay under the cap";; *) bad "[$p] control: wanted ok and ok, got '${g:0:100}' '${g2:0:100}'";; esac
 }
 
+# Every argument of obj.remove_at_if: positional, by keyword and left out.
+RMIF='import json
+def invoke(i):
+    o = json.loads(i)
+    p = o["path"]
+    try:
+        if o["op"] == "kw":
+            obj.remove_at_if(compare=o.get("compare"), expected=o.get("exp"), name=o["k"], path=p)
+        elif o["op"] == "omit":
+            obj.remove_at_if(p, o["k"])
+        else:
+            obj.remove_at_if(p, o["k"], o.get("exp"), o.get("compare"))
+        return "ok"
+    except Exception as e:
+        return str(e)'
+
+remove_if_matrix() {
+  local p="$1" r="rmif/$1"
+  say "[$p] obj.remove_at_if(): match, difference, typed values, compare, absent object"
+  dep "[$p] deploy rmif:run" 'rmif:run' action "$RMIF"
+  code "[$p] seed $r" 201 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"s":"5","d":{"a":2,"z":1},"owner":"ann","k":"v","other":"o"}' "$B/act/$r"
+  rm_is() { # rm_is DESC WANT OP NAME [MEMBERS]
+    local d="$1" w="$2" g
+    g="$(curl -gs -X POST --data "{\"path\":\"$r\",\"op\":\"$3\",\"k\":\"$4\"${5:-}}" "$B/act/rmif:run")"
+    case "$g" in *"$w"*) ok "$d";; *) bad "$d: wanted '$w', got '$g'";; esac
+  }
+  rm_is "[$p] the str \"5\" never matches the int 5" precondition-failed pos n ',"exp":"5"'
+  rm_is "[$p] the int 5 never matches the str \"5\"" precondition-failed pos s ',"exp":5'
+  rm_is "[$p] omitted expected does not match a set property" precondition-failed omit k
+  body "[$p] the refused removals left the int" '"n":5' "$B/act/$r"
+  rm_is "[$p] the int matches the int" ok pos n ',"exp":5'
+  nbody "[$p] and it is removed" '"n":' "$B/act/$r"
+  rm_is "[$p] a dict matches canonically (reordered keys)" ok pos d ',"exp":{"z":1,"a":2}'
+  nbody "[$p] and the dict is removed" '"d":' "$B/act/$r"
+  rm_is "[$p] a differing compared property" precondition-failed kw k ',"exp":"bob","compare":"owner"'
+  rm_is "[$p] every argument by keyword" ok kw k ',"exp":"ann","compare":"owner"'
+  nbody "[$p] the keyword call removed the name" '"k":' "$B/act/$r"
+  body "[$p] and left the compared property" '"owner":"ann"' "$B/act/$r"
+  rm_is "[$p] omitted expected matches a property that is not set" ok omit k
+  body "[$p] the other properties stand" '"other":"o"' "$B/act/$r"
+  r="rmif/$p-gone"
+  rm_is "[$p] an absent object is not-found" not-found omit k
+  code "[$p] and is not created" 404 "$B/act/$r"
+}
+
 validation_matrix() {
   local p="$1" k out
   say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
@@ -853,6 +898,7 @@ path_matrix "inproc"
 query_matrix "inproc"
 select_matrix "inproc"
 typed_matrix "inproc"
+remove_if_matrix "inproc"
 absent_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
@@ -939,6 +985,7 @@ path_matrix "isolation"
 query_matrix "isolation"
 select_matrix "isolation"
 typed_matrix "isolation"
+remove_if_matrix "isolation"
 absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
