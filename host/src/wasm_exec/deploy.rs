@@ -993,7 +993,8 @@ impl WasmtimeExecutor {
     /// under default limits, no object data and no granted capabilities — used to
     /// compile-only-validate a source upload (ADR-0024). Validate mode never runs
     /// the script, so the denied caps are belt-and-suspenders; the fuel/epoch/
-    /// memory limits bound a pathological parser.
+    /// memory limits bound a pathological parser. Its one frame has the runner's own memories and tables, so it is not
+    /// counted in the account's share of the instance pool.
     fn run_runtime(
         &self,
         runner_sha: &str,
@@ -1505,6 +1506,8 @@ fn validation_failure(e: InvokeError) -> DeployError {
         }
         InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
         InvokeError::Internal(m) => DeployError::Internal(m),
+        // The instance pool was full: not a verdict on the source.
+        InvokeError::Busy { detail, .. } => DeployError::Busy(detail),
         // Validation runs none of the script, and the uploader wrote it, so the engine's text may go back.
         InvokeError::VerbFailed(f) => {
             DeployError::InvalidSource(format!("source rejected during validation: {}: {}", f.code(), f.log_text()))
@@ -2054,6 +2057,8 @@ mod tests {
             }
             other => panic!("expected InvalidSource, got {other}"),
         }
+        let full = InvokeError::Busy { detail: "full".into(), retry_after_secs: 1 };
+        assert!(matches!(validation_failure(full), DeployError::Busy(_)));
         for c in ["internal", "never-heard-of-it", "cpu-budget"] {
             assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
         }

@@ -192,8 +192,9 @@ is needed. restact-specs#14 proposes a clarifying sentence.
 A read resolves all of an object's inherited members in one pass over its ancestors, nearest first.
 The three conditions of A1 and the rules A2 and A3 are unchanged.
 
-- Each ancestor's record is read and its policy parsed once per read, and one record is held at a
-  time. Only the admitted values are kept.
+- Each ancestor's record is read and its policy parsed once per read, and one whole record is held at
+  a time. Once no inherited value is looked for, the access rules of the remaining ancestors may be
+  read together, as of one moment. Only the admitted values are kept.
 - The values admitted, with the declared defaults the read uses, may take at most 32 MiB once parsed
   (the host's estimate, a fixed limit with no setting). Past that the read is refused `507`
   `memory-limit`: a `GET` or `HEAD`, a write whose `If-Match`, or `If-None-Match` other than

@@ -1,0 +1,63 @@
+Restates a test of upstream's tests/test_builtin.js for patch 0033 (the stack overflow is uncatchable). Not part of the
+vendored series: scripts/quickjs-upstream-test.sh applies it to the scratch clone after the series, and nothing under
+rquickjs-sys/ sees it.
+
+test_proxy_is_array calls Array.isArray on 331,073 nested proxies. Under AddressSanitizer it allows a stack overflow and
+catches the RangeError, which 0033 makes impossible on purpose. GCC 15 keeps the recursion and overflows; GCC 16 makes a
+loop of it. The test moves to a file of its own that ends with a RangeError in both cases, so a crash, another error or a
+wrong answer still fails.
+
+diff --git i/tests/test_builtin.js w/tests/test_builtin.js
+--- i/tests/test_builtin.js
++++ w/tests/test_builtin.js
+@@ -1277,25 +1277,6 @@
+     assertThrows(RangeError, function() { Object.getOwnPropertyNames(p); });
+ }
+ 
+-/* CVE-2023-31922 */
+-function test_proxy_is_array()
+-{
+-  for (var r = new Proxy([], {}), y = 0; y < 331072; y++)
+-      r = new Proxy(r, {});
+-
+-  try {
+-    /* Without ASAN */
+-    assert(Array.isArray(r));
+-  } catch(e) {
+-    /* With ASAN expect RangeError "Maximum call stack size exceeded" to be raised */
+-    if (e instanceof RangeError) {
+-      assert(e.message, "Maximum call stack size exceeded", "Stack overflow error was not raised")
+-    } else {
+-      throw e;
+-    }
+-  }
+-}
+-
+ function test_finalization_registry()
+ {
+     {
+@@ -1387,7 +1368,6 @@
+ test_generator();
+ test_proxy_iter();
+ test_proxy_own_keys_huge_length();
+-test_proxy_is_array();
+ test_finalization_registry();
+ test_exception_source_pos();
+ test_function_source_pos();
+diff --git i/tests/proxy-is-array.js w/tests/proxy-is-array.js
+new file mode 100644
+--- /dev/null
++++ w/tests/proxy-is-array.js
+@@ -0,0 +1,12 @@
++/*---
++negative:
++  type: RangeError
++---*/
++// CVE-2023-31922: Array.isArray on deeply nested proxies must not crash. Whether it overflows the stack depends on
++// the compiler, which can turn the recursion into a loop. The series makes the overflow uncatchable (patch 0033), so
++// it ends the script with a RangeError. Without an overflow the answer is checked, and the script ends the same way.
++for (var r = new Proxy([], {}), y = 0; y < 331072; y++)
++    r = new Proxy(r, {});
++if (Array.isArray(r) !== true)
++    throw new Error("a proxy of an array is an array");
++throw new RangeError("no overflow");

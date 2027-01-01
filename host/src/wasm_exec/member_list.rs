@@ -68,15 +68,20 @@ fn judge(row: &Attrs, named: &OnceCell<Named>, name: &str, written: Option<&Valu
     )))
 }
 
+/// The names of `written` that are a member list the row's own `$policy` names, stored or as written.
+pub(super) fn named_lists<'a>(row: &Attrs, written: &'a HashSet<String>, values: &Attrs) -> BTreeSet<&'a String> {
+    let mut lists: BTreeSet<&String> = written.iter().filter(|n| is_list(row, n, values.get(*n))).collect();
+    if !lists.is_empty() {
+        let named = Named::of(row);
+        lists.retain(|n| named.holds(n));
+    }
+    lists
+}
+
 /// Whether a bound commit now meets a member list among the object's `written` names, so that its writes are
 /// dropped. Logged.
 pub(super) fn drops(object_path: &str, row: &Attrs, written: &HashSet<String>, values: &Attrs) -> bool {
-    let mut lists: BTreeSet<&String> = written.iter().filter(|n| is_list(row, n, values.get(*n))).collect();
-    if lists.is_empty() {
-        return false;
-    }
-    let named = Named::of(row);
-    lists.retain(|n| named.holds(n));
+    let lists = named_lists(row, written, values);
     if lists.is_empty() {
         return false;
     }

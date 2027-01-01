@@ -10,7 +10,7 @@ use crate::store::AttrsExt;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::store::{
     deadline_check, loaded_row_size, nameable, page_from_sorted, prefix_upper_bound, sha256_hex, sort_value, Attrs,
@@ -205,12 +205,26 @@ thread_local! {
 thread_local! {
     static READ_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WHOLE_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROWS_BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RULES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The requests for rules on this thread that asked for an object's row too.
+#[cfg(test)]
+pub(crate) fn rows_beside() -> usize {
+    ROWS_BESIDE.get()
 }
 
 /// The whole records read on this thread for their rules.
 #[cfg(test)]
 pub(crate) fn whole_rules() -> usize {
     WHOLE_RULES.get()
+}
+
+/// How many paths this thread has asked for the access rules of.
+#[cfg(test)]
+pub(crate) fn rules_asked() -> usize {
+    RULES_ASKED.get()
 }
 
 /// The record and rule reads this thread has sent.
@@ -264,6 +278,14 @@ const RULE_SQL: &str = "SELECT r.object_path, m.later, \
     OR strpos(r.attrs->>'$policy', chr(92)) > 0, false) AS whole OFFSET 0) w \
     CROSS JOIN LATERAL (SELECT r.object_path <> $2 AND (w.whole OR COALESCE(octet_length(r.attrs->>'$policy'), 0) \
     + COALESCE(octet_length(r.attrs->>'$owner'), 0) > $3) AS later OFFSET 0) m";
+
+/// [`RULE_SQL`], and the whole record of `$4` as a row without a path. One statement, so all of it is from one snapshot.
+static RULE_BESIDE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{RULE_SQL} UNION ALL SELECT NULL::text, false, NULL::jsonb, NULL::jsonb, attrs, NULL::jsonb \
+         FROM object_attrs WHERE object_path = $4"
+    )
+});
 
 /// The longest rule that is read before the walk reaches its record.
 const MAX_AHEAD_BYTES: i32 = 16 * 1024;
@@ -617,7 +639,8 @@ impl PgStore {
         *self.release_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some((point, kill));
     }
 
-    /// One write set in one transaction, the counts moving with the rows. The old owners are read
+    /// One write set in one transaction, the counts moving with the rows. A write that moves no count is
+    /// tried first without that work ([`short_list_sql`] for a small list, whose blobs must stay too). Otherwise the old owners are read
     /// with the rows locked, the net per-owner change is checked against the object and storage caps
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
@@ -632,7 +655,7 @@ impl PgStore {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
         // Each row: path, owner, the bytes it charges that owner (ADR-0152 D1), the value.
-        let rows: Vec<(String, Option<String>, i64, serde_json::Value)> = writes
+        let rows: Vec<WriteRow> = writes
             .iter()
             .map(|(k, a)| {
                 let charge = i64::try_from(crate::store::row_charge(a)).unwrap_or(i64::MAX);
@@ -650,9 +673,8 @@ impl PgStore {
             if let ([(key, owner, charge, value)], true, false) = (rows.as_slice(), deletes.is_empty(), fresh) {
                 // The old row must charge the same bytes too, else the owner's tally moves.
                 let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE object_attrs SET attrs = $2 \
-                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text \
-                     AND ({ROW_CHARGE_SQL}) = $4::bigint"
+                    "UPDATE object_attrs SET attrs = $2 WHERE object_path = $1 AND {}",
+                    same_tally_sql("$3::text", "$4::bigint")
                 )))
                 .bind(key)
                 .bind(value)
@@ -664,6 +686,28 @@ impl PgStore {
                 if updated.rows_affected() == 1 {
                     return Ok(false);
                 }
+            }
+            // The same for a small list, whose rows are all stored or none: a row that does not match, or is not
+            // there, sends the whole set down the full path.
+            if deletes.is_empty() && !fresh && is_short_list(&rows) {
+                let paths: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+                let owners: Vec<Option<String>> = rows.iter().map(|r| r.1.clone()).collect();
+                let charges: Vec<i64> = rows.iter().map(|r| r.2).collect();
+                let values: Vec<serde_json::Value> = rows.iter().map(|r| r.3.clone()).collect();
+                let mut tx = pool.begin().await.map_err(to_io)?;
+                let updated = sqlx::query(sqlx::AssertSqlSafe(short_list_sql()))
+                    .bind(&paths)
+                    .bind(&values)
+                    .bind(&owners)
+                    .bind(&charges)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_blob_write_err)?;
+                if updated.rows_affected() == rows.len() as u64 {
+                    tx.commit().await.map_err(to_io)?;
+                    return Ok(false);
+                }
+                tx.rollback().await.map_err(to_io)?;
             }
             let mut drifted = false;
             let mut tx = pool.begin().await.map_err(to_io)?;
@@ -848,6 +892,47 @@ impl PgStore {
 /// The estimated size past which the rows of a write set go in a further statement: PostgreSQL takes at most 1 GiB in one message.
 const MAX_UPSERT_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most rows a list may hold to be tried as one update.
+const MAX_SHORT_ROWS: usize = 4;
+
+/// A row of a write set: path, owner, the bytes it charges that owner, the value.
+type WriteRow = (String, Option<String>, i64, serde_json::Value);
+
+/// Whether a stored row has the owner `owner` and charges `charge` bytes, so that replacing it moves no count.
+fn same_tally_sql(owner: &str, charge: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM {owner} \
+         AND ({ROW_CHARGE_SQL}) = {charge}"
+    )
+}
+
+/// One update of a list's rows, each only while its owner, charge and `$blob` are those of its new value.
+/// `UPDATE ... FROM` promises no row order, so `held` locks the rows, in the full path's order. It is materialized
+/// and a row is updated only once joined to it, so each row is locked after every row before it.
+fn short_list_sql() -> String {
+    format!(
+        "WITH held AS MATERIALIZED (SELECT object_path FROM object_attrs WHERE object_path = ANY($1) \
+             ORDER BY object_path FOR UPDATE) \
+         UPDATE object_attrs SET attrs = t.v \
+         FROM held, unnest($1::text[], $2::jsonb[], $3::text[], $4::bigint[]) AS t(k, v, owner, charge) \
+         WHERE object_attrs.object_path = held.object_path AND t.k = held.object_path \
+           AND object_attrs.attrs->'$blob' IS NOT DISTINCT FROM t.v->'$blob' AND {}",
+        same_tally_sql("t.owner", "t.charge")
+    )
+}
+
+/// Whether [`short_list_sql`] may take `rows`: a few, no path twice, within one statement's size.
+fn is_short_list(rows: &[WriteRow]) -> bool {
+    (2..=MAX_SHORT_ROWS).contains(&rows.len())
+        && rows.iter().enumerate().all(|(i, r)| rows[..i].iter().all(|q| q.0 != r.0))
+        && rows.iter().fold(0usize, |n, r| n.saturating_add(row_size(&r.0, &r.3))) <= MAX_UPSERT_BYTES
+}
+
+/// The estimated size of one row in a statement.
+fn row_size(path: &str, value: &serde_json::Value) -> usize {
+    path.len().saturating_add(crate::strict_json::parsed_size(value))
+}
+
 /// `rows` cut into what one upsert each can take, in order. An upsert cannot touch a row twice, so a path that comes again
 /// starts the next one, as does a row that would take the estimate past `max`.
 fn upsert_runs(
@@ -858,7 +943,7 @@ fn upsert_runs(
     let mut seen = std::collections::HashSet::new();
     let mut bytes = 0usize;
     for (path, value) in rows {
-        let size = path.len().saturating_add(crate::strict_json::parsed_size(&value));
+        let size = row_size(&path, &value);
         bytes = bytes.saturating_add(size);
         if runs.is_empty() || bytes > max || seen.contains(&path) {
             runs.push(Default::default());
@@ -1089,6 +1174,69 @@ impl RegRow {
             .map_err(to_io)?;
         }
         Ok(())
+    }
+}
+
+impl PgStore {
+    /// The rules of `paths`, and the whole record of `beside` where one is asked for and a statement is sent.
+    fn read_rules(
+        &self,
+        paths: &mut dyn Iterator<Item = String>,
+        beside: Option<&str>,
+    ) -> io::Result<crate::store::RulesBeside> {
+        let mut paths = paths.peekable();
+        let Some(first) = paths.peek().cloned() else { return Ok((BTreeMap::new(), None)) };
+        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
+        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
+        if keys.is_empty() {
+            return Ok((rules, None));
+        }
+        let first = if has_nul(&first) { String::new() } else { first };
+        #[cfg(test)]
+        {
+            note_read_trip();
+            ROWS_BESIDE.set(ROWS_BESIDE.get() + usize::from(beside.is_some()));
+            RULES_ASKED.set(RULES_ASKED.get() + keys.len());
+        }
+        let pool = self.backend.pool();
+        let row_path = beside.map(String::from);
+        let rows = self.backend.block(async move {
+            let asked = match row_path {
+                None => sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES),
+                Some(path) => {
+                    let both = sqlx::query(RULE_BESIDE_SQL.as_str());
+                    both.bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES).bind(path)
+                }
+            };
+            asked.fetch_all(&pool).await.map_err(to_io)
+        })?;
+        let whole = |row: &sqlx::postgres::PgRow| -> io::Result<Option<Attrs>> {
+            let record: Option<serde_json::Value> = row.try_get(4).map_err(to_io)?;
+            record.map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object"))).transpose()
+        };
+        // No row: nothing is stored at the path.
+        let mut found = beside.map(|_| Ok(Attrs::new()));
+        for row in rows {
+            let Some(path) = row.try_get::<Option<String>, _>(0).map_err(to_io)? else {
+                found = Some(whole(&row).map(Option::unwrap_or_default));
+                continue;
+            };
+            if row.try_get(1).map_err(to_io)? {
+                rules.remove(&path);
+                continue;
+            }
+            let record = match whole(&row) {
+                Err(e) => Err(e),
+                Ok(None) => rule_row(&row),
+                Ok(Some(record)) => {
+                    #[cfg(test)]
+                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
+                    Ok(record)
+                }
+            };
+            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
+        }
+        Ok((rules, found))
     }
 }
 
@@ -1532,6 +1680,37 @@ impl Store for PgStore {
         })
     }
 
+    fn reads_pairs_whole(&self) -> bool {
+        true
+    }
+
+    fn get_attrs_pair(&self, first: &str, second: &str) -> io::Result<(Attrs, Attrs)> {
+        if has_nul(first) || has_nul(second) {
+            return Ok((self.get_attrs(first)?, self.get_attrs(second)?));
+        }
+        #[cfg(test)]
+        note_read_trip();
+        let pool = self.backend.pool();
+        let (a, b) = (first.to_string(), second.to_string());
+        self.backend.block(async move {
+            // One statement, so both rows are from its one snapshot.
+            let rows: (Option<serde_json::Value>, Option<serde_json::Value>) = sqlx::query_as(
+                "SELECT (SELECT attrs FROM object_attrs WHERE object_path = $1), \
+                 (SELECT attrs FROM object_attrs WHERE object_path = $2)",
+            )
+            .bind(&a)
+            .bind(&b)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)?;
+            let parse = |row: Option<serde_json::Value>| match row {
+                Some(v) => serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")),
+                None => Ok(BTreeMap::new()),
+            };
+            Ok((parse(rows.0)?, parse(rows.1)?))
+        })
+    }
+
     fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
         self.get_rules(&mut std::iter::once(object_path.to_string()))?
             .remove(object_path)
@@ -1539,39 +1718,15 @@ impl Store for PgStore {
     }
 
     fn get_rules(&self, paths: &mut dyn Iterator<Item = String>) -> io::Result<BTreeMap<String, io::Result<Attrs>>> {
-        let mut paths = paths.peekable();
-        let Some(first) = paths.peek().cloned() else { return Ok(BTreeMap::new()) };
-        let mut rules: BTreeMap<_, _> = paths.map(|path| (path, Ok(Attrs::new()))).collect();
-        let keys: Vec<String> = rules.keys().filter(|path| !has_nul(path)).cloned().collect();
-        if keys.is_empty() {
-            return Ok(rules);
-        }
-        let first = if has_nul(&first) { String::new() } else { first };
-        #[cfg(test)]
-        note_read_trip();
-        let pool = self.backend.pool();
-        let rows = self.backend.block(async move {
-            let asked = sqlx::query(RULE_SQL).bind(&keys).bind(&first).bind(MAX_AHEAD_BYTES);
-            asked.fetch_all(&pool).await.map_err(to_io)
-        })?;
-        for row in rows {
-            let path: String = row.try_get(0).map_err(to_io)?;
-            if row.try_get(1).map_err(to_io)? {
-                rules.remove(&path);
-                continue;
-            }
-            let record = match row.try_get::<Option<serde_json::Value>, _>(4).map_err(to_io) {
-                Err(e) => Err(e),
-                Ok(None) => rule_row(&row),
-                Ok(Some(whole)) => {
-                    #[cfg(test)]
-                    WHOLE_RULES.set(WHOLE_RULES.get() + 1);
-                    serde_json::from_value(whole).map_err(|e| map_stored_row_err(e, "object"))
-                }
-            };
-            rules.insert(path, record.map(|record| crate::store::rule_of(&record)));
-        }
-        Ok(rules)
+        self.read_rules(paths, None).map(|(rules, _)| rules)
+    }
+
+    fn get_rules_beside(
+        &self,
+        paths: &mut dyn Iterator<Item = String>,
+        row: &str,
+    ) -> io::Result<crate::store::RulesBeside> {
+        self.read_rules(paths, Some(row).filter(|path| !has_nul(path)))
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
@@ -2958,7 +3113,9 @@ mod tests {
                 "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "get_rules" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
+                "get_attrs" | "get_attrs_pair" | "read_rules" | "query" | "load_rows" => {
+                    ("map_stored_row_err", &[], &["\"object\""])
+                }
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
                 "grants"
                 | "grant"

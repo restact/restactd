@@ -1,0 +1,24 @@
+Restates upstream's tests/test_std.js. Not part of the vendored series: scripts/quickjs-upstream-test.sh applies it to
+the scratch clone after the series, and nothing under rquickjs-sys/ sees it.
+
+test_poll_handler_order arms a 100 ms timer that fails the test unless a pipe handler ran first. Neither runs before the
+whole file has been evaluated, and the event loop runs an expired timer before it looks at the pipes. Upstream starts
+four processes in between. Under AddressSanitizer run-test262 is several hundred MB large by then, each fork is slow, and
+the four take longer than 100 ms. The test now comes last, so nothing lies between its timer and the event loop.
+
+diff --git i/tests/test_std.js w/tests/test_std.js
+index e4ddbcb..71b7d42 100644
+--- i/tests/test_std.js
++++ w/tests/test_std.js
+@@ -364,9 +364,10 @@ test_file2();
+ test_getline();
+ test_popen();
+ test_os();
+-test_poll_handler_order();
+ !isWin && test_os_exec();
+ test_interval();
+ test_timeout();
+ test_timeout_order();
+ test_stdio_close();
++// Last, so no other test uses up its 100 ms.
++test_poll_handler_order();
