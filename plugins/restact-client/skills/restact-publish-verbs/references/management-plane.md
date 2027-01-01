@@ -113,7 +113,7 @@ could not read somebody else's object at its pattern with no `$policy`: it is sk
 
 ## `…/meta` — read-only entry and members
 
-`GET …/meta` → the verb's discovery entry plus members: `route` and `verb` (kind, **effective** limits (after server clamping), declared capabilities, call graph, `httpVerb` for an HTTP verb; no data-property `default` or `acl`, read those at `…/props`), `owner`, `grants` (the gated capabilities the verb holds), `limits`, `sourceMediaType` (a verb deployed from source), `boundVia` (while stamped) and `paused: true` (while a hook is paused). The first place
+`GET …/meta` → the verb's discovery entry plus members: `route` and `verb` (kind, **effective** limits (after server clamping), declared capabilities, call graph, `httpVerb` for an HTTP verb; no data-property `default` or `acl`, read those at `…/props`), `owner`, `grants` (the gated capabilities the verb holds), `limits`, `deploymentTag` (for `If-Match` on `POST /act/modules`; none on a native verb), `sourceMediaType` (a verb deployed from source), `boundVia` (while stamped) and `paused: true` (while a hook is paused). The first place
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
 clamp?"). Every reader gets the same body. Every property that serves `GET` also serves `HEAD`.
 
@@ -152,7 +152,8 @@ may delete the missing object a verb with such a property is bound to may also `
 `POST /act/modules` on a route you own **replaces** the verb — safe to re-run in
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
-`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
+`verb-conditional-requests`) when a re-run must never overwrite an existing verb, or `If-Match` with the
+`deploymentTag` of `…/meta` (feature `verb-conditional-deployment`) when it must not undo somebody else's deploy. To tear down: `DELETE …/code`. Under `strict` object binding,
 deleting the *object* (`DELETE /act/<obj>`) cascades to every verb anchored at it, but is `409` `object-binding` while one runs as its owner or has the invoker grant: delete that verb's code first (or, with objects stored below, while one declares a property that is `shared` or not readable by `public`: see `…/props` above). `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses it while any verb would go. Send it on the object only: a `:verb/<property>` route refuses it like any parameter.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /act/modules` redeploy on a

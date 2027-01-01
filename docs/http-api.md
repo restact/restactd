@@ -815,6 +815,7 @@ real outcome. A name that is not valid, or a caller that is not known, is `-`.
 ```text
 POST /act/modules?verb=<route-id>&kind=function|action[&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=allow|deny][&compose=allow|deny][&event=allow|deny][&llm=allow|deny][&webhook=allow|deny][&http=true][&request_headers=<name,...>][&request_query=<name,...|*>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
+[If-Match: "<deploymentTag>" | *]      (replace only; feature verb-conditional-deployment)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
 ```
@@ -986,7 +987,7 @@ deployed without `event=allow` cannot `publish`.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/act/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none). A create and a replacement both draw these warnings; `PUT …/code` answers `204` with no body and carries none of them, nor any `Restact-Warning` member for them, so they are `POST /act/modules` only:
+`201 Created` with a `Location` of `/act/<verb>` and a body of `verb`, `kind`, `sha256`, `deploymentTag`, `imports` and `warnings` (an array of strings, empty when the deploy drew none). A create and a replacement both draw these warnings; `PUT …/code` answers `204` with no body and carries none of them, nor any `Restact-Warning` member for them, so they are `POST /act/modules` only:
 
 - When you omit `fuel`, the host warns if parsing the source on every call could exhaust the compute budget and cause `429` `cpu-budget`. At the default 200 million fuel, the warning appears above 163,840 bytes for JavaScript or 65,536 bytes for Python. Setting `RESTACT_MAX_VERB_FUEL` below 200 million lowers both thresholds proportionally. The warning names the language, source size and effective default fuel, and suggests raising `?fuel=`. When the default already equals the ceiling, reduce the source size or ask the operator to raise the ceiling.
 - A verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, gets one entry saying the name is an accessor, which method and path it now serves on its object, and that it is not a read or write boundary: the object's `$policy` is. It also carries the `Restact-Warning` member `accessor-name;verb=<name>`.
@@ -1028,9 +1029,34 @@ host refuses an object path with an empty segment, `400`, and treats any `{name}
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
 you could not have replaced that verb (under `strict` object binding `409` `object-binding`, as for an absent object, if you may
 not read the object either). Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
-across all nodes; see the paragraph on conditional management writes below). It is
-the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
-`400`.
+across all nodes; see the paragraph on conditional management writes below). Any other `If-None-Match` value is
+`400`, and so is `If-None-Match` together with `If-Match`.
+
+**Replace only what you read (feature `verb-conditional-deployment`).** A deploy states every option again, so two
+people who each read a verb, change it and deploy it can undo each other's work. To prevent that, send the verb's
+deployment tag in `If-Match`. The tag is the `deploymentTag` member, quotes included, of the `201` of a deploy and of
+`GET …/meta`.
+
+- The deploy replaces the verb only if the tag still matches. If the code or an option changed since you read it, the
+  answer is `412` `precondition-failed` and nothing changes: read `…/meta` again and repeat your change.
+- `If-Match: *` replaces whatever is there and never creates. A route without a verb of its own is `412` for a tag and
+  for `*`, also when it inherits one.
+- `exec` with `If-Match` is `400`: it changes the policy, which the tag does not cover. Deploy first, then set
+  `execute` with `PUT …/policy`, which has a tag of its own.
+- The comparison comes after the authorization checks and in the same serialized step as the write. Of several deploys
+  that send the same tag and change the verb, one succeeds.
+- The tag covers the code and every option that `…/meta` shows under `verb`, except the data properties. A change of
+  only the `verify_secret` name keeps it. `PUT …/code` and a rollback to another version change it. So can an upgrade of the
+  server or a new limit set by the operator; the next conditional deploy is then `412` once.
+
+Without the feature an `If-Match` here is `400`. A verb has four tags, each for its own writes:
+
+| Tag | Where you read it | Where you send it in `If-Match` | Changes with |
+|---|---|---|---|
+| deployment | `deploymentTag` in the `201` of a deploy and in `GET …/meta` | `POST /act/modules` | the code and the options |
+| code | `ETag` of `GET …/code` and `PUT …/code` | `PUT …/code`, `DELETE …/code`, `POST …/rollback` | the code |
+| policy | `ETag` of `GET …/policy` and `PUT …/policy` | `PUT …/policy` | the policy |
+| data properties | `ETag` of `GET …/props` and `PUT …/props` | `PUT …/props` | the data properties |
 
 **Discovering the endpoint (feature `verb-reference-deployment`).** A host that advertises
 it accepts `POST /act/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
@@ -1039,6 +1065,9 @@ it accepts `POST /act/modules` as described here. A host without the token may s
 curl -X POST -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'
 # create-only: 412 if docs:summarize already exists
 curl -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action'
+# replace only the deployment you read: 412 if somebody deployed in between
+TAG=$(curl -s localhost:8080/act/docs:summarize/meta | jq -r .deploymentTag)
+curl -X POST -H "If-Match: $TAG" -H 'Content-Type: application/wasm' --data-binary @verb.wasm 'localhost:8080/act/modules?verb=docs:summarize&kind=action&fuel=50000000'
 ```
 
 **Source languages.** The upload names the language of its body. The `?lang=` query parameter decides when it is
@@ -1100,7 +1129,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`, and `invokerVia` when it is set; each action is one matcher or an OR-list |
-| `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
+| `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `deploymentTag` (the tag a [conditional deploy](#deploy-a-verb) sends; a native verb has none), `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
 | `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list 1 to 64 matchers of at most 512 bytes, each a known [matcher](concepts/identity-and-authority.md) for a property ACL, and `sub:`, `role:`, `group:`, `scope:` and `claim:` followed by a name (leave a list out for its default: `read` `public`, `write` `owner`), and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set that breaks one of these rules still loads; `GET` shows a stored matcher the server does not know as it was stored, and sending that answer back is refused until it is corrected); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored). A name that another verb's rule covers can be `409` ([below](#overlapping-declarations)) | — | the data-property profile |
 
 Every property that serves `GET` serves `HEAD` under the `GET`'s authorization (the same status, `ETag` and `Content-Length`, no body), and `OPTIONS` and a `405` list `HEAD` in `Allow` beside `GET`.
@@ -1660,8 +1689,8 @@ On the four registration paths (`/act/schedules`, `/act/subscriptions` and their
 These fixed routes also answer `OPTIONS` `204` and a `405` problem whose `Allow` is that list: `/act` (`GET, HEAD, OPTIONS`), `/act/modules` (`POST, OPTIONS`), `/operations` (`GET, HEAD, OPTIONS`), `/operations/{id}` (`GET, HEAD, DELETE, OPTIONS`), `/act/tokens/sub` (`POST, OPTIONS`; present only while `RESTACT_SUB_TOKENS` is on, else `404` for every method), and the grants routes (present only while delegation is live; collection `POST, GET, HEAD, OPTIONS`, item `GET, HEAD, PATCH, DELETE, OPTIONS`, `/act/tokens/exchange` and `/act/tokens/grants/redeem` `POST, OPTIONS`, all `no-store`). `/.well-known/restact`, `/openapi.json`, `/healthz` and `/readyz` (`GET, HEAD, OPTIONS`) and `/admin/reset`, `/admin/reown` and `/admin/checkpoint` (`POST, OPTIONS`) do the same; an admin route that is not enabled answers a `404` `not-found` problem with no `Allow` to every method, `OPTIONS` included.
 
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /act/modules`
-need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
-[Deploy a verb](#deploy-a-verb)).
+need the `verb-conditional-requests` feature, and `If-Match` on `POST /act/modules` needs
+`verb-conditional-deployment` (see [Verb properties](#verb-properties) and [Deploy a verb](#deploy-a-verb)).
 
 ### Idempotency
 
