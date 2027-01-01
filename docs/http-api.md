@@ -216,9 +216,9 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   on PostgreSQL. On the filesystem store a write error rolls the whole batch back, so a refused commit
   leaves none of the writes. A `503` can still mean an unknown outcome when the store could not put rows
   back, and after a crash mid-commit some of the writes can be in place.
-- `conditional`: the bound object commits first (with its hook, event and stamp), then the verb's shared
-  scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
-  committed at its call. A retry can therefore re-apply writes that already landed.
+- `conditional`: the bound object and the verb's shared scope are stored together, so a failed write stores
+  neither; on the filesystem store the exceptions above hold here too. A call that also deletes its object commits
+  the delete first. Each `set-at` has already committed at its call, so a retry can re-apply it.
 - Composed frames commit per frame in both modes.
 - An HTTP verb (`http=true`) commits like `atomic-invocation` at every level, and a status of 400 or more discards the
   write set, the hooks and the events it buffered. A composed HTTP verb, or one fired by a hook, schedule or subscription, that

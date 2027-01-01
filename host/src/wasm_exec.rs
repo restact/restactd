@@ -2596,7 +2596,9 @@ fn refuse_gone_updates(
 /// reloaded: just the keys this invocation wrote are applied (so a concurrent writer of OTHER keys
 /// on the same object is not clobbered). Locks are never held across guest execution or a nested
 /// invocation, so this cannot deadlock. An `instance` key is last-writer-wins (ADR-0013). A write of the
-/// shared record is refused when a value the frame read from that record has changed (ADR-0020).
+/// shared record is refused when a value the frame read from that record has changed (ADR-0020). The object and the
+/// shared record go to the store in one call, so a failed write stores neither; where the call also deletes its
+/// object, the delete is stored first.
 ///
 /// Returns `Err` when a buffered write lies outside the write scope or under the connector prefix, when a bound
 /// delete's checks refuse, when a declared property's rule, as read at this commit,
@@ -2651,6 +2653,7 @@ fn persist_object_data_checked(
     let mut instance_change: Option<bool> = None;
     let mut deleted = None;
     let committed = commit_held(ctx, &locks, &mut |hold| {
+        let mut instance = None;
         let mut records = reload_records(ctx, &rows)?;
         // Before every gate below, and on each run of this body.
         refuse_gone_updates(&d.updated, &records)?;
@@ -2686,15 +2689,25 @@ fn persist_object_data_checked(
             }
             ctx.object_delete_checked(path, principal, mode, checked, &mut deleted)?;
         } else if let Some((anchor, missing)) = &open {
-            if !commit_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh, &mut instance_change)? {
-                return Ok(());
+            match stage_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh)? {
+                InstancePart::Held => return Ok(()),
+                InstancePart::Dropped => {}
+                InstancePart::Store(row) => instance = Some(row),
             }
         }
         // A refused creation discards the whole invocation, shared scope included.
+        let mut shared = None;
         if !d.wrote_shared.is_empty() {
-            commit_shared(ctx, &own.row, &d.wrote_shared, &d.shared_attrs)?;
+            let row = own.row.as_str();
+            // A delete above may have pruned the record, so it is read again.
+            let fresh = match deleting {
+                true => reload_records(ctx, &[row])?.remove(row),
+                false => records.remove(row),
+            };
+            shared = merge_shared(row, &d.wrote_shared, &d.shared_attrs, fresh.unwrap_or_default());
         }
-        Ok(())
+        let shared = shared.map(|attrs| (own.row.as_str(), attrs));
+        store_parts(ctx, d, principal, instance, shared, &mut instance_change)
     });
     // The hooks fire after the locks are released; their bus events were already recorded under
     // them (ADR-0156).
@@ -3179,10 +3192,25 @@ fn instance_gates(
     Ok(None)
 }
 
-/// Stores the instance part of a commit that its gates and rules admitted. `Ok(false)`: store nothing, the body
-/// runs again with more held (ADR-0209).
-#[allow(clippy::too_many_arguments)]
-fn commit_instance(
+/// What the instance part of a commit comes to, once nothing more can refuse it.
+enum InstancePart {
+    /// Nothing is stored: the body runs again with more held (ADR-0209).
+    Held,
+    /// Left out with a warning; the shared values are still stored.
+    Dropped,
+    Store(InstanceRow),
+}
+
+/// The object row to store, and what its storing records.
+struct InstanceRow {
+    row: crate::store::Attrs,
+    created: bool,
+    announce: bool,
+    took_blob: bool,
+}
+
+/// The instance part of a commit that its gates and rules admitted: everything short of the write.
+fn stage_instance(
     ctx: &ExecCtx,
     d: &ObjData,
     principal: &Principal,
@@ -3190,8 +3218,7 @@ fn commit_instance(
     anchor: Option<&str>,
     missing: &[String],
     mut fresh: crate::store::Attrs,
-    instance_change: &mut Option<bool>,
-) -> std::result::Result<bool, InvokeError> {
+) -> std::result::Result<InstancePart, InvokeError> {
     let created = fresh.is_empty();
     if created {
         // ADR-0094: `recheck_write_targets` has refused a verb's write under the prefix; this only backs it.
@@ -3205,7 +3232,7 @@ fn commit_instance(
                 object_path_esc,
                 e.code
             );
-            return Ok(true);
+            return Ok(InstancePart::Dropped);
         }
         // A verb writes no `$policy`, so every create falls under what is above it (ADR-0209).
         let governor = match anchor {
@@ -3213,7 +3240,7 @@ fn commit_instance(
             None => ctx.exposing_folder(&d.object_path, principal.label() == "anonymous")?,
         };
         if !hold.admit(&d.object_path, governor.as_deref(), missing, false, principal)? {
-            return Ok(false);
+            return Ok(InstancePart::Held);
         }
         // The ancestor-creation guard, the race backstop for the call-time check.
         if let Err(e) = ctx.admit_creation(
@@ -3270,25 +3297,83 @@ fn commit_instance(
             "warning: dropped bound object.set write to '{}' (it exceeds the per-object size limits: {e})",
             object_path_esc
         );
-        return Ok(true);
+        return Ok(InstancePart::Dropped);
     }
-    // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
-    // bound instance's buffered `object.set` best-effort commit — a
-    // CHILD of `restact.invoke` (this runs synchronously inside the
-    // verb's own invocation, after the guest returns but before
-    // `invoke_span` exits).
     // ADR-0109 D10: the buffered `object.set` commit is a mutation of
-    // the bound object; stamped into the map written just below.
+    // the bound object; stamped into the map that is written.
     crate::provenance::stamp(
         &mut fresh,
         principal.subject.as_deref(),
         crate::delegation::request_actor().as_deref(),
         created,
     );
+    Ok(InstancePart::Store(InstanceRow { row: fresh, created, announce, took_blob }))
+}
+
+/// The shared record with a commit's writes put on `fresh`, or `None` where nothing is to be stored: no change, or a
+/// record over its size limits, which is left out with a warning.
+fn merge_shared(
+    key: &str,
+    written: &HashSet<String>,
+    src: &crate::store::Attrs,
+    mut fresh: crate::store::Attrs,
+) -> Option<crate::store::Attrs> {
+    // A name written but absent from `src` is a buffered removal (ADR-0127 D5).
+    let mut changed = false;
+    for name in written {
+        match src.get(name) {
+            Some(v) => {
+                fresh.insert(name.clone(), v.clone());
+                changed = true;
+            }
+            None => changed |= fresh.remove(name).is_some(),
+        }
+    }
+    // A commit that changed nothing stores nothing (ADR-0127 D5).
+    if !changed {
+        return None;
+    }
+    // the per-object size caps on the merged result, as the
+    // bound arm does; over them the write drops (best-effort).
+    if let Err(e) = data::check_object_size(&fresh) {
+        let key_esc = crate::egress::escape_field(key);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "warning: dropped object.set write to '{key_esc}' (it exceeds the per-object size limits: {e})"
+        );
+        return None;
+    }
+    Some(fresh)
+}
+
+/// Writes a commit's object row and shared record in one store call, so that a reader sees both as they were or both
+/// as written, then records what the object's change brings. A failed call records nothing.
+fn store_parts(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    principal: &Principal,
+    instance: Option<InstanceRow>,
+    shared: Option<(&str, crate::store::Attrs)>,
+    instance_change: &mut Option<bool>,
+) -> std::result::Result<(), InvokeError> {
+    let mut rows = Vec::with_capacity(2);
+    let object_row = instance.map(|i| {
+        rows.push((d.object_path.clone(), i.row));
+        (i.created, i.announce, i.took_blob)
+    });
+    rows.extend(shared.map(|(key, attrs)| (key.to_string(), attrs)));
+    let Some((first_key, first)) = rows.first() else {
+        return Ok(());
+    };
+    // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered `object.set` best-effort commit (the
+    // non-atomic-invocation default path), a CHILD of `restact.invoke`.
     let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
     let _op_entered = op_span.enter();
     let op_start = std::time::Instant::now();
-    let put_result = ctx.store.put_attrs(&d.object_path, &fresh);
+    let put_result = match rows.len() {
+        1 => ctx.store.put_attrs(first_key, first),
+        _ => ctx.store.put_attrs_batch(&rows),
+    };
     crate::telemetry::facade::record_store_op_duration(
         ctx.store.backend_tag(),
         "put",
@@ -3296,6 +3381,18 @@ fn commit_instance(
         op_start.elapsed().as_secs_f64(),
     );
     if let Err(e) = put_result {
+        // A call that held the object row answers and logs as that row's write.
+        if object_row.is_none() {
+            let failed = commit_fault("write", &e);
+            // ADR-0100 D10: the key holds a deployer's route pattern, which can hold a raw newline.
+            let key = first_key.as_str();
+            let key = crate::egress::escape_field(key);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: object-data persist failed for '{key}': {e}"
+            );
+            return Err(failed);
+        }
         // ADR-0100 D10: `d.object_path`.
         let object_path_esc = crate::egress::escape_field(&d.object_path);
         if let Some(r) = crate::store::object_quota_refusal(&e) {
@@ -3316,75 +3413,18 @@ fn commit_instance(
         );
         return Err(commit_fault("write", &e));
     }
-    mark_object(&d.object_path, true);
-    let hold = d.blob_holds.get(&d.object_path);
-    let landed = hold.filter(|h| fresh.str_of("$blob") == Some(h.2.as_str()));
-    if landed.is_some() || took_blob {
-        mark_blob(ctx, &d.object_path, row_cost(&fresh), landed);
-    }
-    if announce {
-        publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
-        *instance_change = Some(created);
-    }
-    Ok(true)
-}
-
-/// Stores the shared part of a commit. The record is reloaded: a delete earlier in this commit may have
-/// pruned it.
-fn commit_shared(
-    ctx: &ExecCtx,
-    key: &str,
-    written: &HashSet<String>,
-    src: &crate::store::Attrs,
-) -> std::result::Result<(), InvokeError> {
-    let mut fresh = reload_records(ctx, &[key])?.remove(key).unwrap_or_default();
-    // A name written but absent from `src` is a buffered removal (ADR-0127 D5).
-    let mut changed = false;
-    for name in written {
-        match src.get(name) {
-            Some(v) => {
-                fresh.insert(name.clone(), v.clone());
-                changed = true;
-            }
-            None => changed |= fresh.remove(name).is_some(),
+    // The object row, where there is one, is the first of the call.
+    if let Some((created, announce, took_blob)) = object_row {
+        mark_object(&d.object_path, true);
+        let hold = d.blob_holds.get(&d.object_path);
+        let landed = hold.filter(|h| first.str_of("$blob") == Some(h.2.as_str()));
+        if landed.is_some() || took_blob {
+            mark_blob(ctx, &d.object_path, row_cost(first), landed);
         }
-    }
-    // A commit that changed nothing stores nothing (ADR-0127 D5).
-    if !changed {
-        return Ok(());
-    }
-    // the per-object size caps on the merged result, as the
-    // bound arm does; over them the write drops (best-effort).
-    if let Err(e) = data::check_object_size(&fresh) {
-        let key_esc = crate::egress::escape_field(key);
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "warning: dropped object.set write to '{key_esc}' (it exceeds the per-object size limits: {e})"
-        );
-        return Ok(());
-    }
-    // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
-    // buffered `object.set`/foreign `set-at` best-effort commit (the
-    // non-atomic-invocation default path).
-    let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
-    let _op_entered = op_span.enter();
-    let op_start = std::time::Instant::now();
-    let put_result = ctx.store.put_attrs(key, &fresh);
-    crate::telemetry::facade::record_store_op_duration(
-        ctx.store.backend_tag(),
-        "put",
-        put_result.is_ok(),
-        op_start.elapsed().as_secs_f64(),
-    );
-    if let Err(e) = put_result {
-        let failed = commit_fault("write", &e);
-        // ADR-0100 D10: the key holds a deployer's route pattern, which can hold a raw newline.
-        let key = crate::egress::escape_field(key);
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_WASM,
-            "warning: object-data persist failed for '{key}': {e}"
-        );
-        return Err(failed);
+        if announce {
+            publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
+            *instance_change = Some(created);
+        }
     }
     Ok(())
 }

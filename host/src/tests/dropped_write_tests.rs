@@ -746,8 +746,7 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
         keys: &[&str],
         body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>,
     ) -> Result<(), crate::wasm_exec::InvokeError> {
-        // Mode 0 delegates, 1 refuses every lock, 2 refuses only the verb's shared-scope key (so the
-        // bound step before it succeeds).
+        // Mode 0 delegates, 1 refuses every lock, 2 refuses only a lock set that holds a shared-scope key.
         let mode = self.1.load(std::sync::atomic::Ordering::SeqCst);
         if mode == 0 || (mode == 2 && !keys.iter().any(|k| k.starts_with("@shared/"))) {
             return self.0.with_locks(keys, body);
@@ -808,8 +807,7 @@ fn r947_atomic_lock_failure_at_commit_answers_unavailable() {
     lock_failure_at_commit(true);
 }
 
-/// The shared-scope commit step takes its own lock: a refusal there answers 503 as well, after the
-/// bound step before it succeeded.
+/// A commit that writes the shared scope holds its lock with the object's: a refusal of that lock set answers 503.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
     let Some(runner) = have_runner() else { return };
