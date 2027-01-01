@@ -2583,6 +2583,30 @@ mod tests {
         });
     }
 
+    /// A row of `query` or `querySelect` holds each property the host sent, whatever its name.
+    #[test]
+    fn a_query_row_holds_every_property_as_its_own() {
+        use crate::object::{PropertyValue, QueryObject, QueryPage};
+        let (rt, _, _) = crate::new_runtime(1_000, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            let mut got = Vec::new();
+            for value in [PropertyValue::Text("text".into()), PropertyValue::Json(r#"{"extra":true}"#.into())] {
+                let properties = ["__proto__", "constructor", "title", "toString"];
+                let row = QueryObject {
+                    path: "t/1".into(),
+                    properties: properties.iter().map(|n| ((*n).to_string(), value.clone())).collect(),
+                    order_value: PropertyValue::Text("t/1".into()),
+                };
+                let page = crate::JsQueryPage(QueryPage { objects: vec![row], cursor: None });
+                c.globals().set("page", page).unwrap();
+                got.push(c.eval::<String, _>("Object.keys(page.objects[0].properties).sort().join()").unwrap());
+            }
+            let want = "__proto__,constructor,title,toString";
+            assert_eq!(got, [want, want]);
+        });
+    }
+
     /// Parse a JSON array of plain strings (no escapes in global names) without a dependency.
     fn serde_json_lite(s: &str) -> Vec<String> {
         s.trim()
