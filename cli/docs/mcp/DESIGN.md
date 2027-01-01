@@ -1590,7 +1590,10 @@ descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and re
 policy, so there is no policy window and no restore to fail. Under `verb-conditional-deployment` the POST carries
 `If-Match`: the caller's `if_match`, else the `deploymentTag` of the `meta` just read, so a deploy that landed in
 between is never undone. A `412` says the verb changed and that `get_verb` should be read again; the bridge does
-not retry. No tag is sent with `exec` or over an inherited verb (`meta` answers with the ancestor's `route`), and without the token or the tag the POST replaces whatever is there. Every other declaration is re-declared from the upload
+not retry. No tag is sent with `exec`, and without the token or the tag the POST replaces whatever is there.
+Over an inherited verb (`meta` answers with the ancestor's `route`) the deploy is a create: it carries
+`If-None-Match: *` instead of a tag where the host advertises `verb-conditional-requests`, with `exec` too, unless the
+caller gave `if_match`. It answers `created: true`, and a `412` says that somebody else defined the verb in between. Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
 limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb whose new code is a script too. It is the type

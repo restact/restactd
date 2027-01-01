@@ -280,7 +280,8 @@ never silently unconditional). `if_match` on a `deploy_verb` that creates a rout
 
 **Closed with it: an options redeploy is conditional.** Under `verb-conditional-deployment` (ADR-0108 D15)
 `POST /act/modules` compares `If-Match` with the verb's deployment tag. The bridge sends the caller's `if_match`,
-or else the tag of the `meta` it rebuilt the declarations from, except beside `exec` and over an inherited verb.
+or else the tag of the `meta` it rebuilt the declarations from, except beside `exec`. Over an inherited verb it sends
+`If-None-Match: *` instead, under `verb-conditional-requests`.
 
 **Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host
 advertises `verb-private-default` (an owner replacement keeps the verb's policy and `exec` sets `execute` alone, D2/D3,

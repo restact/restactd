@@ -774,11 +774,11 @@ run_override_round() {
       bad "expected one withheld-event warning: $BODY"
     fi
     call deploy_verb '{"object":"demo/y","verb":"held","kind":"action","source":"function invoke(i){ return 3; }","wall_ms":1500,"requires":[]}'
-    if printf '%s' "$BODY" | jq -e '.result | type == "object" and .isError != true' >/dev/null 2>&1 \
+    if printf '%s' "$BODY" | jq -e '.result | type == "object" and .isError != true and .structuredContent.created == true' >/dev/null 2>&1 \
        && [ "$(curl -gs "$BASE/act/demo/y:held/meta" | jq -r .route)" = "demo/y:held" ]; then
       ok "a deploy with options over an inherited verb creates the definition"
     else
-      bad "expected demo/y:held to be created: $BODY"
+      bad "expected demo/y:held to be created, with created:true: $BODY"
     fi
     mcp_stop
   else
