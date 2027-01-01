@@ -713,10 +713,9 @@ fn assert_refused_at_the_call_and_unlogged(
 }
 
 // A new path may hold no control character (ADR-0234), so a pin that needs one stored puts it into the
-// store directly. Every rule but creation still applies to it.
+// store directly. Every rule but creation still applies to it. The store keeps a `$policy` as JSON text,
+// so the files written here do too.
 
-/// The store keeps a `$policy` as JSON text, so the files written here do too.
-///
 /// A stored object with neither `$owner` nor `$policy`: a write to it meets the creation gate.
 const UNOWNED: &[u8] = br#"{"a":"b"}"#;
 /// `FORGED_PATH_RAW` as a JSON problem body spells it.

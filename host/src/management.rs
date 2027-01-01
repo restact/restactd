@@ -2473,7 +2473,8 @@ pub(crate) fn native_property_refusal(
 }
 
 /// Whether the server would accept a replacement of `route`'s code from this credential, where the code
-/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no.
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no, but
+/// the character rule for new code (ADR-0234) is not asked: it says nothing about who may see the failure.
 /// Reads the store, so it runs on a blocking thread.
 pub(crate) fn may_replace_code(
     state: &AppState,

@@ -204,12 +204,15 @@ fn is_callable_entry(e: &str) -> bool {
 }
 
 /// The start of an entry, enough to find it in the request without repeating a long one, with what a reader
-/// would not see escaped.
+/// would not see escaped. An entry within the character rule (ADR-0234) is shown as written.
 fn shown_entry(e: &str) -> String {
     let (start, cut) = match e.char_indices().nth(64) {
         Some((cut, _)) => (&e[..cut], "…"),
         None => (e, ""),
     };
+    if !crate::wasm_exec::hidden_path_char(start) {
+        return format!("{start}{cut}");
+    }
     let mut shown = String::new();
     for (c, unseen) in crate::invisible::with_unseen(start) {
         if unseen || c.is_control() || (c.is_whitespace() && c != ' ') {
@@ -626,12 +629,12 @@ impl WriteRules {
     }
 
     /// A seed's object path: what the data plane accepts, within the character rule (ADR-0234) and without a `:`.
-    /// A path past the segment limit is left to the apply, which answers with the limit first.
+    /// The segment limit alone is left to the apply, since an object already stored deeper stays seedable.
     pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
         check_object_path(path)?;
-        let past_limit = path.split('/').nth(crate::wasm_exec::MAX_NEW_OBJECT_SEGMENTS).is_some();
-        if !past_limit && crate::wasm_exec::hidden_path_char(path) {
-            return Err(Refusal::invalid(crate::wasm_exec::HIDDEN_NEW_OBJECT_DETAIL, ""));
+        let refusal = crate::wasm_exec::new_object_path_refusal(path);
+        if let Some(detail) = refusal.filter(|_| crate::wasm_exec::hidden_path_char(path)) {
+            return Err(Refusal::invalid(detail, ""));
         }
         if path.contains(':') {
             return Err(Refusal::invalid("object path may not contain ':'", ""));

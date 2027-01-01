@@ -120,8 +120,8 @@ fn the_examples_are_judged_in_either_segment() {
 
 // ---- rigs ------------------------------------------------------------------------------------------
 
-/// A rig with the object-binding mode and the \`/mcp\` endpoint set, and verbs \`nat\` (and \`run\`, the guest
-/// probe) at \`<home>/{id}\`.
+/// A rig with the object-binding mode and the `/mcp` endpoint set, and verbs `nat` (and `run`, the guest
+/// probe) at `<home>/{id}`.
 async fn verbs_rig(b: &Backend, binding: ObjectBinding, atomic: bool, home: &str, wasm: Option<&[u8]>) -> Rig {
     let mut r = rig_with(b.store.clone(), atomic, None, |e| e.set_object_binding(binding));
     let st = Arc::get_mut(&mut r.st).expect("state not shared yet");
@@ -137,7 +137,7 @@ async fn verbs_rig(b: &Backend, binding: ObjectBinding, atomic: bool, home: &str
     r
 }
 
-/// Count every \`onCreate\`/\`onChange\` under \`<root>/{id}\`.
+/// Count every `onCreate`/`onChange` under `<root>/{id}`.
 fn hooks(r: &Rig, root: &str) -> Arc<AtomicUsize> {
     let fired = Arc::new(AtomicUsize::new(0));
     for hook in ["onCreate", "onChange"] {
@@ -151,7 +151,7 @@ fn hooks(r: &Rig, root: &str) -> Arc<AtomicUsize> {
     fired
 }
 
-/// \`/mcp\` \`call_action\` of \`route\`, answering the tool's text.
+/// `/mcp` `call_action` of `route`, answering the tool's text.
 async fn mcp_call(r: &Rig, route: &str, input: &str) -> String {
     let params = json!({"name": "call_action", "arguments": {"route": route, "input": input}});
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
@@ -364,7 +364,7 @@ async fn a_stored_object_at_a_hidden_path_stays_usable_and_cannot_be_created_aga
 
 // ---- no oracle -------------------------------------------------------------------------------------
 
-/// Status, header fields and body of one request, \`path\` written \`{p}\`.
+/// Status, header fields and body of one request, `path` written `{p}`.
 type Seen = (StatusCode, Vec<(String, String)>, String);
 
 #[derive(Clone, Copy)]
@@ -374,7 +374,7 @@ struct Op {
     header: Option<(&'static str, &'static str)>,
     ctype: &'static str,
     body: &'static str,
-    /// A verb on another object runs this line, \`{p}\` the target.
+    /// A verb on another object runs this line, `{p}` the target.
     verb: Option<(&'static str, &'static str)>,
     creates: bool,
 }
@@ -485,7 +485,7 @@ async fn a_hidden_stored_path_answers_a_caller_without_rights_as_a_free_one() {
                 if !is_refused(&a) {
                     failures.push(format!("{cell}, free: wanted the refusal, got {} {}", a.0, short(&a.2)));
                 }
-                // \`set-at-if\` may miss its expectation on the stored object; only this refusal is ruled out.
+                // `set-at-if` may miss its expectation on the stored object; only this refusal is ruled out.
                 if is_refused(&c) || !c.0.is_success() {
                     failures.push(format!("{cell}, control stored: {} {}", c.0, short(&c.2)));
                 }
@@ -518,7 +518,7 @@ async fn control_a_read_or_delete_of_a_free_hidden_path_is_as_of_a_plain_one() {
 
 // ---- both limits -----------------------------------------------------------------------------------
 
-/// Control until the character rule exists, then the order: segments first, at every place.
+/// The segment limit answers first, at every place.
 #[tokio::test(flavor = "multi_thread")]
 async fn control_a_path_too_deep_and_hidden_is_answered_with_the_segment_limit() {
     let mut failures = Vec::new();
@@ -546,7 +546,11 @@ async fn control_a_path_too_deep_and_hidden_is_answered_with_the_segment_limit()
         let got = post_ops(&r, &format!("{path}:nat"), "set k v").await;
         answers.push(("bound set", got.text.replace("ERR:invalid-input:", "")));
         let err = seed_plan(&r, json!({ "object": path, "members": { "k": "v" } })).err().unwrap_or_default();
-        answers.push(("seed apply", if err.contains(DEPTH_TEXT) { DEPTH_TEXT.to_string() } else { err }));
+        answers.push(("seed", if err.contains(DEPTH_TEXT) { DEPTH_TEXT.to_string() } else { err }));
+        // The plan refuses it, so an object stored there is not written either.
+        let entry = json!({ "object": format!("{stem}/held"), "members": { "k": "v" } });
+        let err = seed_plan(&r, entry).err().unwrap_or_default();
+        answers.push(("seed on a stored one", if err.contains(DEPTH_TEXT) { DEPTH_TEXT.to_string() } else { err }));
         for (what, detail) in answers {
             if detail != DEPTH_TEXT {
                 failures.push(format!("[{}] {what}: {}", b.name, short(&detail)));
@@ -644,7 +648,7 @@ fn record(b: &Backend, route: &str) -> Option<crate::store::DeploymentRecord> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_route_takes_no_new_code() {
-    let Some(wasm) = have_probe() else { return };
+    let (Some(wasm), Some(other)) = (have_probe(), have_remove_probe()) else { return };
     let mut failures = Vec::new();
     for b in backends() {
         for (label, segment) in
@@ -658,6 +662,8 @@ async fn a_hidden_route_takes_no_new_code() {
             let route = |under: &str| format!("{root}{under}/{segment}/{{id}}:run");
             let (free, held) = (route("/free"), route("/held"));
             // Past the deploy checks, as a record stored before the rule.
+            r.exec.deploy(&held, &other, verb_opts(&r.owner)).expect("store an earlier version");
+            let earlier = record(&b, &held).expect("stored").sha256;
             r.exec.deploy(&held, &wasm, verb_opts(&r.owner)).expect("store the verb");
             let before = record(&b, &held).expect("stored");
 
@@ -688,7 +694,7 @@ async fn a_hidden_route_takes_no_new_code() {
                 continue;
             }
 
-            // Control: the stored verb loads, runs, is narrowed and is removed.
+            // Control: the stored verb loads, runs, is narrowed, redeclared, rolled back and removed.
             let again = rig_on(b.store.clone(), false, None);
             assert!(again.exec.verb_info(&held).is_some(), "{cell} control: loads");
             let target = held.replace("{id}", "x");
@@ -698,6 +704,13 @@ async fn a_hidden_route_takes_no_new_code() {
             let policy = r#"{"read":"owner","execute":"owner","write":"owner"}"#;
             let got = raw(&r.st, "PUT", &format!("/act/{}/policy", enc(&held)), Some(&owner), Some(JSON), policy).await;
             assert!(got.status.is_success(), "{cell} control policy: {} {}", got.status, got.text);
+            let props = r#"{"dataProperties":[]}"#;
+            let got = raw(&r.st, "PUT", &format!("/act/{}/props", enc(&held)), Some(&owner), Some(JSON), props).await;
+            assert!(got.status.is_success(), "{cell} control props: {} {}", got.status, got.text);
+            let to = json!({ "sha256": earlier }).to_string();
+            let got = raw(&r.st, "POST", &format!("/act/{}/rollback", enc(&held)), Some(&owner), Some(JSON), &to).await;
+            assert!(got.status.is_success(), "{cell} control rollback: {} {}", got.status, got.text);
+            assert_eq!(record(&b, &held).map(|d| d.sha256), Some(earlier), "{cell} control rollback");
             let got = raw(&r.st, "DELETE", &format!("/act/{}/code", enc(&held)), Some(&owner), None, "").await;
             assert!(got.status.is_success(), "{cell} control delete: {} {}", got.status, got.text);
         }
@@ -814,6 +827,14 @@ async fn a_policy_write_does_not_recreate_a_removed_verb_on_a_hidden_route() {
 }
 
 // ---- calls -----------------------------------------------------------------------------------------
+
+#[test]
+fn a_placeholder_warning_shows_a_valid_name_as_written() {
+    let entry = "\u{645}\u{200c}\u{645}/{id}:accept".to_string();
+    let warnings = crate::write_rules::placeholder_call_warnings(std::slice::from_ref(&entry));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains(&entry), "{}", warnings[0].escape_unicode());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_calls_entry_with_a_hidden_character_is_refused_and_shown_escaped() {
