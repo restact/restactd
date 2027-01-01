@@ -548,6 +548,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // advert cannot drift from the behavior.
     if crate::wasm_exec::consistency_from_env() != "atomic-invocation" {
         features.push("object-cas");
+        // `object.remove-at-if` (ADR-0127 D9), a compare-and-swap too.
+        features.push("object-remove-if");
     }
     // `object.delete` / `object.delete-at`: read from the executor's switch that also gates the upload refusal.
     if state.exec.object_delete_supported() {

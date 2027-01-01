@@ -116,7 +116,7 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["resolve_property"],
         why: VERB,
     },
-    Reviewed { file: "wasm_exec/data.rs", function: "object_update_at_if", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec/data.rs", function: "compared_name", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "buffered_set_check", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "bound_policy", calls: &["write_policy"], why: VERB },
     Reviewed {
