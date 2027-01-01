@@ -21,6 +21,32 @@ use crate::events::{Event, EventBus, EventTransport};
 
 use super::{to_io, EventLogBounds, PgBackend};
 
+/// The channel of an ephemeral event, whose notification is the event itself. Migration 0026 names it too.
+const EPHEMERAL_CHANNEL: &str = "restact_events_ephemeral";
+
+/// What follows the number in that notification: `<topic bytes> <name bytes> <topic><name><data>`. The lengths
+/// keep the three apart and nothing is escaped, so the largest event stays under a notification's 8000 bytes.
+fn ephemeral_body(topic: &str, name: &str, data: &str) -> String {
+    format!("{} {} {topic}{name}{data}", topic.len(), name.len())
+}
+
+/// The event of a `<seq> <body>` notification.
+fn ephemeral_event(payload: &str) -> Option<Event> {
+    let mut parts = payload.splitn(4, ' ');
+    let seq = parts.next()?.parse().ok()?;
+    let topic_len: usize = parts.next()?.parse().ok()?;
+    let name_len: usize = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    let name_end = topic_len.checked_add(name_len)?;
+    Some(Event {
+        seq,
+        topic: rest.get(..topic_len)?.to_string(),
+        name: rest.get(topic_len..name_end)?.to_string(),
+        data: rest.get(name_end..)?.to_string(),
+        ..Default::default()
+    })
+}
+
 /// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data,
 /// pre_delete_read)` (all `None` when the log is empty).
 type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
@@ -71,7 +97,8 @@ impl PgEventTransport {
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
     /// new `event_log` rows onto `event_bus` (`publish_local`). Reconnects on error and
     /// catches up via the `seq > last_seen` drain (covers the reconnect gap), so a
-    /// missed notification never drops an event from a still-connected node.
+    /// missed notification never drops an event from a still-connected node. The same
+    /// session hears the ephemeral events, which nothing catches up (ADR-0233 D8).
     pub(crate) fn spawn_listener(&self, event_bus: Arc<EventBus>) {
         let pool = self.backend.pool();
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
@@ -91,7 +118,7 @@ impl PgEventTransport {
                         continue;
                     }
                 };
-                if let Err(e) = listener.listen("restact_events").await {
+                if let Err(e) = listener.listen_all(["restact_events", EPHEMERAL_CHANNEL]).await {
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_STORE_PG,
                         "event LISTEN failed: {e}; retrying"
@@ -105,7 +132,16 @@ impl PgEventTransport {
                     match listener.recv().await {
                         // Drain all new rows (not just this seq) — idempotent + covers
                         // any notification coalescing/loss.
-                        Ok(_notif) => deliver_since(&pool, &event_bus, &mut last_seen).await,
+                        Ok(n) if n.channel() != EPHEMERAL_CHANNEL => {
+                            deliver_since(&pool, &event_bus, &mut last_seen).await
+                        }
+                        Ok(n) => match ephemeral_event(n.payload()) {
+                            Some(ev) => event_bus.publish_local_ephemeral(ev),
+                            None => tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "an ephemeral event notification could not be read; it is dropped"
+                            ),
+                        },
                         Err(e) => {
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_STORE_PG,
@@ -529,6 +565,31 @@ impl EventTransport for PgEventTransport {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "worker event republish failed: {e}");
                 Some(0)
             }
+        }
+    }
+
+    fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) {
+        let pool = self.backend.pool();
+        let (t, body) = (topic.to_string(), ephemeral_body(topic, name, data));
+        let key = crate::events::topic_key(topic).to_vec();
+        let mark = unless_deleted_since.map(|m| i64::try_from(m).unwrap_or(i64::MAX));
+        let r: io::Result<()> = self.backend.block(async move {
+            // One statement: under the ledger lock, the deletion check, the number and the NOTIFY (ADR-0233 D6).
+            sqlx::query("SELECT restact_event_send_ephemeral($1, $2, $3, $4)")
+                .bind(&t)
+                .bind(&key[..])
+                .bind(mark)
+                .bind(&body)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            #[cfg(test)]
+            self.publish_errors.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{:?}: {e}", e.kind()));
+            // Best-effort: the call succeeds, and the line holds nothing of the event (ADR-0233 D8).
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "ephemeral event send failed: {e}");
         }
     }
 
