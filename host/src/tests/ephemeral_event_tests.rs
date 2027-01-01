@@ -257,6 +257,18 @@ impl Sub {
         self.read_while_not("the gate returns its permit", || rig.fx.st.read_limiter.available().0 == 1).await;
     }
 
+    /// Read until the response body ends.
+    async fn ends(&mut self) {
+        let deadline = tokio::time::Instant::now() + ARRIVES;
+        loop {
+            match tokio::time::timeout_at(deadline, self.body.next()).await {
+                Ok(Some(Ok(b))) => self.take(&b),
+                Ok(None) => return,
+                other => panic!("the stream did not end ({other:?}): {:?}", self.frames),
+            }
+        }
+    }
+
     pub(crate) fn marks(&self, event: &str) -> Vec<String> {
         self.frames.iter().filter(|f| f.event == event).map(mark_of).collect()
     }
@@ -829,4 +841,31 @@ async fn with_events_off_the_token_is_gone_and_a_call_only_checks_its_input() {
     }
     assert!(rx.try_recv().is_none(), "the accepted call published");
     assert!(rig.kept(&t).is_empty(), "{:?}", rig.kept(&t));
+}
+
+// ---- a reset ----------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reset_ends_a_stream_that_asked() {
+    let rig = Rig::new();
+    let t = rig.topic("room").await;
+    let mut asked = rig.open(&format!("{t}?ephemeral=1")).await;
+    rig.bus().reset();
+    asked.ends().await;
+}
+
+/// The reset closes the topic's channel and no channel the stream takes after it; the response ends all the same.
+#[tokio::test]
+async fn a_reset_between_the_two_subscriptions_ends_the_stream() {
+    for query in ["?ephemeral=1", "?scope=subtree", "?scope=subtree&ephemeral=1"] {
+        let rig = Rig::new();
+        let t = rig.topic("room").await;
+        let bus = rig.bus();
+        rig.bus().after_next_subscribe_live(move || bus.reset());
+        let mut asked = rig.open(&format!("{t}{query}")).await;
+        if query.contains("ephemeral") {
+            assert!(rig.bus().ephemeral_channel(&t).is_some(), "{query}: the stream subscribed after the reset");
+        }
+        asked.ends().await;
+    }
 }
