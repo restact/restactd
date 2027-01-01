@@ -47,8 +47,8 @@ A few hundred of them push out the messages that a client needs when it reconnec
   notification to 8000 bytes, which is why D7 has its cap. The cap holds on every store, so a verb behaves the same on
   all of them. A node that is reconnecting misses the event.
 - **D9. Executors and HTTP verbs.** Under process isolation the worker hands the event to the server with the run's
-  other events, and the server repeats the checks that it repeats for those. In the call tree of an HTTP verb the event
-  waits for the commit and is dropped when the writes are (ADR-0161).
+  other events, and the server repeats the checks that it repeats for those. In the call tree of an HTTP verb, and at
+  `atomic-invocation`, the event waits for the commit and is dropped when the writes are (ADR-0161, ADR-0046).
 - **D10. Tiers.** `publishEphemeral` in JavaScript, `publish_ephemeral` in Python, in `restact-sdk` and on
   `NativeCtx`.
 - **D11. Switch.** `RESTACT_DISABLE_EVENTS` withdraws the token with the other event tokens. The function then checks

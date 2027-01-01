@@ -39,7 +39,8 @@
 #       subscriber the change revoked is sent no gap at all.
 #  (11) under isolation, a verb that changes a `prop:` property loses every event it published on the topic,
 #       before or after its own commit, in favour of one gap for the new reader and nothing for a subscriber
-#       who cannot read it; in-process the earlier event reached only its then reader. Also at atomic-invocation.
+#       who cannot read it; in-process the earlier event reached only its then reader. At atomic-invocation in-process
+#       withholds the run's published events too, which wait for the commit.
 #  (12) under isolation, a resume across runs that publish nothing gets no gap.
 #  (13) control: a stream that keeps reading sees every event and no gap across a harmless policy edit.
 #  (14) under isolation, a worker killed after it stored a pending mark, so with no reply, still has the mark
@@ -688,7 +689,8 @@ late_cases() {
 # (11) A verb that changes a property a `prop:` matcher reads while it runs. Under isolation the parent cannot
 # tell what the run published before or after its own commit (the worker reads the store as of the spawn), so it
 # drops every event the run published on the topic and the new reader gets one gap. In-process the verb's
-# earlier event reached only the reader the topic had then. `mode` is inproc or iso; the verb spins between its
+# earlier event reached only the reader the topic had then, except at atomic-invocation, where the events wait for
+# the commit and are withheld like an isolated run's. `mode` is inproc, held (in-process at that level) or iso; the verb spins between its
 # publish and its commit so an in-process stream's gate runs first.
 own_commit_cases() {
   local p="$1" mode="$2" t out f cp bp vp e0
@@ -722,12 +724,12 @@ own_commit_cases() {
   out="$(cat "$f.carol")"
   has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-after "$out"
   lacks "[$p] carol is never given the event published while the topic was bob's" PLAN-FOR-BOB "$out"
-  if [ "$mode" = iso ]; then
+  if [ "$mode" != inproc ]; then
     [ "$(gaps "$out")" = 1 ] && ok "[$p] carol gets exactly one gap instead" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
-    lacks "[$p] the run's own onChange is dropped with the rest of its events" 'event: onChange' "$out"
+    [ "$mode" = held ] || lacks "[$p] the run's own onChange is dropped with the rest of its events" 'event: onChange' "$out"
   fi
   out="$(cat "$f.bob")"
-  if [ "$mode" = iso ]; then
+  if [ "$mode" != inproc ]; then
     lacks "[$p] bob, who cannot read the topic now, is given nothing" PLAN-FOR-BOB "$out"
     [ "$(gaps "$out")" = 0 ] && ok "[$p] ...no gap either" || bad "[$p] a subscriber who cannot read the topic was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
   else
@@ -748,7 +750,7 @@ own_commit_cases() {
   wait "$cp" 2>/dev/null
   out="$(cat "$f.carol")"
   has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-later "$out"
-  if [ "$mode" = iso ]; then
+  if [ "$mode" != inproc ]; then
     lacks "[$p] an event the run published after its own commit is dropped too" AFTER-THE-COMMIT "$out"
     [ "$(gaps "$out")" = 1 ] && ok "[$p] ...and carol gets one gap" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
   fi
@@ -923,6 +925,9 @@ if [ -n "$PG_ADMIN_URL" ]; then
   quiet_runs_case pgisolation
   live_control_case pgisolation
   ephemeral_cases pgisolation iso
+  say "In-process at atomic-invocation (PostgreSQL)"
+  start_host RESTACT_CONSISTENCY=atomic-invocation || exit 1
+  own_commit_cases pgheld held
   say "Under process isolation at atomic-invocation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
   own_commit_cases pgatomic iso
@@ -954,6 +959,10 @@ ephemeral_cases isolation iso
 lost_worker_mark_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
+
+say "In-process at atomic-invocation"
+start_host RESTACT_CONSISTENCY=atomic-invocation || exit 1
+own_commit_cases held held
 
 say "Under process isolation at atomic-invocation"
 start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1

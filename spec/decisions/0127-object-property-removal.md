@@ -240,9 +240,10 @@ A removal joins the invocation's write set like a `set` of the same name.
   values in (`persist_object_data`), so it needs the tombstone to remove anything. A `set` after a
   `remove` of the same name replaces the tombstone, and a `remove` after a `set` replaces the value;
   the last call wins.
-- **Default (`conditional`) level.** The commit is best effort per name, as for `set`. Each removal
+- **Default (`conditional`) level.** The commit is last-writer-wins per name, as for `set`. Each removal
   is re-checked against fresh state under the object's write lock. One that a racing `$policy`
-  change now refuses is dropped with a warning, and the other names commit. One that a declared
+  change now refuses ends the call with the code it gets at the call, and none of the frame's buffered
+  writes commit (ADR-0046). One that a declared
   property's `final` or `acl` now refuses ends the call with `409` `property-final` or `403`
   `forbidden`, and none of the frame's buffered writes commit. One whose property moved between
   `instance` and `shared` during the call ends it with `503` `unavailable`, again with nothing
@@ -265,7 +266,7 @@ A removal joins the invocation's write set like a `set` of the same name.
   `set` is, and a committed one reads as a property never set.
 - **Effective commits only.** A commit is stored and stamped only if it carries at least one `set`
   or one removal of a property that is present in the fresh state. A removal of a property that is
-  absent at commit has no effect. If every name in a commit was dropped or had no effect, nothing is
+  absent at commit has no effect. If no name in a commit has an effect, nothing is
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
   not exist creates no object. This relies on the `admitted.is_empty()`
   early return in `persist_object_data` (restactd #612, `host/src/wasm_exec.rs`).
@@ -374,7 +375,7 @@ comparison is open only to a caller who may read the compared property.
 - **A `PUT` whose removals all hit absent properties records nothing.** Rejected for the data plane:
   `PUT {}` and a same-value `PUT` are recorded, and a `PUT` that sometimes stamps and
   sometimes does not, depending on stored state, is harder to reason about. The verb tier differs
-  because its commit is already per name and already drops names.
+  because its commit is already per name.
 - **A `remove-at-if` that compares only the property it removes.** Rejected: a record with a holder and a note needs
   "remove the note while the holder is still me", and `update-at-if` already compares another property.
 - **Writing a sentinel value through `set-at-if`.** Rejected: the dead value stays stored, and every reader has to know

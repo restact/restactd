@@ -330,8 +330,8 @@ async fn refused_its_own_object_and_the_shared_property_are_unchanged_the_rest_i
         assert_refused(&r);
         assert_absent(&r, MARKER);
         assert_eq!(stored(&site).await, held_back(atomic), "atomic={atomic}");
-        // A plain action's events are not held for its commit.
-        assert_eq!(published(&site), 1, "atomic={atomic}");
+        // At this level the event waits for the commit, which a refused answer never reaches.
+        assert_eq!(published(&site), usize::from(!atomic), "atomic={atomic}");
         assert_eq!(calls(&log), [action_of("club/a:go")], "atomic={atomic}");
     }
 }
@@ -346,6 +346,7 @@ async fn throws_500_and_the_same_store_as_a_refusal() {
         let r = post(&site, "club/a:go").await;
         assert_problem(&r, StatusCode::INTERNAL_SERVER_ERROR, "internal", CHECK_FAILED);
         assert_eq!(stored(&site).await, held_back(atomic), "atomic={atomic}");
+        assert_eq!(published(&site), usize::from(!atomic), "atomic={atomic}");
     }
 }
 
@@ -365,6 +366,7 @@ async fn hangs_504_and_the_same_store() {
         assert_problem(&r, StatusCode::GATEWAY_TIMEOUT, "timeout", TIMED_OUT);
         assert_eq!(log.count(), 1, "the check was reached, atomic={atomic}");
         assert_eq!(stored(&site).await, held_back(atomic), "atomic={atomic}");
+        assert_eq!(published(&site), usize::from(!atomic), "atomic={atomic}");
     }
 }
 

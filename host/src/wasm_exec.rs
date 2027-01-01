@@ -2001,6 +2001,8 @@ struct HostState {
     property_refusal: Option<PropertyRefusal>,
     /// What a publish list judges of the running definition.
     publisher: PublisherFacts,
+    /// The events of a frame that commits its write set together, until that commit.
+    held: frame::HeldEvents,
 }
 
 /// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
@@ -2600,12 +2602,16 @@ fn refuse_gone_updates(
     records: &BTreeMap<&str, crate::store::Attrs>,
 ) -> std::result::Result<(), InvokeError> {
     if updated.iter().any(|p| records.get(p.as_str()).is_none_or(|r| r.is_empty())) {
-        return Err(InvokeError::Refused {
-            code: "conflict".into(),
-            detail: "an object was deleted before the invocation committed its update".into(),
-        });
+        return Err(gone_update());
     }
     Ok(())
+}
+
+fn gone_update() -> InvokeError {
+    InvokeError::Refused {
+        code: "conflict".into(),
+        detail: "an object was deleted before the invocation committed its update".into(),
+    }
 }
 
 /// Persist an object-data verb's buffered writes (called only on a successful
@@ -2625,10 +2631,10 @@ fn refuse_gone_updates(
 /// changed (`Refused`, `conflict`), when the ancestor-creation guard or the owner's object-count cap refused
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
-/// `Unavailable`). A refusal discards the invocation's writes and the caller receives it. These drops stay
-/// silent: by the object's `$policy` (a member list it names included), the size caps, the path depth
-/// and governed creation. A stored object whose governing policy cannot be
-/// resolved fails with `Unavailable`.
+/// `Unavailable`). A refusal discards the invocation's writes and the caller receives it, a
+/// refusal by the object itself too (its `$policy`, a member list it names, the size caps, the path depth, governed
+/// creation), which [`refused_at_commit`] words. All of them but the store's own object count are decided before the
+/// first write. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2669,7 +2675,10 @@ fn persist_object_data_checked(
     // hook may write this same object via `object.set` and re-acquire its lock.
     let mut instance_change: Option<bool> = None;
     let mut deleted = None;
+    // The object's refusal is for a caller who may not read it, whose answer is made once the locks are released.
+    let unseen = std::cell::Cell::new(false);
     let committed = commit_held(ctx, &locks, &mut |hold| {
+        unseen.set(false);
         let mut instance = None;
         let mut records = reload_records(ctx, &rows)?;
         // Before every gate below, and on each run of this body.
@@ -2680,15 +2689,28 @@ fn persist_object_data_checked(
         // ADR-0127 D5: a commit whose every write is a removal of a property that
         // is not stored has no effect: it creates nothing and records no trace.
         let effect = d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n));
-        let open = if effect { instance_gates(ctx, d, &fresh, principal)? } else { None };
+        // A refusal by the object itself waits until every name is judged, so that it takes no other refusal away.
+        let creates =
+            !d.updated.contains(&d.object_path) && d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n));
+        let hidden = |e: &InvokeError| refused_unseen(ctx, &d.object_path, &fresh, principal, e, creates);
+        let gates = match effect.then(|| instance_gates(ctx, d, &fresh, principal)).transpose() {
+            Err(e) if hidden(&e) => Some(Err(e)),
+            decided => decided?,
+        };
+        let (open, mut refused) = match gates {
+            Some(Ok(gate)) => (Some(gate), None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
         // Every name of both records is decided before the first write.
         let mut moved = judge_names(ctx, principal, &OwnWrites::bound(d, &own), open.is_some(), &fresh, &records)?;
-        // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write. After the loops,
-        // so that it takes no refusal away.
-        let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
-        // After the caller's refusals: a value whose declaration was removed is not stored under what applies now. A
-        // record the gates drop reports none.
         if open.is_some() {
+            // ADR-0042: judged again on the fresh row.
+            refused = member_list::at_commit(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs).err();
+        }
+        // After the caller's refusals: a value whose declaration was removed is not stored under what applies now. A
+        // record its object refuses reports none.
+        if open.is_some() && refused.is_none() {
             let values = d.wrote_instance.iter().filter(|n| d.instance_attrs.contains_key(*n));
             moved |= gone_value(ctx, &d.object_path, values, &d.trail);
         }
@@ -2697,22 +2719,32 @@ fn persist_object_data_checked(
         }
         refuse_undeclared_shared(ctx, d)?;
         d.refuse_changed_shared(records.get(own.row.as_str()))?;
+        if let Some(e) = refused {
+            unseen.set(hidden(&e));
+            return Err(refused_at_commit(e));
+        }
         if let Some(checked) = delete {
             // Every name is judged and no shared value is stored yet, so a refusal above commits none of them.
             // `deleted` is set once the row is gone; it is marked and `onDelete` fires once the locks are released.
             let (path, mode) = (&d.object_path, ctx.verb_delete_mode());
+            if !d.wrote_shared.is_empty() {
+                // The record is sized before anything goes, as the delete will leave it.
+                let row = &own.row;
+                let cleared = ctx.cleared_shared_keys(mode, path, &checked)?.contains(row);
+                let left = records.remove(row.as_str()).filter(|_| !cleared).unwrap_or_default();
+                merge_shared(row, &d.wrote_shared, &d.shared_attrs, left)?;
+            }
             if !ctx.admit_delete(hold, path, &checked, principal)? {
                 return Ok(());
             }
             ctx.object_delete_checked(path, principal, mode, checked, &mut deleted)?;
         } else if let Some((anchor, missing)) = &open {
             match stage_instance(ctx, d, principal, hold, anchor.as_deref(), missing, fresh)? {
-                InstancePart::Held => return Ok(()),
-                InstancePart::Dropped => {}
-                InstancePart::Store(row) => instance = Some(row),
+                Some(row) => instance = Some(row),
+                // Nothing is stored: the body runs again with more held (ADR-0209).
+                None => return Ok(()),
             }
         }
-        // A refused creation discards the whole invocation, shared scope included.
         let mut shared = None;
         if !d.wrote_shared.is_empty() {
             let row = own.row.as_str();
@@ -2721,11 +2753,15 @@ fn persist_object_data_checked(
                 true => reload_records(ctx, &[row])?.remove(row),
                 false => records.remove(row),
             };
-            shared = merge_shared(row, &d.wrote_shared, &d.shared_attrs, fresh.unwrap_or_default());
+            shared = merge_shared(row, &d.wrote_shared, &d.shared_attrs, fresh.unwrap_or_default())?;
         }
         let shared = shared.map(|attrs| (own.row.as_str(), attrs));
         store_parts(ctx, d, principal, instance, shared, &mut instance_change)
     });
+    if unseen.get() {
+        let writes = (&d.wrote_instance, &d.instance_attrs);
+        return Err(unseen_answer(ctx, principal, &d.object_path, writes, d.updated.contains(&d.object_path)));
+    }
     // The hooks fire after the locks are released; their bus events were already recorded under
     // them (ADR-0156).
     if let Some(read) = deleted {
@@ -2884,7 +2920,7 @@ fn judge_names(
     let mut moved = false;
     let row = (row, &std::cell::OnceCell::new());
     for name in sorted_names(writes.wrote) {
-        // A closed gate drops the object's own writes; a shared value meets no object gate.
+        // A closed gate refuses the object's own writes; a shared value meets no object gate.
         if !open && !rule(name).is_some_and(PropertyRule::is_shared) {
             continue;
         }
@@ -3065,7 +3101,78 @@ fn judge_at_commit(
 /// The nearest marked anchor of a write that newly governs the object, and the missing parents.
 type CreationGate = (Option<String>, Vec<String>);
 
-/// Why a commit drops a buffered instance write.
+/// What a held write that its object refuses at the commit ends the call with: the code the same write gets when it
+/// is made, in a fixed text. By the commit the caller's right to read the object may be gone, so the text names no
+/// object and no size (ADR-0046). A property's own refusal stays as it is.
+fn refused_at_commit(refusal: InvokeError) -> InvokeError {
+    match refusal {
+        InvokeError::Forbidden(_) => InvokeError::Forbidden(
+            "the object refused a write this call held; none of the writes it still held were stored".into(),
+        ),
+        InvokeError::NotFound => {
+            InvokeError::Refused { code: "not-found".into(), detail: "object not found".into() }
+        }
+        InvokeError::TooLarge(_) => InvokeError::TooLarge(
+            "a write this call held would take an object past its size limits; none of the writes it still held were stored"
+                .into(),
+        ),
+        // A verb's too-deep write is the code alone at the call, never the data plane's `400`.
+        InvokeError::BadRequest(_) => InvokeError::Refused {
+            code: "invalid-input".into(),
+            detail: "a write this call held would create an object too deep; none of the writes it still held were stored"
+                .into(),
+        },
+        other => other,
+    }
+}
+
+/// Whether `refusal` is for a stored object, `row`, that the caller may not read: [`unseen_answer`] then answers in
+/// its place. `creates`: the held writes would create the object, so they meet the depth limit first. A removal or an
+/// update has one answer with nothing stored.
+fn refused_unseen(
+    ctx: &ExecCtx,
+    path: &str,
+    row: &crate::store::Attrs,
+    principal: &Principal,
+    refusal: &InvokeError,
+    creates: bool,
+) -> bool {
+    let asked_again = match refusal {
+        InvokeError::Forbidden(_) => true,
+        InvokeError::NotFound => !creates || data::depth_answers_first(path, row, principal, false),
+        InvokeError::Unavailable(_) => creates && data::depth_answers_first(path, row, principal, true),
+        _ => false,
+    };
+    asked_again && !row.is_empty() && !ctx.write_policy(path, row, principal).allows_read(principal)
+}
+
+/// What the held writes of `path`, `written` with their `values`, get with nothing stored there. Asked with no lock
+/// held. `updated`: one of them needs a stored object.
+fn unseen_answer(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    path: &str,
+    (written, values): (&HashSet<String>, &crate::store::Attrs),
+    updated: bool,
+) -> InvokeError {
+    if updated {
+        return gone_update();
+    }
+    let own = data::own_writes(values, written);
+    // A removal creates nothing.
+    if own.is_empty() {
+        return refused_at_commit(InvokeError::NotFound);
+    }
+    let members: crate::store::Attrs =
+        own.iter().filter(|(k, _)| !data::is_blob_ref_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let write = Creation {
+        incoming: (!members.is_empty()).then_some(&members),
+        ..Creation::new(path, principal, CreateOrigin::VerbFrame, "commit")
+    };
+    refused_at_commit(ctx.hidden_answer(write, &own))
+}
+
+/// Why an object refuses a buffered instance write at the commit.
 enum GateClosed {
     /// It would create the object too deep.
     Depth,
@@ -3094,7 +3201,7 @@ fn decide_instance_gates(
     // R2) so the create refuses. The call itself refused such a
     // write already (`creation_gate_at_call`); this recheck under
     // the object lock is the race backstop (the anchor or the
-    // object changed since), and drops the whole write if denied.
+    // object changed since), and refuses the whole write if denied.
     // No-op when governed-tree-admitted or the gate is off. A stored object
     // with neither `$owner` nor `$policy` is held to the same anchor
     // admission, as on the data plane.
@@ -3110,10 +3217,10 @@ fn decide_instance_gates(
     // (possibly stale) snapshot — for UNDECLARED and DECLARED
     // instance members alike, the object's CURRENT effective
     // `$policy.write` (unless decided as a creation). A concurrent create or a narrowed
-    // `$policy` makes the racing write drop rather than land; a declared
+    // `$policy` refuses the racing write; a declared
     // member's own lists and `final` are `judge_at_commit`'s.
     // An unresolvable policy is a store fault, not a narrowing: failing
-    // visibly commits nothing, where a silent drop would hide the corruption.
+    // visibly commits nothing, where an authorization refusal would hide the corruption.
     let stored = (!fresh.is_empty()).then(|| ctx.write_policy(path, fresh, principal));
     if let Some(s) = &stored {
         s.require_resolved()?;
@@ -3123,19 +3230,20 @@ fn decide_instance_gates(
     Ok(if object_vetoed { Err(GateClosed::Vetoed) } else { Ok((anchor, missing)) })
 }
 
-/// [`decide_instance_gates`] as the commit asks it. `None`: closed, and the write is dropped with a warning.
+/// [`decide_instance_gates`] as the commit asks it. The inner `Err` is the object's refusal, logged; the outer one is
+/// a store fault.
 fn instance_gates(
     ctx: &ExecCtx,
     d: &ObjData,
     fresh: &crate::store::Attrs,
     principal: &Principal,
-) -> std::result::Result<Option<CreationGate>, InvokeError> {
+) -> std::result::Result<std::result::Result<CreationGate, InvokeError>, InvokeError> {
     let closed = match decide_instance_gates(ctx, &d.object_path, fresh, principal)? {
-        Ok(gate) => return Ok(Some(gate)),
+        Ok(gate) => return Ok(Ok(gate)),
         Err(closed) => closed,
     };
     let created = fresh.is_empty();
-    match closed {
+    let refusal = match closed {
         GateClosed::Depth => {
             let object_path_esc = crate::egress::escape_field(&d.object_path);
             tracing::warn!(
@@ -3144,8 +3252,9 @@ fn instance_gates(
                 object_path_esc,
                 new_object_depth_detail()
             );
+            InvokeError::BadRequest(new_object_depth_detail())
         }
-        GateClosed::Admission(e) => {
+        GateClosed::Admission(refusal) => {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
             // path (directly, or via a guest-composed route)
             // -- can carry a raw newline, and it appears
@@ -3164,7 +3273,7 @@ fn instance_gates(
             // `Display` still reaches the synchronous PUT
             // path's live HTTP 403 `detail` byte-identically.
             let object_path_esc = crate::egress::escape_field(&d.object_path);
-            let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+            let e = crate::egress::escape_for_audit(&refusal.to_string()).into_owned();
             let who = crate::egress::escape_field(principal.label());
             if created {
                 tracing::warn!(
@@ -3180,6 +3289,7 @@ fn instance_gates(
                     object_path_esc
                 );
             }
+            refusal
         }
         GateClosed::Vetoed => {
             for name in sorted_names(&d.wrote_instance) {
@@ -3204,18 +3314,10 @@ fn instance_gates(
                     );
                 }
             }
+            InvokeError::Forbidden(format!("may not write '{}'", d.object_path))
         }
-    }
-    Ok(None)
-}
-
-/// What the instance part of a commit comes to, once nothing more can refuse it.
-enum InstancePart {
-    /// Nothing is stored: the body runs again with more held (ADR-0209).
-    Held,
-    /// Left out with a warning; the shared values are still stored.
-    Dropped,
-    Store(InstanceRow),
+    };
+    Ok(Err(refusal))
 }
 
 /// The object row to store, and what its storing records.
@@ -3226,7 +3328,8 @@ struct InstanceRow {
     took_blob: bool,
 }
 
-/// The instance part of a commit that its gates and rules admitted: everything short of the write.
+/// The instance part of a commit that its gates and rules admitted: everything short of the write. `None`: nothing is
+/// stored, and the body runs again with more held (ADR-0209).
 fn stage_instance(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -3235,7 +3338,7 @@ fn stage_instance(
     anchor: Option<&str>,
     missing: &[String],
     mut fresh: crate::store::Attrs,
-) -> std::result::Result<InstancePart, InvokeError> {
+) -> std::result::Result<Option<InstanceRow>, InvokeError> {
     let created = fresh.is_empty();
     if created {
         // ADR-0094: `recheck_write_targets` has refused a verb's write under the prefix; this only backs it.
@@ -3249,7 +3352,7 @@ fn stage_instance(
                 object_path_esc,
                 e.code
             );
-            return Ok(InstancePart::Dropped);
+            return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
         }
         // A verb writes no `$policy`, so every create falls under what is above it (ADR-0209).
         let governor = match anchor {
@@ -3257,7 +3360,7 @@ fn stage_instance(
             None => ctx.exposing_folder(&d.object_path, principal.label() == "anonymous")?,
         };
         if !hold.admit(&d.object_path, governor.as_deref(), missing, false, principal)? {
-            return Ok(InstancePart::Held);
+            return Ok(None);
         }
         // The ancestor-creation guard, the race backstop for the call-time check.
         if let Err(e) = ctx.admit_creation(
@@ -3305,8 +3408,7 @@ fn stage_instance(
     }
     // the per-object size caps, on the merged result
     // (including the stamped `$owner`), checked before anything is
-    // written; over the caps the whole commit drops, like the other
-    // best-effort refusals (no hook fires).
+    // written; over the caps nothing is stored and no hook fires.
     if let Err(e) = data::check_object_size(&fresh) {
         let object_path_esc = crate::egress::escape_field(&d.object_path);
         tracing::warn!(
@@ -3314,7 +3416,7 @@ fn stage_instance(
             "warning: dropped bound object.set write to '{}' (it exceeds the per-object size limits: {e})",
             object_path_esc
         );
-        return Ok(InstancePart::Dropped);
+        return Err(refused_at_commit(e));
     }
     // ADR-0109 D10: the buffered `object.set` commit is a mutation of
     // the bound object; stamped into the map that is written.
@@ -3324,17 +3426,17 @@ fn stage_instance(
         crate::delegation::request_actor().as_deref(),
         created,
     );
-    Ok(InstancePart::Store(InstanceRow { row: fresh, created, announce, took_blob }))
+    Ok(Some(InstanceRow { row: fresh, created, announce, took_blob }))
 }
 
-/// The shared record with a commit's writes put on `fresh`, or `None` where nothing is to be stored: no change, or a
-/// record over its size limits, which is left out with a warning.
+/// The shared record with a commit's writes put on `fresh`, or `None` where they change nothing. A record over its
+/// size limits is refused.
 fn merge_shared(
     key: &str,
     written: &HashSet<String>,
     src: &crate::store::Attrs,
     mut fresh: crate::store::Attrs,
-) -> Option<crate::store::Attrs> {
+) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
     // A name written but absent from `src` is a buffered removal (ADR-0127 D5).
     let mut changed = false;
     for name in written {
@@ -3348,19 +3450,19 @@ fn merge_shared(
     }
     // A commit that changed nothing stores nothing (ADR-0127 D5).
     if !changed {
-        return None;
+        return Ok(None);
     }
     // the per-object size caps on the merged result, as the
-    // bound arm does; over them the write drops (best-effort).
+    // bound arm does.
     if let Err(e) = data::check_object_size(&fresh) {
         let key_esc = crate::egress::escape_field(key);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "warning: dropped object.set write to '{key_esc}' (it exceeds the per-object size limits: {e})"
         );
-        return None;
+        return Err(refused_at_commit(e));
     }
-    Some(fresh)
+    Ok(Some(fresh))
 }
 
 /// Writes a commit's object row and shared record in one store call, so that a reader sees both as they were or both
@@ -3521,23 +3623,9 @@ fn log_ancestry_discard(path: &str) {
     );
 }
 
-/// The atomic-invocation commit (ADR-0046): ALL of one invocation's buffered
-/// writes — bound instance, bound shared, and every foreign `set-at` target —
-/// commit together. Deadlock-free: every touched storage key's lock is acquired
-/// in SORTED order (the snapshot loader's pattern), then each key is reloaded
-/// fresh and the FULL write-authorization core re-runs against it; **any
-/// commit-time refusal — or any reload failure — discards the ENTIRE set**
-/// (all-or-nothing; vs the conditional path's per-record drop). A declared property's refusal, an ancestor claim, a
-/// quota, a store fault and a timeout return at once; a redeclaration reaches the caller once every record is judged;
-/// the other refusals are logged and silent. Then every
-/// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
-/// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
-/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
-/// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
-fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
+fn atomic_over_caps(key: &str, e: InvokeError) -> InvokeError {
     // ADR-0100 D10: `p.key`.
     let key_esc = crate::egress::escape_field(key);
     tracing::warn!(
@@ -3545,7 +3633,7 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
         "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
         key_esc
     );
-    InvokeError::Trap("atomic-invocation over size caps".into())
+    refused_at_commit(e)
 }
 
 /// The values a buffered write sets among `written`, and the names it removes: those `values` has none for
@@ -3597,6 +3685,20 @@ fn atomic_write_rules(
     Ok(gate)
 }
 
+/// The atomic-invocation commit (ADR-0046): ALL of one invocation's buffered
+/// writes — bound instance, bound shared, and every foreign `set-at` target —
+/// commit together. Deadlock-free: every touched storage key's lock is acquired
+/// in SORTED order (the snapshot loader's pattern), then each key is reloaded
+/// fresh and the FULL write-authorization core re-runs against it; **any
+/// commit-time refusal — or any reload failure — discards the ENTIRE set**
+/// (all-or-nothing, foreign writes included). A declared property's refusal, an ancestor claim, a
+/// quota, a store fault and a timeout return at once; a redeclaration once every record is judged; then the first
+/// refusal by an object itself, which [`refused_at_commit`] words. Then every
+/// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
+/// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
+/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
 fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     /// One key's candidate row; `effective` is whether it is written, `announce` whether its change is published,
     /// `blob_removed` whether the write took a stored binary value away.
@@ -3685,8 +3787,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         .collect();
     keys.sort_unstable();
     keys.dedup();
-    // Set once a delete's own step fails, so its refusal reaches the caller: a refused put is discarded silently.
-    let delete_failed = std::cell::Cell::new(false);
+    // The write whose refusal is for a caller who may not read its object, whose answer is made once the locks are
+    // released.
+    let unseen: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
     let mut checked: Vec<(&str, data::DeleteChecked)> = Vec::with_capacity(doomed.len());
     // What the commit deletes together: an anchor goes with the objects below it that go in the same set.
     let departing: std::collections::BTreeSet<String> = doomed.iter().map(|p| (*p).to_string()).collect();
@@ -3703,7 +3806,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         if !updated.is_empty() {
             refuse_gone_updates(&d.updated, &reload_records(ctx, &updated)?)?;
         }
-        delete_failed.set(false);
+        unseen.set(None);
         // Each object this set creates, with what its creation gate resolved.
         let mut born: Vec<(&str, Option<String>, Vec<String>)> = Vec::new();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -3714,7 +3817,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             match ctx.delete_checks_locked(path, principal, delete_mode, None, &departing) {
                 Ok(c) => checked.push((path, c)),
                 Err(e) => {
-                    delete_failed.set(true);
                     return Err(match e {
                         InvokeError::NotFound => commit_time_not_found(),
                         other => other,
@@ -3741,9 +3843,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         }
         // A value the rule admits but now keeps in the other record; answered once every name is decided.
         let mut moved = false;
-        // The first write dropped in silence: it answers only when no record is refused.
-        let mut dropped: Option<InvokeError> = None;
-        for p in &pending {
+        // The first write its object refuses, and its place in `pending` where the caller may not read that object. It
+        // answers only when no property, redeclaration or changed shared value does.
+        let mut refused: Option<(InvokeError, Option<usize>)> = None;
+        for (at, p) in pending.iter().enumerate() {
             let fresh = reload(&p.key)?;
             // The names this record's own gates decide. A shared value, and one the rule now keeps in shared
             // state, is judged here by its rule alone.
@@ -3796,7 +3899,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         key_esc,
                         new_object_depth_detail()
                     );
-                    dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                    let e = InvokeError::BadRequest(new_object_depth_detail());
+                    refused.get_or_insert((refused_at_commit(e), None));
                     continue;
                 }
                 // Creation-admission for a governed tree (ADR-0062 rule 5, extended
@@ -3848,11 +3952,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
                         return Err(e);
                     }
-                    if matches!(&e, InvokeError::Unavailable(_) | InvokeError::Timeout) {
+                    let creates = !incoming.is_empty() && !d.updated.contains(&p.key);
+                    let hidden = refused_unseen(ctx, op, &merged, principal, &e, creates);
+                    if matches!(&e, InvokeError::Unavailable(_) | InvokeError::Timeout) && !hidden {
                         return Err(e);
                     }
                     // A name made shared since this commit resolved it is refused as a shared write above: that
-                    // is a redeclaration, not a drop.
+                    // is a redeclaration, not the object's refusal.
                     if matches!(&e, InvokeError::Forbidden(_))
                         && written.iter().any(|n| ctx.registry.resolve_property(op, n).is_some_and(|r| r.is_shared()))
                     {
@@ -3870,14 +3976,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // VALUE itself is untouched, so its `Display` still
                     // reaches a live HTTP 403 `detail` byte-identically.
                     let key_esc = crate::egress::escape_field(&p.key);
-                    let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                    let refusal = e;
+                    let e = crate::egress::escape_for_audit(&refusal.to_string()).into_owned();
                     let who = crate::egress::escape_field(principal.label());
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
                         key_esc
                     );
-                    dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                    if refused.is_none() {
+                        refused = Some((refused_at_commit(refusal), hidden.then_some(at)));
+                    }
                     continue;
                 }
                 for (n, v) in incoming {
@@ -3894,7 +4003,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 let values = written.iter().copied().filter(|n| p.src.contains_key(*n));
                 moved |= gone_value(ctx, op, values, p.since);
                 if let Err(e) = data::check_object_size(&merged) {
-                    dropped.get_or_insert(atomic_over_caps(&p.key, &e));
+                    refused.get_or_insert((atomic_over_caps(&p.key, e), None));
                     continue;
                 }
                 // ADR-0158 D11: a changed `prop:` read property moves the replay floor, in the same batch.
@@ -3918,20 +4027,21 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // restact#450: the component-private `@shared/<def>` state is
                 // size-capped like every other object.
                 if let Err(e) = data::check_object_size(&merged) {
-                    dropped.get_or_insert(atomic_over_caps(&p.key, &e));
+                    refused.get_or_insert((atomic_over_caps(&p.key, e), None));
                     continue;
                 }
             }
             staged.push(Staged { merged, created, effective: true, announce, blob_removed });
         }
         // A property refusal has returned by now; then a redeclaration or a removal, a shared value without a
-        // definition, the changed shared value, the silent drop.
+        // definition, the changed shared value, an object's own refusal.
         if moved {
             return Err(redeclared());
         }
         refuse_undeclared_shared(ctx, d)?;
         d.refuse_changed_shared(records.get(own.row.as_str()))?;
-        if let Some(e) = dropped.take() {
+        if let Some((e, hidden)) = refused.take() {
+            unseen.set(hidden);
             return Err(e);
         }
         // An anchor that goes with the set must not leave a child this same set creates below it (ADR-0199 D2).
@@ -3942,10 +4052,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             .filter_map(|(p, _)| p.object_path.map(str::to_string))
             .collect();
         for (path, guard) in checked.iter().filter_map(|(p, c)| c.guard().map(|g| (p, g))) {
-            if let Err(e) = ctx.refuse_delete_over_creates(guard, path, principal, &created, &departing) {
-                delete_failed.set(true);
-                return Err(e);
-            }
+            ctx.refuse_delete_over_creates(guard, path, principal, &created, &departing)?;
         }
         // Every key, the deletes' too, is asked for at once, so one second pass holds them all (ADR-0209). A verb
         // writes no `$policy`, so every create falls under what is above it and none is a marked birth. A pass that
@@ -3967,23 +4074,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // Listed before any boundary or tombstone, so a failed listing leaves nothing behind.
         let mut cleared: Vec<String> = Vec::new();
         for (path, c) in &checked {
-            match ctx.cleared_shared_keys(delete_mode, path, c) {
-                Ok(keys) => cleared.extend(keys),
-                Err(e) => {
-                    delete_failed.set(true);
-                    return Err(e);
-                }
-            }
+            cleared.extend(ctx.cleared_shared_keys(delete_mode, path, c)?);
         }
         // Every put is admitted, so each delete's boundary is recorded and its tombstone written before the batch
         // (restact#983). A batch that then fails leaves them behind: the boundary also sends a live `onDelete` to
         // the object's readers (limited by its read set; a tombstone fails closed), and both withhold earlier history.
         for (path, c) in &checked {
             // No cascade here: a verb's delete is refused while a verb is anchored at the object (ADR-0199 D6).
-            if let Err(e) = ctx.delete_prepare_locked(path, principal, c) {
-                delete_failed.set(true);
-                return Err(e);
-            }
+            ctx.delete_prepare_locked(path, principal, c)?;
         }
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
@@ -4082,6 +4180,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         }
         Ok(())
     });
+    if let Some(p) = unseen.get().map(|at| &pending[at]) {
+        return Err(unseen_answer(ctx, principal, &p.key, (p.written, p.src), d.updated.contains(&p.key)));
+    }
     // Phase C — the hooks per changed object, locks released (a hook may write via
     // `object.set`/`set-at` and re-enter the lock). Only when the whole set persisted.
     if committed.is_ok() {
@@ -4099,32 +4200,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             on_object_delete(ctx, path, principal.subject.as_deref(), c.read_set().clone());
         }
     }
-    match committed {
-        Err(e) if delete_failed.get() => Err(e),
-        // The ancestor claim and a lost anchor or parent (ADR-0209); a delete's own refusals are the arm above.
-        Err(e @ InvokeError::Refused { .. }) => Err(e),
-        Err(e @ InvokeError::Quota(_)) => Err(e),
-        Err(e @ InvokeError::Unavailable(_)) => Err(e),
-        Err(e @ InvokeError::Timeout) => Err(e),
-        // A declared property's refusal of a write, or its redeclaration.
-        Err(e @ (InvokeError::PropertyForbidden(_) | InvokeError::PropertyFinal(_) | InvokeError::Busy { .. })) => {
-            Err(e)
-        }
-        Err(_) => discarded_set_outcome(!doomed.is_empty()),
-        Ok(()) => Ok(()),
-    }
-}
-
-/// A discarded atomic set is silent, except one that held a delete, which answers 409 so the caller never takes a
-/// delete that did not happen for one that did (maintainer ruling 2026-12-20; ADR-0046, ADR-0199).
-fn discarded_set_outcome(held_delete: bool) -> std::result::Result<(), InvokeError> {
-    if held_delete {
-        return Err(InvokeError::Refused {
-            code: "conflict".into(),
-            detail: "the invocation's writes were discarded at commit, and its delete did not happen".into(),
-        });
-    }
-    Ok(())
+    committed
 }
 
 impl WasiView for HostState {
@@ -6867,9 +6943,10 @@ impl HostState {
             if !self.ctx.events_enabled {
                 return Ok(());
             }
-            // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
-            if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(crate::http_verb::frame::BufferedEvent { topic, name, data, second_look, ephemeral });
+            // Where the writes wait for the commit the event does too, so what drops them drops it (ADR-0046,
+            // ADR-0161 D10).
+            if self.atomic() {
+                self.held.events.push(frame::HeldEvent { topic, name, data, second_look, ephemeral });
                 return Ok(());
             }
             match second_look {
@@ -8894,20 +8971,7 @@ fn invoke_core_resolved(
                 call_stack.lock_safe().pop();
                 return Err(InvokeError::BudgetExhausted);
             }
-            // An HTTP frame that can publish dates itself before it reads anything (ADR-0161 D10): the dispatch value is
-            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
-            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
-            if http_frame.is_http()
-                && effective.event
-                && dv.kind != VerbKind::Function
-                && ctx.events_enabled
-                && !ctx.event_bus.is_capturing()
-            {
-                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
-                    deletion: ctx.event_bus.deletion_mark(),
-                    s0: ctx.event_bus.dispatch_mark(),
-                });
-            }
+            let held = ctx.hold_events(frame_atomic(ctx, Some(&http_frame)), effective.event, dv.kind);
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -8970,6 +9034,7 @@ fn invoke_core_resolved(
                     owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
                     built: None,
                 },
+                held,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -9088,12 +9153,9 @@ fn invoke_core_resolved(
                 if let Some(d) = store.data().data.as_ref() {
                     call_stack.end_frame(&d.blob_holds);
                 }
-                // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
+                // What the frame held goes out after its commit, and only a successful one (ADR-0046, ADR-0161 D10).
                 if r.is_ok() && !discarded {
-                    if let Some(h) = store.data_mut().http.as_mut() {
-                        let (events, marks) = (h.take_events(), h.marks());
-                        ctx.publish_frame_events(events, marks);
-                    }
+                    ctx.publish_held_events(std::mem::take(&mut store.data_mut().held));
                 }
                 // The one channel the edge reads for a response content type (D8).
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
@@ -9558,6 +9620,7 @@ fn invoke_native(
         return Err(InvokeError::BudgetExhausted);
     }
     call_stack.lock_safe().push(route.to_string());
+    let held = ctx.hold_events(frame_atomic(ctx, None), effective.event, dv.kind);
     let data = if effective.data {
         match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
@@ -9620,6 +9683,7 @@ fn invoke_native(
         http: None,
         property_refusal: None,
         publisher: Default::default(),
+        held,
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -9712,6 +9776,7 @@ fn invoke_native(
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
                         InvokeError::PropertyFinal(m) => ie("property-final", m),
+                        InvokeError::TooLarge(m) => ie("object-too-large", m),
                         InvokeError::Busy { detail, retry_after_secs } => {
                             let g = ie("unavailable", detail.clone());
                             store_fault = Some(InvokeError::Busy { detail, retry_after_secs });
@@ -9745,6 +9810,9 @@ fn invoke_native(
     // Every way the handler ended releases the frame's holds here.
     if let Some(d) = nctx.committed_data() {
         call_stack.end_frame(&d.blob_holds);
+    }
+    if result.is_ok() && store_fault.is_none() {
+        ctx.publish_held_events(nctx.take_held());
     }
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
@@ -9804,16 +9872,34 @@ impl ExecCtx {
             .collect()
     }
 
-    /// Publish what an HTTP frame buffered, in call order, after its commit (ADR-0161 D10). Each topic gets
+    /// What a frame starts with to hold its events. One that commits its write set together and can publish dates
+    /// itself before it reads anything (ADR-0161 D10): the dispatch value is reserved so no event ever takes it, and
+    /// the deletion mark bounds the topics deleted meanwhile. A capturing bus (an isolation worker) leaves the
+    /// verdicts to the parent, which dated the run, and notes where the frame's own deletes will start.
+    fn hold_events(&self, atomic: bool, may_publish: bool, kind: VerbKind) -> frame::HeldEvents {
+        let dated = atomic
+            && may_publish
+            && kind != VerbKind::Function
+            && self.events_enabled
+            && !self.event_bus.is_capturing();
+        let marks = dated.then(|| frame::FrameMarks {
+            deletion: self.event_bus.deletion_mark(),
+            s0: self.event_bus.dispatch_mark(),
+        });
+        frame::HeldEvents { events: Vec::new(), marks, captured: self.event_bus.captured_len() }
+    }
+
+    /// Publish what a frame held, in call order, after its commit (ADR-0046, ADR-0161 D10). Each topic gets
     /// ADR-0158's late verdict against the marks the frame took at its start: a deleted topic's events are
     /// dropped, a topic whose authorization changed since is dropped with one sequence-0 `gap`, and the rest
-    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) publishes as is.
-    fn publish_frame_events(
-        &self,
-        events: Vec<crate::http_verb::frame::BufferedEvent>,
-        marks: Option<crate::http_verb::frame::FrameMarks>,
-    ) {
+    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) drops only the events of
+    /// a topic deleted since it started, as the verdict above does.
+    fn publish_held_events(&self, held: frame::HeldEvents) {
         use crate::replay_floor::LateVerdict;
+        let frame::HeldEvents { events, marks, captured } = held;
+        if events.is_empty() {
+            return;
+        }
         // An event held for an object that was not stored is judged again on what is stored now (ADR-0223 D9).
         let events: Vec<_> = events
             .into_iter()
@@ -9821,7 +9907,8 @@ impl ExecCtx {
             .collect();
         let bus = &self.event_bus;
         let Some(marks) = marks else {
-            for e in &events {
+            let deleted = bus.captured_deletes(captured);
+            for e in events.iter().filter(|e| !deleted.contains(&e.topic)) {
                 if e.ephemeral {
                     bus.publish_ephemeral(&e.topic, &e.name, &e.data, None);
                 } else {
@@ -11496,6 +11583,7 @@ mod llm_call_site_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -11806,6 +11894,7 @@ mod script_blob_read_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 

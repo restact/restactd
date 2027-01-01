@@ -302,10 +302,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
   `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at`, `query` and `query-select` read
   committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
-  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
-  an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
-  puts is discarded silently). A write that a declared property's `final` or `acl` refuses at commit answers `409` `property-final` or `403`
-  `forbidden` instead, with or without a delete, and none of the call's held writes commit.
+  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. A
+  write that the commit refuses ends the call with the code the same write gets when it is made, with or without a delete: `403` `forbidden`,
+  `409` `property-final`, `413` `object-too-large` and so on. None of the call's held writes commit, and a held delete deletes nothing.
 - `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
   They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
@@ -395,7 +394,9 @@ A write to another object that already committed stays. At the default `conditio
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
-limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
+limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. When such a
+refusal comes only at the commit, because another call changed the object in the meantime, the verb has returned and the
+call answers with it ([Store failures at commit](http-api.md#store-failures-at-commit)). To avoid the
 refusal, read a `final` property before you write it.
 
 For a working example, [`render-html`](../examples/render-html) reads Markdown
@@ -640,7 +641,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
-| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
+| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; at `atomic-invocation`, and in an HTTP verb always, it goes out after the verb's writes commit and is dropped when they are discarded |
 | `publishEphemeral(topic, name, data?)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
@@ -831,7 +832,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the effective principal's real subject as text under the [identity disclosure rules](#reading-the-caller-identity) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
-| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied |
+| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied; at `atomic-invocation`, and in an HTTP verb always, it goes out after the verb's writes commit and is dropped when they are discarded |
 | `publish_ephemeral(topic, name, data)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |

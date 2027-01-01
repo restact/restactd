@@ -919,6 +919,7 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
         by: &'static str,
         root: &'static str,
         ops: Value,
+        /// What each operation answered, or the code of a call that its held write ended.
         saw: Value,
         /// The paths stored afterwards and their owners.
         stored: &'static [(&'static str, &'static str)],
@@ -1128,8 +1129,22 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                     ["call", "$t/b:own", [["at", "$t/a"]]],
                     ["call", "$t/c:run", [["at", "$t/x"]]]
                 ]),
-                saw: serde_json::json!(["ok", ["ok"], ["ok"]]),
+                // The caller may not read alice's object, so its held `set` answers as at an empty path.
+                saw: "quota".into(),
                 stored: &[("a", "alice"), ("x", "bob")],
+            },
+            Case {
+                what: "a caller's object that its own child stored is no creation any more",
+                cap: 1,
+                by: "bob",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:run", [["at", "$t/a", "j"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["quota"]]),
+                stored: &[("a", "bob")],
             },
             Case {
                 what: "a child below a switch counts the switched frame's creation",
@@ -1163,8 +1178,13 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                 let ops = case.ops.to_string().replace("$t", &t);
                 let uri = format!("/act/{t}/{}", case.root);
                 let r = req(&st, "POST", &uri, Some(&who(&t, case.by)), Some("text/plain"), &ops).await;
-                assert_eq!(r.status, StatusCode::OK, "[{n}] the callers' commits are admitted: {}", r.text);
-                assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+                if case.saw.is_string() {
+                    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] the held write is refused: {}", r.text);
+                    assert_eq!(r.json["restact_code"], case.saw, "[{n}] {}", r.text);
+                } else {
+                    assert_eq!(r.status, StatusCode::OK, "[{n}] the callers' commits are admitted: {}", r.text);
+                    assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+                }
                 for p in ["a", "b", "c", "x", "y"] {
                     let want = case.stored.iter().find(|(q, _)| *q == p).map(|(_, o)| who(&t, o));
                     assert_eq!(owner_of(&st, &format!("{t}/{p}")), want, "[{n}] the owner of {p}");
@@ -1216,6 +1236,46 @@ async fn h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path() {
                 assert_eq!(r.json, serde_json::json!(["ok", ["quota"], "ok"]), "[{n}] bound {bound}: {}", r.text);
             }
             assert_eq!(owner_of(&st, &format!("{t}/hidden")), Some(bob), "[{n}] the hidden object is untouched");
+        }
+    }
+}
+
+/// A held write that a readable object refuses at the commit is no creation: a caller at the cap gets the object's
+/// refusal and not the count's.
+async fn h5d_a_readable_objects_refusal_at_commit_is_no_count_refusal() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for b in backends(Some(1)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let st = plain(b.store.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+            let t = tag();
+            let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+            let row = BTreeMap::from([
+                ("k".to_string(), Value::from("old")),
+                ("editor".to_string(), Value::from(bob.clone())),
+                ("$owner".to_string(), Value::from(alice.clone())),
+                (
+                    "$policy".to_string(),
+                    Value::from(r#"{"read":["public"],"write":["owner","prop:editor"],"delete":["owner"]}"#),
+                ),
+            ]);
+            st.store.put_attrs(&format!("{t}/a"), &row).expect("seed");
+            for (verb, more) in [("run", ""), ("own", "&runs_as=owner")] {
+                let query =
+                    format!("verb={t}/{{id}}:{verb}&kind=action&exec=public&object=allow&calls=*:run,*:own{more}");
+                let r = deploy_js(&st, &alice, &query, OPS).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {verb}: {}", r.text);
+            }
+            // Alice's child takes the caller out of `editor`; the caller's own then fills the caller's count.
+            let ops = format!(
+                r#"[["set"],["call","{t}/b:own",[["at","{t}/a","editor"]]],["call","{t}/c:run",[["at","{t}/x"]]]]"#
+            );
+            let r = req(&st, "POST", &format!("/act/{t}/a:run"), Some(&bob), Some("text/plain"), &ops).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {}", r.text);
+            assert_eq!(r.json["restact_code"], "forbidden", "[{n}] {}", r.text);
+            let left = st.store.get_attrs(&format!("{t}/a")).expect("read the object");
+            assert_eq!((&left["k"], &left["editor"]), (&Value::from("old"), &Value::from("v")), "[{n}] the object");
+            assert_eq!(owner_of(&st, &format!("{t}/x")), Some(bob), "[{n}] the caller is at the cap");
         }
     }
 }
@@ -2455,6 +2515,7 @@ async fn h1_to_h6_object_count_put_verb_and_commit_cases() {
         h5b_a_synchronous_foreign_create_counts_the_staged_bound_create,
         h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_above,
         h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path,
+        h5d_a_readable_objects_refusal_at_commit_is_no_count_refusal,
     );
 }
 
