@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [39, 50, 207, 216]
+amends: [39, 50, 158, 207, 216]
 summary: >-
   A verb can publish an event that only the streams open at that moment receive, if they asked with ?ephemeral=1, and
   that is never stored. Grant, checks and payload rules are those of publish, with a smaller data cap. It has no id,
@@ -10,8 +10,8 @@ summary: >-
 # ADR-0233: Events for open streams only, never stored (restactd#1613)
 
 **Status.** Accepted. · **Amends:** ADR-0039 (the `event` interface), ADR-0050 (a second notification channel),
-ADR-0207 and ADR-0216 (the query names of a stream) · **Feature token:** `ephemeral-events` · **Driven by:**
-https://github.com/restact/restactd/issues/1613 · **Relates to:** ADR-0116, ADR-0120, ADR-0143, ADR-0158, ADR-0161,
+ADR-0158 (the stored event counter), ADR-0207 and ADR-0216 (the query names of a stream) · **Feature token:** `ephemeral-events` · **Driven by:**
+https://github.com/restact/restactd/issues/1613 · **Relates to:** ADR-0116, ADR-0120, ADR-0143, ADR-0161,
 ADR-0187, ADR-0223.
 
 ## Context

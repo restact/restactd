@@ -114,7 +114,7 @@ boot without the log, which changes an object's authority in an epoch of its own
 old epoch over the old events; the foreign mark must keep those events away from the readers the change
 added.
 
-- **Durable bus.** `boot_seq` is the log's largest `seq`. The rule cannot tell a mark made during a
+- **Durable bus.** `boot_seq` is the larger of the log's largest `seq` and the stored counter (D3). The rule cannot tell a mark made during a
   suspension from one made before the epoch began, so any object whose latest authorization mark is of
   another epoch loses replay of the events retained before boot, at every restart, until its next
   authorization change. That covers every mark made before `RESTACT_DURABLE_EVENTS` was first enabled
@@ -163,7 +163,9 @@ A verb cannot write a `$` name; a worker's `prop:` commit stores `pending:<paren
 **Offline reown** has no running bus, so it takes the mark from the store:
 
 - **PostgreSQL:** the sequence and the constant epoch. The command runs as one more node (ADR-0131).
-- **Filesystem with a durable log:** the epoch and highest `seq` in `@events/log`.
+- **Filesystem with a durable log:** the epoch in `@events/log`, and the larger of its highest `seq` and its stored
+  counter. A running host stores the counter there when it reads a mark after ephemeral events (ADR-0233) took numbers
+  that no kept event holds.
 - **Filesystem without one:** no mark. Nothing is retained across the restart that follows.
 
 ### D4. A deleted folder rule leaves a tombstone
@@ -484,9 +486,9 @@ committed write that changes such a property is an authorization change under D1
    earlier deadline and still answers, a trap is an ordinary error reply whose marks are reported and replaced,
    and the reply bound is sized above anything a legitimate reply holds. Whether a verb can hold a host call past
    the kill deadline is not established here; a failing host or a signal from outside the guest needs no verb.
-5. A durable Fs log resumes its counter at the highest persisted seq. That can be below existing marks, when the
-   last persists were lost or when values reserved for isolated runs (D7) were never used by an event. The first
-   events after such a restart sit at or below those marks, and replay withholds them until the counter passes.
+5. A durable Fs log resumes its counter at the larger of the highest persisted seq and the stored counter. That can
+   be below existing marks, when the last persists were lost or when values reserved for isolated runs (D7) were never
+   used by an event. The first events after such a restart sit at or below those marks, and replay withholds them until the counter passes.
    The same events are withheld from live delivery until the counter passes the marks.
    A floor read that fails in a delivery gate or the republish withholds. All of these lose events and never leak them.
 6. The delegation-grant re-issue residual on the subscriber side stays as it is.
