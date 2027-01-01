@@ -2854,6 +2854,7 @@ fn new_path_characters(c: &Client, ns: &str) -> Result<Option<String>, String> {
         ("a%E2%A0%80b", "a path holding U+2800"),
         ("a%C2%A0b", "a path holding U+00A0"),
         ("a%20", "a segment ending with U+0020"),
+        ("%20a", "a segment starting with U+0020"),
         ("a%E2%80%8D", "a path holding U+200D after an ASCII letter"),
     ];
     // A Persian word: U+200C between two letters belongs to its spelling.

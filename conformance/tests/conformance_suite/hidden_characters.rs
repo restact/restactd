@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 const ID: &str = "CORE/ADDR-07";
 
 /// The written form of each refused probe, and what its failure must name.
-const PROBES: [(&str, &str); 8] = [
+const PROBES: [(&str, &str); 9] = [
     ("a%0Ab", "U+000A"),
     ("a%E2%80%8Bb", "U+200B"),
     ("a%E2%80%AEb", "U+202E"),
@@ -16,6 +16,7 @@ const PROBES: [(&str, &str); 8] = [
     ("a%E2%A0%80b", "U+2800"),
     ("a%C2%A0b", "U+00A0"),
     ("a%20", "ending with U+0020"),
+    ("%20a", "starting with U+0020"),
     ("a%E2%80%8D", "U+200D"),
 ];
 
