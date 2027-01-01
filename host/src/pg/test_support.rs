@@ -460,7 +460,8 @@ impl StatementTap {
                 }
                 let mut links = kept.lock().unwrap_or_else(|e| e.into_inner());
                 let (Ok(client), Ok(server)) = (client, std::net::TcpStream::connect(&server)) else { continue };
-                links.push([client.try_clone().expect("client"), server.try_clone().expect("server")]);
+                let (Ok(near), Ok(far)) = (client.try_clone(), server.try_clone()) else { continue };
+                links.push([near, far]);
                 drop(links);
                 let log = log.clone();
                 std::thread::spawn(move || {
@@ -474,7 +475,6 @@ impl StatementTap {
     }
 
     /// End every connection without a word. A new one is held back until the answer is dropped.
-    #[must_use]
     pub(crate) fn cut(&self) -> MutexGuard<'_, Vec<[std::net::TcpStream; 2]>> {
         let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
         for end in links.drain(..).flatten() {

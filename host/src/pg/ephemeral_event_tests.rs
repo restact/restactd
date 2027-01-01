@@ -223,6 +223,13 @@ async fn pg_a_cut_listener_misses_ephemeral_events_and_hears_the_next() {
         let mut ears = [Ear::on(&bus_a, topic), Ear::on(&bus_b, topic)];
         let mut live = [bus_a.subscribe(topic, 0).1, bus_b.subscribe(topic, 0).1];
 
+        // One connection for each publish below. The pool takes a used one back in its own time, and can open no other.
+        let pool = a.event_transport.backend().pool();
+        let mut ready = [pool.acquire().await.expect("a connection"), pool.acquire().await.expect("a second")];
+        for c in &mut ready {
+            c.return_to_pool().await;
+        }
+
         // From another database: no new session may open on this one, so no node listens until that is undone.
         let mut admin = conn(&std::env::var("RESTACT_DATABASE_URL").expect("the test database")).await;
         let db = db_name(&url).to_string();

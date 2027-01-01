@@ -97,9 +97,9 @@ impl PgEventTransport {
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
     /// new `event_log` rows onto `event_bus` (`publish_local`). Reconnects on error and
     /// catches up via the `seq > last_seen` drain (covers the reconnect gap, also when the
-    /// driver reconnects by itself), so a missed notification never drops an event from a
-    /// still-connected node. The same
-    /// session hears the ephemeral events, which nothing catches up (ADR-0233 D8).
+    /// driver reconnects by itself), so a missed notification never drops a stored event from a
+    /// still-connected node. The same session hears the ephemeral events, which nothing catches
+    /// up (ADR-0233 D8).
     pub(crate) fn spawn_listener(&self, event_bus: Arc<EventBus>) {
         let pool = self.backend.pool();
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
