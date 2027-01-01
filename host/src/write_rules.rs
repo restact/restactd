@@ -458,8 +458,9 @@ fn list_fault(name: &str, list: &[String], folder: bool) -> Option<String> {
             Some(format!("holds a matcher of {} bytes; the limit is {MAX_MATCHER_LEN}", word.len()))
         } else if word.trim() == "inherited" {
             (name != "read").then(|| "holds 'inherited', which only 'read' may hold".to_string())
-        } else if crate::policy::is_creator_word(word) && !(folder && matches!(name, "write" | "delete")) {
-            Some("does not take 'creator'; use 'owner'".to_string())
+        } else if crate::policy::is_creator_word(word) {
+            (!(folder && matches!(name, "write" | "delete")))
+                .then(|| "does not take 'creator'; use 'owner'".to_string())
         } else if !Subject::accepted_in_list(word) {
             Some(
                 "holds an unrecognized subject matcher, or one without its name \

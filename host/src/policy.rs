@@ -275,6 +275,9 @@ pub enum Subject {
     /// The readers an object would have from above without a `$policy` (ADR-0062). Only the `read` list of an object's
     /// own `$policy` holds it (`parse_read_list`); it matches nobody itself, and the resolver adds those readers.
     Inherited,
+    /// The recorded owner of the object written or deleted. Only `write` and `delete` of a `$policy` with
+    /// `inherit: true` hold it (`parse_change_list`); it matches nobody itself, as it needs that object's row.
+    Creator,
 }
 
 /// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
@@ -436,6 +439,7 @@ impl Subject {
             Subject::Readers(path) => format!("readers:{path}"),
             Subject::Never(_) => "never".to_string(),
             Subject::Inherited => "inherited".to_string(),
+            Subject::Creator => "creator".to_string(),
         }
     }
 
@@ -481,7 +485,7 @@ impl Subject {
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
             // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
-            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited | Subject::Creator => false,
         }
     }
 }
@@ -558,6 +562,11 @@ fn distinct(parsed: impl Iterator<Item = Subject>) -> Vec<Subject> {
 /// [`parse_subjects`] for the `read` list of an object `$policy`, which alone takes `inherited` (ADR-0062).
 pub(crate) fn parse_read_list(tokens: &[String]) -> Vec<Subject> {
     distinct(tokens.iter().map(|t| if t.trim() == "inherited" { Subject::Inherited } else { Subject::parse(t) }))
+}
+
+/// [`parse_subjects`] for `write` and `delete` of a `$policy` with `inherit: true`, which alone take `creator`.
+pub(crate) fn parse_change_list(tokens: &[String]) -> Vec<Subject> {
+    distinct(tokens.iter().map(|t| if is_creator_word(t) { Subject::Creator } else { Subject::parse(t) }))
 }
 
 /// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
@@ -692,7 +701,12 @@ pub(crate) fn parse_allow_list(
             Subject::Sub(id) => named(id) && id != "anonymous",
             Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
             Subject::Claim(k, v) => named(k) && named(v),
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Owner
+            | Subject::Prop(_)
+            | Subject::Readers(_)
+            | Subject::Never(_)
+            | Subject::Inherited
+            | Subject::Creator => false,
         };
         if !usable {
             return Err(format!(
@@ -902,7 +916,12 @@ impl PropAcl {
     /// never counts, so a `true` here holds for every object the property could sit on.
     pub fn statically_admits_read(&self, principal: &Principal) -> bool {
         self.read.iter().any(|s| match s {
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Owner
+            | Subject::Prop(_)
+            | Subject::Readers(_)
+            | Subject::Never(_)
+            | Subject::Inherited
+            | Subject::Creator => false,
             other => other.matches_ctx(principal, "", None),
         })
     }
@@ -1209,7 +1228,7 @@ fn bounded(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
-/// Whether `word` is `creator`, which no list here takes: the refusal says to use `owner`.
+/// Whether `word` is `creator`, which only [`parse_change_list`] takes: anywhere else the refusal says to use `owner`.
 pub(crate) fn is_creator_word(word: &str) -> bool {
     word.trim() == "creator"
 }
@@ -1316,7 +1335,7 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
                 atoms.extend(named.filter(|v| seen.insert(*v)).map(|v| ReadAtom::Sub(v.to_string())));
                 None
             }
-            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => None,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited | Subject::Creator => None,
         };
         atoms.extend(one);
     }

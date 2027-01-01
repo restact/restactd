@@ -71,6 +71,7 @@ function invoke(i) {
   else if (a[0] === "delete") obj.delete();
   else if (a[0] === "rmbytes") obj.removeBytes();
   else if (a[0] === "updateat") obj.updateAt(a[1], "k", "new");
+  else if (a[0] === "updateatif") obj.updateAtIf(a[1], "k", "new", "old");
   else throw new Error("no such command");
   return "done";
 }
@@ -102,6 +103,10 @@ const REMOVE_BYTES: Act = Act::Bound("rmbytes");
 fn writes(w: &World) -> Vec<Act> {
     let mut acts: Vec<Act> = w.sites().map(|s| Act::Probe(Change::Write(s))).collect();
     acts.push(Act::Foreign("updateat"));
+    // Refused under `atomic-invocation`, as `set-at-if` is.
+    if !w.atomic {
+        acts.push(Act::Foreign("updateatif"));
+    }
     acts
 }
 

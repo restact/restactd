@@ -827,15 +827,15 @@ fn object_binding_gate_decide(
         // ADR-0089 D4: rollback is exempt from ancestor
         // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
-        // The owner must also be allowed to write the object, as the data plane would decide it
-        // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
+        // The owner must also be allowed to write the object (effective `$policy.write` without `creator`,
+        // no path-confined credential); a fault is 503, not a denial.
         Some(owner) => {
             let refused = || GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
             };
-            let may_write = || exec.object_write_allowed_checked(&obj, principal);
+            let may_write = || exec.object_verb_write_allowed_checked(&obj, principal);
             match crate::policy::owner_may_bind(&owner, principal, may_write) {
                 Err(_) => binding_gate_unavailable(),
                 Ok(true) => GateDecision::Proceed,

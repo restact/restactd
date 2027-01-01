@@ -204,13 +204,13 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable_checked(path, principal)
     }
 
-    /// See [`ExecCtx::object_write_allowed_checked`].
-    pub(crate) fn object_write_allowed_checked(
+    /// See [`ExecCtx::object_verb_write_allowed_checked`].
+    pub(crate) fn object_verb_write_allowed_checked(
         &self,
         path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_write_allowed_checked(path, principal)
+        self.ctx.object_verb_write_allowed_checked(path, principal)
     }
 
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
@@ -431,7 +431,8 @@ impl WasmtimeExecutor {
             return None;
         }
         let eff = self.ctx.effective_object_policy(path, &attrs);
-        if matches!(eff.source, PolicySource::Unresolvable) || !eff.allows_write(caller) {
+        // Asked where a verb is defined, so `creator` does not count.
+        if matches!(eff.source, PolicySource::Unresolvable) || !eff.allows_verb_write(caller) {
             return None;
         }
         // What `inherited` stands for is the word of folders the caller may not manage.
@@ -1127,7 +1128,7 @@ impl ExecCtx {
     ) -> std::result::Result<(), InvokeError> {
         let admitted = match stored_owner(attrs) {
             Some(owner) => crate::policy::owner_may_bind(&owner, principal, || {
-                self.object_write_allowed_over(object_path, attrs, principal)
+                self.object_verb_write_allowed_over(object_path, attrs, principal)
             })?,
             None => false,
         };
@@ -3689,7 +3690,7 @@ impl ExecCtx {
         if !decided_as_creation(principal, current) {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
-            let allowed = effective.allows_write(principal);
+            let allowed = effective.allows_data_write(principal);
             // A caller who may not READ the object is answered as at a free
             // path; a reader who may not write gets the 403.
             let unreadable = !allowed && !effective.allows_read(principal);
@@ -3915,7 +3916,7 @@ impl ExecCtx {
         if !current.is_empty() {
             policy.require_resolved()?;
             // Neither reader nor writer is told `not-found` before the gate does any work a free path would show.
-            if !policy.allows_write(principal) && !policy.allows_read(principal) {
+            if !policy.allows_data_write(principal) && !policy.allows_read(principal) {
                 return Err(remove_bytes_absent_object());
             }
         }
@@ -6190,7 +6191,7 @@ impl ExecCtx {
                 return Ok(own);
             }
             // The default lists admit this caller whatever is above; only who reads could differ there.
-            if own.allows_write(principal) {
+            if own.allows_verb_write(principal) {
                 own.unwalked = Some(Box::new((self.clone(), object_path.to_string())));
                 return Ok(own);
             }
@@ -6221,6 +6222,7 @@ impl ExecCtx {
         if own_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
             return EffectivePolicy::unresolvable(own_attrs);
         }
+        let creator = own_attrs.str_of("$owner").filter(|owner| !owner.is_empty() && *owner != "anonymous");
         if let Some(raw) = own_attrs.get("$policy") {
             // restact#205: an unparseable own `$policy` denies (ADR-0062, "Fail-closed
             // resolution"); it never takes a default. A non-string one is unparseable (D6).
@@ -6233,6 +6235,7 @@ impl ExecCtx {
                 list: stored.list_subjects(),
                 owner: std::borrow::Cow::Borrowed(owner),
                 ctx_attrs: CtxAttrs::Own(own_attrs),
+                creator,
                 handed: None,
                 above: Vec::new(),
                 unwalked: None,
@@ -6249,6 +6252,7 @@ impl ExecCtx {
                     list: stored.list_subjects(),
                     owner: std::borrow::Cow::Owned(owner),
                     ctx_attrs: CtxAttrs::Anchor(a_attrs),
+                    creator,
                     handed: None,
                     above: Vec::new(),
                     unwalked: None,
@@ -6264,6 +6268,7 @@ impl ExecCtx {
             list: None,
             owner: std::borrow::Cow::Borrowed(owner),
             ctx_attrs: CtxAttrs::Own(own_attrs),
+            creator,
             handed,
             above: Vec::new(),
             unwalked: None,
@@ -6414,12 +6419,12 @@ impl ExecCtx {
         })?
     }
 
-    /// May `principal` write the existing object at `path` as a data-plane write would: the
-    /// effective `$policy.write` (own, inherited or default), unless the write is decided as a creation, and never a
-    /// path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing to
-    /// write to; creation has its own gate). `Err` is a store fault or a governance walk that
+    /// May `principal` write the existing object at `path`, as the change of a verb on it asks: the
+    /// effective `$policy.write` (own, inherited or default) without `creator`, unless a write is decided as a
+    /// creation, and never a path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing
+    /// to write to; creation has its own gate). `Err` is a store fault or a governance walk that
     /// failed closed (`Unavailable`), never a denial. The deploy gate asks this of an owner.
-    pub(crate) fn object_write_allowed_checked(
+    pub(crate) fn object_verb_write_allowed_checked(
         &self,
         path: &str,
         principal: &Principal,
@@ -6431,11 +6436,11 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(false);
         }
-        self.object_write_allowed_over(path, &attrs, principal)
+        self.object_verb_write_allowed_over(path, &attrs, principal)
     }
 
-    /// [`Self::object_write_allowed_checked`] over an existing object's row that the caller already holds.
-    fn object_write_allowed_over(
+    /// [`Self::object_verb_write_allowed_checked`] over an existing object's row that the caller already holds.
+    fn object_verb_write_allowed_over(
         &self,
         path: &str,
         attrs: &crate::store::Attrs,
@@ -6448,7 +6453,7 @@ impl ExecCtx {
             .write_policy_checked(path, attrs, principal)
             .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
         eff.require_resolved()?;
-        Ok(data_member_object_grant(attrs, Some(&eff), principal, &mut None))
+        Ok(object_grant_by(principal, attrs, Some(&eff), |eff| spanned_decision(|| eff.allows_verb_write(principal))))
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
@@ -6910,6 +6915,8 @@ pub(crate) struct EffectivePolicy<'a> {
     list: Option<Vec<Subject>>,
     owner: std::borrow::Cow<'a, str>,
     ctx_attrs: CtxAttrs<'a>,
+    /// The signed-in `$owner` of the object itself, whom `creator` admits; never the folder's.
+    creator: Option<&'a str>,
     /// What a folder above hands down; its lists replace `policy.read` and `list`, never write or delete.
     handed: Option<HandDown>,
     /// The lists an `inherited` in the deciding list stands for; each adds readers or finders, never writers.
@@ -6953,6 +6960,7 @@ impl<'a> EffectivePolicy<'a> {
             list: None,
             owner: std::borrow::Cow::Borrowed("anonymous"),
             ctx_attrs: CtxAttrs::Own(own_attrs),
+            creator: None,
             handed: None,
             above: Vec::new(),
             unwalked: None,
@@ -7065,36 +7073,47 @@ impl EffectivePolicy<'_> {
             CtxAttrs::Anchor(anchor) => held_list_admits(list, &self.owner, anchor, p),
         }
     }
-    pub(crate) fn allows_write(&self, p: &Principal) -> bool {
+    /// May `p` change the object's stored data? `creator` counts here (ADR-0232 D7).
+    pub(crate) fn allows_data_write(&self, p: &Principal) -> bool {
+        self.allows_verb_write(p) || self.admits_creator(&self.policy.write, p)
+    }
+    /// May `p` write the object where a verb on it is defined, replaced or removed? That is `write` without
+    /// `creator`: a verb is code that runs with the authority of whoever calls it, not the object's data.
+    pub(crate) fn allows_verb_write(&self, p: &Principal) -> bool {
         self.policy.allows_write_ctx(p, &self.owner, Some(&self.ctx_attrs))
     }
+    /// May `p` delete the object's stored data? The verbs a delete would remove with it ask [`Self::allows_verb_write`].
     pub(crate) fn allows_delete(&self, p: &Principal) -> bool {
         self.policy.allows_delete_ctx(p, &self.owner, Some(&self.ctx_attrs))
+            || self.admits_creator(&self.policy.delete, p)
+    }
+    fn admits_creator(&self, list: &[Subject], p: &Principal) -> bool {
+        list.contains(&Subject::Creator) && self.creator.is_some_and(|c| p.subject.as_deref() == Some(c))
     }
 }
 
 /// The object's own write decision on the EFFECTIVE policy, computed and spanned
 /// ONCE per call (ADR-0100 D4: one `restact.policy` span per call) and cached in
-/// `cache`. `allows_write` does not depend on the member name.
+/// `cache`. `allows_data_write` does not depend on the member name.
 fn cached_object_write_allowed(
     cache: &mut Option<bool>,
     effective: &EffectivePolicy<'_>,
     principal: &Principal,
 ) -> bool {
-    *cache.get_or_insert_with(|| {
-        let policy_span = crate::telemetry::facade::policy_span();
-        let _policy_entered = policy_span.enter();
-        let allowed = effective.allows_write(principal);
-        if allowed {
-            crate::telemetry::facade::record_policy_allow(&policy_span);
-        } else {
-            crate::telemetry::facade::record_policy_deny(
-                &policy_span,
-                crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
-        }
-        allowed
-    })
+    *cache.get_or_insert_with(|| spanned_decision(|| effective.allows_data_write(principal)))
+}
+
+/// One object-level write decision in its `restact.policy` span.
+fn spanned_decision(decide: impl FnOnce() -> bool) -> bool {
+    let policy_span = crate::telemetry::facade::policy_span();
+    let _policy_entered = policy_span.enter();
+    let allowed = decide();
+    if allowed {
+        crate::telemetry::facade::record_policy_allow(&policy_span);
+    } else {
+        crate::telemetry::facade::record_policy_deny(&policy_span, crate::telemetry::facade::PolicyDenyReason::Policy);
+    }
+    allowed
 }
 
 /// The ONE object-grant decision for a data member write (restact#284),
@@ -7132,7 +7151,7 @@ pub(crate) fn object_write_grant_unrecorded(
     effective: &EffectivePolicy<'_>,
     principal: &Principal,
 ) -> bool {
-    object_grant_by(principal, current, Some(effective), |eff| eff.allows_write(principal))
+    object_grant_by(principal, current, Some(effective), |eff| eff.allows_data_write(principal))
 }
 
 /// Whether a call may be bound to `path`: an addressable one, or the empty path of a verb at the root. A path that a
@@ -8491,7 +8510,7 @@ pub(crate) fn check_object_write(
     let caller = principal.label();
     write_stateless_refusal(registry, object_path, incoming)?;
     let object_owner = current.str_of("$owner").map(String::from);
-    // `effective.allows_write(principal)` does
+    // `effective.allows_data_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
     // so a PUT with N undeclared properties mints exactly ONE
     // `restact.policy` span for the whole call, not one per property.

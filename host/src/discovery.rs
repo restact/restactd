@@ -511,6 +511,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push("object-policy-inheritance");
         // `$policy.create`: who may create below a folder, apart from who may write.
         features.push("object-create-policy");
+        // The matcher `creator` in a folder's `write` and `delete`: the owner of the object changed.
+        features.push("creator-matcher");
     }
     // Reading handed down by a folder's `inherit: ["read"]` (ADR-0226).
     features.push("object-read-inheritance");

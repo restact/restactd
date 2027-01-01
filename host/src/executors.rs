@@ -683,10 +683,10 @@ pub(crate) trait Executor: Send + Sync {
     fn hook_reader_gap(&self, route: &str, owner: &str) -> bool;
 
     /// Could `principal` write the existing object `object_path` as the data plane would (its
-    /// effective `$policy.write`, never a path-confined credential)? `Err` is a store fault or a
+    /// effective `$policy.write` without `creator`, never a path-confined credential)? `Err` is a store fault or a
     /// governance walk that failed closed, never a denial. A pure stored-state check, answered
     /// in-process by `ProcessExecutor`. The coupled-binding deploy gate asks it of an object's owner.
-    fn object_write_allowed_checked(
+    fn object_verb_write_allowed_checked(
         &self,
         object_path: &str,
         principal: &Principal,

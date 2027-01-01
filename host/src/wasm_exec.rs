@@ -3116,8 +3116,8 @@ fn decide_instance_gates(
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
-    let object_vetoed =
-        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+    let object_vetoed = !data::decided_as_creation(principal, fresh)
+        && stored.as_ref().is_some_and(|s| !s.allows_data_write(principal));
     Ok(if object_vetoed { Err(GateClosed::Vetoed) } else { Ok((anchor, missing)) })
 }
 

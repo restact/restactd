@@ -871,7 +871,12 @@ impl ObjectPolicyRecord {
     pub fn to_policy(&self) -> ObjectPolicy {
         let closed = |list: &[String]| if list.is_empty() { vec![Subject::Owner] } else { parse_subjects(list) };
         let read = if self.read.is_empty() { vec![Subject::Owner] } else { crate::policy::parse_read_list(&self.read) };
-        ObjectPolicy { read, write: closed(&self.write), delete: closed(&self.delete) }
+        // A folder's rule alone takes `creator`; stored anywhere else the word admits nobody.
+        let changes = |list: &[String]| match self.inherit {
+            Inherit::Folder if !list.is_empty() => crate::policy::parse_change_list(list),
+            _ => closed(list),
+        };
+        ObjectPolicy { read, write: changes(&self.write), delete: changes(&self.delete) }
     }
 
     /// The parsed `list`, exact: the owner is on it only when it says so. `None` where it follows `read`.
