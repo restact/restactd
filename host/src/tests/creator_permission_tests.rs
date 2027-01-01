@@ -225,7 +225,7 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
                     if malformed {
                         let before = w.stored(&path);
                         let r = w.change(who, change, &path).await;
-                        // A write over a stored record with no resolvable policy answers `503` (ADR-0136 D6).
+                        // A write over a stored record with no resolvable policy answers `503` (ADR-0062).
                         let unresolved = r.status == StatusCode::SERVICE_UNAVAILABLE && r.text.contains("unavailable");
                         if !(r.status.is_client_error() || unresolved) || w.stored(&path) != before {
                             wrong.push(format!("[{}] {who} {change:?}, owner {kind}: {}", w.name, r.brief()));

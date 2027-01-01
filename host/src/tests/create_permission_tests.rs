@@ -1031,11 +1031,11 @@ async fn without_create_write_and_delete_decide_a_secret() {
         let secret = |n: &str| w.path(&format!("board/{n}"));
         let held = secret("held");
         w.store.put_attrs(&record_key(&held), &planted("ops", &[])).expect("plant");
-        // A held secret's own policy hides it from everybody it does not let read.
+        // To a caller who may not read it, a held secret answers a PUT as a free name does, and a DELETE with 404.
         for (who, method, name, refused) in [
             ("ops", "PUT", secret("new"), None),
             ("mia", "PUT", secret("other"), Some(StatusCode::FORBIDDEN)),
-            ("mia", "PUT", held.clone(), Some(StatusCode::NOT_FOUND)),
+            ("mia", "PUT", held.clone(), Some(StatusCode::FORBIDDEN)),
             ("mia", "DELETE", held.clone(), Some(StatusCode::NOT_FOUND)),
             ("ops", "PUT", held.clone(), None),
             ("ops", "DELETE", held.clone(), None),
