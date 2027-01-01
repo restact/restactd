@@ -1931,7 +1931,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 21] = [
+const PROPS_WRITERS: [(&str, &str, bool); 22] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1943,6 +1943,7 @@ const PROPS_WRITERS: [(&str, &str, bool); 21] = [
     ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
     ("OPT/DATAPROP-KEPT-01", "ckept*/{id}:op", true),
     ("OPT/OBJBIND-KEPT-RULE", "ckeptb*/{id}:op", true),
+    ("OPT/DATAPROP-MAXBYTES-01", "cmaxb*/{id}:a", true),
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
@@ -1955,8 +1956,9 @@ const PROPS_WRITERS: [(&str, &str, bool); 21] = [
     ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
 
-const PROPS_WRITER_FEATURES: [&str; 14] = [
+const PROPS_WRITER_FEATURES: [&str; 15] = [
     "data-properties",
+    "property-max-bytes",
     "object-cas",
     "object-update",
     "object-binding",

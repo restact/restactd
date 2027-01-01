@@ -1273,6 +1273,7 @@ check_code "deploy x:create as function -> 400" 400 -X POST -H 'Content-Type: ap
 # --- Discovery advertises the new features ------------------------------------
 check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
+check_body "discovery advertises property-max-bytes" '"property-max-bytes"' "$B/.well-known/restact"
 check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
 check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
 check_json "discovery advertises idempotency-key" "'idempotency-key' in d['service']['features']" "$B/.well-known/restact"

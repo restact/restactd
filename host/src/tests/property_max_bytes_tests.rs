@@ -301,6 +301,16 @@ async fn every_write_of_a_larger_value_is_refused_and_stores_nothing() {
                     }
                 }
             }
+            if atomic {
+                // Not admitted at this level, so no size is judged.
+                for path in [&o, &p] {
+                    reset();
+                    let r = run(&fx, "alice", &o, &format!("swap {path} {MEMBER} abcde old")).await;
+                    if r.lines() != ["ERR:unsupported-consistency"] || !unchanged() {
+                        wrong.push(format!("[{} atomic] update-at-if: {} {:?}", b.name, r.status, r.lines()));
+                    }
+                }
+            }
             reset();
             for (how, r) in [
                 ("PUT", put(&fx, "alice", &o, json!({ MEMBER: "abcde" })).await),
@@ -435,7 +445,12 @@ async fn a_removal_passes_where_the_stored_value_is_over_the_limit() {
                     "PUT null" => put(&fx, "alice", &o, json!({ MEMBER: null })).await,
                     _ => put(&fx, "alice", &o, json!({ "x": "2" })).await,
                 };
-                if !r.status.is_success() || held(&fx, &o).is_some() {
+                if how == "PUT without it" && row(&fx, &o).get("x") != Some(&json!("2")) {
+                    wrong.push(format!("[{} atomic={atomic}] {how}: the other member is not stored", b.name));
+                }
+                // A PUT keeps a member its body leaves out, so the long value stays and does not refuse the write.
+                let want = (how == "PUT without it").then(|| json!("long-value"));
+                if !r.status.is_success() || held(&fx, &o) != want {
                     wrong.push(format!("[{} atomic={atomic}] {how}: {}", b.name, r.brief()));
                 }
             }
@@ -732,6 +747,107 @@ async fn the_smallest_limit_of_one_level_applies() {
                 assert_eq!(held(&fx, &fx.o()), Some(json!("abcd")), "{n}");
             }
         }
+    }
+}
+
+// Another verb cannot save a second shared declaration of a name (management.rs, ADR-0220's 409), so two exist
+// only within one verb, or where a native registers beside a saved one.
+
+fn shared_decl(limit: Option<u64>) -> Value {
+    with(decl(limit), "scope", json!("shared"))
+}
+
+#[tokio::test]
+async fn control_another_verb_cannot_save_a_second_shared_declaration() {
+    for b in backends() {
+        let fx = fixture(b.store.clone(), false).await;
+        declare(&fx, json!([shared_decl(None)])).await;
+        let r = props(&fx, &format!("{}/{{id}}:second", fx.root), json!([shared_decl(None)])).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "[{}] {}", b.name, r.text);
+    }
+}
+
+/// One verb declaring MEMBER twice, then the refusals of a value over the smaller limit.
+async fn one_verb_declaring_a_shared_name_twice(first: Option<u64>, second: Option<u64>) {
+    for b in backends() {
+        for atomic in LEVELS {
+            let n = format!("[{} atomic={atomic}] first={first:?} second={second:?}", b.name);
+            let fx = fixture(b.store.clone(), atomic).await;
+            declare(&fx, json!([shared_decl(first), shared_decl(second)])).await;
+            let stored = || shared_row(&fx).get(MEMBER).cloned();
+            let r = run(&fx, "alice", &fx.o(), &format!("set {MEMBER} abcd")).await;
+            assert_eq!(r.lines(), ["ok"], "{n} fits");
+            let r = run(&fx, "alice", &fx.o(), &format!("set {MEMBER} abcde")).await;
+            let want = if first.or(second).is_some() { "ERR:object-too-large" } else { "ok" };
+            assert_eq!(r.lines(), [want], "{n} over");
+            let held = if want == "ok" { "abcde" } else { "abcd" };
+            assert_eq!(stored(), Some(json!(held)), "{n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_one_verb_may_declare_a_shared_name_twice() {
+    one_verb_declaring_a_shared_name_twice(None, None).await;
+}
+
+#[tokio::test]
+async fn the_smallest_limit_of_a_twice_declared_shared_name_applies() {
+    one_verb_declaring_a_shared_name_twice(Some(4), Some(10)).await;
+    one_verb_declaring_a_shared_name_twice(Some(10), Some(4)).await;
+}
+
+#[tokio::test]
+async fn a_limit_of_one_shared_declaration_applies_beside_another() {
+    one_verb_declaring_a_shared_name_twice(Some(4), None).await;
+    one_verb_declaring_a_shared_name_twice(None, Some(4)).await;
+}
+
+/// A native registered beside a saved shared declaration: its write list and the saved limit both apply.
+async fn a_native_beside_a_shared_declaration(limit: Option<u64>) {
+    for b in backends() {
+        for atomic in LEVELS {
+            let n = format!("[{} atomic={atomic}] limit={limit:?}", b.name);
+            let fx = fixture(b.store.clone(), atomic).await;
+            declare(&fx, json!([shared_decl(limit)])).await;
+            let alice_only = json!({ "read": ["public"], "write": ["sub:alice"] });
+            let record: PropertyDefRecord =
+                serde_json::from_value(with(shared_decl(None), "acl", alice_only)).expect("record");
+            let mut spec = action_spec(Vec::new());
+            spec.data_properties = vec![record.to_def()];
+            let idle: NativeHandler = Arc::new(|_| Ok(Vec::new()));
+            fx.exec.register_native_verb(&format!("{}/{{id}}:nat", fx.root), spec, idle);
+
+            let o = fx.o();
+            let r = run(&fx, "bob", &o, &format!("set {MEMBER} ab")).await;
+            assert_eq!(r.brief(), "403 forbidden", "{n} the native's declaration is in force");
+            let r = run(&fx, "alice", &o, &format!("set {MEMBER} abcde")).await;
+            let want = if limit.is_some() { "ERR:object-too-large" } else { "ok" };
+            assert_eq!(r.lines(), [want], "{n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_a_native_can_share_a_name_with_a_saved_declaration() {
+    a_native_beside_a_shared_declaration(None).await;
+}
+
+#[tokio::test]
+async fn a_saved_shared_limit_applies_beside_a_natives_declaration() {
+    a_native_beside_a_shared_declaration(Some(4)).await;
+}
+
+/// The atomic level's answer to a swap, which the over-limit rows expect too.
+#[tokio::test]
+async fn control_update_at_if_is_not_admitted_under_atomic_invocation() {
+    for b in backends() {
+        let fx = fixture(b.store.clone(), true).await;
+        let o = fx.o();
+        store(&fx, &o, json!({ MEMBER: "old" }));
+        let r = run(&fx, "alice", &o, &format!("swap {o} {MEMBER} ab old")).await;
+        assert_eq!(r.lines(), ["ERR:unsupported-consistency"], "[{}] {}", b.name, r.status);
+        assert_eq!(held(&fx, &o), Some(json!("old")), "[{}]", b.name);
     }
 }
 

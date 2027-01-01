@@ -421,6 +421,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-KEPT-01" Restactd "data-properties";
+    "OPT/DATAPROP-MAXBYTES-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";

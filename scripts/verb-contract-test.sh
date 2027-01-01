@@ -1577,6 +1577,33 @@ colon_cells() {
   nbody "[$p] the refused calls deploy is not listed" "\"$t:enc\"" "$B/.well-known/restact"
 }
 
+# ---- maxBytes (ADR-0238) ---------------------------------------------------------------------------
+mb_write() { # mb_write <label>
+  local got; got="$(curl -gs -w ' %{http_code}' -X POST -H 'Content-Type: text/plain' --data-binary abcde "$B/act/mb/o:write")"
+  case "$got" in
+    *'"restact_code":"object-too-large"'*' 413') ok "[$1] a verb's write over maxBytes is 413 object-too-large" ;;
+    *) bad "[$1] a verb's write over maxBytes: wanted 413 object-too-large, got '$got'" ;;
+  esac
+  body "[$1] and the old value is still stored" '"title":"old"' "$B/act/mb/o"
+}
+mb_cells() { # mb_cells <label> [KEY=VAL...]
+  local p="$1" got; shift
+  [ "$HAVE_JS" = 1 ] || return 0
+  say "[$p] maxBytes from a verb, before and after a restart"
+  boot "$@" && js_up "$p" || return 0
+  code "[$p] deploy mb/{id}:write" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ obj.set("title", i); return "ok"; }' "$B/act/modules?verb=mb/%7Bid%7D:write&kind=action&lang=text/javascript&$WALL"
+  code "[$p] seed mb/o" 201 -X PUT -H "$JA" -d '{"title":"old"}' "$B/act/mb/o"
+  got="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -d '{"dataProperties":[{"name":"title","maxBytes":4,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/mb/%7Bid%7D:write/props")"
+  # Without the declaration the rows below would test nothing.
+  [ "$got" = 204 ] || { bad "[$p] declare maxBytes: wanted 204, got $got"; return 0; }
+  ok "[$p] declare maxBytes (HTTP 204)"
+  mb_write "$p"
+  boot_same "$@" && js_up "$p" || return 0
+  mb_write "$p after a restart"
+  code "[$p] a value that fits is answered after the restart" 200 -X POST -H 'Content-Type: text/plain' --data-binary abcd "$B/act/mb/o:write"
+  body "[$p] and stored" '"title":"abcd"' "$B/act/mb/o"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
@@ -1654,6 +1681,9 @@ fenced_record
 
 offsw_backend in-proc
 offsw_backend iso RESTACT_ISOLATION=process
+
+mb_cells inproc
+mb_cells isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 # A run that asserted next to nothing (a group that never booted) must not read as a pass. The floor applies only when

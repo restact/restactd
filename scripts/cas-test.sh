@@ -2362,6 +2362,31 @@ tokens() {
   CAROL_H=(-H "Authorization: Bearer $(mint carol)")
 }
 
+# ADR-0238: a declared maxBytes refuses a larger value, and still does after a restart.
+mb_refused() { # mb_refused <label> <path>
+  local got; got="$(curl -gs -w ' %{http_code}' -X PUT -H "$JA" --data '{"title":"abcde"}' "$B/act/$2")"
+  case "$got" in
+    *'"restact_code":"object-too-large"'*' 413') ok "[$1] a value over maxBytes is 413 object-too-large" ;;
+    *) bad "[$1] a value over maxBytes — wanted 413 object-too-large, got '$got'" ;;
+  esac
+  body "[$1] and the old value is still stored" '"title":"old"' "$B/act/$2"
+}
+max_bytes_cells() {
+  local p="mb-$1" got
+  need_js "[$p] maxBytes" || return 0
+  code "[$p] deploy $p/{id}:keep" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/act/modules?verb=$p/%7Bid%7D:keep&kind=action&lang=text/javascript&$WALL"
+  code "[$p] seed $p/o" 201 -X PUT -H "$JA" --data '{"title":"old"}' "$B/act/$p/o"
+  got="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" --data '{"dataProperties":[{"name":"title","maxBytes":4,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/%7Bid%7D:keep/props")"
+  # Without the declaration the rows below would test nothing.
+  [ "$got" = 204 ] || { bad "[$p] declare maxBytes — wanted 204, got $got"; return 0; }
+  ok "[$p] declare maxBytes (HTTP 204)"
+  mb_refused "$p" "$p/o"
+  restart_host || return 1
+  mb_refused "$p after a restart" "$p/o"
+  code "[$p] a value that fits is accepted after the restart" 204 -X PUT -H "$JA" --data '{"title":"abcd"}' "$B/act/$p/o"
+  body "[$p] and stored" '"title":"abcd"' "$B/act/$p/o"
+}
+
 group_1() { # open conditional host: CAS + self-path
   if start_host RESTACT_OBJECT_BINDING=implicit; then
     body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
@@ -2371,12 +2396,14 @@ group_1() { # open conditional host: CAS + self-path
     cas_and_self_path_matrix "inproc"
     refused_write_matrix inproc conditional
     rootless_write_matrix inproc conditional
+    max_bytes_cells inproc
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
     body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
     cas_and_self_path_matrix "isolation"
     refused_write_matrix isolation conditional
     rootless_write_matrix isolation conditional
+    max_bytes_cells isolation
   fi
 }
 
