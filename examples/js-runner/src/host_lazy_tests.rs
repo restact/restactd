@@ -77,7 +77,7 @@ fn the_host_globals_are_listed_in_one_place_and_order() {
     assert_eq!(answer("", &format!("{reversed} {listed}")), NAMES);
     // Values read while the global object is being walked are the ones a later read sees.
     let entries = "var e = Object.entries(globalThis); return e.filter(function (p) { return __names.indexOf(p[0]) >= 0 && globalThis[p[0]] === p[1]; }).length;";
-    assert_eq!(answer("", entries), "11");
+    assert_eq!(answer("", entries), "12");
 }
 
 #[test]
@@ -122,8 +122,8 @@ fn a_frozen_sealed_or_closed_global_object_keeps_every_host_global() {
     let state = "return __names.map(function (k) { var d = Object.getOwnPropertyDescriptor(globalThis, k); return typeof d.value + (d.writable ? 'w' : '-') + (d.enumerable ? 'e' : '-') + (d.configurable ? 'c' : '-'); }).join();";
     let want = |attrs: &str| {
         [
-            "function", "object", "function", "function", "function", "function", "object", "object", "object",
-            "object", "object",
+            "function", "object", "function", "function", "function", "function", "function", "object", "object",
+            "object", "object", "object",
         ]
         .map(|t| format!("{t}{attrs}"))
         .join(",")
