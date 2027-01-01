@@ -372,6 +372,7 @@ fn a_buffered_ancestor_is_judged_on_its_buffer(store: &dyn Fn() -> Arc<dyn Store
                     deleted: false,
                     noted: u64::MAX,
                     trail: Default::default(),
+                    compared: Default::default(),
                 },
             )]);
             let before = r.fs.get_attrs_log().len();
@@ -425,6 +426,7 @@ fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn St
         deleted: true,
         noted: u64::MAX,
         trail: Default::default(),
+        compared: Default::default(),
     };
     let buffered = ForeignBufs::from([(r.at(2), deleted_buffer)]);
     let bound = r.at(3);
@@ -520,6 +522,29 @@ fn assert_parses_linear(shape: &str, chain: Chain, depths: [usize; 2]) {
         }
     }
     assert!(over.is_empty(), "{shape}: want at most 3 parses per segment; {}", over.join("; "));
+}
+
+/// Whether an object's own policy leaves reading to what is above it, and the parses that takes.
+#[test]
+fn an_own_policy_is_parsed_only_if_it_can_name_what_is_above() {
+    let rows = [
+        (r#"{"read":["inherited"],"write":["owner"]}"#, true, 1),
+        (r#"{"read":[" inherited ","owner"],"write":["owner"]}"#, true, 1),
+        (r#"{"read":["\u0069nherited"],"write":["owner"]}"#, true, 1),
+        (r#"{"read":["owner"],"write":["sub:inherited"]}"#, false, 1),
+        (r#"{"read":["inherited""#, false, 1),
+        (r#"{"read":["public"],"write":["owner"]}"#, false, 0),
+        ("no policy", false, 0),
+    ];
+    for (raw, from_above, parses) in rows {
+        let before = crate::store::policy_parses::count();
+        assert_eq!(
+            super::super::governor_hold::takes_from_above(Some(&serde_json::Value::from(raw))),
+            from_above,
+            "{raw}"
+        );
+        assert_eq!(crate::store::policy_parses::count() - before, parses, "{raw}: parses");
+    }
 }
 
 #[test]
