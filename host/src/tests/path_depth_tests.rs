@@ -813,8 +813,7 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
                 if created {
                     failures.push(format!("{n}: the object was created again"));
                 }
-                // A policy discard at commit: the call answers as it would without the write.
-                if status != StatusCode::OK {
+                if status != StatusCode::UNPROCESSABLE_ENTITY || !text.contains("invalid-input") {
                     failures.push(format!("{n}: answered {status} {text}"));
                 }
             }
@@ -882,9 +881,9 @@ impl Isolated {
     }
 }
 
-/// The remove probe at `path` sets `k2`, which is held, then composes a verb that deletes the object. Answers
-/// what is stored after the commit and the object's event names.
-pub(crate) async fn isolated_write_then_delete(iso: &Isolated, wasm: &[u8], path: &str) -> (Attrs, Vec<String>) {
+/// The remove probe at `path` sets `k2`, which is held, then composes a verb that deletes the object. Returns the
+/// answer, what is stored after the commit and the object's event names.
+pub(crate) async fn isolated_write_then_delete(iso: &Isolated, wasm: &[u8], path: &str) -> (R, Attrs, Vec<String>) {
     let (parent, _) = path.rsplit_once('/').expect("a parent");
     iso.deploy(wasm, &format!("{parent}/{{id}}:wrun"), "&calls=*:wrun").await;
     let mut row = Attrs::new();
@@ -893,24 +892,24 @@ pub(crate) async fn isolated_write_then_delete(iso: &Isolated, wasm: &[u8], path
     let ops = format!("set k2 v\ncall {parent}/other:wrun delat {path}");
     let uri: String = path.chars().map(|c| if c.is_ascii() { c.to_string() } else { percent(c) }).collect();
     let got = raw(&iso.st, "POST", &format!("/act/{uri}:wrun"), Some(&iso.token), Some("text/plain"), &ops).await;
-    assert_eq!(got.status, StatusCode::OK, "{}", got.text);
-    assert_eq!(got.text, "ok\nok", "control: both calls answered");
     let stored = iso.store.get_attrs(path).expect("get_attrs");
-    (stored, iso.bus.subscribe(path, 0).0.into_iter().map(|e| e.name).collect())
+    (got, stored, iso.bus.subscribe(path, 0).0.into_iter().map(|e| e.name).collect())
 }
 
-/// An isolation worker drops the same write. Its verb deletes the bound object at the call, then commits.
+/// An isolation worker refuses the same write. Its verb deletes the bound object at the call, then commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_call() {
     let Some(wasm) = have_remove_probe() else { return };
     let iso = isolated();
     for segments in [LIMIT, OVER] {
         let path = deep(&name("iso"), segments);
-        let (stored, names) = isolated_write_then_delete(&iso, &wasm, &path).await;
+        let (got, stored, names) = isolated_write_then_delete(&iso, &wasm, &path).await;
         if segments == LIMIT {
+            assert_eq!((got.status, got.text.as_str()), (StatusCode::OK, "ok\nok"), "control: both calls answered");
             assert_eq!(stored.get("k2"), Some(&json!("v")), "control: the write creates the object again");
             assert_eq!(names, ["onDelete", "onCreate"], "control");
         } else {
+            assert_eq!(got.status, StatusCode::UNPROCESSABLE_ENTITY, "at {segments}: {}", got.text);
             assert!(stored.is_empty(), "at {segments}: the object was created again: {stored:?}");
             assert_eq!(names, ["onDelete"], "at {segments}");
         }

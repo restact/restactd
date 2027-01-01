@@ -59,7 +59,7 @@ const PINNED: [(&str, &str, usize); 29] = [
     ("wasm_exec/data.rs", "check_object_size_stamped", 1),
     ("wasm_exec/data.rs", "check_object_size_with", 1),
     ("wasm_exec/data.rs", "storage_over_cap", 1),
-    // The refusal of a hidden row asks whether the path may be new.
+    // One in `path_answers_first`, which the refusal of a hidden row asks.
     ("wasm_exec/data.rs", "new_object_path_refusal", 3),
     ("wasm_exec/data.rs", "creation_gate_at_call", 2),
     ("wasm_exec/data.rs", "connector_birth_check", 1),

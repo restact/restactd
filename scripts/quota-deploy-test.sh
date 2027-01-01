@@ -175,7 +175,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
   until_429 "[$p] a large failing source is charged its consumed fuel" 3 '422|503' \
     -X POST -H "$Iv" -H "$JSH" --data-binary "@$BIGF" "$B/act/modules?verb=qi:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
-  # Free refusals: no credential, and a malformed If-Match, never reach the quota however often sent.
+  # Free refusals: no credential, and an If-Match sent with exec, never reach the quota however often sent.
   local An_bad=0 Ju="Authorization: Bearer $(mint judy)" n2 a1 a2 j1
   for n2 in $(seq 1 8); do
     a1="$(status -X POST -H "$JSH" --data-binary "$GOODJS" "$B/act/modules?verb=qa:op&kind=action&lang=text/javascript&$WALL")"

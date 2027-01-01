@@ -1395,6 +1395,7 @@ mod trusted_boot_line_tests {
             action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
+            code_sha256: String::new(),
             granted_compose: false,
             granted_data: true,
             granted_event: false,

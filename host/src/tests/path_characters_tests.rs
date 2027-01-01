@@ -589,7 +589,10 @@ async fn a_held_write_does_not_create_a_hidden_object_deleted_since_the_call() {
                 if got.events != 0 || got.fired != 0 || got.logged != 1 {
                     failures.push(format!("{n}: {} events, {} hooks, {} log lines", got.events, got.fired, got.logged));
                 }
-                if got.status != StatusCode::OK {
+                if got.status != StatusCode::UNPROCESSABLE_ENTITY
+                    || !got.text.contains("invalid-input")
+                    || !got.text.contains("hidden character")
+                {
                     failures.push(format!("{n}: answered {} {}", got.status, got.text));
                 }
             }
@@ -602,10 +605,13 @@ async fn a_held_write_does_not_create_a_hidden_object_deleted_since_the_call() {
 async fn an_isolation_worker_does_not_create_a_hidden_object_deleted_since_the_call() {
     let Some(wasm) = have_remove_probe() else { return };
     let iso = isolated();
-    let (stored, names) = isolated_write_then_delete(&iso, &wasm, &format!("{}/ab", name("iso"))).await;
+    let (got, stored, names) = isolated_write_then_delete(&iso, &wasm, &format!("{}/ab", name("iso"))).await;
+    assert_eq!((got.status, got.text.as_str()), (StatusCode::OK, "ok\nok"), "control: both calls answered");
     assert_eq!(stored.get("k2"), Some(&json!("v")), "control: the write creates the object again");
     assert_eq!(names, ["onDelete", "onCreate"], "control");
-    let (stored, names) = isolated_write_then_delete(&iso, &wasm, &format!("{}/a{ZWSP}b", name("iso"))).await;
+    let (got, stored, names) = isolated_write_then_delete(&iso, &wasm, &format!("{}/a{ZWSP}b", name("iso"))).await;
+    assert_eq!(got.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", got.text);
+    assert!(got.text.contains("invalid-input"), "{}", got.text);
     assert!(stored.is_empty(), "the object was created again: {stored:?}");
     assert_eq!(names, ["onDelete"]);
 }

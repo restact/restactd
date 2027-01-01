@@ -22,7 +22,9 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`
 > and `set_verb_props` take `if_match`, and `deploy_verb` takes
 > `if_none_match: "*"` (create-only). `get_verb` then also returns
-> `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
+> `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. On a host advertising
+> `verb-conditional-deployment` it adds `etags.deployment`, the `if_match` of a `deploy_verb` that names an option
+> (`etags.code` stays the one for `source` alone). A route with `%`, `\`, `?`, `#` or a `.`/`..`
 > segment is refused, never encoded. `deploy_verb` also takes `runs_as`
 > (`owner` or `caller`; offered only with `RESTACT_MCP_ALLOW_VERB_ADMIN`) and, on a
 > host advertising `verb-http-handler`, `http`, `request_headers`, `http_produces`
@@ -57,7 +59,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
 > `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
 > (never on the command line). If `restact` is not on `PATH`, install it with
-> `cargo install --locked --rev a05aa521ba71d8e00f79fd38694896edbdbb0ea6 --git https://github.com/restact/restactd restact`. The
+> `cargo install --locked --rev d5850fd82d5e44fb9cea9eb4853ab5aaccd733d1 --git https://github.com/restact/restactd restact`. The
 > plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
 > On a grant context, a deploy answers `403` `delegation-bound` while the grant is read-only. Ask the user to run
@@ -98,7 +100,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
    `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
-   `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
+   `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, `--if-match <deploymentTag>` (replace only what you read; feature `verb-conditional-deployment`), and for an HTTP-shaped verb `--http`,
    `--request-header`, `--request-query` (feature `verb-http-query`), `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`; where the verb is only inherited, it creates your own definition and says `created`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,

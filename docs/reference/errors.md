@@ -42,19 +42,26 @@ content-type: application/problem+json
 Check the response headers before retrying.
 
 - A `401` carries `WWW-Authenticate: Bearer`.
-- A `408`, a compute-budget `429`, a `429` for a full anonymous share or a
-  `429` for a caller’s schedule or subscription writes in progress can all
-  indicate a short wait. So can a `503` for a full request-body or response
-  budget, a `409` `request-in-flight`, a `503` when the store couldn’t claim
-  a key or delivery, or a `503` when a store or lock refused a management
-  request. When repeating the request is safe and can succeed, the server
-  sends `Retry-After: 1`, advising you to wait one second.
+- A `408`, a `429` for a full anonymous share or a `429` for a caller’s
+  schedule or subscription writes in progress can all indicate a short wait.
+  So can a `503` for a full request-body or response budget, a `409`
+  `request-in-flight`, a `503` when the store couldn’t claim a key or
+  delivery, or a `503` when a store or lock refused a management request. When
+  repeating the request is safe and can succeed, the server sends
+  `Retry-After: 1`, advising you to wait one second.
 - A `504` carries no retry delay. The request hit a deadline that may apply
   again on retry, for example when a stored component is still compiling
   on first use.
 - A quota `429` gives the seconds remaining in the quota window. The server
   omits `Retry-After` if waiting won’t help, as with a lifetime cap, storage
   quota or object count limit.
+- A `429` for a call that met a limit of its own carries no retry delay. The
+  call, or its whole call tree, used up its compute budget (`cpu-budget`) or
+  made more model calls than one request may (`llm-calls-exceeded`), and the
+  same call does so again. For `cpu-budget`, give the verb more fuel or make
+  the call smaller. For `llm-calls-exceeded`, make fewer model calls in one
+  request.
+- Repeat a `429` only when it carries `Retry-After`.
 
 A body over a size limit is always a `413` problem document on the REST routes.
 
@@ -70,7 +77,7 @@ A `414` or `431` has no body at all, and a node at its connection cap resets a n
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
 | `405` | The method does not fit the verb: `POST` to a function, `GET` to an action, or any other method on a verb route. | `method-not-allowed` |
 | `408` | The request body did not arrive before the body deadline. | `timeout` |
-| `409` | A repeat of a request the host is still running, under the same `Idempotency-Key` or as the same signed webhook delivery (`request-in-flight`, with `Retry-After: 1`), or a conflict with current state: an `Idempotency-Key` whose first outcome is unknown, a write to a `final` property that is already set (also when it was set while the verb ran), a held `update-at` whose object was deleted before the commit, a call that writes a `shared` property after a `shared` value it read changed (send it again), a verb deployed on an object that does not exist under strict object binding, under strict binding a delete of an object that would remove a verb that runs as its owner or has the invoker grant, or one with a closed data property while objects are stored below (see `restact_blocking_verbs` above), a verb's `delete` of an object a verb is anchored to, a `PUT :verb/props` or `DELETE :verb/code` that would take away a [closed data property](../http-api.md#keeping-a-closed-data-property) while objects it may cover are stored, a write that would create an object above one another principal owns, a delete of an anchor (`inherit: true`) that still governs a stored object, a verb's write to a path it already deleted in the same invocation, an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes, a write that lost to a change of a parent or the governing anchor (retry; see [Changed anchor](../operate/troubleshooting.md#a-409-conflict-below-a-governing-anchor)), [saving code over an inherited verb](../http-api.md#overriding-an-inherited-verb) that has authority the new definition cannot be given, or a clash with the verb already deployed. | `request-in-flight`, `conflict`, `property-final`, `object-binding`, `ancestor-claim`, `governing-anchor` |
+| `409` | A repeat of a request the host is still running, under the same `Idempotency-Key` or as the same signed webhook delivery (`request-in-flight`, with `Retry-After: 1`), or a conflict with current state: an `Idempotency-Key` whose first outcome is unknown, a write to a `final` property that is already set (also when it was set while the verb ran), a held `update-at` whose object was deleted before the commit, a call that writes a `shared` property after a `shared` value it read changed (send it again), a verb deployed on an object that does not exist under strict object binding, under strict binding a delete of an object that would remove a verb that runs as its owner or has the invoker grant, or one with a closed data property while objects are stored below (see `restact_blocking_verbs` above), a verb's `delete` of an object a verb is anchored to, a `PUT :verb/props` or `DELETE :verb/code` that would take away a [closed data property](../http-api.md#keeping-a-closed-data-property) while objects it may cover are stored, a write that would create an object above one another principal owns, a delete of an anchor (`inherit: true`) that still governs a stored object, a verb's write to a path it already deleted in the same invocation, a write that lost to a change of a parent or the governing anchor (retry; see [Changed anchor](../operate/troubleshooting.md#a-409-conflict-below-a-governing-anchor)), [saving code over an inherited verb](../http-api.md#overriding-an-inherited-verb) that has authority the new definition cannot be given, or a clash with the verb already deployed. | `request-in-flight`, `conflict`, `property-final`, `object-binding`, `ancestor-claim`, `governing-anchor` |
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale or weak (a function's answer has a weak one, which only `If-None-Match` accepts), or `If-None-Match: *` found the resource already exists, or the expected value of a verb's `set-at-if` or `update-at-if` did not match. | `precondition-failed` |
 | `413` | The input is over a size limit: a request body or module over its size cap (a module is over 10 MiB), an object or value over a per-object cap (1024 properties, 1 MiB of data, or 24 MiB once parsed), the set of objects one invocation writes over its cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `payload-too-large`, `object-too-large` |
 | `414` | The request target (path and query) is over 64 KiB. The response has no body, and a proxy in front can answer it at a lower limit. A verb deploy sends its metadata in the query, so large schemas, a description or `calls` can reach it; `?input=` on a function call counts too. | none |
