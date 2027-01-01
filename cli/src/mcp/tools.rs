@@ -1350,7 +1350,7 @@ fn deploy_verb_tool(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /act/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
+            "description": "A tag sent as If-Match on a redeploy of an existing route: refused with 412, nothing written, unless it still matches. With only `source`, pass `etags.code` from get_verb (needs `conditional-requests` or `verb-conditional-requests`). With any option, pass `etags.deployment` from get_verb (needs `verb-conditional-deployment`; not with `exec`, set that in a second call). A new route takes none."
         }),
     );
     if verb_conditional {
@@ -1412,7 +1412,8 @@ fn deploy_verb_tool(
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \
-             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it; \
+             `runs_as` takes owner or caller (with verb admin enabled). An options redeploy keeps the declaration unless you name it \
+             (over a verb the route only inherits, `runs_as`, `invoker`, `calls` and `verify` are not taken over); \
              `http: false` drops it, except on a verb with a `verify` gate, which keeps it until `verify: \"none\"`.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret's name) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
@@ -4019,13 +4020,13 @@ mod tests {
         assert!(!props_of(&without, "deploy_verb").contains_key("if_none_match"));
 
         let dim = dep_p["if_match"]["description"].as_str().unwrap();
+        // Which tag goes where: the code tag for a source-only redeploy, the deployment tag with options.
         assert!(
-            dim.contains("PUT")
-                && dim.contains(VERB_COND)
-                && dim.contains("refuses If-Match")
+            !dim.contains("refuses If-Match")
                 && !dim.contains("ignores")
                 && dim.contains("get_verb")
-                && dim.contains("etags.code"),
+                && dim.contains("etags.code")
+                && dim.contains("etags.deployment"),
             "{dim}"
         );
 

@@ -2,7 +2,7 @@
 status: accepted
 amends: [17, 32, 60, 89]
 summary: >-
-  A verb created through `POST /act/modules` is born owner-only, `exec` is strict and sets `execute` only, and an owner re-upload keeps the policy. `readers:<path>` is an optional verb-policy matcher. Verb management gains per-facet ETags, `If-Match` on writes and create-only `If-None-Match: *`; a partial `PUT …/policy` keeps omitted actions. Four feature tokens.
+  A verb created through `POST /act/modules` is born owner-only, `exec` is strict and sets `execute` only, and an owner re-upload keeps the policy. `readers:<path>` is an optional verb-policy matcher. Verb management gains per-facet ETags, a deployment tag, `If-Match` on writes and deploys, and create-only `If-None-Match: *`. A partial `PUT …/policy` keeps omitted actions. Five tokens.
 ---
 # ADR-0108 — Verbs are born private; the `readers:<path>` matcher; conditional requests on verb management
 
@@ -21,7 +21,7 @@ D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](015
 ## Decision
 
 D1–D6 make verbs private by default. D7 adds an optional verb-policy matcher, `readers:<path>`, so
-that a verb's audience can follow an object's. D8–D12 add conditional requests to verb management.
+that a verb's audience can follow an object's. D8–D12 and D15 add conditional requests to verb management.
 D13 advertises the reference deployment profile itself, and D14 fixes what
 a partial `PUT …/policy` means.
 
@@ -185,7 +185,8 @@ publish never conflicts with a policy edit. A tag MAY repeat for an identical va
 content-derived tag is conforming. The reference host derives the policy and props tags as a quoted
 sha256 over the exact JSON body the matching `GET` serves.
 
-`meta` is read-only and is a projection of several facets, so this ADR gives it no validator.
+`meta` is read-only and is a projection of several facets, so this ADR gives it no validator. It carries
+the deployment tag of D15 as a member, not as an `ETag`, because that tag covers less than `meta` shows.
 Conditional `GET` (`If-None-Match` → `304`) on `policy` and `props` is permitted but not required.
 
 ### D9 — `If-Match` on every verb-management write
@@ -230,13 +231,12 @@ With `If-None-Match: *`, `POST /act/modules` creates the verb or does nothing:
   one step. That closes the `GET`-then-`POST` race between create-only callers. A *plain* `POST`
   racing a create-only one is the pre-existing ADR-0060 D1 window unless the server serializes every
   deploy to the key, which the reference host does (D11).
-- **Nothing else is accepted.** Under the token, `If-None-Match: *` is the only precondition
-  `POST /act/modules` accepts. Any other `If-None-Match` value, or any `If-Match`, is
-  `400 invalid-input`, never silently ignored: a client expecting a conditional replacement must not silently
-  replace. RFC 9110 §13.1.1 would have a server evaluate `If-Match`
-  and answer `412` where there is no current representation; a `400` "not supported at this
-  endpoint" is chosen instead, because it can later become a feature without breaking anyone. A
-  conditional *replacement* goes through `PUT …/code` with `If-Match`.
+- **What else is accepted.** `If-Match`, under D15. Any other `If-None-Match` value, a malformed
+  `If-Match`, and the two fields together are `400 invalid-input`, never silently ignored: a client
+  expecting a conditional replacement must not silently replace. A server without the token of D15
+  answers every `If-Match` here with `400`. RFC 9110 §13.1.1 would have it evaluate the field and
+  answer `412` where there is no current representation; the `400` tells the client that the
+  precondition is not supported.
 
 ### D11 — Evaluation order and atomicity
 
@@ -345,7 +345,7 @@ the body.
   ("the reference deployment profile (`POST /act/modules`)"), and it says that the token is about
   that one profile, not any deployment interface a server may offer. `verb-create` was considered
   and not chosen: the same endpoint also replaces, and a manifest form also creates.
-- **Independent of the other three tokens.** A server can offer the profile without born-private,
+- **Independent of the other tokens.** A server can offer the profile without born-private,
   `readers:` or conditional management, and the reverse.
 
 ### D14 — A partial `PUT …/policy` keeps omitted actions
@@ -366,6 +366,30 @@ back to the simple profile.
   their value)". No token: this is how the reference host already behaves, and the change removes a
   divergence rather than adding a capability.
 
+### D15: `If-Match` on `POST /act/modules` compares a deployment tag
+
+Feature token `verb-conditional-deployment`, which the reference host advertises unconditionally.
+
+- **The deployment tag** is a strong entity tag over what a deploy sets and a later deploy can lose: the
+  code, and every declaration that the descriptor shows. The reference host derives it as a quoted
+  sha256 over the verb's code tag (D8) and its descriptor without the data properties. It stores nothing.
+- **Where a client reads it.** The string member `deploymentTag`, quotes included, in the `201` of
+  `POST /act/modules` and in the body of `GET …/meta`.
+- **What it does not cover.** The policy and the data properties have tags of their own (D8), and a deploy
+  keeps both. `exec` is the exception, so a deploy with `If-Match` and `exec` is `400`: the comparison
+  would not see a policy change that `exec` then undoes. The owner, the history and a pause are not
+  declarations. The name of a webhook secret is in no descriptor, so a change of it alone keeps the tag: a
+  tag that covered it would let a reader test guesses of the name.
+- **The comparison** is strong, as in D9, and is made with the registration at the exact path pattern and
+  verb name, as for create-only (D10). An inherited verb and an empty route are `412`, for `*` too, so a
+  deploy with `If-Match` never creates a verb. A native verb has no deployment tag, since no deploy
+  replaces one.
+- **Order and atomicity** are those of create-only: the order of D11, in the same critical section, on
+  every store.
+- **The `412`** says where the tag is read and not what it is. A code tag sent by mistake is a mismatch.
+- **Cost.** The tag covers the descriptor as the server renders it, so another server version or another
+  operator ceiling can change it. One conditional deploy is then refused, and the client reads again.
+
 ## Spec changes (carried by the draft)
 
 - **Draft §Verb declaration (deployment profile).** `exec` joins the reference profile's parameter
@@ -376,7 +400,7 @@ back to the simple profile.
   `execute`. The token is the only way to tell the two apart. The **Replacement** paragraph gains the D3 rule for
   owner replacements under that token, and points create-only deployment at the new section.
 - **Draft, new §Conditional verb management** (OPTIONAL, feature `verb-conditional-requests`),
-  after §Deployment history and rollback: D8–D11.
+  after §Deployment history and rollback: D8–D11, and D15 under its own feature.
 - **Draft §Authorization policy.** The matcher table gains `readers:<path>`, and a new
   **Object-reader matchers** paragraph beside the per-instance (`prop:`) one states D7.
 - **Draft §The simple (MOO-style) profile.** In a complete policy document, an omitted verb action
@@ -387,7 +411,7 @@ back to the simple profile.
   (omitted actions keep their value)" (D14).
 - **Draft §Verb declaration**, a new **Discovering the reference profile** paragraph: D13.
 - **Registry** `spec/registries/feature-tokens.md`: `verb-private-default`, `readers-matchers`,
-  `verb-conditional-requests` and `verb-reference-deployment`, mirrored in the `featureToken` enum of
+  `verb-conditional-requests`, `verb-reference-deployment` and `verb-conditional-deployment`, mirrored in the `featureToken` enum of
   `openapi/x-restact-extension.schema.json`.
 - No WIT change (the world stays frozen), no new `restact_code` (`precondition-failed` and
   `invalid-input` exist), and no new verb property name.
@@ -434,6 +458,12 @@ back to the simple profile.
   client.
 - **D9: one shared validator across all facets.** A policy edit would then fail every concurrent
   code publish, and the reverse. Per-facet validators never conflict.
+- **D15: compare with the code tag.** A deploy that changes only options keeps the code tag, so the next
+  deploy would still lose that change, and changing options is what a client uses `POST` for.
+- **D15: an `ETag` on `meta`.** `meta` also shows the owner, the data properties and a pause, so a change
+  of those would refuse a deploy that loses nothing.
+- **D15: let `verb-conditional-requests` cover it.** A token's contract is permanent (D12), and a client
+  could not tell a server that answers `400` from one that compares.
 
 ## Consequences
 
@@ -460,11 +490,8 @@ back to the simple profile.
 - **D7: every verb-policy enforcement site is handed a store-backed resolver.** A `readers:` matcher needs one object-read check, through `ReadersResolver` (the primitive is `object_directly_readable`, plus the principal's path-scoped sub-token confinement, as a data-plane `GET` would apply). Two invariants:
   - every verb-policy enforcement site evaluates `readers:` for exactly one principal, through a store-backed resolver: direct invoke and each compose hop (`invoke_core`), the `restact.policy` root pre-check (also under `RESTACT_ISOLATION=process`, where the worker's own executor evaluates it), schedule and subscription targets, a replacement's `write` gate, every verb-property read and write (`manage` stays owner-only and never consults a matcher), and the fail-closed `manage` pre-check on object delete (owner-only; no matcher, see ADR-0030);
   - `readers:` in object `$policy` and in per-property ACLs loads as deny-all: the shared matcher parser stays ignorant of `readers:`, and a verb-policy-only parser (used by the verb-policy write path and the persisted-policy load, so a durable host keeps the audience across a restart) is the only one that produces the evaluable matcher. `parse_admin_matchers` treats it as unsupported, so `RESTACT_ADMIN_RESET=readers:x` stays off with its warning.
-- **Cost.** The reference host needs a per-key critical section over every deploy (D11), two new validators, `ETag` on four more responses, four more advertised tokens, and conformance checks on both executor backends gated on each token.
-- **Not decided here.**
-  - `If-Match` on `POST /act/modules` as a conditional replacement (refused under D10; use
-    `PUT …/code`).
-  - A validator for `meta`.
+- **Cost.** The reference host needs a per-key critical section over every deploy (D11), two new validators, `ETag` on four more responses, five more advertised tokens, and conformance checks on both executor backends gated on each token.
+- **Not decided here.** A validator for `meta`.
 - **Relation to other records.**
   - Amends ADR-0060 D2 (frontmatter): its owner branch's "policy is rebuilt as `default_for(owner)` + `exec`" is replaced by D3. D1 and the non-owner branch of D2 stand.
   - ADR-0089: rollback gains `If-Match` against the current head (D9). Its expected-echo rule is

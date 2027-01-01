@@ -1214,7 +1214,7 @@ async fn a_binary_write_over_a_cap_is_answered_alike() {
 }
 
 /// A frame that writes `k`, then swaps the caller out of `editor`: the refused `set-bytes` is sized with `k`,
-/// as a refused `set` is.
+/// as a refused `set` is. The caller is put back before the commit, which would refuse `k` otherwise.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binary_write_is_sized_with_the_frames_own_values() {
     let Some(wasm) = have_probe() else { return };
@@ -1237,10 +1237,24 @@ async fn a_binary_write_is_sized_with_the_frames_own_values() {
                 owner(&r),
             ]);
             r.st.store.put_attrs(&path, &row).expect("seed");
-            let body = format!("multi\nset k {big}\ncas {path} editor \"carol\" t:{bob_name}\n{write}");
-            let got = answer(&r, &bob, &path, ("POST", &format!("/act/{path}:run"), "text/plain", body), false).await;
+            let gate = format!("{path}g");
+            let body = format!("multi\nset k {big}\ncas {path} editor \"carol\" t:{bob_name}\n{write}\ngetat {gate} k");
+            let uri = format!("/act/{path}:run");
+            let held = r.fault.park_next_get_attrs(&gate);
+            let put_back = async {
+                let reached = {
+                    let held = held.clone();
+                    tokio::task::spawn_blocking(move || held.wait_reached(std::time::Duration::from_secs(60)))
+                };
+                assert!(reached.await.expect("wait"), "{cell}: the call never reached its last read");
+                assert_eq!(r.stored(&path).get("editor"), Some(&Value::from("carol")), "{cell}: the swap");
+                r.st.store.put_attrs(&path, &row).expect("put the caller back");
+                held.release();
+            };
+            let (got, ()) = tokio::join!(answer(&r, &bob, &path, ("POST", &uri, "text/plain", body), false), put_back);
+            assert_eq!(got.status, 200, "{cell}: {}", got.brief());
             assert!(got.body.contains("object-too-large"), "{cell}: {}", got.brief());
-            assert_eq!(r.stored(&path).get("editor"), Some(&Value::from("carol")), "{cell}: the swap");
+            assert!(r.stored(&path).contains_key("k"), "{cell}: the held value is stored");
         }
     }
 }

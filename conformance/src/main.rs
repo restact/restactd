@@ -13042,6 +13042,77 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         succeeded(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?)?;
         Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
     });
+    // `If-Match` on `POST /act/modules` against the deployment tag: replaces only while the code and the
+    // declarations are the ones the caller read.
+    let deployment_tag = |r: &Resp| -> Result<String, String> {
+        let body: serde_json::Value = serde_json::from_str(&r.body).map_err(|e| format!("not JSON: {e}"))?;
+        body["deploymentTag"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("no deploymentTag: {}", truncate(&r.body)))
+    };
+    let has_vcond = r.features.contains("verb-conditional-requests");
+    r.run("AUTHZ/COND-VERB-DEPLOY", Level::Optional("verb-conditional-deployment"), |c| {
+        if !has_vcond {
+            return Err("verb-conditional-deployment is advertised without verb-conditional-requests".into());
+        }
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let uid = run_uid();
+        let uri = format!("/act/modules?verb=conf-dt-{uid}:v&kind=action");
+        let meta = format!("/act/conf-dt-{uid}:v/meta");
+        let a = [("authorization", ah.as_str())];
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let matching = |tag: &str, uri: &str, body: &[u8]| -> Result<Resp, String> {
+            let h = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-match", tag)];
+            c.send("POST", uri, &h, Some(body))
+        };
+        // No verb there: neither a tag nor `*` creates it.
+        status(&matching("*", &uri, &demo)?, 412)?;
+        status(&matching("\"absent\"", &uri, &demo)?, 412)?;
+        let made = c.send("POST", &uri, &h, Some(&demo))?;
+        status(&made, 201)?;
+        let first = deployment_tag(&made)?;
+        if deployment_tag(&c.send("GET", &meta, &a, None)?)? != first {
+            return Err("the 201 and meta carry different deployment tags".into());
+        }
+        // A match replaces, and the tag follows the code.
+        let second = matching(&first, &uri, &wc)?;
+        deploy_replaced(&second)?;
+        let second = deployment_tag(&second)?;
+        if second == first {
+            return Err("the tag did not change with the code".into());
+        }
+        // A stale tag is 412 and changes nothing.
+        status(&matching(&first, &uri, &demo)?, 412)?;
+        if deployment_tag(&c.send("GET", &meta, &a, None)?)? != second {
+            return Err("a refused deploy changed the verb".into());
+        }
+        deploy_replaced(&matching("*", &uri, &demo)?)?;
+        // Both preconditions, and `exec`, whose policy the tag does not cover.
+        let cur = deployment_tag(&c.send("GET", &meta, &a, None)?)?;
+        let both = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-match", cur.as_str()),
+            ("if-none-match", "*"),
+        ];
+        status(&c.send("POST", &uri, &both, Some(&demo))?, 400)?;
+        status(&matching(&cur, &format!("{uri}&exec=owner"), &demo)?, 400)
+    });
+    // A server with conditional verb requests and no deployment tag refuses the field, never ignores it.
+    if r.features.contains("verb-conditional-deployment") {
+        r.skip("AUTHZ/COND-VERB-DEPLOY-ABSENT", "the server advertises verb-conditional-deployment");
+    } else {
+        r.run("AUTHZ/COND-VERB-DEPLOY-ABSENT", vcond, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let uri = format!("/act/modules?verb=conf-nodt-{}:v&kind=action", run_uid());
+            let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            status(&c.send("POST", &uri, &h, Some(&demo))?, 201)?;
+            let with = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-match", "*")];
+            status(&c.send("POST", &uri, &with, Some(&demo))?, 400)
+        });
+    }
     // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
     // under its owner's authority) is the OWNER's to replace or roll back, for every
     // caller, whatever `$policy` grants. The rule itself is not gated on any delegation

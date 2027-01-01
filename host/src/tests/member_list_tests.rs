@@ -539,7 +539,7 @@ async fn a_list_only_the_hosts_default_names_stays_writable() {
 type Change = (Option<Value>, Option<Value>);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_property_that_becomes_a_member_list_before_the_commit_drops_the_write() {
+async fn a_property_that_becomes_a_member_list_before_the_commit_refuses_the_write() {
     let mut failed = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
@@ -611,12 +611,15 @@ async fn a_property_that_becomes_a_member_list_before_the_commit_drops_the_write
                                 store.put_attrs(&path, &m).unwrap();
                             }));
                         }
-                        let (_, text) = n.run_text(&n.alice, &bound, &format!("{note}\n{write}\npause")).await;
+                        let (status, text) = n.run_text(&n.alice, &bound, &format!("{note}\n{write}\npause")).await;
                         assert!(n.mid.lock().unwrap().is_none(), "{at}: the change before the commit ran: {text}");
                         let now = n.prop(&target, "members");
                         if !fires {
                             assert_ne!(now, Some(stored.clone()), "{at}: control, the write commits: {text}");
                             continue;
+                        }
+                        if status != StatusCode::FORBIDDEN {
+                            failed.push(format!("{at}: the call answers {status} {text}"));
                         }
                         if now.as_ref() != Some(&kept) {
                             failed.push(format!("{at}: members is now {now:?}, answer {text}"));

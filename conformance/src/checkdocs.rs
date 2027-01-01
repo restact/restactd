@@ -165,6 +165,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY-ABSENT" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
     "AUTHZ/CREATE-ONLY" Objects "Conditional verb management";
     "AUTHZ/DELEG-ACTOR" Delegation "Delegated tokens";

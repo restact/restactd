@@ -334,34 +334,56 @@ pub async fn deploy_impl(
     };
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
+    let conditional_deployment = doc.service.has_feature(restact::host::VERB_CONDITIONAL_DEPLOYMENT);
     let advertised_reference = doc.service.has_feature(restact::host::VERB_REFERENCE_DEPLOYMENT);
     let options_redeploy = route_exists && !create_only && has_option_arguments(&args);
-    // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement, which
-    // `POST /act/modules` refuses (ADR-0108 D10): they contradict each other, so naming both
-    // is a refusal rather than a guess at which was meant.
+    // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement: they
+    // contradict each other, so naming both is a refusal rather than a guess.
     if create_only && host.if_match_set() {
         return Ok((
             refusal(
                 "'if_none_match' (create-only) and 'if_match' (conditional replacement) cannot \
                  be combined: create-only creates the verb or changes nothing, and a conditional \
-                 replacement is a plain source redeploy with if_match. Nothing was sent."
+                 replacement is a redeploy with if_match. Nothing was sent."
                     .to_string(),
             ),
             false,
         ));
     }
-    // `POST /act/modules` (a new route, or an options redeploy) refuses If-Match (400 under
-    // `verb-conditional-requests`, ignored without it); only `PUT :code` enforces it. Never
-    // send an option the host will not honour (D22).
+    // Never send an option the host will not honour (D22): a create takes no If-Match here,
+    // and the two redeploys are honoured under different tokens.
     if host.if_match_set() {
         if !route_exists {
             return Ok((crate::mcp::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"), false));
         }
         if options_redeploy {
+            let token = restact::host::VERB_CONDITIONAL_DEPLOYMENT;
+            if !conditional_deployment {
+                return Ok((
+                    refusal(format!(
+                        "'if_match' on a redeploy that names an option needs the host's `{token}` \
+                         feature, which this host does not advertise. Nothing was sent."
+                    )),
+                    false,
+                ));
+            }
+            // The deployment tag does not cover the policy that `exec` sets (ADR-0108 D15).
+            if args.exec.is_some() {
+                return Ok((
+                    refusal(
+                        "'if_match' cannot be combined with 'exec': redeploy without 'exec', then \
+                         set 'exec' in a second call. Nothing was sent."
+                            .to_string(),
+                    ),
+                    false,
+                ));
+            }
+        } else if !verb_conditional && !doc.service.has_feature(restact::host::CONDITIONAL_REQUESTS) {
             return Ok((
-                crate::mcp::admin_tools::if_match_unenforced(
-                    "deploy_verb redeploying an existing route with options (it goes through \
-                     POST /act/modules)",
+                tools::option_refusal(
+                    "'if_match' on a redeploy of only the source needs the host's `conditional-requests` \
+                     or `verb-conditional-requests` feature, which this host does not advertise; the \
+                     write was not sent",
                 ),
                 false,
             ));
@@ -383,6 +405,8 @@ pub async fn deploy_impl(
     // offer the reference deployment profile (ADR-0108 D13).
     let mut via_post = true;
     let mut host_gated = existing.is_some_and(|e| e.verb.is_verify_gated());
+    let mut defined_over_inherited = false;
+    let mut not_taken_over = Vec::new();
     let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
@@ -416,10 +440,13 @@ pub async fn deploy_impl(
         // override `execute` alone (ADR-0108 D2/D3), so this is ONE request with no window and
         // nothing to read or put back. Every other declaration is re-declared from the upload,
         // so rebuild them from the verb's own descriptor and override only what was given.
-        let descriptor = match read_descriptor(host, &route).await {
-            Ok(d) => d,
+        let (mut descriptor, read_tag, inherited) = match read_descriptor(host, &route).await {
+            Ok(read) => read,
             Err(refused) => return Ok((refused, false)),
         };
+        if inherited {
+            not_taken_over = drop_inherited_authority(&mut descriptor, &args);
+        }
         let language = args.language.clone().unwrap_or_else(|| {
             existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
@@ -432,16 +459,28 @@ pub async fn deploy_impl(
             return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
-        let invocation = host.post_module_params(&params, &language, &args.source).await;
-        // The host keeps the stored grant when the flag is omitted, so read it off the descriptor.
+        // Send the tag of what was just read, so a deploy that landed in between is never undone.
+        // The caller's own `if_match` wins, and `exec` takes none.
+        let automatic = read_tag.filter(|_| conditional_deployment && !host.if_match_set() && args.exec.is_none());
+        defined_over_inherited = inherited;
+        let invocation = match &automatic {
+            Some(tag) => host.post_module_params_if_match(&params, &language, &args.source, tag).await,
+            // The deploy defines the route's own verb, so one defined in between must not be replaced.
+            None if inherited && verb_conditional && !host.if_match_set() => {
+                host.post_module_params_create_only(&params, &language, &args.source).await
+            }
+            None => host.post_module_params(&params, &language, &args.source).await,
+        };
+        // The host keeps the stored grant when the flag is omitted, so read it off the descriptor. A new
+        // definition has none: the grant of the inherited verb is not its own.
         let stated = params.iter().find(|(k, _)| k == "llm").map(|(_, v)| v.as_str());
         let held = descriptor
             .get("capabilities")
             .and_then(|c| c.get("interfaces"))
             .and_then(Value::as_array)
             .is_none_or(|i| i.iter().any(|v| v.as_str() == Some("rest-act:plugin/llm")));
-        let llm = kind == "action" && (stated == Some("allow") || (stated.is_none() && held));
-        (invocation, false, owner, llm)
+        let llm = kind == "action" && (stated == Some("allow") || (stated.is_none() && held && !inherited));
+        (invocation, inherited, owner, llm)
     } else {
         via_post = false;
         // A plain code redeploy keeps the verb's own media type unless the caller named one.
@@ -492,6 +531,12 @@ pub async fn deploy_impl(
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
+            }
+            if !not_taken_over.is_empty() {
+                warnings.push(format!(
+                    "Not taken over from the inherited verb: {}. The new verb has only the authority this deploy names.",
+                    not_taken_over.join(", ")
+                ));
             }
             // The host's own `warnings` array (a deploy answer's, ADR-0161): strings only, one
             // line each and bounded, since they reach the model as text.
@@ -557,6 +602,16 @@ pub async fn deploy_impl(
             }
             if let Some(note) = unsupported {
                 result.content.push(ContentBlock::text(note));
+            }
+            if options_redeploy && problem_status == Some(412) {
+                let why = if defined_over_inherited && !host.if_match_set() {
+                    "Somebody else defined a verb at this route since it was read, so nothing was replaced."
+                } else {
+                    "The verb changed since it was read, so nothing was replaced."
+                };
+                result
+                    .content
+                    .push(ContentBlock::text(format!("{why} Read it again with `get_verb` and repeat the deploy.")));
             }
             if sent_create_only && problem_status == Some(412) {
                 result.content.push(ContentBlock::text(
@@ -879,16 +934,62 @@ fn refusal(message: String) -> CallToolResult {
     result
 }
 
-/// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
-/// redeploy: a replacement that could not carry the verb's declarations would drop them.
-async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
+/// The `deploymentTag` of a `meta` body when the verb is defined at `route` itself. `meta` also answers for an
+/// inherited verb, whose tag the host never matches on this route.
+pub(crate) fn own_deployment_tag<'a>(meta: &'a JsonObject, route: &str) -> Option<&'a str> {
+    if defined_here(meta, route)? {
+        meta.get("deploymentTag")?.as_str()
+    } else {
+        None
+    }
+}
+
+/// Take out of an inherited verb's descriptor what carries authority, so a new definition has only what its own
+/// deploy names. `calls` counts: saving an edge vouches for the owner of the verb it reaches, whose code then runs
+/// under this verb's lent authority (ADR-0197). Returns what the inherited verb has and `args` leaves out. `event`
+/// and `llm` are never carried as granted, and the host warns about those itself.
+fn drop_inherited_authority(descriptor: &mut Value, args: &DeployArgs) -> Vec<&'static str> {
+    let mut left = Vec::new();
+    let Some(d) = descriptor.as_object_mut() else { return left };
+    if d.remove("runsAs").is_some_and(|v| v == "owner") && args.runs_as.is_none() {
+        left.push("runs_as=owner");
+    }
+    if d.remove("invoker").is_some_and(|v| v == true) && args.invoker.is_none() {
+        left.push("invoker");
+    }
+    let edges = d.remove("callGraph");
+    if edges.and_then(|v| v.as_array().map(|a| !a.is_empty())) == Some(true) && args.calls.is_none() {
+        left.push("calls");
+    }
+    // `module_params` never carries the gate.
+    if d.get("httpVerb").and_then(|h| h.get("verify")).is_some_and(|v| !v.is_null()) && args.verify.is_none() {
+        left.push("verify (without it the verb takes unsigned requests)");
+    }
+    left
+}
+
+/// Whether the verb a `meta` body describes is defined at `route` itself. `None` when the body does not say.
+fn defined_here(meta: &JsonObject, route: &str) -> Option<bool> {
+    let at = meta.get("route").and_then(Value::as_str)?;
+    Some(canonical_route(at) == canonical_route(route))
+}
+
+/// `GET <route>/meta` -> the verb descriptor, its own deployment tag, if any, and whether `route` only inherits
+/// the verb. Unreadable is a refusal, never a lossy redeploy: a replacement that could not carry the verb's
+/// declarations would drop them.
+async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<(Value, Option<String>, bool), CallToolResult> {
     let reply = host.verb_get(route, "meta").await;
     let path = format!("/act/{route}/meta");
     let unreadable = reply.as_ref().ok().and_then(|i| tools::not_json_reason("GET", &path, false, i));
     let why = match reply {
         Ok(Invocation::Ok { body, .. }) => match unreadable {
             Some(why) => why,
-            None => return Ok(body.get("verb").cloned().unwrap_or(body)),
+            None => {
+                let meta = body.as_object();
+                let tag = meta.and_then(|m| own_deployment_tag(m, route)).map(str::to_string);
+                let inherited = meta.and_then(|m| defined_here(m, route)) == Some(false);
+                return Ok((body.get("verb").cloned().unwrap_or(body), tag, inherited));
+            }
         },
         Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
         Err(err) => tools::host_err_text(&err),
@@ -1704,6 +1805,10 @@ mod m9_deploy_tests {
         /// `OPTIONS`, as a verb missing from the caller's listing does.
         put_code_reply: Option<(u16, Value)>,
         features: Vec<&'static str>,
+        /// The `deploymentTag` that `meta` carries beside `verb`.
+        deployment_tag: Option<&'static str>,
+        /// The `route` of `meta`: another one for a verb that `ROUTE` only inherits.
+        meta_route: &'static str,
     }
 
     impl World {
@@ -1718,6 +1823,8 @@ mod m9_deploy_tests {
                 post_ok: None,
                 put_code_reply: None,
                 features: vec!["conditional-requests"],
+                deployment_tag: None,
+                meta_route: ROUTE,
             }
         }
         fn born_private(mut self) -> World {
@@ -1763,7 +1870,13 @@ mod m9_deploy_tests {
                     json_reply(200, &json!({"service": {"features": world.features}, "verbs": verbs}))
                 }
                 ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
-                    (Some(d), 200) => json_reply(200, &json!({"route": ROUTE, "verb": d})),
+                    (Some(d), 200) => {
+                        let mut meta = json!({"route": world.meta_route, "verb": d});
+                        if let Some(tag) = world.deployment_tag {
+                            meta["deploymentTag"] = json!(tag);
+                        }
+                        json_reply(200, &meta)
+                    }
                     (_, status) => problem_reply(if status == 200 { 404 } else { status }, "meta"),
                 },
                 ("GET", p) if p == policy => json_reply(200, &world.policy),
@@ -2123,7 +2236,7 @@ mod m9_deploy_tests {
             json!({"wall_ms": 20000}),
         )
         .await;
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("does not enforce"));
+        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains(DEPLOY_TOKEN));
         assert!(host.requests().iter().all(|r| r.method == "GET"));
     }
 
@@ -2439,6 +2552,248 @@ mod m9_deploy_tests {
                 && query(&one_post(&h)).get("exec").map(String::as_str) == Some("public")
                 && all_text(&res).contains("exec is owner-only")
         );
+    }
+
+    const DEPLOY_TOKEN: &str = "verb-conditional-deployment";
+    const META_TAG: &str = "\"tag-of-meta\"";
+    const CALLER_TAG: &str = "\"tag-of-caller\"";
+
+    /// A born-private host with the deployment token whose `meta` carries [`META_TAG`].
+    fn tagged_world(descriptor: Value) -> World {
+        let mut w = World::with(descriptor).born_private();
+        w.features.push(DEPLOY_TOKEN);
+        w.deployment_tag = Some(META_TAG);
+        w
+    }
+
+    fn if_match(tag: &str) -> restact::host::RequestOptions {
+        restact::host::RequestOptions { if_match: Some(tag.into()), ..Default::default() }
+    }
+
+    fn precondition_failed(mut w: World) -> World {
+        w.post_reply = Some((
+            412,
+            r#"{"type":"about:blank","title":"precondition failed","status":412,"restact_code":"precondition-failed"}"#
+                .into(),
+        ));
+        w
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_sends_the_callers_if_match_over_the_tag_of_meta() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"wall_ms": 3000})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        assert_eq!(one_post(&h).header("if-match"), Some(CALLER_TAG));
+        assert!(h.requests().iter().all(|r| r.method != "PUT"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_with_if_match_and_no_token_is_refused_naming_it() {
+        // The tag in `meta` does not stand in for the token.
+        let mut w = tagged_world(full_descriptor());
+        w.features.retain(|f| *f != DEPLOY_TOKEN);
+        let h = host_for(w).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"wall_ms": 3000})).await;
+        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains(DEPLOY_TOKEN), "{}", all_text(&res));
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn if_match_with_exec_is_refused_and_says_to_set_exec_in_a_second_call() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"exec": "public"})).await;
+        let said = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed, "{said}");
+        assert!(said.contains("exec") && said.contains("second call"), "{said}");
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn if_match_on_a_new_route_stays_refused_and_a_source_redeploy_still_puts_it() {
+        let mut absent = World::absent().born_private();
+        absent.features.push(DEPLOY_TOKEN);
+        let h = host_for(absent).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        assert!(res.is_error == Some(true) && !changed, "{}", all_text(&res));
+        assert!(module_posts(&h).is_empty(), "{:?}", h.requests());
+
+        let h = host_for(tagged_world(plain_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        let sent: Vec<_> = h.requests().into_iter().filter(|r| r.method != "GET").collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].method == "PUT" && sent[0].path.ends_with("/code"), "{sent:?}");
+        assert_eq!(sent[0].header("if-match"), Some(CALLER_TAG));
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_sends_the_tag_it_read_unless_exec_token_or_tag_is_missing() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_ne!(res.is_error, Some(true), "{}", all_text(&res));
+        assert_eq!(one_post(&h).header("if-match"), Some(META_TAG));
+
+        let h = host_for(tagged_world(full_descriptor())).await;
+        deploy(&h, json!({"exec": "public"})).await;
+        assert_eq!(one_post(&h).header("if-match"), None, "the tag does not cover the policy that exec sets");
+        assert_eq!(one_post(&h).header("if-none-match"), None, "the verb is the route's own");
+
+        let mut no_token = tagged_world(full_descriptor());
+        no_token.features.retain(|f| *f != DEPLOY_TOKEN);
+        let h = host_for(no_token).await;
+        deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-match"), None);
+
+        let mut no_tag = tagged_world(full_descriptor());
+        no_tag.deployment_tag = None;
+        let h = host_for(no_tag).await;
+        deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-match"), None);
+    }
+
+    /// [`tagged_world`] whose `ROUTE` only inherits the verb.
+    fn inheriting_world(descriptor: Value) -> World {
+        World { meta_route: "other:verb", ..tagged_world(descriptor) }
+    }
+
+    #[tokio::test]
+    async fn an_options_deploy_over_an_inherited_verb_is_a_create() {
+        for extra in [json!({"wall_ms": 3000}), json!({"exec": "public"})] {
+            let h = host_for(inheriting_world(full_descriptor())).await;
+            let (res, changed) = deploy(&h, extra.clone()).await;
+            assert!(res.is_error != Some(true) && changed, "{extra}: {}", all_text(&res));
+            let post = one_post(&h);
+            assert_eq!(post.header("if-match"), None, "{extra}: the host compares at the exact route only");
+            assert_eq!(post.header("if-none-match"), Some("*"), "{extra}");
+            assert_eq!(structured(&res)["created"], json!(true), "{extra}");
+        }
+
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-none-match"), None, "the verb is the route's own");
+        assert_eq!(structured(&res)["created"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn an_options_deploy_over_an_inherited_verb_sends_create_only_only_under_its_token() {
+        let mut w = inheriting_world(full_descriptor());
+        w.features.retain(|f| *f != "verb-conditional-requests");
+        let h = host_for(w).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-none-match"), None);
+        assert_eq!(structured(&res)["created"], json!(true));
+
+        // The caller's own tag stays the one precondition: the host refuses the two together.
+        let h = host_for(inheriting_world(full_descriptor())).await;
+        deploy_with(&h, if_match(CALLER_TAG), json!({"wall_ms": 3000})).await;
+        let post = one_post(&h);
+        assert_eq!((post.header("if-match"), post.header("if-none-match")), (Some(CALLER_TAG), None));
+    }
+
+    #[tokio::test]
+    async fn a_412_over_an_inherited_verb_says_somebody_else_defined_one() {
+        let h = host_for(precondition_failed(inheriting_world(full_descriptor()))).await;
+        let (res, changed) = deploy(&h, json!({"wall_ms": 3000})).await;
+        let said = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed, "{said}");
+        for part in ["Somebody else defined", "nothing was replaced", "get_verb"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("changed since") && !said.contains("pick another name"), "{said}");
+        assert_eq!(module_posts(&h).len(), 1, "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn a_definition_over_an_inherited_verb_does_not_hold_its_llm_grant() {
+        let mut d = plain_descriptor();
+        d["kind"] = json!("action");
+        d["capabilities"] = json!({"interfaces": ["rest-act:plugin/llm"]});
+        for (world, warned) in [(tagged_world(d.clone()), true), (inheriting_world(d.clone()), false)] {
+            let h = host_for(world).await;
+            let (res, _) = deploy(&h, json!({"kind": "action", "runs_as": "owner"})).await;
+            assert_ne!(res.is_error, Some(true), "{}", all_text(&res));
+            assert_eq!(!d12_warnings(&res).is_empty(), warned, "{}", all_text(&res));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_definition_over_an_inherited_verb_takes_over_no_authority_it_was_not_given() {
+        let sent = |h: &MockHost| {
+            let q = query(&one_post(h));
+            ["runs_as", "invoker", "calls"].map(|k| q.get(k).cloned().unwrap_or_default())
+        };
+        let (all, edges) = ("runs_as=owner, invoker, calls", "*:accept,demo:greet");
+        let mut gated = full_descriptor();
+        gated["kind"] = json!("action");
+        gated["httpVerb"] = json!({"verify": {"scheme": "github"}});
+        for (descriptor, extra, expected, named) in [
+            (full_descriptor(), json!({"wall_ms": 3000}), ["", "", ""], all),
+            (
+                gated,
+                json!({"kind": "action", "wall_ms": 3000}),
+                ["", "", ""],
+                "runs_as=owner, invoker, calls, verify (without it the verb takes unsigned requests)",
+            ),
+            (full_descriptor(), json!({"runs_as": "owner"}), ["owner", "", ""], "invoker, calls"),
+            (full_descriptor(), json!({"invoker": true}), ["", "1", ""], "runs_as=owner, calls"),
+            (full_descriptor(), json!({"calls": ["demo:greet"]}), ["", "", "demo:greet"], "runs_as=owner, invoker"),
+            (full_descriptor(), json!({"runs_as": "caller", "invoker": false, "calls": []}), ["caller", "", ""], ""),
+            (plain_descriptor(), json!({"wall_ms": 3000}), ["", "", ""], ""),
+        ] {
+            let h = host_for(inheriting_world(descriptor)).await;
+            let (res, changed) = deploy(&h, extra.clone()).await;
+            assert!(res.is_error != Some(true) && changed, "{extra}: {}", all_text(&res));
+            assert_eq!(sent(&h), expected, "{extra}");
+            let said: Vec<String> = d12_warnings(&res).into_iter().filter(|w| w.contains("Not taken over")).collect();
+            if named.is_empty() {
+                assert!(said.is_empty(), "{extra}: {said:?}");
+            } else {
+                let list = format!("inherited verb: {named}.");
+                assert!(said.len() == 1 && said[0].contains(&list), "{extra}: {said:?}");
+                assert!(all_text(&res).contains(&list), "{extra}: {}", all_text(&res));
+            }
+        }
+
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(sent(&h), ["owner", "1", edges], "the route's own verb keeps them");
+        assert!(!all_text(&res).contains("Not taken over"), "{}", all_text(&res));
+    }
+
+    #[tokio::test]
+    async fn a_source_redeploy_with_if_match_needs_a_token_for_the_code_tag() {
+        let mut w = tagged_world(plain_descriptor());
+        w.features = vec![DEPLOY_TOKEN];
+        let h = host_for(w).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        let said = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed, "{said}");
+        for token in ["`conditional-requests`", "`verb-conditional-requests`"] {
+            assert!(said.contains(token), "{token}: {said}");
+        }
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn a_412_to_an_options_redeploy_says_the_verb_changed_and_is_not_retried() {
+        for options in [restact::host::RequestOptions::default(), if_match(CALLER_TAG)] {
+            let h = host_for(precondition_failed(tagged_world(full_descriptor()))).await;
+            let (res, changed) = deploy_with(&h, options, json!({"wall_ms": 3000})).await;
+            let said = all_text(&res).to_lowercase();
+            assert!(res.is_error == Some(true) && !changed, "{said}");
+            for part in ["changed since it was read", "nothing was replaced", "get_verb"] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            assert_eq!(module_posts(&h).len(), 1, "{:?}", h.requests());
+        }
+
+        // Any other refusal says nothing of the kind.
+        let mut w400 = tagged_world(full_descriptor());
+        w400.post_reply = Some((400, r#"{"type":"about:blank","title":"invalid","status":400}"#.into()));
+        let h = host_for(w400).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert!(res.is_error == Some(true) && !all_text(&res).contains("since it was read"), "{}", all_text(&res));
     }
 
     #[tokio::test]

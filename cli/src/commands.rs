@@ -142,6 +142,9 @@ pub struct DeployArgs {
     /// Fail with 412 if the verb already exists
     #[arg(long, conflicts_with = "update")]
     pub create_only: bool,
+    /// Replace the verb only while its deployment tag is this (412 otherwise; * is any existing verb)
+    #[arg(long, value_name = "TAG", conflicts_with_all = ["exec", "create_only", "update"])]
+    pub if_match: Option<String>,
 }
 
 /// The invocation write scope (feature `invocation-write-scope`): the paths a call may write under.
@@ -560,7 +563,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
     let mut deploy_doc: Option<DiscoveryDoc> = None;
-    if source || a.create_only || has_schema || has_http_flags {
+    if let Some(v) = &a.if_match {
+        header_ok("--if-match", v)?;
+    }
+    if source || a.create_only || a.if_match.is_some() || has_schema || has_http_flags {
         let doc = read_discovery(cx.client).await?;
         if source && !doc.service.accepted_source_languages.iter().any(|l| l == lang) {
             let accepted = if doc.service.accepted_source_languages.is_empty() {
@@ -595,6 +601,12 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
                 "this server does not advertise verb-conditional-requests, so --create-only is not available",
+            ));
+        }
+        if a.if_match.is_some() && !doc.service.has_feature(restact::host::VERB_CONDITIONAL_DEPLOYMENT) {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-conditional-deployment, so --if-match is not available",
             ));
         }
         deploy_doc = Some(doc);
@@ -676,6 +688,9 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         if a.create_only {
             headers.push(("If-None-Match", "*".to_string()));
+        }
+        if let Some(t) = &a.if_match {
+            headers.push(("If-Match", t.clone()));
         }
         let mut target = with_query("/act/modules", &q);
         if !a.calls.is_empty() {
