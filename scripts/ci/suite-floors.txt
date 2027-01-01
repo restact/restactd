@@ -15,7 +15,7 @@ component-limits-test.sh 78 3
 conformance-test.sh 17 8
 connection-limit-test.sh 175 1
 egress-test.sh 124 1
-http-verbs-test.sh 544 16
+http-verbs-test.sh 565 16
 isolation-test.sh 136 5
 lent-authority-test.sh 331 2
 lifecycle-test.sh 190 6
@@ -27,14 +27,14 @@ oidc-test.sh 36 0
 pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
 postgres-test.sh 802 9
-publish-policy-test.sh 351 2
-py-parity-test.sh 370 2
+publish-policy-test.sh 382 2
+py-parity-test.sh 390 2
 query-test.sh 360 5
 quota-deploy-test.sh 63 0
 quota-test.sh 411 15
 read-limit-test.sh 71 0
 refuse-subject-test.sh 356 2
-replay-floor-test.sh 367 6
+replay-floor-test.sh 418 6
 response-budget-test.sh 96 2
 schedule-test.sh 309 10
 sdk-http-world-test.sh 6 0

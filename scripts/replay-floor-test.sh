@@ -44,10 +44,13 @@
 #  (13) control: a stream that keeps reading sees every event and no gap across a harmless policy edit.
 #  (14) under isolation, a worker killed after it stored a pending mark, so with no reply, still has the mark
 #       replaced by the parent: the object's later events are served.
+#  (15) an ephemeral event (ADR-0233) published while a reader was out, or before a deletion, is never delivered
+#       after the restore or the re-creation, and is never replayed; under isolation that holds for a run that the
+#       change cuts across, and no gap says so.
 #
 # RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
 # backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
-# the `prop:` cases and (10), in-process and under isolation; the cases about files in the data directory
+# the `prop:` cases, (10) and (15), in-process and under isolation; the cases about files in the data directory
 # (tombstone sweeps, durable restarts, the offline reown) are filesystem-store cases and run only without it.
 set -u
 
@@ -805,6 +808,91 @@ live_control_case() {
   [ "$(gaps "$out")" = 0 ] && ok "[$p] no gap for a stream that kept up" || bad "[$p] a stream that kept up was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
 }
 
+# --- (15) ephemeral events (ADR-0233) ---
+eph_open() { # <header> <topic> <file>: an open stream that asked for them; its pid is added to EPIDS
+  curl -gsN --max-time 90 -D "$3.hdr" -H "$1" -H 'Accept: text/event-stream' "$B/act/$2?ephemeral=1" >"$3" 2>/dev/null &
+  EPIDS="$EPIDS $!"
+  # The response head is sent once the stream is subscribed.
+  for _ in $(seq 1 100); do grep -q '^HTTP/' "$3.hdr" 2>/dev/null && return; sleep 0.1; done
+  bad "a stream on $2 did not open"
+}
+heard() { for _ in $(seq 1 150); do grep -qF "$2" "$1" && return 0; sleep 0.1; done; return 1; } # <file> <marker>
+arrives() { heard "$2" "$3" && ok "$1" || bad "$1 - $3 did not arrive in: $(tr '\n' '~' <"$2" | cut -c1-400)"; }
+sig() { # <label> <topic> <marker>: alice's verb sends one
+  code "$1" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$2"'","d":"{\"m\":\"'"$3"'\"}"}' "$B/act/rfp/1:sig"
+}
+ephemeral_cases() { # <label> inproc|iso
+  local p="$1" mode="$2" t o f e0 m out change vp pid
+  say "[$p] (15) an ephemeral event meets the same two floors and causes no gap"
+  EPIDS=
+  code "[$p] alice deploys rfp/{id}:sig" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publishEphemeral(a.t, "typing", a.d); return "ok"; }' \
+    "$B/act/modules?verb=rfp/%7Bid%7D:sig&event=allow&kind=action&lang=text/javascript&exec=public&$WALL"
+  f="$(mktemp "$RUN_DIR/eph.XXXXXX")"
+
+  t="$p/ep1"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
+  e0="$(pubid "$AH" "$t" EP-KEPT0)"
+  eph_open "$BH" "$t" "$f.bob"; eph_open "$AH" "$t" "$f.alice"
+  sig "[$p] one while bob may read" "$t" EP-OPEN
+  arrives "[$p] control: bob gets it" "$f.bob" EP-OPEN
+  code "[$p] alice narrows $t to herself" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/act/$t"
+  sig "[$p] one while bob may not" "$t" EP-HIDDEN
+  arrives "[$p] the owner's stream gets it (so it was sent)" "$f.alice" EP-HIDDEN
+  code "[$p] alice restores bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
+  sig "[$p] one after the restore" "$t" EP-AFTER
+  arrives "[$p] bob's stream is live after the restore" "$f.bob" EP-AFTER
+  lacks "[$p] and never got the one from between" EP-HIDDEN "$(cat "$f.bob")"
+  pub "$AH" "$t" EP-KEPT1 >/dev/null
+  out="$(sse "$BH" "$t?ephemeral=1" "$e0" hdr)"
+  has "[$p] a resume gets the kept event after the restore" EP-KEPT1 "$out"
+  for m in EP-OPEN EP-HIDDEN EP-AFTER; do lacks "[$p] a resume gets no ephemeral event ($m)" "$m" "$out"; done
+
+  code "[$p] alice deletes $t" 204 -H "$AH" -X DELETE "$B/act/$t"
+  code "[$p] and creates it again" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
+  eph_open "$BH" "$t" "$f.new"
+  sig "[$p] one on the new object" "$t" EP-NEW
+  arrives "[$p] a stream on the new object gets it" "$f.new" EP-NEW
+  for m in EP-OPEN EP-HIDDEN EP-AFTER; do lacks "[$p] and nothing of the deleted one ($m)" "$m" "$(cat "$f.new")"; done
+
+  # Under isolation the server sends a run's events when the run ends, so a change can fall between the call and the send.
+  if [ "$mode" = iso ]; then
+    code "[$p] alice deploys rfp/{id}:sighold" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){ var a = JSON.parse(i); publishEphemeral(a.t, "typing", a.d); publishEphemeral(a.o, "typing", a.d); obj.setAt(a.f, "at", "called"); var s = Date.now(); while (Date.now() - s < 8000) {} return "ok"; }' \
+      "$B/act/modules?verb=rfp/%7Bid%7D:sighold&event=allow&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
+    for change in policy delete; do
+      t="$p/ep-$change"; o="$t-other"
+      code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
+      code "[$p] $o readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$o"
+      code "[$p] the verb's flag object" 201 -H "$AH" -X PUT -H "$JA" -d '{"at":"no"}' "$B/act/$t-flag"
+      [ "$change" = policy ] && eph_open "$BH" "$t" "$f.$change"
+      eph_open "$BH" "$o" "$f.$change.other"
+      : >"$f.code"
+      curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" \
+        -d '{"t":"'"$t"'","o":"'"$o"'","f":"'"$t-flag"'","d":"{\"m\":\"EP-ACROSS\"}"}' "$B/act/rfp/1:sighold" >"$f.code" &
+      vp=$!
+      for _ in $(seq 1 200); do case "$(curl -gs -H "$AH" "$B/act/$t-flag")" in *called*) break;; esac; sleep 0.05; done
+      if [ "$change" = policy ]; then
+        code "[$p] $t gets one more reader during the run" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/act/$t"
+      else
+        code "[$p] $t deleted during the run" 204 -H "$AH" -X DELETE "$B/act/$t"
+        code "[$p] and created again" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/act/$t"
+        eph_open "$BH" "$t" "$f.$change"
+      fi
+      case "$(curl -gs -H "$AH" "$B/act/$t-flag")" in *called*) ok "[$p] the verb had sent its events by then";; *) bad "[$p] the verb never reached its flag (the intercept is vacuous)";; esac
+      [ ! -s "$f.code" ] && ok "[$p] and was still running after the change" || bad "[$p] the run had ended before the change was over (the intercept is vacuous)"
+      wait "$vp" 2>/dev/null
+      [ "$(cat "$f.code")" = 200 ] && ok "[$p] the run succeeds" || bad "[$p] the held run answered $(cat "$f.code")"
+      arrives "[$p] control: its event on the unchanged topic is sent" "$f.$change.other" EP-ACROSS
+      sig "[$p] one after the run" "$t" EP-LATER
+      arrives "[$p] the stream across the $change is live" "$f.$change" EP-LATER
+      lacks "[$p] and did not get the run's event" EP-ACROSS "$(cat "$f.$change")"
+      [ "$(gaps "$(cat "$f.$change")")" = 0 ] && ok "[$p] nor a gap for it" || bad "[$p] a dropped ephemeral event caused a gap: $(tr '\n' '~' <"$f.$change" | cut -c1-300)"
+    done
+  fi
+  for pid in $EPIDS; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+}
+
 say "Build host"
 if [ -n "$PG_ADMIN_URL" ]; then
   command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
@@ -825,6 +913,7 @@ if [ -n "$PG_ADMIN_URL" ]; then
   prop_cases pginproc
   own_commit_cases pginproc inproc
   live_control_case pginproc
+  ephemeral_cases pginproc inproc
   say "Under process isolation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process || exit 1
   matrix pgisolation
@@ -833,6 +922,7 @@ if [ -n "$PG_ADMIN_URL" ]; then
   own_commit_cases pgisolation iso
   quiet_runs_case pgisolation
   live_control_case pgisolation
+  ephemeral_cases pgisolation iso
   say "Under process isolation at atomic-invocation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
   own_commit_cases pgatomic iso
@@ -847,6 +937,7 @@ matrix inproc
 prop_cases inproc
 own_commit_cases inproc inproc
 live_control_case inproc
+ephemeral_cases inproc inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
@@ -859,6 +950,7 @@ late_cases isolation
 own_commit_cases isolation iso
 quiet_runs_case isolation
 live_control_case isolation
+ephemeral_cases isolation iso
 lost_worker_mark_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
