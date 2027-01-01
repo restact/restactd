@@ -32,6 +32,15 @@ interface event {
     /// a publish that the publish list of the topic's object does not admit is an error too (`forbidden`
     /// or `not-found`).
     publish: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
+
+    /// `publish` for an event that has no value later (feature `ephemeral-events`): the host
+    /// gives it to the streams that are open on `topic` and asked for ephemeral events, and
+    /// keeps it nowhere. It carries no event id, is never replayed and fires no verb
+    /// subscription. A stream that reads too slowly misses it and is not told. The grant, the
+    /// checks, their order and the errors are those of `publish`; the host may allow less
+    /// `data` (`payload-too-large`). Success means that the host accepted the event, not that
+    /// anyone received it.
+    publish-ephemeral: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
 }
 
 /// The minimal `plugin` world plus object data and event publish — a leaf data
