@@ -2970,6 +2970,16 @@ pub trait Store: Send + Sync {
     /// core (`restact`-ABI) verb reads and mutates; keyed by the concrete path,
     /// so two entities under one `{id}` definition keep independent state.
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs>;
+    /// Whether [`get_attrs_pair`](Self::get_attrs_pair) reads its two records as of one moment.
+    fn reads_pairs_whole(&self) -> bool {
+        false
+    }
+    /// [`get_attrs`](Self::get_attrs) of two records, in one round trip where
+    /// [`reads_pairs_whole`](Self::reads_pairs_whole). A caller of any other store holds the first one's write
+    /// lock and reads them one at a time.
+    fn get_attrs_pair(&self, first: &str, second: &str) -> io::Result<(Attrs, Attrs)> {
+        Ok((self.get_attrs(first)?, self.get_attrs(second)?))
+    }
     /// [`rule_of`] the record [`get_attrs`](Self::get_attrs) would answer, without the cost of the whole one. It is as
     /// current, and fails where that does.
     fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {

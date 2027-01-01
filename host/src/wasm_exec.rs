@@ -2128,6 +2128,10 @@ struct ObjData {
     trail: crate::registry::TrailMark,
     /// Names of the bound object this frame stored by compare-and-swap: its own writes, outside `wrote_instance`.
     swapped: HashSet<String>,
+    /// How `stored_instance` compares with the store, as `ForeignBuf::compared`.
+    compared: std::sync::OnceLock<Compared>,
+    /// How `shared_attrs` compares with the store, set at the first allowed `get` of a shared name.
+    shared_differs: std::sync::OnceLock<Compared>,
 }
 
 impl ObjData {
@@ -2152,8 +2156,10 @@ impl ObjData {
     }
 
     /// This frame's first swap on an object it loaded as absent. `row` is what the swap committed, whose
-    /// `$owner` may be another principal's; the writes still buffered lie over it.
+    /// `$owner` may be another principal's; the writes still buffered lie over it. It is not what the frame loaded, so
+    /// names the frame did not write are the store's to answer.
     fn adopt_created(&mut self, row: crate::store::Attrs) {
+        self.compared = Compared::of(&self.stored_instance, &row).into();
         let mut view = row.clone();
         for name in &self.wrote_instance {
             match self.instance_attrs.get(name) {
@@ -2165,10 +2171,27 @@ impl ObjData {
         self.stored_instance = row;
         self.pending_create = false;
     }
+
+    /// Whether this frame wrote `name` where `rule` keeps it: a `shared` value to the record it is kept in, any
+    /// other to the object. Elsewhere the name is the store's to answer (ADR-0080).
+    fn wrote_as_kept(&self, name: &str, rule: Option<&PropertyRule>) -> bool {
+        match rule.and_then(PropertyRule::shared_path) {
+            Some(home) => home == self.def_path && self.wrote_shared.contains(name),
+            None => self.wrote_instance.contains(name),
+        }
+    }
+
+    /// Whether this frame changed or deleted the bound object, stored yet or not.
+    fn wrote_object(&self) -> bool {
+        self.deleted || !self.wrote_instance.is_empty() || !self.swapped.is_empty()
+    }
 }
 
 /// A value from the loaded copy, with the shared value read for it (`Some(None)`: absent).
 type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
+
+/// [`Copied`], and whether the object's policy let the caller read.
+type CopiedOf = (Option<serde_json::Value>, Option<Option<serde_json::Value>>, bool);
 
 /// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
 /// leaves nothing (ADR-0127 D5).
@@ -2207,6 +2230,20 @@ impl ObjData {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
     }
 
+    fn copy(&self) -> LoadedCopy<'_> {
+        LoadedCopy {
+            path: &self.object_path,
+            row: &self.stored_instance,
+            wrote: &self.wrote_instance,
+            deleted: self.deleted,
+            written: self.wrote_object(),
+            only_writes: false,
+            compared: &self.compared,
+            noted: self.noted,
+            bound: Some(self),
+        }
+    }
+
     /// The paths this frame leaves a set at, the bound object and the foreign ones, each with whether it was
     /// there when the frame loaded it.
     fn left_set(&self) -> BTreeMap<String, bool> {
@@ -2223,6 +2260,53 @@ impl ObjData {
     /// The paths this frame creates and has not stored.
     fn pending_created(&self) -> std::collections::BTreeSet<String> {
         self.left_set().into_iter().filter(|(_, existed)| !existed).map(|(p, _)| p).collect()
+    }
+}
+
+/// What a call's copy of an object no longer answers for, found by comparing it with the stored row (ADR-0080).
+#[derive(Debug)]
+struct Compared {
+    /// No name answers from the copy: the object is gone or was stored since the load, its `$policy` or `$owner` is
+    /// not the same, or a comparison made again after a write found a difference.
+    whole: std::sync::atomic::AtomicBool,
+    /// The names whose values are not the same.
+    names: std::collections::BTreeSet<String>,
+}
+
+impl Compared {
+    fn of(copy: &crate::store::Attrs, row: &crate::store::Attrs) -> Self {
+        let whole =
+            copy.is_empty() != row.is_empty() || ["$policy", "$owner"].iter().any(|n| copy.get(*n) != row.get(*n));
+        let names = if whole { Default::default() } else { Self::differing(copy, row) };
+        Self { whole: whole.into(), names }
+    }
+
+    /// Keeps a first comparison in `cell`, or takes a later one into it.
+    fn keep(cell: &std::sync::OnceLock<Compared>, now: Compared) {
+        if let (Err(now), Some(before)) = (cell.set(now), cell.get()) {
+            before.again(&now);
+        }
+    }
+
+    /// Takes in a comparison made after the call wrote to the object, where any difference ends the copy.
+    fn again(&self, now: &Compared) {
+        if !now.all_same() {
+            self.whole.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.whole.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The names, reserved ones aside, that one of the two holds with another value or not at all.
+    fn differing(copy: &crate::store::Attrs, row: &crate::store::Attrs) -> std::collections::BTreeSet<String> {
+        let names = copy.keys().chain(row.keys());
+        names.filter(|n| !is_reserved_property(n) && copy.get(*n) != row.get(*n)).cloned().collect()
+    }
+
+    fn all_same(&self) -> bool {
+        !self.is_whole() && self.names.is_empty()
     }
 }
 
@@ -2247,6 +2331,8 @@ struct ForeignBuf {
     noted: u64,
     /// The removal mark from then too.
     trail: crate::registry::TrailMark,
+    /// Set at the first read of a name the frame did not write, an own one of an object it deleted aside.
+    compared: std::sync::OnceLock<Compared>,
 }
 
 impl ForeignBuf {
@@ -2268,20 +2354,146 @@ impl ForeignBuf {
             wrote: HashSet::new(),
             noted,
             trail,
+            compared: Default::default(),
         })
     }
 
-    /// Whether the buffer's answer for `name` predates a change of a declaration it is judged by, through its rule
-    /// at `path` or through `by`, and is not the frame's own write. A pending creation holds nothing but the
-    /// frame's writes.
-    fn outdated(&self, registry: &Registry, path: &str, name: &str, by: Option<&PropertyRule>) -> bool {
-        if registry.declaration_mark() == self.noted || self.pending_create || self.deleted || self.wrote.contains(name)
-        {
+    fn copy<'a>(&'a self, path: &'a str) -> LoadedCopy<'a> {
+        LoadedCopy {
+            path,
+            row: &self.stored,
+            wrote: &self.wrote,
+            deleted: self.deleted,
+            written: true,
+            only_writes: self.pending_create,
+            compared: &self.compared,
+            noted: self.noted,
+            bound: None,
+        }
+    }
+
+    /// Whether the stored row was found to differ.
+    fn found_different(&self) -> bool {
+        self.compared.get().is_some_and(|c| !c.all_same())
+    }
+}
+
+/// A frame's copy of one object, the bound one or a held one, as [`answers`](LoadedCopy::answers) sees it.
+struct LoadedCopy<'a> {
+    path: &'a str,
+    /// The row as loaded, for the bound object with the frame's own swaps.
+    row: &'a crate::store::Attrs,
+    wrote: &'a HashSet<String>,
+    deleted: bool,
+    /// Whether the call wrote to the object; a held one counts as written.
+    written: bool,
+    /// A held creation holds nothing but the call's writes, so a declaration changes nothing it holds.
+    only_writes: bool,
+    compared: &'a std::sync::OnceLock<Compared>,
+    noted: u64,
+    /// The bound object, for its swaps and the shared record it loaded.
+    bound: Option<&'a ObjData>,
+}
+
+impl LoadedCopy<'_> {
+    fn wrote_name(&self, name: &str) -> bool {
+        self.wrote.contains(name) || self.bound.is_some_and(|d| d.swapped.contains(name))
+    }
+
+    /// Whether the copy still answers for `name`, judged by its rule at the object or `by`. Every read of an
+    /// object asks this after the copy was judged, whatever the copy said (ADR-0080). `shared`: the loaded shared
+    /// record gave the answer. `admitted`: the caller, where the object's policy let it read on the copy.
+    fn answers(
+        &self,
+        ctx: &ExecCtx,
+        name: &str,
+        by: Option<&PropertyRule>,
+        shared: bool,
+        admitted: Option<&Principal>,
+    ) -> std::result::Result<bool, InvokeError> {
+        // What the call wrote, and the own names of an object it deleted, are not the store's to answer.
+        let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
+        let own =
+            !shared && (self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone());
+        if !own {
+            self.compare(ctx, name, by, shared, admitted)?;
+        } else if self.bound.is_none() {
+            return Ok(true);
+        }
+        // For a bound name the call wrote, `false` has the caller resolve again what shows in place of a removal.
+        // A `prop:` name the call wrote counts too: it wrote the value, not who may read it.
+        let stale = |n: &str| ctx.registry.declaration_changed(self.path, n, self.noted);
+        let redeclared = !self.only_writes
+            && (ctx.registry.read_changed(self.path, name, self.noted)
+                || by.is_some_and(|r| r.read_prop_names().any(stale)));
+        Ok(!redeclared && !self.differs(ctx, name))
+    }
+
+    /// Reads the store for the copy: until a comparison is kept, and again where the rule of `name` reads by `prop:`
+    /// a name the call wrote. A bound object the call did not write to is compared only once its policy let the
+    /// caller read, and not where nothing above it has a say.
+    fn compare(
+        &self,
+        ctx: &ExecCtx,
+        name: &str,
+        by: Option<&PropertyRule>,
+        shared: bool,
+        admitted: Option<&Principal>,
+    ) -> std::result::Result<(), InvokeError> {
+        let here = self.written.then(|| ctx.registry.resolve_property(self.path, name)).flatten();
+        let mut rules = [by, here.as_ref()].into_iter().flatten();
+        let again = self.written && rules.any(|r| r.read_prop_names().any(|p| self.wrote_name(p)));
+        let shared_copy = self.bound.filter(|_| shared);
+        if self.compared.get().is_some() && shared_copy.is_none_or(|d| d.shared_differs.get().is_some()) && !again {
+            return Ok(());
+        }
+        if let Some(d) = self.bound.filter(|_| !self.written) {
+            let Some(principal) = admitted else { return Ok(()) };
+            if !ctx.read_from_above(self.path, &d.instance_attrs, principal) {
+                return Ok(());
+            }
+        }
+        // A read the object refused keeps a difference it finds, never that all is the same.
+        let settles = |now: &Compared| admitted.is_some() || !now.all_same();
+        if self.compared.get().is_none() || (again && !self.differs(ctx, name)) {
+            let now = ctx.compare_stored(self.path, self.row)?;
+            if settles(&now) {
+                Compared::keep(self.compared, now);
+            }
+        }
+        if let Some(d) = shared_copy {
+            if d.shared_differs.get().is_none() || (again && !self.differs(ctx, name)) {
+                let key = SharedRecord::of(&d.def_path).row;
+                let row = ctx.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
+                let mut names = Compared::differing(&d.shared_attrs, &row);
+                // What the call wrote there itself is no change by another.
+                names.retain(|n| !d.wrote_shared.contains(n));
+                let now = Compared { whole: false.into(), names };
+                if settles(&now) {
+                    Compared::keep(&d.shared_differs, now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the stored rows were found to differ in `name` or in what its rule reads by `prop:`, or, for an
+    /// object the call wrote to, in anything it holds.
+    fn differs(&self, ctx: &ExecCtx, name: &str) -> bool {
+        let row = self.compared.get().filter(|c| !c.all_same());
+        let shared = self.bound.and_then(|d| d.shared_differs.get()).filter(|c| !c.all_same());
+        if row.is_none() && shared.is_none() {
             return false;
         }
-        // A `prop:` name the frame wrote counts too: it wrote the value, not who may read it.
-        let stale = |n: &str| registry.declaration_changed(path, n, self.noted);
-        registry.any_read_name(path, name, self.noted, stale) || by.is_some_and(|r| r.read_prop_names().any(stale))
+        if row.is_some_and(|c| c.is_whole() || self.written) {
+            return true;
+        }
+        let in_row = |n: &str| row.is_some_and(|c| c.names.contains(n));
+        let rule = ctx.registry.resolve_property(self.path, name);
+        let here =
+            rule.as_ref().is_some_and(|r| self.bound.is_some_and(|d| r.shared_path() == Some(d.def_path.as_str())));
+        let own = if here { shared.is_some_and(|c| c.is_whole() || c.names.contains(name)) } else { in_row(name) };
+        own || rule.is_some_and(|r| r.read_prop_names().any(in_row))
     }
 }
 
@@ -2449,29 +2661,8 @@ fn persist_object_data_checked(
         // is not stored has no effect: it creates nothing and records no trace.
         let effect = d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n));
         let open = if effect { instance_gates(ctx, d, &fresh, principal)? } else { None };
-        // This read picks each name's gate and the refusal the caller gets; the object gates resolve it again.
-        let rules: BTreeMap<&String, Option<PropertyRule>> = d
-            .wrote_instance
-            .iter()
-            .chain(&d.wrote_shared)
-            .map(|n| (n, ctx.registry.resolve_property(&d.object_path, n)))
-            .collect();
-        let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
         // Every name of both records is decided before the first write.
-        let mut moved = false;
-        let row = (&fresh, &std::cell::OnceCell::new());
-        for name in sorted_names(&d.wrote_instance) {
-            // A closed gate drops the object's own writes; a shared value meets no object gate.
-            if open.is_none() && !rule(name).is_some_and(PropertyRule::is_shared) {
-                continue;
-            }
-            let (removal, named) = (!d.instance_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &d.object_path, row, &records)?;
-        }
-        for name in sorted_names(&d.wrote_shared) {
-            let (removal, named) = (!d.shared_attrs.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, &d.object_path, named, removal, &own.row, row, &records)?;
-        }
+        let mut moved = judge_names(ctx, principal, &OwnWrites::bound(d, &own), open.is_some(), &fresh, &records)?;
         // ADR-0042: judged again on the fresh row, and dropped as the object's `$policy` drops a write. After the loops,
         // so that it takes no refusal away.
         let open = open.filter(|_| !member_list::drops(&d.object_path, &fresh, &d.wrote_instance, &d.instance_attrs));
@@ -2520,10 +2711,163 @@ fn persist_object_data_checked(
     committed
 }
 
+/// Whether the commit would take the call's writes of one object against its stored `row`, asked by the commit's
+/// own checks and logging nothing. A store fault is an error.
+fn commit_accepts(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    writes: &OwnWrites<'_>,
+    updated: bool,
+    row: &crate::store::Attrs,
+    atomic: bool,
+) -> std::result::Result<bool, InvokeError> {
+    if updated && row.is_empty() {
+        return Ok(false);
+    }
+    match ask_commit(ctx, principal, writes, row, atomic) {
+        Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
+    }
+}
+
+/// [`commit_accepts`] with its refusals as errors, in the order of the commit of that consistency level.
+fn ask_commit(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    writes: &OwnWrites<'_>,
+    row: &crate::store::Attrs,
+    atomic: bool,
+) -> std::result::Result<bool, InvokeError> {
+    let shared_wrote = writes.shared.iter().flat_map(|(wrote, ..)| wrote.iter());
+    let mut shared: Vec<SharedRecord> = Vec::new();
+    add_rule_records(ctx, writes.path, writes.wrote.iter().chain(shared_wrote), &mut shared);
+    let own = writes.shared.iter().filter(|(wrote, ..)| !wrote.is_empty()).map(|(.., held_in)| *held_in);
+    let mut records: BTreeMap<&str, crate::store::Attrs> = BTreeMap::new();
+    for key in own.chain(shared.iter().map(|s| s.row.as_str())) {
+        if !records.contains_key(key) {
+            let record = ctx.store.get_attrs(key).map_err(|e| store_fault_def_key(key, "read", &e))?;
+            records.insert(key, record);
+        }
+    }
+    if atomic {
+        if judge_names(ctx, principal, writes, false, row, &records)? {
+            return Ok(false);
+        }
+        let mut names = sorted_names(writes.wrote);
+        names.retain(|n| !ctx.registry.resolve_property(writes.path, n).is_some_and(|r| r.is_shared()));
+        let (incoming, removed) = sets_and_removals(&names, writes.values);
+        if incoming.is_empty() && !removed.iter().any(|n| row.contains_key(*n)) {
+            return Ok(true);
+        }
+        if row.is_empty() && past_new_object_depth(writes.path) {
+            return Ok(false);
+        }
+        atomic_write_rules(ctx, writes.path, row, (&incoming, &removed), &names, writes.values, principal)?;
+        return Ok(true);
+    }
+    if !writes.wrote.iter().any(|n| writes.values.contains_key(n) || row.contains_key(n)) {
+        return Ok(true);
+    }
+    match decide_instance_gates(ctx, writes.path, row, principal)? {
+        Err(GateClosed::Admission(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout))) => return Err(e),
+        Err(_) => return Ok(false),
+        Ok(_) => {}
+    }
+    if judge_names(ctx, principal, writes, true, row, &records)? {
+        return Ok(false);
+    }
+    Ok(member_list::named_lists(row, writes.wrote, writes.values).is_empty())
+}
+
+/// `row`, the stored object of `writes`, with those writes put on it, or `None` where it would not accept them.
+/// `$` names are the store's alone.
+fn accepted_view(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    writes: &OwnWrites<'_>,
+    updated: bool,
+    row: &crate::store::Attrs,
+    atomic: bool,
+) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+    if !commit_accepts(ctx, principal, writes, updated, row, atomic)? {
+        return Ok(None);
+    }
+    let mut view = row.clone();
+    for name in writes.wrote.iter().filter(|n| !is_reserved_property(n)) {
+        match writes.values.get(name) {
+            Some(v) => view.insert(name.clone(), v.clone()),
+            None => view.remove(name),
+        };
+    }
+    Ok(Some(view))
+}
+
+/// Whether a read rule in force for the object `row`, one of `rules` or its own `$policy`, names by `prop:` a
+/// property among `wrote`.
+fn reads_by_written(rules: &[&PropertyRule], row: &crate::store::Attrs, wrote: &HashSet<String>) -> bool {
+    let written = |p: &str| !is_reserved_property(p) && wrote.contains(p);
+    rules.iter().any(|r| r.read_prop_names().any(written))
+        || row.contains_key("$policy")
+            && crate::store::object_policy_from_attrs(row)
+                .read
+                .iter()
+                .any(|s| matches!(s, crate::policy::Subject::Prop(p) if written(p)))
+}
+
 fn sorted_names(written: &HashSet<String>) -> Vec<&String> {
     let mut names: Vec<&String> = written.iter().collect();
     names.sort();
     names
+}
+
+/// One object's buffered writes: the values a written name has in `values`, or none where it is removed.
+struct OwnWrites<'a> {
+    path: &'a str,
+    wrote: &'a HashSet<String>,
+    values: &'a crate::store::Attrs,
+    /// The names written to the verb's own shared record, their values, and that record.
+    shared: Option<(&'a HashSet<String>, &'a crate::store::Attrs, &'a str)>,
+}
+
+impl<'a> OwnWrites<'a> {
+    fn bound(d: &'a ObjData, own: &'a SharedRecord) -> Self {
+        let shared = Some((&d.wrote_shared, &d.shared_attrs, own.row.as_str()));
+        Self { path: &d.object_path, wrote: &d.wrote_instance, values: &d.instance_attrs, shared }
+    }
+}
+
+/// Every written name against its rule, on the object's fresh row. Unless `open`, only those whose value is kept
+/// in shared state. `Ok(true)`: one is now kept in a record other than the one it was buffered for.
+fn judge_names(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    writes: &OwnWrites<'_>,
+    open: bool,
+    row: &crate::store::Attrs,
+    records: &BTreeMap<&str, crate::store::Attrs>,
+) -> std::result::Result<bool, InvokeError> {
+    let shared = writes.shared.iter().flat_map(|(wrote, ..)| wrote.iter());
+    // This read picks each name's gate and the refusal the caller gets; the object gates resolve it again.
+    let rules: BTreeMap<&String, Option<PropertyRule>> =
+        writes.wrote.iter().chain(shared).map(|n| (n, ctx.registry.resolve_property(writes.path, n))).collect();
+    let rule = |name: &String| rules.get(name).and_then(Option::as_ref);
+    let mut moved = false;
+    let row = (row, &std::cell::OnceCell::new());
+    for name in sorted_names(writes.wrote) {
+        // A closed gate drops the object's own writes; a shared value meets no object gate.
+        if !open && !rule(name).is_some_and(PropertyRule::is_shared) {
+            continue;
+        }
+        let (removal, named) = (!writes.values.contains_key(name), (name.as_str(), rule(name)));
+        moved |= judge_at_commit(principal, writes.path, named, removal, writes.path, row, records)?;
+    }
+    if let Some((wrote, values, held_in)) = writes.shared {
+        for name in sorted_names(wrote) {
+            let (removal, named) = (!values.contains_key(name), (name.as_str(), rule(name)));
+            moved |= judge_at_commit(principal, writes.path, named, removal, held_in, row, records)?;
+        }
+    }
+    Ok(moved)
 }
 
 /// A shared record a commit uses: the key it is read and written at, and the key of the lock it is written under.
@@ -2691,25 +3035,26 @@ fn judge_at_commit(
 /// The nearest marked anchor of a write that newly governs the object, and the missing parents.
 type CreationGate = (Option<String>, Vec<String>);
 
-/// The object's own gates on a buffered instance write, on the fresh row. `None`: closed, and the write is
-/// dropped with a warning.
-fn instance_gates(
+/// Why a commit drops a buffered instance write.
+enum GateClosed {
+    /// It would create the object too deep.
+    Depth,
+    /// Governed-tree admission refused it.
+    Admission(InvokeError),
+    /// The object's `$policy.write` does not admit the caller.
+    Vetoed,
+}
+
+/// The object's own gates on a buffered instance write of `path`, on the fresh row.
+fn decide_instance_gates(
     ctx: &ExecCtx,
-    d: &ObjData,
+    path: &str,
     fresh: &crate::store::Attrs,
     principal: &Principal,
-) -> std::result::Result<Option<CreationGate>, InvokeError> {
-    let created = fresh.is_empty();
+) -> std::result::Result<std::result::Result<CreationGate, GateClosed>, InvokeError> {
     // Refused at the call, so only an object deleted since the call gets here.
-    if created && past_new_object_depth(&d.object_path) {
-        let object_path_esc = crate::egress::escape_field(&d.object_path);
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "warning: dropped bound object.set create of '{}' ({})",
-            object_path_esc,
-            new_object_depth_detail()
-        );
-        return Ok(None);
+    if fresh.is_empty() && past_new_object_depth(path) {
+        return Ok(Err(GateClosed::Depth));
     }
     // Governed-tree creation admission (ADR-0062 rule 5, extended by
     // ADR-0085): if this bound `set` is creating the object under a
@@ -2725,8 +3070,52 @@ fn instance_gates(
     // admission, as on the data plane.
     let (mut anchor, mut missing) = (None, Vec::new());
     if data::decided_as_creation(principal, fresh) {
-        let gate = ctx.creation_gate_anchor(&d.object_path, fresh, principal, false, false);
-        if let Err(e) = gate.map(|g| (anchor, missing) = g) {
+        match ctx.creation_gate_anchor(path, fresh, principal, false, false) {
+            Ok(gate) => (anchor, missing) = gate,
+            Err(e) => return Ok(Err(GateClosed::Admission(e))),
+        }
+    }
+    // ADR-0112 D7/D8: re-check, on the fresh reload
+    // UNDER THE LOCK, what the buffered gate decided against the
+    // (possibly stale) snapshot — for UNDECLARED and DECLARED
+    // instance members alike, the object's CURRENT effective
+    // `$policy.write` (unless decided as a creation). A concurrent create or a narrowed
+    // `$policy` makes the racing write drop rather than land; a declared
+    // member's own lists and `final` are `judge_at_commit`'s.
+    // An unresolvable policy is a store fault, not a narrowing: failing
+    // visibly commits nothing, where a silent drop would hide the corruption.
+    let stored = (!fresh.is_empty()).then(|| ctx.write_policy(path, fresh, principal));
+    if let Some(s) = &stored {
+        s.require_resolved()?;
+    }
+    let object_vetoed =
+        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+    Ok(if object_vetoed { Err(GateClosed::Vetoed) } else { Ok((anchor, missing)) })
+}
+
+/// [`decide_instance_gates`] as the commit asks it. `None`: closed, and the write is dropped with a warning.
+fn instance_gates(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    fresh: &crate::store::Attrs,
+    principal: &Principal,
+) -> std::result::Result<Option<CreationGate>, InvokeError> {
+    let closed = match decide_instance_gates(ctx, &d.object_path, fresh, principal)? {
+        Ok(gate) => return Ok(Some(gate)),
+        Err(closed) => closed,
+    };
+    let created = fresh.is_empty();
+    match closed {
+        GateClosed::Depth => {
+            let object_path_esc = crate::egress::escape_field(&d.object_path);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: dropped bound object.set create of '{}' ({})",
+                object_path_esc,
+                new_object_depth_detail()
+            );
+        }
+        GateClosed::Admission(e) => {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
             // path (directly, or via a guest-composed route)
             // -- can carry a raw newline, and it appears
@@ -2761,50 +3150,33 @@ fn instance_gates(
                     object_path_esc
                 );
             }
-            return Ok(None);
         }
-    }
-    // ADR-0112 D7/D8: re-check, on the fresh reload
-    // UNDER THE LOCK, what the buffered gate decided against the
-    // (possibly stale) snapshot — for UNDECLARED and DECLARED
-    // instance members alike, the object's CURRENT effective
-    // `$policy.write` (unless decided as a creation). A concurrent create or a narrowed
-    // `$policy` makes the racing write drop rather than land; a declared
-    // member's own lists and `final` are `judge_at_commit`'s.
-    // An unresolvable policy is a store fault, not a narrowing: failing
-    // visibly commits nothing, where a silent drop would hide the corruption.
-    let stored = (!fresh.is_empty()).then(|| ctx.write_policy(&d.object_path, fresh, principal));
-    if let Some(s) = &stored {
-        s.require_resolved()?;
-    }
-    let object_vetoed =
-        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
-    if object_vetoed {
-        for name in sorted_names(&d.wrote_instance) {
-            if !d.instance_attrs.contains_key(name) && !fresh.contains_key(name) {
-                continue;
-            }
-            let declared = ctx.registry.resolve_property(&d.object_path, name).is_some();
-            // ADR-0100 D10: `name` shadowed in place.
-            let name = crate::egress::escape_field(name);
-            let object_path_esc = crate::egress::escape_field(&d.object_path);
-            if !declared {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
-                    object_path_esc
-                );
-            } else {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: dropped a racing declared write to '{name}' on '{}' (object became write-protected or changed owner mid-invocation)",
-                    object_path_esc
-                );
+        GateClosed::Vetoed => {
+            for name in sorted_names(&d.wrote_instance) {
+                if !d.instance_attrs.contains_key(name) && !fresh.contains_key(name) {
+                    continue;
+                }
+                let declared = ctx.registry.resolve_property(&d.object_path, name).is_some();
+                // ADR-0100 D10: `name` shadowed in place.
+                let name = crate::egress::escape_field(name);
+                let object_path_esc = crate::egress::escape_field(&d.object_path);
+                if !declared {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
+                        object_path_esc
+                    );
+                } else {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: dropped a racing declared write to '{name}' on '{}' (object became write-protected or changed owner mid-invocation)",
+                        object_path_esc
+                    );
+                }
             }
         }
-        return Ok(None);
     }
-    Ok(Some((anchor, missing)))
+    Ok(None)
 }
 
 /// Stores the instance part of a commit that its gates and rules admitted. `Ok(false)`: store nothing, the body
@@ -3119,6 +3491,55 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
     InvokeError::Trap("atomic-invocation over size caps".into())
 }
 
+/// The values a buffered write sets among `written`, and the names it removes: those `values` has none for
+/// (ADR-0127 D5).
+fn sets_and_removals<'a>(
+    written: &[&'a String],
+    values: &crate::store::Attrs,
+) -> (crate::store::Attrs, Vec<&'a String>) {
+    let set = written.iter().filter_map(|n| values.get(*n).map(|v| ((*n).clone(), v.clone()))).collect();
+    (set, written.iter().copied().filter(|n| !values.contains_key(*n)).collect())
+}
+
+/// The write rules an atomic commit asks of one object's buffered write, on the fresh row `current`: the gate of a
+/// creating write, `$policy.write`, each property's own lists and `final`, and the member lists.
+fn atomic_write_rules(
+    ctx: &ExecCtx,
+    op: &str,
+    current: &crate::store::Attrs,
+    (incoming, removed): (&crate::store::Attrs, &[&String]),
+    written: &[&String],
+    values: &crate::store::Attrs,
+    principal: &Principal,
+) -> std::result::Result<CreationGate, InvokeError> {
+    // Authority sees each removed name as a member being written.
+    // The binary reference (#227) is not a property write: its authority is the
+    // object-level write grant `check_object_write` applies to a member-less write.
+    let authz: crate::store::Attrs = incoming
+        .iter()
+        .filter(|(k, _)| !data::is_blob_ref_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .chain(
+            removed
+                .iter()
+                .filter(|n| !data::is_blob_ref_key(n))
+                .map(|n| ((*n).clone(), serde_json::Value::from(String::new()))),
+        )
+        .collect();
+    let effective = ctx.write_policy(op, current, principal);
+    data::write_stateless_refusal(&ctx.registry, op, &authz)?;
+    let gate = ctx.creation_gate_anchor(op, current, principal, incoming.contains_key("$policy"), false)?;
+    // An unresolvable policy is a store fault, answered before the grant rules in the JSON core's order and
+    // returned as such rather than as a discarded write.
+    if !current.is_empty() {
+        effective.require_resolved()?;
+    }
+    data::check_object_write(&ctx.registry, op, principal, current, &authz, &effective, data::WriteFlags::default())?;
+    // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
+    member_list::check_all(current, written.iter().copied(), values)?;
+    Ok(gate)
+}
+
 fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     /// One key's candidate row; `effective` is whether it is written, `announce` whether its change is published,
     /// `blob_removed` whether the write took a stored binary value away.
@@ -3295,12 +3716,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             let created = fresh.is_empty();
             let read_props = crate::replay_floor::ReadProps::of(&fresh);
             let mut merged = fresh;
-            let incoming: crate::store::Attrs =
-                written.iter().filter_map(|n| p.src.get(*n).map(|v| ((*n).clone(), v.clone()))).collect();
+            let (incoming, removed) = sets_and_removals(&written, p.src);
             // A written name with no buffered value is a removal (ADR-0127 D5). A key whose
             // write set holds no set and no removal of a stored property has no effect: it
             // is not stored, stamped or hooked, and no gate runs for it.
-            let removed: Vec<&String> = written.iter().copied().filter(|n| !p.src.contains_key(*n)).collect();
             if incoming.is_empty() && !removed.iter().any(|n| merged.contains_key(*n)) {
                 staged.push(Staged { merged, created, effective: false, announce: false, blob_removed: false });
                 continue;
@@ -3310,20 +3729,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 incoming.is_empty()
                     && removed.iter().filter(|n| merged.contains_key(n.as_str())).all(|n| data::is_blob_ref_key(n)),
             );
-            // Authority sees each removed name as a member being written.
-            // The binary reference (#227) is not a property write: its authority is the
-            // object-level write grant `check_object_write` applies to a member-less write.
-            let authz: crate::store::Attrs = incoming
-                .iter()
-                .filter(|(k, _)| !data::is_blob_ref_key(k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .chain(
-                    removed
-                        .iter()
-                        .filter(|n| !data::is_blob_ref_key(n))
-                        .map(|n| ((*n).clone(), serde_json::Value::from(String::new()))),
-                )
-                .collect();
             if let Some(op) = p.object_path {
                 // Refused at the call, so only an object deleted since the call gets here.
                 if created && past_new_object_depth(op) {
@@ -3344,33 +3749,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // anchor (verbs never write `$policy`, set-at rejects reserved
                 // names) so `incoming.contains_key("$policy")` is always false
                 // here — the create refuses, same as the effective-policy check
-                // just below always sees `policy_write_authorized=false`. `merged`
+                // there always sees `policy_write_authorized=false`. `merged`
                 // at this point is still the pre-fold reload (`incoming` is not
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
-                let effective = ctx.write_policy(op, &merged, principal);
                 let (mut anchor, mut missing) = (None, Vec::new());
-                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
-                    .and_then(|()| {
-                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"), false)
-                            .map(|g| (anchor, missing) = g)
-                    })
-                    // An unresolvable policy is a store fault, answered before the grant rules in the
-                    // JSON core's order and returned as such rather than as a discarded write.
-                    .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
-                    .and_then(|()| {
-                        let judged = data::check_object_write(
-                            &ctx.registry,
-                            op,
-                            principal,
-                            &merged,
-                            &authz,
-                            &effective,
-                            data::WriteFlags::default(),
-                        );
-                        // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
-                        judged.and_then(|()| member_list::check_all(&merged, written.iter().copied(), p.src))
-                    })
+                if let Err(e) = atomic_write_rules(ctx, op, &merged, (&incoming, &removed), &written, p.src, principal)
+                    .map(|gate| (anchor, missing) = gate)
                     // ADR-0094: `recheck_write_targets` has refused a verb's write under the prefix; this only backs it.
                     .and_then(|()| {
                         match crate::egress::connector_birth_refusal(
@@ -3394,7 +3779,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         )
                     })
                 {
-                    drop(effective);
                     // A declared property's refusal is the caller's answer.
                     if matches!(&e, InvokeError::PropertyForbidden(_) | InvokeError::PropertyFinal(_)) {
                         return Err(e);
@@ -3439,7 +3823,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
                     continue;
                 }
-                drop(effective);
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
@@ -4269,6 +4652,8 @@ impl HostState {
         let key = SharedRecord::of(&d.def_path).row;
         d.shared_attrs = self.ctx.store.get_attrs(&key).map_err(|e| store_fault_def_key(&key, "read", &e))?;
         d.shared_loaded = true;
+        // Read later than the object, so it answers nothing from the copy (ADR-0080).
+        d.shared_differs = Compared { whole: true.into(), names: Default::default() }.into();
         Ok(true)
     }
 
@@ -4277,40 +4662,46 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        let (found, seen) = self.copy_value(&name)?;
-        // Judged first, then the marks: a copy older than a change answers only for what the call wrote.
-        if self.data.as_ref().is_some_and(|d| self.ctx.registry.read_changed(&d.object_path, &name, d.noted)) {
-            return self.get_redeclared(&name);
+        // A shared value that is not in the frame's copy is the store's to answer. A write of one loads the record.
+        let from_store = self.data.as_ref().is_some_and(|d| {
+            let rule = self.ctx.registry.resolve_property(&d.object_path, &name);
+            rule.is_some_and(|r| r.shared_path().is_some_and(|home| home != d.def_path || !d.shared_loaded))
+        });
+        if from_store {
+            return self.get_from_store(&name);
+        }
+        let (found, seen, admitted) = self.copy_value(&name)?;
+        let admitted = admitted.then_some(&self.principal);
+        let stands = match &self.data {
+            Some(d) => d.copy().answers(&self.ctx, &name, None, seen.is_some(), admitted)?,
+            None => true,
+        };
+        if !stands {
+            return self.get_from_store(&name);
         }
         self.note_seen(&name, seen);
         Ok(found)
     }
 
-    /// `get` of a name whose declaration changed since the frame loaded its copy: what the call wrote, and what an
-    /// object nobody has stored yet shows, from the copy; anything else from the store. Refused `unavailable` where
-    /// a declaration changed during each of the reads.
-    fn get_redeclared(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+    /// `get` of a name the frame's copy does not answer for: what the call wrote, and what an object nobody has
+    /// stored yet shows, from the copy; anything else from the store. Refused `unavailable` where a declaration
+    /// changed during each of the reads.
+    fn get_from_store(&mut self, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         let registry = self.ctx.registry.clone();
         settle_read(&registry, |turn| {
-            let shared = self.is_shared_now(name);
             let Some(d) = self.data.as_ref() else { return Ok(None) };
             let path = d.object_path.clone();
-            let wrote = if shared {
-                d.wrote_shared.contains(name)
-            } else {
-                d.wrote_instance.contains(name) || d.swapped.contains(name)
-            };
+            let rule = registry.resolve_property(&path, name);
+            let shared = rule.as_ref().is_some_and(|r| r.is_shared());
+            let wrote = d.wrote_as_kept(name, rule.as_ref()) || !shared && d.swapped.contains(name);
             // A deleted object's own names read as absent; a `shared` one is not the object's.
             if d.deleted && !shared && !wrote {
                 return Ok(None);
             }
-            let creating = !wrote
-                && !d.deleted
-                && d.pending_create
-                && self.ctx.store.get_attrs(&path).map_err(|e| store_fault(&path, "read", &e))?.is_empty();
-            let (found, seen) = if !wrote && (shared || !creating) {
-                let as_held = creating || d.deleted;
-                self.get_at_seen(&path, name, as_held, turn)?
+            // Until the object is stored, the copy says what an instance name it never had shows.
+            let creating = !wrote && !shared && !d.deleted && d.pending_create && self.ctx.is_absent(&path)?;
+            let (found, seen) = if !wrote && !creating {
+                self.get_at_seen(&path, name, true, turn)?
             } else {
                 // What shows in place of a value the call removed, or never had, is resolved again.
                 if !shared && !d.instance_attrs.contains_key(name) {
@@ -4318,7 +4709,8 @@ impl HostState {
                     data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
                     self.forget_inherited();
                 }
-                self.copy_value(name)?
+                let (found, seen, _) = self.copy_value(name)?;
+                (found, seen)
             };
             turn.check_read(&path, name);
             if !turn.changed() {
@@ -4326,12 +4718,6 @@ impl HostState {
             }
             Ok(found)
         })
-    }
-
-    /// Whether the rule in force keeps the bound object's `name` in shared state.
-    fn is_shared_now(&self, name: &str) -> bool {
-        let rule = self.data.as_ref().and_then(|d| self.ctx.registry.resolve_property(&d.object_path, name));
-        rule.is_some_and(|r| r.is_shared())
     }
 
     /// Keeps the shared value an answer was given from, for the commit to compare.
@@ -4342,13 +4728,13 @@ impl HostState {
     }
 
     /// `get` from the frame's loaded copy. The second item is the shared value read, for the caller to keep if
-    /// it gives the answer.
-    fn copy_value(&mut self, name: &str) -> std::result::Result<Copied, InvokeError> {
+    /// it gives the answer; the third, whether the object's policy let the caller read.
+    fn copy_value(&mut self, name: &str) -> std::result::Result<CopiedOf, InvokeError> {
         {
-            let Some(d) = self.data.as_ref() else { return Ok((None, None)) };
+            let Some(d) = self.data.as_ref() else { return Ok((None, None, false)) };
             let (path, attrs, creating) = (&d.object_path, &d.instance_attrs, d.pending_create);
             if !self.ctx.bound_read_allowed(path, attrs, &self.principal, name, creating)? {
-                return Ok((None, None));
+                return Ok((None, None, false));
             }
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
@@ -4356,7 +4742,7 @@ impl HostState {
         // A frame on lent authority remembers none (ADR-0112).
         let mut unkept = BTreeMap::new();
         {
-            let Some(d) = self.data.as_mut() else { return Ok((None, None)) };
+            let Some(d) = self.data.as_mut() else { return Ok((None, None, false)) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(name) && !d.inherit_checked.contains(name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, name, d.held())?
@@ -4379,7 +4765,7 @@ impl HostState {
         }
         let mut seen: Option<Option<serde_json::Value>> = None;
         let mut read = |this: &Self| {
-            let Some(d) = this.data.as_ref() else { return Ok(None) };
+            let d = this.data.as_ref()?;
             this.ctx.buffered_prop_read_checked(
                 &d.object_path,
                 &d.instance_attrs,
@@ -4393,16 +4779,16 @@ impl HostState {
                 &mut |v| seen = (d.shared_loaded && !d.wrote_shared.contains(name)).then(|| v.cloned()),
             )
         };
-        let mut found = read(self)?;
+        let mut found = read(self);
         // Asked after the read, so a declaration that turned shared before it is not missed.
         let turned_shared = found.is_none()
             && self.data.as_ref().is_some_and(|d| {
                 !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
             });
         if turned_shared && self.load_shared_late()? {
-            found = read(self)?;
+            found = read(self);
         }
-        Ok((found, seen))
+        Ok((found, seen, true))
     }
 
     fn set_value(
@@ -4596,63 +4982,106 @@ impl HostState {
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             return self.get_at_bound(&path, name);
         }
-        self.get_at_noted(&path, &name, false)
+        self.get_at_noted(&path, &name)
     }
 
     /// `get-at` past the bound object's buffer. A value from this definition's shared record is kept for the commit
-    /// to compare, through whichever object it was read (ADR-0020). `as_held`: `path` is the bound one, and this call
-    /// is creating or has deleted its object, so the gates see it as the call holds it.
-    fn get_at_noted(
-        &mut self,
-        path: &str,
-        name: &str,
-        as_held: bool,
-    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+    /// to compare, through whichever object it was read (ADR-0020).
+    fn get_at_noted(&mut self, path: &str, name: &str) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         let registry = self.ctx.registry.clone();
-        let (found, seen) = settle_read(&registry, |turn| self.get_at_seen(path, name, as_held, turn))?;
+        let (found, seen) = settle_read(&registry, |turn| self.get_at_seen(path, name, false, turn))?;
         self.note_seen(name, seen);
         Ok(found)
     }
 
     /// [`get_at_noted`](Self::get_at_noted) as one attempt under the caller's `turn`. It hands the shared value to
-    /// the caller, to keep if it gives the answer.
+    /// the caller, to keep if it gives the answer. `own_get`: `path` is the bound one and the read is `get`'s.
     fn get_at_seen(
         &self,
         path: &str,
         name: &str,
-        as_held: bool,
+        own_get: bool,
         turn: &Turn<'_>,
     ) -> std::result::Result<Copied, InvokeError> {
-        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
-        // buffered writes to reads through the buffer (read-your-writes), with
-        // the same gates over the buffered view, as does an ancestor of the path.
         let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
         let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
+        let shared = self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        // Atomic-invocation mode (ADR-0046): an instance name of a foreign path this invocation has buffered writes
+        // to reads through the buffer (read-your-writes), with the same gates over the buffered view, as does an
+        // ancestor of the path. A shared value is not in the buffer, so it is always read from the store.
+        if let Some(buf) = held.foreign.get(path).filter(|_| !shared) {
+            let pending = buf.pending_create;
+            let found =
+                self.ctx.object_get_at_in(path, name, &self.principal, &buf.attrs, pending, held, None, &mut |_, _| ());
+            #[cfg(test)]
+            data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::BetweenRowAndShared, path, name);
+            turn.check_read(path, name);
+            // A written name answers from the buffer whatever is stored, so nothing is asked for it.
+            let admitted = !buf.wrote.contains(name)
+                && buf.compared.get().is_none()
+                && (matches!(found, Ok(Some(_))) || {
+                    let judged = data::as_created(&buf.attrs, pending.then(|| self.principal.label()));
+                    self.ctx.object_read_allowed_checked(path, &judged, &self.principal)?
+                });
+            // Judged first, then asked. A held creation with nothing stored there answers all the same.
+            if buf.copy(path).answers(&self.ctx, name, None, false, admitted.then_some(&self.principal))?
+                || (pending && self.ctx.is_absent(path)?)
+            {
+                return Ok((found?, None));
+            }
+        }
+        #[cfg(test)]
+        if shared && self.data.as_ref().is_some_and(|d| d.object_path == path && d.pending_create) {
+            data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::AbsentShared, path, name);
+        }
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
-        let buffer = held.foreign.get(path);
-        let view = match buffer {
-            Some(buf) => Some((&buf.attrs, buf.pending_create)),
-            None => self.data.as_ref().filter(|_| as_held).map(|d| (&d.instance_attrs, d.pending_create)),
-        };
-        let found = match view {
-            Some((attrs, pending)) => {
-                let found = self.ctx.object_get_at_in(path, name, &self.principal, attrs, pending, held, &mut note);
-                turn.check_read(path, name);
-                found
+        let until = self.wall.deadline;
+        let view = |row: crate::store::Attrs| self.judged_view(path, name, row, own_get);
+        let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn, until, view)?;
+        Ok((found, seen))
+    }
+
+    /// What a value of `path` read from the store is judged by: the stored `row` with this call's own writes of
+    /// that object on it, where `row` would still accept them, and whether the call is still creating it
+    /// (ADR-0080).
+    fn judged_view(
+        &self,
+        path: &str,
+        name: &str,
+        row: crate::store::Attrs,
+        own_get: bool,
+    ) -> std::result::Result<(crate::store::Attrs, bool), InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok((row, false)) };
+        let own = SharedRecord::of(&d.def_path);
+        let (writes, creating, updated, atomic) = if d.object_path == path {
+            // A deleted object is judged as the call holds it while the store has what the call copied.
+            if d.deleted && Compared::of(&d.stored_instance, &row).all_same() {
+                return Ok((d.instance_attrs.clone(), d.pending_create));
             }
-            None => self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn),
-        };
-        // Judged first, then the marks: an outdated buffer's answer is dropped for the stored row's.
-        let (found, seen) = if buffer.is_some_and(|b| b.outdated(&self.ctx.registry, path, name, None)) {
-            let mut fresh = None;
-            let mut note = |home: &str, v: Option<&serde_json::Value>| fresh = (home == own).then(|| v.cloned());
-            let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn);
-            (found, fresh)
+            let creating = d.pending_create && row.is_empty();
+            // `get-at` of the bound path reads the stored object, once there is one (ADR-0080).
+            if d.deleted || !(own_get || creating) {
+                return Ok((row, false));
+            }
+            (OwnWrites::bound(d, &own), creating, d.updated.contains(path), self.atomic())
+        } else if let Some(buf) = d.foreign.get(path) {
+            let writes = OwnWrites { path, wrote: &buf.wrote, values: &buf.attrs, shared: None };
+            (writes, buf.pending_create && row.is_empty(), d.updated.contains(path), true)
         } else {
-            (found, seen)
+            return Ok((row, false));
         };
-        Ok((found?, seen))
+        if writes.wrote.is_empty() {
+            return Ok((row, creating));
+        }
+        let rule = self.ctx.registry.resolve_property(path, name);
+        let rules: Vec<&PropertyRule> = rule.iter().collect();
+        // Nothing to judge a creator by but what the call wrote.
+        if !creating && !reads_by_written(&rules, &row, writes.wrote) {
+            return Ok((row, false));
+        }
+        let view = accepted_view(&self.ctx, &self.principal, &writes, updated, &row, atomic)?;
+        Ok((view.unwrap_or(row), creating))
     }
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
@@ -4667,16 +5096,15 @@ impl HostState {
         name: String,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         let Some(d) = self.data.as_ref() else { return Ok(None) };
-        if d.wrote_instance.contains(&name) || d.wrote_shared.contains(&name) {
+        let rule = self.ctx.registry.resolve_property(path, &name);
+        if d.wrote_as_kept(&name, rule.as_ref()) {
             return self.get_value(name);
         }
-        let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
-        let creating =
-            d.pending_create && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty();
-        if creating && !shared {
+        let shared = rule.is_some_and(|r| r.is_shared());
+        if !shared && d.pending_create && self.ctx.is_absent(path)? {
             return self.get_value(name);
         }
-        self.get_at_noted(path, &name, creating)
+        self.get_at_noted(path, &name)
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
@@ -8806,14 +9234,20 @@ fn try_load_frame_snapshot(
         Vec::new()
     };
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-    let instance_attrs = ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e))?;
+    let read_row = || ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e));
+    let (instance_attrs, shared_attrs) = if !needs_shared {
+        (read_row()?, BTreeMap::new())
+    } else if guards.is_empty() {
+        ctx.read_beside(&instance_key, &shared_key, "", lazy_deadline())?
+    } else {
+        // The held stripes keep every writer out of both.
+        let row = read_row()?;
+        #[cfg(test)]
+        data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::BetweenRowAndShared, &instance_key, "");
+        (row, ctx.store.get_attrs(&shared_key).map_err(|e| store_fault_def_key(&shared_key, "read", &e))?)
+    };
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.
     let pending_create = instance_attrs.is_empty();
-    let shared_attrs = if needs_shared {
-        ctx.store.get_attrs(&shared_key).map_err(|e| store_fault_def_key(&shared_key, "read", &e))?
-    } else {
-        BTreeMap::new()
-    };
     // Value inheritance (ADR-0031, ADR-0112 A1): for each property the verb
     // declares that this concrete object lacks locally, and whose rule at the object
     // inherits, keep the nearest ancestor value the caller
@@ -8869,6 +9303,8 @@ fn try_load_frame_snapshot(
         noted,
         trail,
         swapped: HashSet::new(),
+        compared: Default::default(),
+        shared_differs: Default::default(),
     };
     for (name, found) in seeded.into_iter().flatten() {
         // Together within the bound, so each is kept.
@@ -9399,6 +9835,12 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// Replaces the coordinator the executor was built with.
+    #[cfg(test)]
+    pub(crate) fn set_coordinator(&mut self, coordinator: Arc<dyn Coordinator>) {
+        self.ctx.coordinator = coordinator;
     }
 
     /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
@@ -11180,6 +11622,8 @@ mod script_blob_read_tests {
                 noted: u64::MAX,
                 trail: Default::default(),
                 swapped: HashSet::new(),
+                compared: Default::default(),
+                shared_differs: Default::default(),
             }),
             request: None,
             script_heap,

@@ -36,7 +36,8 @@ pub(super) fn principal(sub: &str) -> Principal {
 }
 
 /// One command per input line, one result line per command: `hold <gate>`, `get n`, `set n v`, `getat p n`,
-/// `setat p n v`, `updateat p n v`, `remove n`, `delete`.
+/// `setat p n v`, `updateat p n v`, `swap p n v expected`, `remove n`, `subject n`,
+/// `subjectat p n`, `rmbytes`, `delete`, `deleteat p`.
 pub(super) fn script() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
         let input = String::from_utf8_lossy(ctx.input()).to_string();
@@ -55,11 +56,23 @@ pub(super) fn script() -> NativeHandler {
                 "hold" => shown(ctx.get_at(w[1], "x")),
                 "get" => shown(ctx.get(w[1])),
                 "set" => done(ctx.set(w[1], w[2])),
+                "subject" => done(ctx.set_subject(w[1])),
+                "subjectat" => done(ctx.set_subject_at(w[1], w[2])),
                 "remove" => done(ctx.remove(w[1])),
+                "removeat" => done(ctx.remove_at(w[1], w[2])),
+                "rmbytes" => done(ctx.remove_bytes()),
                 "delete" => done(ctx.delete()),
+                "deleteat" => done(ctx.delete_at(w[1])),
                 "getat" => shown(ctx.get_at(w[1], w[2])),
+                // Composes the verb at `w[1]` with the rest of the line as its command.
+                "child" => match ctx.compose(w[1], w[2..].join(" ").into_bytes()) {
+                    Ok(out) => String::from_utf8_lossy(&out).into_owned(),
+                    Err(e) => format!("ERR:{}", e.code),
+                },
                 "setat" => done(ctx.set_at(w[1], w[2], w[3])),
                 "updateat" => done(ctx.update_at(w[1], w[2], w[3])),
+                // `swap <path> <name> <value> <expected>`
+                "swap" => done(ctx.update_at_if(w[1], w[2], w[3], Some(w[4]), None)),
                 _ => "ERR:unknown-command".to_string(),
             });
         }

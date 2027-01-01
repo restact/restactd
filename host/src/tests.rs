@@ -373,6 +373,12 @@ mod running_read_rules_change_tests;
 #[cfg(test)]
 mod running_read_rules_moment_tests;
 #[cfg(test)]
+mod running_read_rules_policy_node_tests;
+#[cfg(test)]
+mod running_read_rules_policy_tests;
+#[cfg(test)]
+mod running_read_rules_stored_tests;
+#[cfg(test)]
 mod running_read_rules_tests;
 #[cfg(test)]
 mod running_read_rules_turns_tests;
@@ -832,3 +838,9 @@ mod registration_allow_tests;
 pub(crate) mod secrets_rig;
 #[cfg(test)]
 pub(crate) mod secrets_tests;
+
+/// A read of two rows takes both from one save, on every coordinator.
+#[cfg(test)]
+mod lock_mark_read_tests;
+#[cfg(test)]
+mod lock_mark_tests;

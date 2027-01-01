@@ -722,8 +722,9 @@ impl FaultStore {
     }
 }
 
-impl Store for FaultStore {
-    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+impl FaultStore {
+    /// What runs before a read of `p`: the log, the hooks and the injected faults.
+    fn before_get(&self, p: &str) -> io::Result<()> {
         self.get_log.lock().unwrap().push(p.to_string());
         self.note_read("get_attrs", p);
         let each = self.each_get.lock().unwrap().clone();
@@ -767,7 +768,11 @@ impl Store for FaultStore {
                 }
             }
         }
-        let r = self.inner.get_attrs(p);
+        Ok(())
+    }
+
+    /// The one-shot hook after a read of `p`.
+    fn got(&self, p: &str) {
         let hook = {
             let mut g = self.after_get.lock().unwrap();
             if g.as_ref().is_some_and(|(path, _)| path == p) {
@@ -779,6 +784,28 @@ impl Store for FaultStore {
         if let Some(f) = hook {
             f();
         }
+    }
+}
+
+impl Store for FaultStore {
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.before_get(p)?;
+        let r = self.inner.get_attrs(p);
+        self.got(p);
+        r
+    }
+    fn reads_pairs_whole(&self) -> bool {
+        self.inner.reads_pairs_whole()
+    }
+    fn get_attrs_pair(&self, first: &str, second: &str) -> io::Result<(crate::store::Attrs, crate::store::Attrs)> {
+        if !self.inner.reads_pairs_whole() {
+            return Ok((self.get_attrs(first)?, self.get_attrs(second)?));
+        }
+        self.before_get(first)?;
+        self.before_get(second)?;
+        let r = self.inner.get_attrs_pair(first, second);
+        self.got(first);
+        self.got(second);
         r
     }
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {

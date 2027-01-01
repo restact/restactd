@@ -216,7 +216,17 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   may read take more than 32 MiB once parsed together, it loads none and each `get` resolves its own
   value; the verb is not refused. Such a verb keeps at most 32 MiB of inherited values for repeated gets:
   one that does not fit is returned and resolved again by the next `get`, so repeated gets may then see a
-  concurrent write. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription
+  concurrent write. Where the object's readers come from an object above it, the first `get` its policy allows
+  compares the loaded object with the store. A property that changed since the call loaded it is read from the
+  store from then on, so `get` of it may see a concurrent write. An object that did not exist when the call
+  began is read from the store too when another call stored it before the verb's first `get`. When it is stored after
+  a `get` compared, `get` of a property the object stores itself keeps answering nothing. While
+  nothing is stored there, the call reads the object as its creator. Once the verb wrote to the object, any change found
+  when the call compares sends every property the verb did not write to the store. It compares at the first
+  such `get`, before or after the write, and again only where a read rule names a property the verb wrote. A value
+  read from the store is judged by the object as stored, with the verb's own writes on it for as long as the stored object would accept them from the caller. The caps on an object's
+  size, on its number of properties and on storage are checked when the writes are saved, not at that read. The
+  object's `$policy` and `$owner` always come from the store there. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription
   firing read an inherited value each time they ask, so repeated gets may see a concurrent write. See
   [Inherited values](guides/object-data.md#inherited-values).
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
@@ -334,7 +344,7 @@ A declaration that is `shared` or not readable by `public` cannot be left out, o
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
 
 A declaration can change while a verb runs. From then on `get` reads the property from the store again and follows the
-new declaration, unless the call wrote it. If the property has become `shared`, `get` answers the stored shared value,
+new declaration, unless the call wrote it and it is still kept where the call wrote it. If the property has become `shared`, `get` answers the stored shared value,
 not the object's own, and a `set` or `remove` follows the new declaration.
 
 Two kinds of write are then refused with `unavailable`, at the latest when the call commits

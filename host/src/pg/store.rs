@@ -1532,6 +1532,37 @@ impl Store for PgStore {
         })
     }
 
+    fn reads_pairs_whole(&self) -> bool {
+        true
+    }
+
+    fn get_attrs_pair(&self, first: &str, second: &str) -> io::Result<(Attrs, Attrs)> {
+        if has_nul(first) || has_nul(second) {
+            return Ok((self.get_attrs(first)?, self.get_attrs(second)?));
+        }
+        #[cfg(test)]
+        note_read_trip();
+        let pool = self.backend.pool();
+        let (a, b) = (first.to_string(), second.to_string());
+        self.backend.block(async move {
+            // One statement, so both rows are from its one snapshot.
+            let rows: (Option<serde_json::Value>, Option<serde_json::Value>) = sqlx::query_as(
+                "SELECT (SELECT attrs FROM object_attrs WHERE object_path = $1), \
+                 (SELECT attrs FROM object_attrs WHERE object_path = $2)",
+            )
+            .bind(&a)
+            .bind(&b)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)?;
+            let parse = |row: Option<serde_json::Value>| match row {
+                Some(v) => serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")),
+                None => Ok(BTreeMap::new()),
+            };
+            Ok((parse(rows.0)?, parse(rows.1)?))
+        })
+    }
+
     fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
         self.get_rules(&mut std::iter::once(object_path.to_string()))?
             .remove(object_path)
@@ -2958,7 +2989,9 @@ mod tests {
                 "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
-                "get_attrs" | "get_rules" | "query" | "load_rows" => ("map_stored_row_err", &[], &["\"object\""]),
+                "get_attrs" | "get_attrs_pair" | "get_rules" | "query" | "load_rows" => {
+                    ("map_stored_row_err", &[], &["\"object\""])
+                }
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
                 "grants"
                 | "grant"
