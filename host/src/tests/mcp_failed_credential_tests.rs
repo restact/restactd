@@ -53,6 +53,8 @@ fn verifier(jwks: Arc<dyn JwksProvider>) -> Option<Arc<OidcVerifier>> {
         header: OidcConfig::default_header(),
         subject_claim: OidcConfig::default_subject_claim(),
         ttl_secs: 300,
+        roles_claim: None,
+        groups_claim: None,
     };
     Some(Arc::new(OidcVerifier::new(&cfg, jwks)))
 }

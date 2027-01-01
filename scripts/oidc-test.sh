@@ -89,6 +89,11 @@ const tokens = {
   ZWSP:       sign({ ...base('al\u200Bice'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
   // An HS256 bearer minted with the host secret for the reserved namespace (restact#325: exempt).
   HS_AGENT:   hs256({ sub: 'agent:ws:slug', exp: now + 3600 }),
+  // Roles nested as Keycloak sends them, and the same role only in the default claim.
+  NESTED:     sign({ ...base('carol@corp.example'), roles: undefined, realm_access: { roles: ['kc-admin'] }, exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  TOPONLY:    sign({ ...base('dave@corp.example'), roles: ['kc-admin'], exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  HS_ROLE:    hs256({ sub: 'erin', roles: ['kc-admin'], exp: now + 3600 }),
+  HS_NESTED:  hs256({ sub: 'frank', realm_access: { roles: ['kc-admin'] }, exp: now + 3600 }),
   UNKNOWNKID: sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'no-such-kid', rsa.privateKey),
 };
 const server = http.createServer((req, res) => {
@@ -229,6 +234,30 @@ stop_host
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
 body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/act/who:me"
 code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/act/who:me"
+
+say "RESTACT_OIDC_ROLES_CLAIM names a nested claim (ADR-0026); HS256 and trusted headers are unchanged"
+stop_host
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_OIDC_ROLES_CLAIM=/realm_access/roles RESTACT_JWT_SECRET="$HS_SECRET" \
+  RESTACT_TRUSTED_IDENTITY_HEADER=X-Test-User RESTACT_TRUSTED_ROLES_HEADER=X-Test-Roles \
+  || { echo "host did not restart; see $LOG"; exit 2; }
+for v in role claim; do
+  code "upload $v:op owner=alice" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=$v:op&kind=action&exec=owner&$WALL"
+done
+code "role:op execute=role:kc-admin" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"role:kc-admin"}' "$B/act/role:op/policy"
+code "claim:op execute=claim:dept=eng" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"claim:dept=eng"}' "$B/act/claim:op/policy"
+code "the role in /realm_access/roles opens role:op" 200 -H "Authorization: Bearer $NESTED" -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "the role only in roles does not open role:op" 403 -H "Authorization: Bearer $TOPONLY" -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "an HS256 token still takes its role from roles" 200 -H "Authorization: Bearer $HS_ROLE" -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "an HS256 token takes none from the named claim" 403 -H "Authorization: Bearer $HS_NESTED" -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "a trusted roles header still opens role:op" 200 -H 'X-Test-User: grace' -H 'X-Test-Roles: kc-admin' -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "claim:dept=eng still matches an OIDC token" 200 -H "Authorization: Bearer $NESTED" -X POST --data-binary 'echo hi' "$B/act/claim:op"
+
+say "RESTACT_OIDC_ROLES_CLAIM under process isolation: the worker gets the same roles"
+stop_host
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_OIDC_ROLES_CLAIM=/realm_access/roles RESTACT_ISOLATION=process \
+  || { echo "host did not restart; see $LOG"; exit 2; }
+code "isolated: the role in /realm_access/roles opens role:op" 200 -H "Authorization: Bearer $NESTED" -X POST --data-binary 'echo hi' "$B/act/role:op"
+code "isolated: the role only in roles does not open role:op" 403 -H "Authorization: Bearer $TOPONLY" -X POST --data-binary 'echo hi' "$B/act/role:op"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

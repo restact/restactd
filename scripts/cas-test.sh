@@ -726,6 +726,54 @@ rw_deploy() { # rw_deploy <label> <route> <language> <source> [extra]
   code "[$1] deploy $2" 201 -X POST -H "Content-Type: $3" --data-binary "$4" "$B/act/modules?verb=$2&kind=action&lang=$3&${5:-$WALL}"
 }
 
+RL_JS='function invoke(i){ switch (i) {
+  case "set": obj.set("rl","w"); break; case "setat": obj.setAt("","rl","w"); break;
+  case "updat": obj.updateAt("","rl","w"); break; case "remove": obj.remove("rl"); break; case "rmat": obj.removeAt("","rl"); break;
+  case "setif": obj.setAtIf("","rl","w",null); break; case "updif": obj.updateAtIf("","rl","w",null); break;
+  case "caught": try { obj.set("rl","w"); } catch (e) {} return "went on";
+  case "read": return String(obj.get("rl")); } return "wrote"; }'
+RL_PY='def invoke(i):
+    if i == "set":
+        obj.set("rl", "w")
+    elif i == "setat":
+        obj.set_at("", "rl", "w")
+    elif i == "updat":
+        obj.update_at("", "rl", "w")
+    elif i == "remove":
+        obj.remove("rl")
+    elif i == "rmat":
+        obj.remove_at("", "rl")
+    elif i == "setif":
+        obj.set_at_if("", "rl", "w", None)
+    elif i == "updif":
+        obj.update_at_if("", "rl", "w", None)
+    elif i == "caught":
+        try:
+            obj.set("rl", "w")
+        except Exception:
+            pass
+        return "went on"
+    elif i == "read":
+        return "undefined" if obj.get("rl") is None else "stored"
+    return "wrote"'
+rootless_write_matrix() { # rootless_write_matrix <inproc|isolation> <conditional|atomic-invocation>
+  local p="$1-$2" lang ct src v op ops="set setat updat remove rmat"
+  say "[$p] a verb with no object writes none (restactd#2932)"
+  # The atomic level refuses a compare-and-swap for every target.
+  [ "$2" = conditional ] && ops="$ops setif updif"
+  for lang in js py; do
+    if [ "$lang" = js ]; then need_js "[$p] root verb cells" || continue; ct=text/javascript; src="$RL_JS"
+    else [ "$HAVE_PY" = 1 ] || { skip "[$p] Python root verb cells: runner not built"; continue; }; ct=text/x-python; src="$RL_PY"; fi
+    v=":rl$lang"
+    code "[$p/$lang] deploy $v" 201 -X POST -H "Content-Type: $ct" --data-binary "$src" "$B/act/modules?verb=$v&kind=action&lang=$ct&$WALL"
+    for op in $ops; do
+      rw_call "[$p/$lang] $op is forbidden" 403 '"restact_code":"forbidden"' -X POST --data-binary "$op" "$B/act/$v"
+    done
+    exact "[$p/$lang] a verb that catches the refusal goes on" 'went on' -X POST --data-binary caught "$B/act/$v"
+    exact "[$p/$lang] and nothing is stored" 'undefined' -X POST --data-binary read "$B/act/$v"
+  done
+}
+
 refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|atomic-invocation>
   local p="rw-$1-$2" level="$2" o v lang lbl KID PAR HOOK_RW g c
   say "[$p] a refused declared write ends the frame though the verb catches it"
@@ -2287,11 +2335,13 @@ group_1() { # open conditional host: CAS + self-path
     body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
     cas_and_self_path_matrix "inproc"
     refused_write_matrix inproc conditional
+    rootless_write_matrix inproc conditional
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
     body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
     cas_and_self_path_matrix "isolation"
     refused_write_matrix isolation conditional
+    rootless_write_matrix isolation conditional
   fi
 }
 
@@ -2300,10 +2350,12 @@ group_2() { # open atomic-invocation host
   if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit; then
     atomic_open_matrix "inproc"
     refused_write_matrix inproc atomic-invocation
+    rootless_write_matrix inproc atomic-invocation
   fi
   if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
     atomic_open_matrix "isolation"
     refused_write_matrix isolation atomic-invocation
+    rootless_write_matrix isolation atomic-invocation
   fi
 }
 

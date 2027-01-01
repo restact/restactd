@@ -10,8 +10,8 @@ grants). In a verb policy a single matcher may be a bare string; an object
 | `public` | always (including anonymous) | — |
 | `owner` | caller is the resource's owner | `sub` vs the stored `$owner`/verb owner |
 | `sub:<id>` | exact subject match | `sub` |
-| `role:<r>` | caller holds the role | `roles` (array) |
-| `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
+| `role:<r>` | caller holds the role | `roles` (array), or the claim the operator names for OIDC tokens |
+| `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array), or the claim the operator names for OIDC tokens |
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
 | `prop:<name>` | caller's subject equals THIS object's `<name>` property value, or one text element of it when it is a list (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |

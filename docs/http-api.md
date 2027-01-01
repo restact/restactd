@@ -1111,6 +1111,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`, and `invokerVia` when it is set; each action is one matcher or an OR-list |
 | `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
+| `…/access` | what an invocation at this path runs and whether you may read and run it ([below](#your-own-access-to-a-verb)) | — | — | read-only; feature `verb-access-read` |
 | `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list 1 to 64 matchers of at most 512 bytes, each a known [matcher](concepts/identity-and-authority.md) for a property ACL, and `sub:`, `role:`, `group:`, `scope:` and `claim:` followed by a name (leave a list out for its default: `read` `public`, `write` `owner`), and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set that breaks one of these rules still loads; `GET` shows a stored matcher the server does not know as it was stored, and sending that answer back is refused until it is corrected); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored). A name that another verb's rule covers can be `409` ([below](#overlapping-declarations)) | — | the data-property profile |
 
 Every property that serves `GET` serves `HEAD` under the `GET`'s authorization (the same status, `ETag` and `Content-Length`, no body), and `OPTIONS` and a `405` list `HEAD` in `Allow` beside `GET`.
@@ -1217,6 +1218,25 @@ curl -i localhost:8080/act/docs:summarize/policy               # -> 200, ETag: "
 curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
+
+#### Your own access to a verb
+
+`GET …/access` (feature `verb-access-read`) says which definition a path runs and what you
+may do with it, without running it. `GET /act/lists/42:tidy/access` answers, for example:
+
+```json
+{"route": "lists/{id}:tidy", "kind": "action", "runsAs": "owner", "invoker": false, "read": false, "execute": true}
+```
+
+- `route` is the pattern of the definition that would run, as discovery shows it, and `kind` is `function` or `action`.
+  `runsAs` is `owner` or `caller`, and `invoker` says whether the verb can learn who called it. All six members are always there.
+- `read` is whether you may read `…/meta` and `…/code`. `execute` is whether the verb's policy and the operator's trusted
+  authors let you run it. It is `false` for an action when you hold a read-only delegated grant.
+- `"execute": true` is no promise. The call can still be refused, for example by a quota or because the verb cannot run as
+  its owner now. A verb that checks a webhook signature also needs a valid signature.
+- Whoever may read `…/meta`, or is shown the verb in discovery, gets this answer. Anyone else gets what `GET …/meta` gives
+  them (`401`, `403` or `404`), and a policy the server cannot decide is `503`.
+- The answer names no owner, has no `ETag`, carries `Cache-Control: no-store` and ignores preconditions.
 
 #### Keeping a closed data property
 

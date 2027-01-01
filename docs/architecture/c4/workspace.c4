@@ -385,6 +385,8 @@ model {
     restactd.host.object_list -> restactd.host.lib "uses" #Minor
     restactd.host.object_log -> restactd.host.store "uses" #Minor
     restactd.host.oidc -> restactd.host.auth "uses" #Minor
+    restactd.host.oidc -> restactd.host.server "uses" #Minor
+    restactd.host.oidc -> restactd.host.telemetry "uses" #Minor
     restactd.host.openapi_doc -> restactd.host.discovery "uses" #Minor
     restactd.host.openapi_doc -> restactd.host.lib "uses" #Minor
     restactd.host.origin_guard -> restactd.host.app_state "uses" #Minor

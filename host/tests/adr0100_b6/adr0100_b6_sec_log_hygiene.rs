@@ -174,6 +174,8 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_OIDC_AUDIENCE",
         "RESTACT_OIDC_JWT_HEADER",
         "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_ROLES_CLAIM",
+        "RESTACT_OIDC_GROUPS_CLAIM",
         "RESTACT_OIDC_JWKS_TTL_SECS",
         "RESTACT_SECRETS_URL",
         "RESTACT_SECRETS_MOUNT",
@@ -1912,7 +1914,7 @@ fn sec_m2_oidc_banner_issuer_never_carries_a_raw_hash_in_the_userinfo() {
 fn sec_b1_oidc_banner_without_userinfo_byte_identical() {
     let stdout = oidc_boot_stdout("https://issuer.c7s.example", "http://127.0.0.1:1/jwks");
     let expected = "auth: OIDC/JWKS verification enabled (issuer 'https://issuer.c7s.example', \
-                     aud 'c7s-aud', header 'authorization', jwks 'http://127.0.0.1:1/jwks')";
+                     aud 'c7s-aud', header 'authorization', jwks 'http://127.0.0.1:1/jwks', roles claim 'roles', groups claim 'groups')";
     assert!(has_line(&stdout, expected), "expected {expected:?}; full stdout:\n{stdout}");
 }
 
