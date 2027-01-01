@@ -239,3 +239,55 @@ fn get_and_get_at_refuse_an_options_object() {
     assert_refused("obj.get('n', {})", &["get", "getManyAt"]);
     assert_refused("obj.get('n', {maxBytes: 5})", &["get", "getManyAt"]);
 }
+
+#[test]
+fn a_big_int_limit_is_refused() {
+    let _host = arm();
+    for function in FUNCTIONS {
+        assert_refused(&call(function, "maxBytes: 5n"), &[function, "maxBytes"]);
+    }
+}
+
+/// Only the refusal of unknown members looks at own members alone: a limit that the object inherits is still a limit.
+#[test]
+fn a_limit_inherited_from_a_prototype_applies() {
+    let _host = arm();
+    let values = [("a", text("abcd")), ("over", text("abcde"))];
+    set_many(pairs(&values));
+    set_page(vec![row("t/1", &values, text("t/1"))], None);
+    for source in [
+        "obj.getManyAt('p', ['a'], Object.create({maxBytes: 4}))",
+        "obj.query(Object.create({maxBytes: 4})).objects[0]",
+        "obj.querySelect(Object.assign(Object.create({maxBytes: 4}), {properties: ['a']})).objects[0]",
+    ] {
+        let got = returned(&format!("var a = {source}; return [a.properties, a.tooLarge];"));
+        assert_eq!(got, r#"[{"a":"abcd"},["over"]]"#, "{source}");
+    }
+}
+
+#[test]
+fn an_own_symbol_member_is_refused() {
+    let _host = arm();
+    let with = |members: &str| format!("Object.assign({{ {members} }}, {{[Symbol('s')]: 1}})");
+    for (source, function) in [
+        (format!("obj.getManyAt('p', ['a'], {})", with("maxBytes: 4")), "getManyAt"),
+        (format!("obj.query({})", with("")), "query"),
+        (format!("obj.querySelect({})", with("properties: ['a']")), "querySelect"),
+        (format!("composeLimited('v', 'i', {})", with("fuel: 1")), "composeLimited"),
+        (format!("llm.complete({})", with(REQUEST)), "complete"),
+    ] {
+        assert_refused(&source, &[function]);
+    }
+}
+
+#[test]
+fn get_and_get_at_look_only_at_the_argument_after_the_last() {
+    let _host = arm();
+    assert_refused("obj.get('n', function () {})", &["get", "getManyAt"]);
+    assert_refused("obj.getAt('p', 'n', function () {})", &["getAt", "getManyAt"]);
+    for source in ["obj.get('n', 1, {})", "obj.getAt('p', 'n', 1, {})"] {
+        take_calls();
+        returned(&format!("{source}; return 1;"));
+        assert_eq!(take_calls().len(), 1, "{source}");
+    }
+}
