@@ -436,6 +436,8 @@ pub(crate) struct StatementTap {
     pub(crate) url: String,
     addr: std::net::SocketAddr,
     ran: Arc<Mutex<Vec<String>>>,
+    /// Both ends of every connection so far. A new one waits for this lock.
+    links: Arc<Mutex<Vec<[std::net::TcpStream; 2]>>>,
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -449,13 +451,17 @@ impl StatementTap {
         let addr = listener.local_addr().expect("the relay's address");
         let ran = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (log, stop) = (ran.clone(), done.clone());
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let (log, kept, stop) = (ran.clone(), links.clone(), done.clone());
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
+                let mut links = kept.lock().unwrap_or_else(|e| e.into_inner());
                 let (Ok(client), Ok(server)) = (client, std::net::TcpStream::connect(&server)) else { continue };
+                links.push([client.try_clone().expect("client"), server.try_clone().expect("server")]);
+                drop(links);
                 let log = log.clone();
                 std::thread::spawn(move || {
                     let _ = Self::relay(&client, &server, &log);
@@ -464,7 +470,17 @@ impl StatementTap {
                 });
             }
         });
-        Self { url: format!("{scheme}://{user}{addr}{path}"), addr, ran, done }
+        Self { url: format!("{scheme}://{user}{addr}{path}"), addr, ran, links, done }
+    }
+
+    /// End every connection without a word. A new one is held back until the answer is dropped.
+    #[must_use]
+    pub(crate) fn cut(&self) -> MutexGuard<'_, Vec<[std::net::TcpStream; 2]>> {
+        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        for end in links.drain(..).flatten() {
+            let _ = end.shutdown(std::net::Shutdown::Both);
+        }
+        links
     }
 
     /// The statements run since the last call whose text contains `part`.

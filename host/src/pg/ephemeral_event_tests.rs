@@ -13,6 +13,7 @@ use futures_util::StreamExt as _;
 use serde_json::{json, Value};
 
 use super::events::tests::{big_bounds, conn, drain, node, scratch_nodes};
+use super::test_support::StatementTap;
 use crate::events::{Event, EventBus, MAX_TOPIC_BYTES};
 use crate::telemetry::facade::TARGET_STORE_PG;
 use crate::telemetry::test_capture::CaptureLayer;
@@ -250,6 +251,34 @@ async fn pg_a_cut_listener_misses_ephemeral_events_and_hears_the_next() {
             assert_eq!(marks(&ear.until("LATER").await), ["LATER"], "on {at}");
             assert_eq!(drain(rx, kept).await, (false, vec![kept]), "on {at}: the kept event, and no gap");
         }
+    })
+    .await;
+}
+
+/// A lost connection that the driver restores by itself: the kept event stored meanwhile arrives with no later event to
+/// bring it, and once. The ephemeral one is missed, and no gap says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_connection_the_driver_restores_still_brings_the_kept_events() {
+    scratch_nodes(2, |url| async move {
+        let line = StatementTap::new(&url);
+        let (a, b) = (node(&url, big_bounds()), node(&line.url, big_bounds()));
+        let (bus_a, bus_b) = (bus_of(&a), bus_of(&b));
+        listening(&bus_a, &[&bus_b]).await;
+        let topic = "pgeph/restored";
+        let (mut ear, mut live) = (Ear::on(&bus_b, topic), bus_b.subscribe(topic, 0).1);
+        line.take("");
+        let kept = {
+            let _down = line.cut();
+            bus_a.publish_ephemeral(topic, TYPING, &marked("MISSED"), None);
+            bus_a.publish(topic, "note", "{}").seq
+        };
+        assert!(kept > 0, "control: the other node stored it: {:?}", a.event_transport.publish_errors());
+        assert_eq!(drain(&mut live, kept).await, (false, vec![kept]), "the kept event, and no gap");
+        assert!(!line.take("LISTEN").is_empty(), "control: the node had to listen again");
+        let next = bus_a.publish(topic, "note", "{}").seq;
+        bus_a.publish_ephemeral(topic, TYPING, &marked("LATER"), None);
+        assert_eq!(drain(&mut live, next).await, (false, vec![next]), "the first one does not come twice");
+        assert_eq!(marks(&ear.until("LATER").await), ["LATER"], "the ephemeral event is missed for good");
     })
     .await;
 }
