@@ -50,7 +50,8 @@ fn cells() -> Vec<Cell> {
     let big = || ("set", format!("k {}", fill(VALUE)));
     let old = || json!({"k":"old"});
     let full = || json!({"pad": fill(PAD)});
-    let many = Value::Object((0..1022).map(|i| (format!("m{i}"), json!("1"))).collect());
+    // With `$owner`, `$policy` and the two writes a bound call makes, exactly the cap of 1024.
+    let many = Value::Object((0..1020).map(|i| (format!("m{i}"), json!("1"))).collect());
     let grow: Change = |s, _, p| poke(s, p, "more", &fill(VALUE));
     let crowd: Change = |s, _, p| (0..2).for_each(|i| poke(s, p, &format!("e{i}"), "1"));
     vec![
@@ -134,7 +135,7 @@ enum Verb {
     Http,
 }
 
-/// The native interpreter's commands for an HTTP verb. Each change is made by the native verb it composes.
+/// The native interpreter's commands for an HTTP verb. Each change is made by the native function it composes.
 const HTTP_SRC: &str = r#"function invoke(i){ var out=[]; i.split("\n").forEach(function(l){ var w=l.split(" "), r="ok"; try {
   if(w[0]==="set") obj.set(w[1],w[2]); else if(w[0]==="setat") obj.setAt(w[1],w[2],w[3]);
   else if(w[0]==="setj") obj.set(w[1],JSON.parse(w[2])); else if(w[0]==="setjat") obj.setAt(w[1],w[2],JSON.parse(w[3]));
@@ -156,7 +157,8 @@ async fn ready(
         fx.seed(&fx.p(p), json!({"k":"0"}), OPEN);
     }
     if verb == Verb::Http {
-        deploy_js(&fx, "hrun", "&http=true&compose=allow&calls=*:kid", HTTP_SRC).await;
+        let extra = format!("&http=true&compose=allow&calls={}:change", fx.p("aux"));
+        deploy_js(&fx, "hrun", &extra, HTTP_SRC).await;
     }
     if let Some(policy) = c.anchor {
         fx.seed(&fx.root, json!({}), policy);
@@ -188,6 +190,13 @@ async fn cr_a_refusal_at_commit_ends_the_call() {
     for b in backends() {
         for c in cells() {
             let (cmd, args) = &c.write;
+            // Another object's write is judged on what is stored when it is made.
+            let (fx, x, _) = ready(&b.store, false, Verb::Native, &c, None).await;
+            fx.run(&fx.p("home"), "run", &format!("mid\n{cmd}at {x} {args}")).await;
+            let at_call = fx.take_lines().pop().unwrap_or_default();
+            check(&mut bad, at_call.contains(&format!("=> ERR:{}:", c.code)), || {
+                format!("[{} {}] at the call: {:.300}", b.name, c.label, at_call)
+            });
             for (verb, atomic, foreign) in [
                 (Verb::Native, false, false),
                 (Verb::Native, true, false),
@@ -201,18 +210,11 @@ async fn cr_a_refusal_at_commit_ends_the_call() {
                 let what = format!("[{} {} {verb:?} atomic={atomic} foreign={foreign}]", b.name, c.label);
                 let js = runner.as_deref().filter(|_| verb == Verb::Http);
                 let write = |x: &str| if foreign { format!("{cmd}at {x} {args}") } else { format!("{cmd} {args}") };
-                if verb == Verb::Native {
-                    let (fx, x, _) = ready(&b.store, atomic, verb, &c, js).await;
-                    let on = if foreign { fx.p("home") } else { x.clone() };
-                    fx.run(&on, "run", &format!("mid\n{}", write(&x))).await;
-                    let at_call = fx.take_lines().pop().unwrap_or_default();
-                    assert!(at_call.contains(&format!("=> ERR:{}:", c.code)), "{what} at the call: {:.300}", at_call);
-                }
                 let (fx, x, left) = ready(&b.store, atomic, verb, &c, js).await;
                 let on = if foreign { fx.p("home") } else { x.clone() };
                 let (name, change) = match verb {
                     Verb::Native => ("run", "mid".to_string()),
-                    Verb::Http => ("hrun", format!("call {}:kid mid", fx.p("aux"))),
+                    Verb::Http => ("hrun", format!("call {}:change mid", fx.p("aux"))),
                 };
                 let r = fx.run(&on, name, &format!("set mine 1\n{}\n{change}", write(&x))).await;
                 let left = left.lock().unwrap().take();
@@ -242,7 +244,7 @@ async fn cr_a_deeper_object_deleted_since_the_call() {
         let (store, d) = (fx.st.store.clone(), deep.clone());
         fx.mid(move || store.delete_attrs(&d).map(|_| ()).expect("delete"));
         let r = fx.run(&home, "run", &format!("set mine 1\nsetat {deep} k new\nmid")).await;
-        check(&mut bad, r.is(400, "invalid-input"), || format!("[{}] {} {}", b.name, r.status, r.body));
+        check(&mut bad, r.is(422, "invalid-input"), || format!("[{}] {} {}", b.name, r.status, r.body));
         check(&mut bad, fx.members(&deep) == json!({}), || format!("[{}] created", b.name));
         check(&mut bad, fx.members(&home) == json!({"k":"0"}), || format!("[{}] home changed", b.name));
     }
@@ -281,10 +283,10 @@ async fn cr_a_composed_verb_fills_the_object() {
             let home = fx.p("home");
             fx.seed(&home, json!({"pad": fill(PAD)}), OPEN);
             let v = fill(VALUE);
-            let r = fx.run(&home, "run", &format!("set mine {v}\ncall {home}:kid set theirs {v}")).await;
+            let r = fx.run(&home, "run", &format!("set mine {v}\ncall {home}:kid set filler {v}")).await;
             check(&mut bad, r.is(413, "object-too-large"), || format!("{what}: {} {:.120}", r.status, r.body));
             let got = fx.members(&home);
-            check(&mut bad, got.get("theirs").is_some() && got.get("mine").is_none(), || {
+            check(&mut bad, got.get("filler").is_some() && got.get("mine").is_none(), || {
                 format!("{what}: stored {:?}", got.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()))
             });
         }

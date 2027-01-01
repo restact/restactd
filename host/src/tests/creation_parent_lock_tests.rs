@@ -68,12 +68,6 @@ impl By {
         }
     }
 
-    /// The write commits after the verb has returned, where a refusal is dropped and the call
-    /// still answers success.
-    fn commits_after_answering(self) -> bool {
-        matches!(self, By::Set(_) | By::Swap | By::Verb(Kind::Bound | Kind::AtomicSetAt | Kind::AtomicBound))
-    }
-
     /// Whether anything the creation writes beside the child is stored.
     fn stored_beside(self, fx: &Fx) -> bool {
         matches!(self, By::Set(_)) && fx.exists(&fx.p("beside"))
@@ -241,10 +235,9 @@ fn check_child_first(fx: &Fx, x: &str, row: &str, r: &Raced) -> Result<(), Strin
 }
 
 /// Parent first, then child: the child's creation is the one that is refused, and nothing of it is
-/// stored. A write that commits after answering says success, once it has waited for the parent.
+/// stored.
 fn check_parent_first(fx: &Fx, x: &str, row: &str, by: By, r: &Raced) -> Result<(), String> {
-    let dropped = by.commits_after_answering() && r.child == Out::Stored && r.held;
-    let refused = matches!(r.child.code(), "not-found" | "conflict") || dropped;
+    let refused = matches!(r.child.code(), "not-found" | "conflict");
     if r.parent == Out::Stored && refused && fx.exists(x) && !fx.exists(row) && !by.stored_beside(fx) {
         return Ok(());
     }
@@ -735,8 +728,7 @@ impl Depth {
         }
         if self.parent_leads {
             let r = parent_first(cf, pf, &x, &row, by);
-            let dropped = by.commits_after_answering() && r.child == Out::Stored && r.held;
-            let refused = matches!(r.child.code(), "not-found" | "forbidden") || dropped;
+            let refused = matches!(r.child.code(), "not-found" | "forbidden");
             if r.parent == Out::Stored && refused && pf.exists(&x) && !pf.exists(&row) && !by.stored_beside(pf) {
                 return Ok(());
             }

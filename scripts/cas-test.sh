@@ -1151,7 +1151,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   code "[$p] alice seeds dd/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/dd/1"
   code "[$p] alice seeds dd/1 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/1"
   deploy_props "$A" 'dd/{id}:two' action "$TWO" "$P448"
-  # A refusal at the call ends it; one the call accepted would be dropped by the commit and answer 200.
+  # A refusal at the call names the property; one at the commit does not.
   local R; R="$(curl -gs -w '\n%{http_code}' "${BH[@]}" -X POST "$B/act/dd/1:two")"
   case "$R" in *"property 'doc'"*$'\n'403) ok "[$p] bob may set editor; the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
   body  "[$p] doc did not land" '"doc":"orig"' "${AH[@]}" "$B/act/dd/1"

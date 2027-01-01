@@ -16445,8 +16445,8 @@ mod tests {
             assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
         }
         /// A write another call made first discards the atomic commit: the discard is logged, not as a
-        /// fault of the host's, the call succeeds (ADR-0046) and nothing of the write set is stored.
-        fn a_discarded_atomic_commit_is_logged_and_the_call_succeeds() {
+        /// fault of the host's, the call gets the refusal (ADR-0046) and nothing of the write set is stored.
+        fn a_discarded_atomic_commit_is_logged_and_refuses_the_call() {
             use tracing_subscriber::layer::SubscriberExt;
             let narrowed = acl_pdef("once", PropScope::Instance, Subject::Public, Subject::Public);
             let shared = acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public);
@@ -16486,7 +16486,12 @@ mod tests {
                 let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
                 tracing::callsite::rebuild_interest_cache();
                 let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None);
-                assert!(r.is_ok(), "{key}: {r:?}");
+                let refused = match &r {
+                    Err(InvokeError::TooLarge(_)) => bound_to_shared,
+                    Err(InvokeError::Forbidden(_)) => !bound_to_shared,
+                    _ => false,
+                };
+                assert!(refused, "{key}: {r:?}");
                 assert_eq!((stored("m1/1"), stored("@shared/m1/1")), before, "{key}: the write set was stored");
                 let lines: Vec<String> =
                     logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
@@ -16495,7 +16500,7 @@ mod tests {
             }
         }
         crate::tests::test_support::run_cases!(
-            a_discarded_atomic_commit_is_logged_and_the_call_succeeds,
+            a_discarded_atomic_commit_is_logged_and_refuses_the_call,
             s450_conditional_commit_rechecks_the_size_cap_on_shared_state,
             vr784_both_commit_paths_refuse_a_reserved_tombstone,
             vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer,
@@ -17004,7 +17009,7 @@ mod tests {
     fn non_atomic_commit_cases() {
         /// The non-atomic commit must not swallow a write whose governing policy cannot be resolved: the
         /// invocation reports `Unavailable` and the stored object is untouched. (A merely narrowed policy
-        /// still drops the racing write silently; only the unresolvable case is a fault.)
+        /// refuses the racing write; only the unresolvable case is a fault.)
         ///
         /// `non_atomic_commit_on_an_ownerless_unresolvable_policy_reports_unavailable`: The non-atomic commit of an ownerless object whose policy became unresolvable reports `Unavailable`
         /// and commits nothing.

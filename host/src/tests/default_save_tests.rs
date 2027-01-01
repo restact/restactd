@@ -410,10 +410,10 @@ async fn ds_a_failed_object_write_leaves_the_shared_value() {
     }
 }
 
-// ---- a row that is left out --------------------------------------------------------------------
+// ---- a row that is refused ---------------------------------------------------------------------
 
-/// The object outgrew its size limit while the call ran: its write is left out, the shared one is stored.
-async fn ds_an_object_over_the_size_limit_does_not_hold_back_the_shared_write() {
+/// The object outgrew its size limit while the call ran: the call fails and stores no shared value.
+async fn ds_an_object_over_the_size_limit_stores_neither_row() {
     for b in stores() {
         let n = b.name;
         let fx = Fx::new(&b);
@@ -421,16 +421,16 @@ async fn ds_an_object_over_the_size_limit_does_not_hold_back_the_shared_write() 
         fx.seed(&o, json!({"k":"1"}), OPEN);
         fx.arm_mid_half(&o);
         let (status, code) = fx.post(&o, "half k\nset sh new\nmid").await;
-        assert_eq!(status, StatusCode::OK, "[{n}] {code}");
+        assert_eq!((status.as_u16(), code.as_str()), (413, "object-too-large"), "[{n}]");
         assert!(fx.prop(&o, "pad").is_some(), "[{n}] control: the object grew while the call ran");
-        assert_eq!(fx.prop(&o, "k").as_deref(), Some("1"), "[{n}] the object write is left out");
-        assert_eq!(fx.prop(&fx.shared(), "sh").as_deref(), Some("new"), "[{n}] the shared write is stored");
+        assert_eq!(fx.prop(&o, "k").as_deref(), Some("1"), "[{n}] the object keeps its value");
+        assert_eq!(fx.prop(&fx.shared(), "sh"), None, "[{n}] the shared value is not stored");
         assert_eq!((fx.events(&o), fx.hooks()), (vec![], 0), "[{n}] the object did not change");
     }
 }
 
-/// The shared values outgrew the limit: theirs is left out, the object is stored and announced.
-async fn ds_shared_values_over_the_size_limit_do_not_hold_back_the_object() {
+/// The shared values outgrew the limit: the call fails, and the object is neither stored nor announced.
+async fn ds_shared_values_over_the_size_limit_store_neither_row() {
     for b in stores() {
         let n = b.name;
         let fx = Fx::new(&b);
@@ -438,11 +438,11 @@ async fn ds_shared_values_over_the_size_limit_do_not_hold_back_the_object() {
         fx.seed(&o, json!({"k":"1"}), OPEN);
         fx.arm_mid_half(&fx.shared());
         let (status, code) = fx.post(&o, "set k 2\nhalf sh\nmid").await;
-        assert_eq!(status, StatusCode::OK, "[{n}] {code}");
+        assert_eq!((status.as_u16(), code.as_str()), (413, "object-too-large"), "[{n}]");
         assert!(fx.prop(&fx.shared(), "pad").is_some(), "[{n}] control: the shared values grew while the call ran");
-        assert_eq!(fx.prop(&fx.shared(), "sh"), None, "[{n}] the shared write is left out");
-        assert_eq!(fx.prop(&o, "k").as_deref(), Some("2"), "[{n}] the object write is stored");
-        assert_eq!((fx.events(&o), fx.hooks()), (vec!["onChange".to_string()], 1), "[{n}] and announced once");
+        assert_eq!(fx.prop(&fx.shared(), "sh"), None, "[{n}] the shared value is not stored");
+        assert_eq!(fx.prop(&o, "k").as_deref(), Some("1"), "[{n}] the object keeps its value");
+        assert_eq!((fx.events(&o), fx.hooks()), (vec![], 0), "[{n}] nothing is announced");
     }
 }
 
@@ -732,8 +732,8 @@ cases! {
     default_save_shared_fails => ds_a_failed_shared_write_leaves_the_object_as_it_was,
     default_save_shared_fails_create => ds_a_failed_shared_write_creates_no_object,
     default_save_object_fails => ds_a_failed_object_write_leaves_the_shared_value,
-    default_save_object_too_large => ds_an_object_over_the_size_limit_does_not_hold_back_the_shared_write,
-    default_save_shared_too_large => ds_shared_values_over_the_size_limit_do_not_hold_back_the_object,
+    default_save_object_too_large => ds_an_object_over_the_size_limit_stores_neither_row,
+    default_save_shared_too_large => ds_shared_values_over_the_size_limit_store_neither_row,
     default_save_create_quota => ds_a_creation_over_the_quota_stores_nothing,
     default_save_create => ds_a_creation_beside_a_shared_write_counts_one_object,
     default_save_delete => ds_a_delete_beside_a_shared_write_does_both,

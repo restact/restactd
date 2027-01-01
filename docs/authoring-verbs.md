@@ -295,10 +295,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
   `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at`, `query` and `query-select` read
   committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
-  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
-  an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
-  puts is discarded silently). A write that a declared property's `final` or `acl` refuses at commit answers `409` `property-final` or `403`
-  `forbidden` instead, with or without a delete, and none of the call's held writes commit.
+  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. A
+  write that the commit refuses ends the call with the code the same write gets when it is made, with or without a delete: `403` `forbidden`,
+  `409` `property-final`, `413` `object-too-large` and so on. None of the call's held writes commit, and a held delete deletes nothing.
 - `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
   They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
@@ -388,7 +387,9 @@ A write to another object that already committed stays. At the default `conditio
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
-limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
+limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. When such a
+refusal comes only at the commit, because another call changed the object in the meantime, the verb has returned and the
+call answers with it ([Store failures at commit](http-api.md#store-failures-at-commit)). To avoid the
 refusal, read a `final` property before you write it.
 
 For a working example, [`render-html`](../examples/render-html) reads Markdown

@@ -781,8 +781,7 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
                 if created {
                     failures.push(format!("{n}: the object was created again"));
                 }
-                // A policy discard at commit: the call answers as it would without the write.
-                if got.status != StatusCode::OK {
+                if got.status != StatusCode::UNPROCESSABLE_ENTITY || !got.text.contains("invalid-input") {
                     failures.push(format!("{n}: answered {} {}", got.status, got.text));
                 }
             }
@@ -791,7 +790,7 @@ async fn a_held_write_does_not_create_a_deeper_object_deleted_since_the_call() {
     report(failures);
 }
 
-/// An isolation worker drops the same write. Its verb deletes the bound object at the call, then commits.
+/// An isolation worker refuses the same write. Its verb deletes the bound object at the call, then commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_call() {
     let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -838,14 +837,14 @@ async fn an_isolation_worker_does_not_create_a_deeper_object_deleted_since_the_c
         store.put_attrs(&path, &row).expect("seed");
         let ops = format!("set k2 v\ncall {parent}/other:wrun delat {path}");
         let got = raw(&st, "POST", &format!("/act/{path}:wrun"), Some(&who), Some("text/plain"), &ops).await;
-        assert_eq!(got.status, StatusCode::OK, "at {segments}: {}", got.text);
-        assert_eq!(got.text, "ok\nok", "at {segments}: control: both calls answered");
         let stored = store.get_attrs(&path).expect("get_attrs");
         let names = bus.subscribe(&path, 0).0.into_iter().map(|e| e.name).collect::<Vec<_>>();
         if segments == LIMIT {
+            assert_eq!((got.status, got.text.as_str()), (StatusCode::OK, "ok\nok"), "control: both calls answered");
             assert_eq!(stored.get("k2"), Some(&json!("v")), "control: the write creates the object again");
             assert_eq!(names, ["onDelete", "onCreate"], "control");
         } else {
+            assert_eq!(got.status, StatusCode::UNPROCESSABLE_ENTITY, "at {segments}: {}", got.text);
             assert!(stored.is_empty(), "at {segments}: the object was created again: {stored:?}");
             assert_eq!(names, ["onDelete"], "at {segments}");
         }

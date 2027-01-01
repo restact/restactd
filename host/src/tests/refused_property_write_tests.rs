@@ -194,6 +194,10 @@ impl Fx {
         exec.register_native_verb(&route("slow"), spec(Vec::new(), 1_000), interpreter(seen.clone()));
         // It declares nothing, so its frame starts with none of the shared state the other two declare.
         exec.register_native_verb(&route("bare"), spec(Vec::new(), 60_000), interpreter(seen.clone()));
+        // A function, for an HTTP verb may compose no action.
+        let mut change = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("alice"));
+        change.limits.wall_clock_ms = 60_000;
+        exec.register_native_verb(&route("change"), change, interpreter(seen.clone()));
         let theirs = vec![def("theirs", PropScope::Shared, false, Subject::Public)];
         // Declared one level up, so it is not the shared state of any `{id}` verb.
         exec.register_native_verb(&format!("{root}:other"), spec(theirs, 60_000), interpreter(seen.clone()));
@@ -1053,16 +1057,17 @@ async fn rp_a_shared_final_holds_for_a_verb_that_does_not_declare_it() {
     none(&bad);
 }
 
-/// A racing change to the object's own `$policy` is not a declared property's refusal: below the atomic level
-/// the write is dropped and the call still succeeds.
-async fn rp_a_policy_drop_at_commit_stays_silent() {
+/// A racing change to the object's own `$policy` is not a declared property's refusal, but it ends the call too.
+async fn rp_a_policy_refusal_at_commit_is_the_answer() {
     let mut bad = Vec::new();
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, None).await;
         let home = fx.p("home");
         fx.seed(&home, json!({"k":"0"}), OPEN);
-        let r = fx.run_as("carol", &home, "run", &[], &format!("set open 1\nshut {home}")).await;
-        check(&mut bad, r.status == StatusCode::OK, || format!("[{}] {} {}", b.name, r.status, r.body));
+        let (store, path) = (fx.st.store.clone(), home.clone());
+        fx.mid(move || poke(&store, &path, "$policy", OWNER_WRITES));
+        let r = fx.run(&home, "run", "set k 1\nmid").await;
+        check(&mut bad, r.is(403, "forbidden"), || format!("[{}] {} {}", b.name, r.status, r.body));
         let got = fx.members(&home);
         check(&mut bad, got == json!({"k":"0"}), || format!("[{}] stored {got}", b.name));
     }
@@ -1128,12 +1133,12 @@ async fn rp_a_parent_catches_a_childs_refusal_at_commit() {
     none(&bad);
 }
 
-/// A write the atomic commit drops in silence hides no other record's refusal, whichever is judged first.
-async fn rp_a_silent_drop_does_not_hide_another_refusal() {
+/// A property's refusal is the answer before an object's own, whichever record is judged first.
+async fn rp_an_objects_refusal_does_not_hide_a_propertys() {
     let mut bad = Vec::new();
     for b in backends() {
         for (dropped, refused) in [("a", "b"), ("b", "a")] {
-            // How the first record is dropped: the object's own `$policy`, or its size cap.
+            // How the first record is refused: the object's own `$policy`, or its size cap.
             for full in [false, true] {
                 for (write, want) in [
                     ("gated", Some((403, "forbidden"))),
@@ -1166,7 +1171,8 @@ async fn rp_a_silent_drop_does_not_hide_another_refusal() {
                     let r = fx.run(&fx.p("z"), "run", &ops).await;
                     let answered = match want {
                         Some((status, code)) => r.is(status, code),
-                        None => r.status == StatusCode::OK,
+                        None if full => r.is(413, "object-too-large"),
+                        None => r.is(403, "forbidden"),
                     };
                     check(&mut bad, answered, || format!("{what}: {} {}", r.status, r.body));
                     let dropped_stored = fx.members(&x).get("note").is_some();
@@ -1620,9 +1626,9 @@ cases! {
     refused_property_write_at_commit => rp_a_declared_refusal_found_at_commit_ends_the_call,
     refused_property_write_names_itself => rp_a_call_cannot_admit_itself_by_writing_the_named_property,
     refused_property_write_shared_undeclared => rp_a_shared_final_holds_for_a_verb_that_does_not_declare_it,
-    refused_property_write_at_commit_policy_is_silent => rp_a_policy_drop_at_commit_stays_silent,
+    refused_property_write_at_commit_policy_refuses => rp_a_policy_refusal_at_commit_is_the_answer,
     refused_property_write_at_commit_caught => rp_a_parent_catches_a_childs_refusal_at_commit,
-    refused_property_write_at_commit_behind_a_drop => rp_a_silent_drop_does_not_hide_another_refusal,
+    refused_property_write_at_commit_before_an_objects => rp_an_objects_refusal_does_not_hide_a_propertys,
     refused_property_write_at_commit_one_rule => rp_a_scope_change_inside_the_commit_is_not_a_silent_drop,
     refused_property_write_at_commit_delete => rp_a_delete_beside_a_refused_shared_write_does_nothing,
     refused_property_write_delete_answers_first => rp_a_refused_delete_answers_before_a_refused_shared_write,

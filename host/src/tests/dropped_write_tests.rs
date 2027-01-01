@@ -295,10 +295,9 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Status of the invocation whose write the object's `$policy` dropped. Both modes answer 200: the
-/// drop is not reported to the caller. Pinned so a change to that is a deliberate one.
+/// Status of the invocation whose write the object's `$policy` refused at the commit: the caller learns of it.
 fn assert_dropped_status(case: &str, status: StatusCode) {
-    assert_eq!(status, StatusCode::OK, "{case}: a commit-time drop is silent to the caller");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{case}: a refusal at the commit is the call's answer");
 }
 
 /// The live control: an admitted write is stamped by its writer, published and hooked.
@@ -474,9 +473,9 @@ async fn r5_atomic_a_creating_write_refused_at_commit_leaves_no_object() {
 
 // ---- restact#947: a store failure AT COMMIT fails the invocation ---------------------------
 //
-// The cells above cover a write the host REFUSES at commit (policy, `final`): silent by design.
-// A store fault is different: the write was admitted and did not happen, so the caller must not
-// see success. Best-effort commits answer 503 `unavailable`, and leave no provenance stamp, no
+// The cells above cover a write the host REFUSES at commit (policy, `final`).
+// A store fault is different: the write was admitted and did not happen, which the caller must
+// learn too. Conditional commits answer 503 `unavailable`, and leave no provenance stamp, no
 // change event and no hook run. The atomic commit answers 503 too and stores nothing of the set. Each cell first runs the same verb unfaulted (a live
 // control: the write lands) so a broken hold or a renamed route fails loudly.
 

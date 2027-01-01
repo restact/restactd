@@ -78,12 +78,16 @@ pub(super) fn named_lists<'a>(row: &Attrs, written: &'a HashSet<String>, values:
     lists
 }
 
-/// Whether a bound commit now meets a member list among the object's `written` names, so that its writes are
-/// dropped. Logged.
-pub(super) fn drops(object_path: &str, row: &Attrs, written: &HashSet<String>, values: &Attrs) -> bool {
+/// Refuses a bound commit that now meets a member list among the object's `written` names. Logged.
+pub(super) fn at_commit(
+    object_path: &str,
+    row: &Attrs,
+    written: &HashSet<String>,
+    values: &Attrs,
+) -> Result<(), InvokeError> {
     let lists = named_lists(row, written, values);
     if lists.is_empty() {
-        return false;
+        return Ok(());
     }
     let names = lists.into_iter().map(|n| crate::egress::escape_field(n).to_string()).collect::<Vec<_>>().join(", ");
     let object_path_esc = crate::egress::escape_field(object_path);
@@ -92,7 +96,7 @@ pub(super) fn drops(object_path: &str, row: &Attrs, written: &HashSet<String>, v
         "warning: dropped racing writes to '{}' (now a member list its `$policy` names: {names})",
         object_path_esc
     );
-    true
+    Err(InvokeError::Forbidden(format!("the object's `$policy` names a member list among: {names}")))
 }
 
 #[cfg(test)]
