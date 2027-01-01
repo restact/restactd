@@ -51,6 +51,8 @@ impl From<PassError> for InvokeError {
 pub(super) enum Keep {
     /// Returns them, refusing past [`MAX_INHERITED_PARSED_BYTES`].
     Bounded,
+    /// As `Bounded`, with this much of the bound left.
+    Within(usize),
     /// Returns them all, and counts none: a listing or query row, the one value a bound verb asks for, or
     /// names alone.
     Unbounded,
@@ -394,8 +396,12 @@ impl ExecCtx {
             }
             gate = None;
         }
-        let bound = if keep == Keep::Bounded { value_bound() } else { usize::MAX };
-        let size_of = |v: &Value| if keep == Keep::Bounded { crate::strict_json::parsed_size(v) } else { 0 };
+        let bound = match keep {
+            Keep::Bounded => value_bound(),
+            Keep::Within(left) => left,
+            Keep::Unbounded => usize::MAX,
+        };
+        let size_of = |v: &Value| if keep == Keep::Unbounded { 0 } else { crate::strict_json::parsed_size(v) };
         // A member the answer does not list keeps its name and holder, never its value.
         let kept = |name: &str, v: &Value| if project.lists(name) { project.keep_value(v) } else { Value::Null };
         let possible = if self.policy_inheritance { EVERY } else { UNANCHORED };
@@ -555,9 +561,22 @@ impl ExecCtx {
             let (mut stored, mut written) = (None, None);
             // For a buffered ancestor, asked once whatever the names: its own gate, and the stored row.
             let (mut holder_gate, looked) = (None, std::cell::Cell::new(false));
+            if let Some(buf) = buffered {
+                let differed = buf.found_different();
+                let mut of_buffer = buf.copy(&ancestor);
+                of_buffer.same = Some(&looked);
+                let open = wanted.iter().zip(&slots).filter(|(_, s)| s.covered() != possible);
+                of_buffer.compare_ahead(self, open.map(|(rule, _)| (rule.name(), Some(*rule))))?;
+                if !differed && buf.found_different() {
+                    return Ok(None);
+                }
+            }
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 if slot.covered() == possible {
                     continue;
+                }
+                if buffered.is_some() && until.is_some_and(|at| std::time::Instant::now() >= at) {
+                    return Err(PassError::Failed(InvokeError::Timeout));
                 }
                 let mut from_buffer = buffered.is_some();
                 // Whether the stored record is judged with the frame's writes on it.

@@ -2216,6 +2216,14 @@ struct BoundRead {
     looked: std::cell::Cell<bool>,
 }
 
+/// Where `get` of a name the frame's copy does not stand for takes its answer.
+enum AnsweredFrom {
+    Nothing,
+    Store,
+    /// The copy, with what shows in place of a value it does not hold resolved again.
+    Copy,
+}
+
 /// [`Copied`], with what the object's policy said and read.
 #[derive(Default)]
 struct CopiedOf {
@@ -2430,7 +2438,7 @@ struct LoadedCopy<'a> {
     noted: u64,
     /// The bound object, for its swaps and the shared record it loaded.
     bound: Option<&'a ObjData>,
-    /// For a read of several names: set once the stored row was found the same, so it is read for one of them.
+    /// For a read of several names: set once the stored row was compared, so it is read once for them all.
     same: Option<&'a std::cell::Cell<bool>>,
 }
 
@@ -2452,10 +2460,7 @@ impl LoadedCopy<'_> {
         admitted: Option<&Principal>,
         row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<bool, InvokeError> {
-        // What the call wrote, and the own names of an object it deleted, are not the store's to answer.
-        let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
-        let own =
-            !shared && (self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone());
+        let own = !shared && self.own(ctx, name);
         if !own {
             self.compare(ctx, name, by, shared, admitted, row)?;
         } else if self.bound.is_none() {
@@ -2470,9 +2475,45 @@ impl LoadedCopy<'_> {
         Ok(!redeclared && !self.differs(ctx, name))
     }
 
+    /// What the call wrote, and the own names of an object it deleted, are not the store's to answer.
+    fn own(&self, ctx: &ExecCtx, name: &str) -> bool {
+        let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
+        self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone()
+    }
+
+    /// Whether the rule of `name`, `by` or at the object, reads by `prop:` a name the call wrote, which has the
+    /// stored row compared again.
+    fn reads_written(&self, ctx: &ExecCtx, name: &str, by: Option<&PropertyRule>) -> bool {
+        if !self.written {
+            return false;
+        }
+        let written = |rule: &PropertyRule| rule.read_prop_names().any(|p| self.wrote_name(p));
+        by.is_some_and(written) || ctx.registry.resolve_property(self.path, name).is_some_and(|r| written(&r))
+    }
+
+    /// For a read of several names, before the first is answered: a comparison one of them has made again is made
+    /// for them all, so that they answer from one version. A first comparison needs no call here.
+    fn compare_ahead<'n>(
+        &self,
+        ctx: &ExecCtx,
+        names: impl IntoIterator<Item = (&'n str, Option<&'n PropertyRule>)>,
+    ) -> std::result::Result<(), InvokeError> {
+        if self.compared.get().is_none() {
+            return Ok(());
+        }
+        for (name, by) in names {
+            // A written `shared` value is still compared for.
+            let shared = || ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
+            if (shared() || !self.own(ctx, name)) && self.reads_written(ctx, name, by) && !self.differs(ctx, name) {
+                return self.compare(ctx, name, by, false, None, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the store for the copy: until a comparison is kept, and again where the rule of `name` reads by `prop:`
-    /// a name the call wrote. A bound object the call did not write to is compared only once its policy let the
-    /// caller read, and not where nothing above it has a say.
+    /// a name the call wrote; a read of several names reads the row once. A bound object the call did not write to
+    /// is compared only once its policy let the caller read, and not where nothing above it has a say.
     fn compare(
         &self,
         ctx: &ExecCtx,
@@ -2482,9 +2523,7 @@ impl LoadedCopy<'_> {
         admitted: Option<&Principal>,
         row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<(), InvokeError> {
-        let here = self.written.then(|| ctx.registry.resolve_property(self.path, name)).flatten();
-        let mut rules = [by, here.as_ref()].into_iter().flatten();
-        let again = self.written && rules.any(|r| r.read_prop_names().any(|p| self.wrote_name(p)));
+        let again = self.reads_written(ctx, name, by);
         let shared_copy = self.bound.filter(|_| shared);
         if self.compared.get().is_some() && shared_copy.is_none_or(|d| d.shared_differs.get().is_some()) && !again {
             return Ok(());
@@ -2497,13 +2536,13 @@ impl LoadedCopy<'_> {
         }
         // A read the object refused keeps a difference it finds, never that all is the same.
         let settles = |now: &Compared| admitted.is_some() || !now.all_same();
-        // Nothing kept and `same` set: this read of several already found the row as the copy has it.
-        let looked = self.compared.get().is_none() && self.same.is_some_and(std::cell::Cell::get);
+        let looked = self.same.is_some_and(std::cell::Cell::get);
         if !looked && (self.compared.get().is_none() || (again && !self.differs(ctx, name))) {
             let now = ctx.compare_stored(self.path, self.row, row)?;
             if settles(&now) {
                 Compared::keep(self.compared, now);
-            } else if let Some(same) = self.same {
+            }
+            if let Some(same) = self.same {
                 same.set(true);
             }
         }
@@ -4766,17 +4805,29 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
+        match self.get_from_copy(&name, several)? {
+            Some(found) => Ok(found),
+            None => self.get_from_store(&name),
+        }
+    }
+
+    /// What the frame's copy answers `get` of `name` with; `None` where it does not stand for the name.
+    fn get_from_copy(
+        &mut self,
+        name: &str,
+        several: Option<&BoundRead>,
+    ) -> std::result::Result<Option<Option<serde_json::Value>>, InvokeError> {
         // A shared value that is not in the frame's copy is the store's to answer. A write of one loads the record.
         let from_store = self.data.as_ref().is_some_and(|d| {
-            let rule = self.ctx.registry.resolve_property(&d.object_path, &name);
+            let rule = self.ctx.registry.resolve_property(&d.object_path, name);
             rule.is_some_and(|r| r.shared_path().is_some_and(|home| home != d.def_path || !d.shared_loaded))
         });
         if from_store {
-            return self.get_from_store(&name);
+            return Ok(None);
         }
         let CopiedOf { found, seen, admitted, row } = match several {
-            None => self.copy_value(&name, true)?,
-            Some(read) if read.admitted => self.read_copy(&name, Some(&read.inherited), None)?,
+            None => self.copy_value(name, true)?,
+            Some(read) if read.admitted => self.read_copy(name, Some(&read.inherited), None)?,
             Some(_) => CopiedOf::default(),
         };
         let admitted = admitted.then_some(&self.principal);
@@ -4784,15 +4835,15 @@ impl HostState {
             Some(d) => {
                 let mut copy = d.copy();
                 copy.same = several.map(|read| &read.looked);
-                copy.answers(&self.ctx, &name, None, seen.is_some(), admitted, row)?
+                copy.answers(&self.ctx, name, None, seen.is_some(), admitted, row)?
             }
             None => true,
         };
         if !stands {
-            return self.get_from_store(&name);
+            return Ok(None);
         }
-        self.note_seen(&name, seen);
-        Ok(found)
+        self.note_seen(name, seen);
+        Ok(Some(found))
     }
 
     /// `get` of a name the frame's copy does not answer for: what the call wrote, and what an object nobody has
@@ -4803,32 +4854,92 @@ impl HostState {
         settle_read(&registry, |turn| {
             let Some(d) = self.data.as_ref() else { return Ok(None) };
             let path = d.object_path.clone();
-            let rule = registry.resolve_property(&path, name);
-            let shared = rule.as_ref().is_some_and(|r| r.is_shared());
-            let wrote = d.wrote_as_kept(name, rule.as_ref()) || !shared && d.swapped.contains(name);
-            // A deleted object's own names read as absent; a `shared` one is not the object's.
-            if d.deleted && !shared && !wrote {
-                return Ok(None);
-            }
-            // Until the object is stored, the copy says what an instance name it never had shows.
-            let creating = !wrote && !shared && !d.deleted && d.pending_create && self.ctx.is_absent(&path)?;
-            let (found, seen) = if !wrote && !creating {
-                self.get_at_seen(&path, name, true, turn)?
-            } else {
-                // What shows in place of a value the call removed, or never had, is resolved again.
-                if !shared && !d.instance_attrs.contains_key(name) {
-                    #[cfg(test)]
-                    data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
-                    self.forget_inherited();
+            let (found, seen) = match self.answered_from(name, &mut None)? {
+                AnsweredFrom::Nothing => return Ok(None),
+                AnsweredFrom::Store => self.get_at_seen(&path, name, true, turn)?,
+                AnsweredFrom::Copy => {
+                    self.forget_replaced(&[name]);
+                    let CopiedOf { found, seen, .. } = self.copy_value(name, false)?;
+                    (found, seen)
                 }
-                let CopiedOf { found, seen, .. } = self.copy_value(name, false)?;
-                (found, seen)
             };
             turn.check_read(&path, name);
             if !turn.changed() {
                 self.note_seen(name, seen);
             }
             Ok(found)
+        })
+    }
+
+    /// Where `get` of a name the copy does not stand for takes its answer. `absent` keeps the one look at whether
+    /// the object is stored.
+    fn answered_from(&self, name: &str, absent: &mut Option<bool>) -> std::result::Result<AnsweredFrom, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(AnsweredFrom::Nothing) };
+        let rule = self.ctx.registry.resolve_property(&d.object_path, name);
+        let shared = rule.as_ref().is_some_and(|r| r.is_shared());
+        if d.wrote_as_kept(name, rule.as_ref()) || !shared && d.swapped.contains(name) {
+            return Ok(AnsweredFrom::Copy);
+        }
+        // A deleted object's own names read as absent; a `shared` one is not the object's.
+        if d.deleted && !shared {
+            return Ok(AnsweredFrom::Nothing);
+        }
+        // Until the object is stored, the copy says what an instance name it never had shows.
+        let creating = !shared
+            && !d.deleted
+            && d.pending_create
+            && match *absent {
+                Some(absent) => absent,
+                None => *absent.insert(self.ctx.is_absent(&d.object_path)?),
+            };
+        Ok(if creating { AnsweredFrom::Copy } else { AnsweredFrom::Store })
+    }
+
+    /// What shows in place of a value the call removed, or never had, is resolved again.
+    fn forget_replaced(&mut self, names: &[&str]) {
+        let Some(d) = self.data.as_ref() else { return };
+        let replaced = |name: &&&str| {
+            let shared = || self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared());
+            !d.instance_attrs.contains_key(**name) && !shared()
+        };
+        let replaced: Vec<&str> = names.iter().filter(replaced).copied().collect();
+        if replaced.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        for name in &replaced {
+            data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, name);
+        }
+        self.forget_inherited();
+    }
+
+    /// [`get_from_store`](Self::get_from_store) for several names the copy answers when resolved again, with one
+    /// resolve for them all.
+    fn get_again_from_copy<'n>(
+        &mut self,
+        path: &str,
+        names: &[&'n str],
+    ) -> std::result::Result<Vec<(&'n str, serde_json::Value)>, InvokeError> {
+        let registry = self.ctx.registry.clone();
+        settle_read(&registry, |turn| {
+            self.forget_replaced(names);
+            let read = self.resolve_bound(names)?;
+            let mut out = Vec::new();
+            for &name in names {
+                if self.wall.expired() {
+                    return Err(InvokeError::Timeout);
+                }
+                let CopiedOf { found, seen, .. } = match read.admitted {
+                    true => self.read_copy(name, Some(&read.inherited), None)?,
+                    false => CopiedOf::default(),
+                };
+                turn.check_read(path, name);
+                if !turn.changed() {
+                    self.note_seen(name, seen);
+                }
+                out.extend(found.map(|value| (name, value)));
+            }
+            Ok(out)
         })
     }
 
@@ -4972,29 +5083,61 @@ impl HostState {
     }
 
     /// The names of the bound object that `get` answers, each as it does. Their counted values are bounded as they
-    /// are collected.
-    fn get_many_bound(
+    /// are collected. Returns what was counted, and the names that are the store's to answer.
+    fn get_many_bound<'n>(
         &mut self,
         path: &str,
-        names: &[&str],
+        names: &[&'n str],
         given: &mut BTreeMap<String, data::Given>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<(data::Counted, Vec<&'n str>), InvokeError> {
+        let mut counted = data::Counted::default();
+        let (mut again, mut stored) = (Vec::new(), Vec::new());
         if names.is_empty() {
-            return Ok(());
+            return Ok((counted, stored));
         }
         let read = self.resolve_bound(names)?;
-        let mut counted = data::Counted::default();
+        if let Some(d) = self.data.as_ref() {
+            let mut copy = d.copy();
+            copy.same = Some(&read.looked);
+            copy.compare_ahead(&self.ctx, names.iter().map(|&name| (name, None)))?;
+        }
+        let mut absent = None;
         for &name in names {
-            if self.wall.deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            if self.wall.expired() {
                 return Err(InvokeError::Timeout);
             }
-            let Some(value) = self.get_value_in(name.to_string(), Some(&read))? else { continue };
-            let shared = self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
-            let stored_here = self.data.as_ref().is_some_and(|d| d.instance_attrs.contains_key(name));
-            let value = data::Given { value, counted: shared || !stored_here };
-            counted.add(&value)?;
-            given.insert(name.to_string(), value);
+            match self.get_from_copy(name, Some(&read))? {
+                Some(Some(value)) => self.give_bound(path, name, value, &mut counted, given)?,
+                Some(None) => {}
+                None => match self.answered_from(name, &mut absent)? {
+                    AnsweredFrom::Copy => again.push(name),
+                    AnsweredFrom::Store => stored.push(name),
+                    AnsweredFrom::Nothing => {}
+                },
+            }
         }
+        if !again.is_empty() {
+            for (name, value) in self.get_again_from_copy(path, &again)? {
+                self.give_bound(path, name, value, &mut counted, given)?;
+            }
+        }
+        Ok((counted, stored))
+    }
+
+    /// Adds the `value` the frame's copy gave for `name`.
+    fn give_bound(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        counted: &mut data::Counted,
+        given: &mut BTreeMap<String, data::Given>,
+    ) -> std::result::Result<(), InvokeError> {
+        let shared = self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        let stored_here = self.data.as_ref().is_some_and(|d| d.instance_attrs.contains_key(name));
+        let value = data::Given { value, counted: shared || !stored_here };
+        counted.add(&value)?;
+        given.insert(name.to_string(), value);
         Ok(())
     }
 
@@ -5329,6 +5472,8 @@ impl HostState {
         }
         let mut given = BTreeMap::new();
         let mut stored: Vec<&str> = Vec::new();
+        // The stored names that are read as `get` reads them, and what the copy's values already count.
+        let (mut as_get, mut counted) = (Vec::new(), data::Counted::default());
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             let mut absent = None;
             let mut buffered = Vec::new();
@@ -5338,13 +5483,15 @@ impl HostState {
                     false => stored.push(name),
                 }
             }
-            self.get_many_bound(&path, &buffered, &mut given)?;
+            (counted, as_get) = self.get_many_bound(&path, &buffered, &mut given)?;
+            stored.extend(&as_get);
         } else {
             stored = names.iter().map(String::as_str).collect();
         }
         if !stored.is_empty() {
             let registry = self.ctx.registry.clone();
-            let (found, seen) = settle_read(&registry, |turn| self.get_many_seen(&path, &stored, turn))?;
+            let (found, seen) =
+                settle_read(&registry, |turn| self.get_many_seen(&path, &stored, &as_get, &counted, turn))?;
             for (name, value) in seen {
                 self.note_seen(&name, Some(value));
             }
@@ -5354,12 +5501,21 @@ impl HostState {
         Ok(given.into_iter().map(|(name, g)| (name, g.value)).collect())
     }
 
-    /// [`get_at_seen`](Self::get_at_seen) for several names, as one attempt under the caller's `turn`.
-    fn get_many_seen(&self, path: &str, names: &[&str], turn: &Turn<'_>) -> std::result::Result<ManySeen, InvokeError> {
+    /// [`get_at_seen`](Self::get_at_seen) for several names, as one attempt under the caller's `turn`. `as_get` are
+    /// those of `names` that `get` reads from the store, and `counted` what the call already counts.
+    fn get_many_seen(
+        &self,
+        path: &str,
+        names: &[&str],
+        as_get: &[&str],
+        counted: &data::Counted,
+        turn: &Turn<'_>,
+    ) -> std::result::Result<ManySeen, InvokeError> {
         let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
         let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
         let until = self.wall.deadline;
         let mut given = Vec::new();
+        let mut counted = *counted;
         let mut stored = names.to_vec();
         // As in `get_at_seen`: an instance name of a buffered path reads through the buffer.
         if let Some(buf) = held.foreign.get(path) {
@@ -5377,14 +5533,20 @@ impl HostState {
                     &buf.attrs,
                     pending,
                     held,
-                    data::Shared::Records(&[]),
+                    data::Shared::Records(&[], counted),
                     &mut |_, _, _| (),
                     until,
                 );
                 buffered.iter().for_each(|name| turn.check_read(path, name));
                 let (mut answering, mut gate, mut absent) = (Vec::new(), None, None);
                 let looked = std::cell::Cell::new(false);
+                let mut copy = buf.copy(path);
+                copy.same = Some(&looked);
+                copy.compare_ahead(&self.ctx, buffered.iter().map(|&name| (name, None)))?;
                 for (place, name) in buffered.iter().enumerate() {
+                    if self.wall.expired() {
+                        return Err(InvokeError::Timeout);
+                    }
                     // A written name answers from the buffer whatever is stored, so nothing is asked for it.
                     let mut admitted = !buf.wrote.contains(*name) && buf.compared.get().is_none();
                     if admitted && !found.as_ref().is_ok_and(|f| f.get(place).is_some_and(Option::is_some)) {
@@ -5398,8 +5560,6 @@ impl HostState {
                     }
                     let admitted = admitted.then_some(&self.principal);
                     // Judged first, then asked. A held creation with nothing stored there answers all the same.
-                    let mut copy = buf.copy(path);
-                    copy.same = Some(&looked);
                     let mut answers = copy.answers(&self.ctx, name, None, false, admitted, None)?;
                     if !answers && pending {
                         answers = match absent {
@@ -5419,6 +5579,7 @@ impl HostState {
                         if let (Some(name), Some(value)) =
                             (buffered.get(place), found.get_mut(place).and_then(Option::take))
                         {
+                            counted.add(&value)?;
                             given.push((name.to_string(), value));
                         }
                     }
@@ -5432,9 +5593,29 @@ impl HostState {
                     seen.push((name.to_string(), value.cloned()));
                 }
             };
-            let views = |row: crate::store::Attrs| self.judged_views(path, &stored, row, false);
-            let found =
-                self.ctx.object_get_many_noted(path, &stored, &self.principal, held, &mut note, turn, until, views)?;
+            let as_get: BTreeSet<&str> = as_get.iter().copied().collect();
+            let views = |row: crate::store::Attrs| {
+                let (got, plain): (Vec<&str>, Vec<&str>) = stored.iter().partition(|name| as_get.contains(*name));
+                if got.is_empty() {
+                    return self.judged_views(path, &plain, row, false);
+                }
+                let mut views = self.judged_views(path, &got, row.clone(), true)?;
+                if !plain.is_empty() {
+                    views.extend(self.judged_views(path, &plain, row, false)?);
+                }
+                Ok(views)
+            };
+            let found = self.ctx.object_get_many_noted(
+                path,
+                &stored,
+                &self.principal,
+                held,
+                &mut note,
+                turn,
+                until,
+                counted,
+                views,
+            )?;
             given.extend(found.into_iter().map(|(name, value)| (name.to_string(), value)));
         }
         Ok((given, seen))

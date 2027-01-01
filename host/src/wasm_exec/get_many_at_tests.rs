@@ -1408,6 +1408,47 @@ fn a_save_during_a_read_by_a_written_prop_name_gives_one_version(stores: Stores)
     }
 }
 
+/// A comparison kept from a `get-at` before another writer's save: the names that answer without reading by the
+/// written name, and those that do, are of one version.
+fn a_kept_comparison_and_a_later_save_give_one_version(stores: Stores) {
+    for held in [false, true] {
+        let mut props: Vec<PropertyDef> = numbered(SEVERAL).iter().map(|n| by_editor(n, held)).collect();
+        props.push(prop("a", PropScope::Instance, held, Subject::Public, None));
+        let r = rig_at(stores(), props, true);
+        let target = if held { r.root.clone() } else { format!("{}/x", r.root) };
+        let path = if held { format!("{}/a/leaf", r.root) } else { target.clone() };
+        if held {
+            r.public(&path, &[]);
+        }
+        let version = |value: &str| {
+            let mut next = versioned("bob", value);
+            next.insert("a".into(), json!(value));
+            next
+        };
+        r.put(&target, &version("v1"));
+        let bound = format!("{}/w", r.root);
+        r.public(&bound, &[]);
+        let ran = Arc::new(AtomicBool::new(false));
+        let (done, writer, t, p, next) = (ran.clone(), r.store.clone(), target, path, version("v2"));
+        r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+            ctx.set_at(&t, "editor", "bob")?;
+            assert_eq!(ctx.get_at(&p, "a")?.as_deref(), Some("v1"));
+            writer.put_attrs(&t, &next).expect("another writer's save");
+            let mut names = numbered(SEVERAL);
+            names.push("a".into());
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let got = ctx.get_many_at(&p, &names)?;
+            assert_eq!(got.len(), names.len(), "held {held}: {got:?}");
+            let versions: std::collections::BTreeSet<String> = got.iter().map(|(_, v)| v.to_string()).collect();
+            assert_eq!(versions.len(), 1, "held {held}: values of two versions: {got:?}");
+            done.store(true, SeqCst);
+            Ok(())
+        });
+        r.call(&format!("{bound}:go"), &principal("bob")).unwrap_or_else(|e| panic!("held {held}: {e:?}"));
+        assert!(ran.load(SeqCst));
+    }
+}
+
 /// The wall is looked at between two names that a held object answers.
 fn the_wall_ends_the_read_of_a_held_objects_names(stores: Stores) {
     const WALL: Duration = Duration::from_secs(2);
@@ -1793,6 +1834,9 @@ local! {
         a_save_during_a_read_by_a_written_prop_name_gives_one_version_mem, a_save_during_a_read_by_a_written_prop_name_gives_one_version_fs;
     the_wall_ends_the_read_of_a_held_objects_names =>
         the_wall_ends_the_read_of_a_held_objects_names_mem, the_wall_ends_the_read_of_a_held_objects_names_fs;
+    a_kept_comparison_and_a_later_save_give_one_version =>
+        a_kept_comparison_and_a_later_save_give_one_version_mem,
+        a_kept_comparison_and_a_later_save_give_one_version_fs;
     removed_names_of_a_changed_object_are_resolved_once =>
         removed_names_of_a_changed_object_are_resolved_once_mem, removed_names_of_a_changed_object_are_resolved_once_fs;
     a_removed_and_an_unwritten_inherited_name_cost_two_walks =>
@@ -1956,6 +2000,7 @@ mod pg {
         a_written_prop_name_compares_a_holder_once(&store);
         a_save_during_a_read_by_a_written_prop_name_gives_one_version(&store);
         the_wall_ends_the_read_of_a_held_objects_names(&store);
+        a_kept_comparison_and_a_later_save_give_one_version(&store);
     }
 
     #[test]

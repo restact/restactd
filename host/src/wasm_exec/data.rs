@@ -86,7 +86,7 @@ fn too_large_together() -> InvokeError {
 }
 
 /// The counted values of one `get-many-at` so far, refused once they are too large together.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct Counted(usize);
 
 impl Counted {
@@ -115,11 +115,12 @@ const UNLOCKED_TRIES: usize = 3;
 /// Each asked name's rule at the object, resolved once for a read of several; none for a reserved name.
 pub(super) type Rules<'n> = HashMap<&'n str, Option<PropertyRule>>;
 
-/// The `shared` values a read of several may return. Past the bound on them they are dropped, and only that they
-/// were is kept (ADR-0237 D6).
+/// The `shared` values a read of several may return, each moved out where it is given. Past the bound on what the
+/// call counts they are dropped, and only that they were is kept (ADR-0237 D6).
 #[derive(Default)]
 pub(super) struct Kept<'n> {
-    values: HashMap<&'n str, serde_json::Value>,
+    values: std::cell::RefCell<HashMap<&'n str, serde_json::Value>>,
+    /// What the call counts so far: what it held before the load, and each value taken.
     bytes: usize,
 }
 
@@ -129,12 +130,12 @@ impl<'n> Kept<'n> {
             let Some(value) = record.get(name) else { continue };
             self.bytes = self.bytes.saturating_add(crate::strict_json::parsed_size(value));
             if self.over() {
-                self.values.clear();
+                self.values.get_mut().clear();
             } else {
-                self.values.insert(name, value.clone());
+                self.values.get_mut().insert(name, value.clone());
             }
             #[cfg(test)]
-            inherit_test_hooks::shared_kept(self.values.values());
+            inherit_test_hooks::shared_kept(self.values.get_mut().values());
         }
     }
 
@@ -143,11 +144,23 @@ impl<'n> Kept<'n> {
     }
 }
 
-/// Where a judgement of names finds `shared` values: the records read, or of several records the values kept.
+/// Where a judgement of names finds `shared` values: the records read, with what the call counts already, or of
+/// several records the values kept.
 #[derive(Clone, Copy)]
 pub(super) enum Shared<'a, 'n> {
-    Records(&'a [(String, crate::store::Attrs)]),
+    Records(&'a [(String, crate::store::Attrs)], Counted),
     Kept(&'a Kept<'n>),
+}
+
+impl Shared<'_, '_> {
+    /// What is left of the bound for the inherited values: one bound covers them and the `shared` ones.
+    fn left(self) -> usize {
+        let counted = match self {
+            Self::Records(_, counted) => counted.0,
+            Self::Kept(kept) => kept.bytes,
+        };
+        value_bound().saturating_sub(counted)
+    }
 }
 
 /// A read of several names of one object, as each attempt at loading it needs it.
@@ -156,6 +169,8 @@ struct ManyAsk<'a, 'n> {
     principal: &'a Principal,
     rules: Rules<'n>,
     until: Option<std::time::Instant>,
+    /// What the call counts before this read.
+    counted: Counted,
     /// From the stored row, what each name is judged by and whether the call is creating the object.
     views: &'a dyn Fn(crate::store::Attrs) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError>,
 }
@@ -186,7 +201,7 @@ impl<'n> ManyAsk<'_, 'n> {
         Ok(ManyLoad {
             wanted: self.wanted(&views),
             views,
-            kept: Kept::default(),
+            kept: Kept { bytes: self.counted.0, ..Kept::default() },
             #[cfg(test)]
             _row: held,
         })
@@ -4801,7 +4816,7 @@ impl ExecCtx {
         read: Option<&(String, crate::store::Attrs)>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let read = Shared::Records(read.map_or(&[][..], std::slice::from_ref));
+        let read = Shared::Records(read.map_or(&[][..], std::slice::from_ref), Counted::default());
         let rule = self.registry.resolve_property(path, name).filter(|_| !is_reserved_property(name));
         let rules = [rule.as_ref()];
         let mut note = |_: &str, home: &str, value: Option<&serde_json::Value>| note(home, value);
@@ -4851,8 +4866,9 @@ impl ExecCtx {
         let key = format!("@shared/{home}");
         let records = match read {
             Shared::Kept(kept) if kept.over() => return Err(PassError::TooLarge),
-            Shared::Kept(kept) => return Ok(kept.values.get(name).cloned()),
-            Shared::Records(records) => records,
+            // A judgement asks for each name once.
+            Shared::Kept(kept) => return Ok(kept.values.borrow_mut().remove(name)),
+            Shared::Records(records, _) => records,
         };
         if let Some((_, record)) = records.iter().find(|(read, _)| *read == key) {
             return Ok(record.get(name).cloned());
@@ -4912,7 +4928,7 @@ impl ExecCtx {
                 path,
                 principal,
                 held,
-                keep: Keep::Bounded,
+                keep: Keep::Within(read.left()),
                 project: Projection::All,
                 gate: Some(&*judged),
                 defaults: Some((attrs, &owner)),
@@ -4940,9 +4956,8 @@ impl ExecCtx {
                 continue;
             }
             // `shared` state is single-valued component-private state on the DEFINITION object, not part
-            // of the concrete object's data; it is gated by its own per-property ACLs. restact#284 F2: a
-            // read THROUGH an object path also needs that object's own read grant — the ACLs only
-            // narrow, so they cannot be a way around a read-denied object.
+            // of the concrete object's data. It is gated by its own per-property ACLs, and a shared read also
+            // needs the object's own read grant.
             let shared = rule.and_then(|rule| rule.shared_path().map(|home| (rule, home)));
             if shared.is_some_and(|(rule, _)| !rule.admits_read(principal, &owner, attrs)) {
                 continue;
@@ -5077,17 +5092,18 @@ impl ExecCtx {
         note: &mut dyn FnMut(&str, &str, Option<&serde_json::Value>),
         turn: &Turn<'_>,
         until: Option<std::time::Instant>,
+        counted: Counted,
         views: impl Fn(crate::store::Attrs) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError>,
     ) -> std::result::Result<Vec<(&'n str, Given)>, InvokeError> {
         if !may_be_bound(path) {
             return Ok(Vec::new());
         }
-        let ask = ManyAsk { path, principal, rules: self.rules_of(path, names), until, views: &views };
+        let ask = ManyAsk { path, principal, rules: self.rules_of(path, names), until, counted, views: &views };
         let mut judge = |views: Vec<JudgedView<'n>>, shared: Shared<'_, 'n>| {
             let mut out = Vec::new();
             #[cfg(test)]
             if let Shared::Kept(kept) = shared {
-                inherit_test_hooks::judging(kept.values.values());
+                inherit_test_hooks::judging(kept.values.borrow().values());
             }
             for (attrs, pending_create, group) in views {
                 let rules = &ask.rules;
@@ -5108,7 +5124,7 @@ impl ExecCtx {
             #[cfg(test)]
             if let Shared::Kept(kept) = shared {
                 let given = out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value);
-                inherit_test_hooks::judged(kept.values.values().chain(given));
+                inherit_test_hooks::judged(kept.values.borrow().values().chain(given));
             }
             Ok(out)
         };
@@ -5132,7 +5148,7 @@ impl ExecCtx {
                         .map(inherit_test_hooks::HeldRecord::of)
                         .collect();
                     // Outside the object's lock: a view may read the policies above.
-                    judge((ask.views)(row)?, Shared::Records(record.as_slice()))
+                    judge((ask.views)(row)?, Shared::Records(record.as_slice(), ask.counted))
                 })
             }
             keys => self.load_many(&ask, keys).and_then(|load| judge(load.views, Shared::Kept(&load.kept))),
@@ -5141,9 +5157,9 @@ impl ExecCtx {
         found
     }
 
-    /// An object and two or more `shared` records, of one moment for the object and each record read once
-    /// (ADR-0237 D3). The object's lock is taken only where it keeps changing, or the store cannot read whole
-    /// without it.
+    /// An object and two or more `shared` records, each record read once, with the object's row reading the same
+    /// before the records and after them (ADR-0237 D3). The object's lock is taken only where it keeps changing, or
+    /// the store cannot read whole without it.
     fn load_many<'n>(&self, ask: &ManyAsk<'_, 'n>, keys: &[String]) -> std::result::Result<ManyLoad<'n>, InvokeError> {
         if self.store.reads_pairs_whole() {
             for _ in 0..UNLOCKED_TRIES {
@@ -5176,7 +5192,7 @@ impl ExecCtx {
     }
 
     /// [`load_in_turn`](Self::load_in_turn) without the object's lock, from statements of a bounded size. `None`:
-    /// the object changed before the last record was read, so what was loaded is not of one moment.
+    /// the object's row does not read the same after the records as before them.
     fn load_in_chunks<'n>(
         &self,
         ask: &ManyAsk<'_, 'n>,
@@ -5233,8 +5249,12 @@ impl ExecCtx {
                 load.take(key, found.get(key).map_or(&absent, |record| record));
             }
             rest = rest.get(covered..).unwrap_or_default();
-            // A statement sends every record it is asked for, so the next asks for about what the bound holds.
-            size = if covered < paths.len() { covered } else { crate::store::ONE_MOMENT_ROWS };
+            // A statement sends every record it is asked for, so after a short one the next asks for what that
+            // covered, and the size doubles back from there.
+            size = match covered < paths.len() {
+                true => covered,
+                false => size.saturating_mul(2).min(crate::store::ONE_MOMENT_ROWS),
+            };
         }
         Ok(())
     }

@@ -283,9 +283,7 @@ impl PgCoordinator {
             let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
         });
 
-        // The wait is bounded here, not by `PgBackend::block`, which this acquire does not go through: with no
-        // statement timeout a contended lock could hold a blocking-pool thread for good. Giving up drops
-        // `release_tx`, so the holder unlocks and returns its connection once its acquire ends.
+        // The wait is bounded here, because this acquire does not go through `PgBackend::block`.
         match locked_rx.recv_timeout(wait) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}"))),
@@ -335,6 +333,10 @@ impl Coordinator for PgCoordinator {
         until: Option<Instant>,
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
     ) -> Result<bool, InvokeError> {
+        // Over before it starts: no task is started to take the lock.
+        if until.is_some_and(|at| Instant::now() >= at) {
+            return Ok(false);
+        }
         let bound = self.backend.op_timeout();
         let wait = until.map_or(bound, |at| bound.min(at.saturating_duration_since(Instant::now())));
         if self.hold_within(&[key], &[], wait, body)? {

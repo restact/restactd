@@ -154,6 +154,7 @@ thread_local! {
     static SHARED_NOW: Cell<usize> = const { Cell::new(0) };
     static VALUES_PEAK: Cell<usize> = const { Cell::new(0) };
     static HELD_AT_JUDGEMENT: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "postgres")]
     static HOLDER_TASKS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -199,10 +200,12 @@ pub(crate) fn reset_values() {
 }
 
 /// A task that takes advisory locks is about to be started by this thread.
+#[cfg(feature = "postgres")]
 pub(crate) fn holder_task() {
     HOLDER_TASKS.set(HOLDER_TASKS.get() + 1);
 }
 
+#[cfg(feature = "postgres")]
 pub(crate) fn holder_tasks() -> usize {
     HOLDER_TASKS.get()
 }
