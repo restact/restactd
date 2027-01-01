@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Opt-in (not in `make ci`): runs quickjs-ng's own test suite on upstream's commit plus our patch series, under
-# AddressSanitizer (and UBSan when it builds), the evidence ADR-0182 asks for before a patch is accepted.
+# Nightly and by hand (not in `make ci`): runs quickjs-ng's own test suite on upstream's commit plus our patch series, under
+# AddressSanitizer and UBSan, the evidence ADR-0182 asks for before a patch is accepted.
 #
 #   scripts/quickjs-upstream-test.sh
 #
@@ -51,11 +51,8 @@ build() { # $1 = build dir, rest = cmake flags
     && cmake --build "$b" >>"$W/cmake.log" 2>&1
 }
 san="ASan+UBSan"
-if ! build "$W/b" -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON; then
-  echo "== ASan+UBSan build failed (tail of log below); retrying with ASan only"; tail -n 8 "$W/cmake.log"
-  rm -rf "$W/b"; san="ASan"
-  build "$W/b" -DQJS_ENABLE_ASAN=ON || { tail -n 30 "$W/cmake.log" >&2; echo "quickjs-upstream-test: the build failed" >&2; exit 1; }
-fi
+build "$W/b" -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON \
+  || { tail -n 30 "$W/cmake.log" >&2; echo "quickjs-upstream-test: the build failed" >&2; exit 1; }
 echo "== built with $san"
 
 cd "$u"
@@ -64,7 +61,7 @@ rc=0
 echo "== run-test262 -c tests.conf (upstream make test; includes tests/bug1672)"
 "$W/b/run-test262" -c tests.conf >"$W/tests.log" 2>&1 || rc=1
 cat "$W/tests.log"
-# The runner exits 0 on a failed test (its status only tells a stale list of known errors), so its summary is read.
+# A failure in a timer, handler or job does not change the runner's exit status, so its summary is read.
 grep -qE '^Result: 0/[1-9][0-9]* error' "$W/tests.log" || { echo "quickjs-upstream-test: upstream's tests did not all pass" >&2; rc=1; }
 echo "== api-test"
 "$W/b/api-test" || rc=1

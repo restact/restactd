@@ -3,8 +3,8 @@ the scratch clone after the series, and nothing under rquickjs-sys/ sees it.
 
 test_poll_handler_order arms a 100 ms timer that fails the test unless a pipe handler ran first. Neither runs before the
 whole file has been evaluated, and the event loop runs an expired timer before it looks at the pipes. Upstream starts
-five processes in between. Under AddressSanitizer run-test262 is several hundred MB large by then, each fork is slow, and
-the five take longer than 100 ms. The test now comes last, so nothing lies between its timer and the event loop.
+four processes in between. Under AddressSanitizer run-test262 is several hundred MB large by then, each fork is slow, and
+the four take longer than 100 ms. The test now comes last, so nothing lies between its timer and the event loop.
 
 diff --git i/tests/test_std.js w/tests/test_std.js
 index e4ddbcb..71b7d42 100644
@@ -20,5 +20,5 @@ index e4ddbcb..71b7d42 100644
  test_timeout();
  test_timeout_order();
  test_stdio_close();
-+// Last: its 100 ms timer runs while the tests after it do.
++// Last, so no other test uses up its 100 ms.
 +test_poll_handler_order();
