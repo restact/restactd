@@ -9,7 +9,10 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 ### Changed since v0.1.0-rc.5
 
+This is what changed for users, operators and embedding programs since that candidate.
+
 - With `RESTACT_ISOLATION=process` the server checks again that an event from a worker is on an object path, and drops it with a warning if it is not.
+- No verb changes a list of names that only the `list` member of the object's own `$policy` names with `prop:`. Such a write or removal is refused `403` `forbidden`, as it already was for the policy's other lists. Change the list with a `PUT` of the object.
 
 ### Changed since v0.1.0-rc.4
 
