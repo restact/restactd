@@ -32,6 +32,10 @@ for off in $OFFSETS; do
 done
 OFFSETS="${norm# }"
 [ "${PLANT:-0}" != 1 ] || OFFSETS="${OFFSETS%% *}"
+# cargo-component installs this target when it is missing. The two builds start at once, so both would download it to the
+# same file, and one would fail.
+grep -qx wasm32-wasip1 <<<"$(rustup target list --installed)" \
+  || { echo "quickjs-differential: the Rust target wasm32-wasip1 is not installed (rustup target add wasm32-wasip1)" >&2; exit 2; }
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-differential.XXXXXX")"
 if [ "${KEEP:-0}" = 1 ]; then echo "work dir kept: $W"; else trap 'rm -rf "$W"' EXIT; fi
 mkdir -p "$W/wasm" "$W/cost"

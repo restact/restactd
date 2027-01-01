@@ -368,6 +368,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/ATOMICCOND-02" Core "Consistency";
     "OPT/ATOMICCOND-03" Core "Consistency";
     "OPT/CAP-01" Core "Capability Model";
+    "OPT/CAS-DEFAULT" Objects "Object Data Access";
+    "OPT/CAS-INHERITED" Objects "Object Data Access";
     "OPT/CODE-01" Core "Verb properties (the program itself)";
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";

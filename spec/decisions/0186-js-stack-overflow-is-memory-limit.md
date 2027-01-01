@@ -82,8 +82,8 @@ resuming the script.
   validation, which the host answers `422` `invalid-source`, the same as the engine's own `syntax-error`.
   When the runner's own limit fires while parsing, its code is `memory-limit`
   with D3's fixed detail, as in a run; the host's answer stays `422` `invalid-source`.
-- **D7 — Two upstream tests are restated, not skipped.** quickjs-ng's `api-test` (`async_call_stack_overflow`)
-  and `tests/bug904.js` assert a catchable overflow. `examples/js-runner/quickjs/tests/upstream-overrides/` holds
+- **D7 — Upstream tests that assert a catchable overflow are restated, not skipped.** Among them, quickjs-ng's `api-test`
+  (`async_call_stack_overflow`) and `tests/bug904.js` assert a catchable overflow. `examples/js-runner/quickjs/tests/upstream-overrides/` holds
   a patch, applied by `scripts/quickjs-upstream-test.sh` after the series, that asserts the new rule instead (the
   job ends with the uncatchable error, the catch never ran, the flag is set; bug904 becomes a negative
   `RangeError` test). A regression shows as a failure, which the reverted-override run confirms. The override is
