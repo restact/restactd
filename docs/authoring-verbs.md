@@ -232,6 +232,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it. A creation the host refuses fails here, at the call.
+  A verb called at the service root (`/act/:name`) has no object, so `set`, `remove` and `set-subject` answer `forbidden`, except for a
+  `shared`-scoped name.
   For an object the caller may neither read nor write, it answers as on an absent object: a creation refusal
   (`object-too-large`, then `quota` at the object limit, then `ancestor-claim`), else `not-found`. A held write that
   breaks the size limit and another creation limit is refused for its size. Writes

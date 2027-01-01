@@ -1715,6 +1715,8 @@ pub(crate) const TARGET_CONNECTIONS: &str = "restact.connections";
 /// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
 /// exportable. ADR-0100 D10 closed that exposure (the JWKS URL is redacted, a
 /// parse error names only its position, and a JWK's key material is never dumped).
+/// The lines of `oidc/claims.rs` about a roles or groups claim hold the variable's name, a JSON type and a
+/// count of tokens, never a value.
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).

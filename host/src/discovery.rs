@@ -171,9 +171,26 @@ pub(crate) fn listed_to(
     trusted: Option<&crate::policy::TrustedAuthors>,
     author: &crate::policy::AuthorFacts<'_>,
 ) -> bool {
-    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str())))
-        && policy.visible_to(principal, readers)
+    listing(requires, policy, advertised, principal, readers, trusted, author).admits()
+}
+
+/// [`listed_to`], telling an undecided policy from a refusal.
+pub(crate) fn listing(
+    requires: &[String],
+    policy: &crate::policy::Policy,
+    advertised: Option<&std::collections::BTreeSet<String>>,
+    principal: &Principal,
+    readers: &dyn crate::policy::ReadersResolver,
+    trusted: Option<&crate::policy::TrustedAuthors>,
+    author: &crate::policy::AuthorFacts<'_>,
+) -> crate::policy::Decision {
+    if requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str())))
         && crate::policy::trusted_author_lists(trusted, principal, author)
+    {
+        policy.visibility(principal, readers)
+    } else {
+        crate::policy::Decision::Refuses
+    }
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -598,6 +615,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // The caller's own access (`GET /act/<obj>?meta=access`) discloses nothing a probe would not and needs
     // no switch, so it is advertised unconditionally like the provenance facet.
     features.push("object-access-read");
+    // The same question for a verb (`GET :verb/access`, ADR-0201 D8), also with no switch.
+    features.push("verb-access-read");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this

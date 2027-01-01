@@ -34,8 +34,9 @@ speak one vocabulary. `public`/`owner` remain the common case. A verb born throu
 public-read/execute, owner-write profile for other sites.
 
 **2. New `group:<g>` matcher + `Principal.groups`.** A dedicated `groups: Vec<String>` on `Principal`
-(not a scalar claim, since groups are multi-valued), populated from a `groups` claim on both the HS256
-([ADR-0017]) and OIDC ([ADR-0026]) paths, and from a new `RESTACT_TRUSTED_GROUPS_HEADER` on the
+(not a scalar claim, since groups are multi-valued), populated from the `groups` claim of an HS256 token
+([ADR-0017]), from the claim that the operator names for OIDC tokens, `groups` by default ([ADR-0026]), and
+from a new `RESTACT_TRUSTED_GROUPS_HEADER` on the
 trusted-forwarded-identity path (symmetry with `RESTACT_TRUSTED_ROLES_HEADER`/`_SCOPES_HEADER`).
 `Subject::Group(g)` matches against it. The `groups` value is propagated to the process-isolation
 worker in `WireRequest`, so matchers behave identically on both executor backends.

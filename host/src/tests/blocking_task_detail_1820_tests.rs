@@ -437,6 +437,8 @@ async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
         header: crate::oidc::OidcConfig::default_header(),
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: 300,
+        roles_claim: None,
+        groups_claim: None,
     };
     let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     inner.oidc = Some(Arc::new(crate::oidc::OidcVerifier::new(&cfg, Arc::new(PanickingJwks(fired.clone())))));
