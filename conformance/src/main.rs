@@ -1755,6 +1755,205 @@ fn publish_policy_checks(r: &mut Runner, has_js: bool) {
     }
 }
 
+const EPHEMERAL_EVENTS: &str = "ephemeral-events";
+
+/// As `EVT_PUBLISHER_SRC`, with `publish-ephemeral` when the input has `e`.
+const EVT_EPHEMERAL_SRC: &[u8] = br#"function invoke(i){ var a = JSON.parse(i);
+  if (a.e) { publishEphemeral(a.t, a.n, a.d); } else { publish(a.t, a.n, a.d); } return "ok"; }"#;
+
+/// A publisher of both kinds of event at `<ns>/{id}:pub` and a fresh topic.
+fn eph_setup(c: &Client, ns: &str) -> Result<Evt, String> {
+    evt_deploy(c, &format!("{ns}/%7Bid%7D:pub"), EVT_EPHEMERAL_SRC)?;
+    Ok(Evt { topic: evt_topic(c, ns)?, route: format!("/act/{ns}/1:pub"), pattern: format!("{ns}/{{id}}:pub") })
+}
+
+/// Publishes the ephemeral event `typing` with `mark` and returns it as a stream that asked for ephemeral events
+/// got it. A server may drop any one of them, so it is published five times.
+fn eph_sent(c: &Client, e: &Evt, mark: &str) -> Result<client::SseFrame, String> {
+    let data = format!(r#"{{"m":"{mark}"}}"#);
+    let m = mark.to_string();
+    let frames = evt_stream(
+        c,
+        &format!("{}?ephemeral=1", e.topic),
+        &[],
+        move |fs| evt_has_marked(fs, "typing", &m),
+        || {
+            let body = serde_json::json!({"t": e.topic, "n": "typing", "d": data, "e": true}).to_string();
+            for _ in 0..5 {
+                let sent = c.send("POST", &e.route, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+                status(&sent, 200).map_err(|x| format!("publish-ephemeral: {x}"))?;
+            }
+            Ok(())
+        },
+    )?;
+    let got = frames.into_iter().find(|f| f.event == "typing" && f.data.contains(mark));
+    got.ok_or_else(|| "none of five ephemeral events reached a stream that asked for them".to_string())
+}
+
+/// `publish-ephemeral`. Each check that an event is absent from a stream first has it arrive on another one.
+fn ephemeral_event_checks(r: &mut Runner, has_js: bool) {
+    // Events, "Delivering events to clients (SSE)": "With `ephemeral=1` the stream also receives the ephemeral events
+    // published on the topic itself while it is open." and "The frame of an ephemeral event MUST NOT carry an `id`".
+    if gate(r, "OPT/EVENT-EPHEMERAL-01", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-01", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-01", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confepha")?;
+            let f = eph_sent(c, &e, &format!("eph-{}", run_uid()))?;
+            if let Some(id) = &f.id {
+                return Err(format!("the frame of an ephemeral event carries the id {id:?}"));
+            }
+            let p = evt_publisher(&f)?;
+            if pub_kind(&p) != "verb" || p["verb"].as_str() != Some(e.pattern.as_str()) {
+                return Err(format!("expected kind verb with the pattern {:?}, got {p}", e.pattern));
+            }
+            Ok(())
+        });
+    }
+    // Same section: "A server MUST NOT send an ephemeral event on a stream that was opened without `ephemeral=1`."
+    // and "Any other value has no effect."
+    if gate(r, "OPT/EVENT-EPHEMERAL-02", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-02", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-02", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephb")?;
+            for query in ["", "?ephemeral=0", "?ephemeral=true"] {
+                let mark = format!("eph-{}", run_uid());
+                let frames = evt_stream(
+                    c,
+                    &format!("{}{query}", e.topic),
+                    &[],
+                    |fs| evt_has(fs, "after"),
+                    || {
+                        eph_sent(c, &e, &mark)?;
+                        status(&evt_publish(c, &e, "after", "{}")?, 200)
+                    },
+                )?;
+                if !evt_has(&frames, "after") {
+                    return Err(format!("the event published last never arrived on the stream {query:?}"));
+                }
+                if frames.iter().any(|f| f.data.contains(&mark)) {
+                    return Err(format!("the stream opened with {query:?} got an ephemeral event"));
+                }
+            }
+            Ok(())
+        });
+    }
+    // Events, "Publishing events": "It MUST NOT keep the event for a replay or for a stream opened later."
+    if gate(r, "OPT/EVENT-EPHEMERAL-03", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-03", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-03", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephc")?;
+            let first = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                |fs| evt_has(fs, "first"),
+                || status(&evt_publish(c, &e, "first", "{}")?, 200),
+            )?;
+            let cursor = first.iter().find(|f| f.event == "first").and_then(|f| f.id.clone());
+            let cursor = cursor.ok_or("no 'first' event with an id arrived, so there is no cursor to resume from")?;
+            let mark = format!("eph-{}", run_uid());
+            eph_sent(c, &e, &mark)?;
+            status(&evt_publish(c, &e, "missed", "{}")?, 200)?;
+            let frames = evt_stream(
+                c,
+                &format!("{}?ephemeral=1", e.topic),
+                &[("last-event-id", cursor.as_str())],
+                |fs| evt_has(fs, "after"),
+                || status(&evt_publish(c, &e, "after", "{}")?, 200),
+            )?;
+            if !evt_has(&frames, "after") {
+                return Err("the event published last never arrived on the resumed stream".into());
+            }
+            if frames.iter().any(|f| f.data.contains(&mark)) {
+                return Err("an ephemeral event was sent to a stream opened after it".into());
+            }
+            if !evt_has(&frames, "missed") {
+                return Err(format!("{UNAVAILABLE}the server replayed nothing, so the check shows nothing"));
+            }
+            Ok(())
+        });
+    }
+    // Events, "Verb subscriptions": "An event matches a subscription when it […] is not an ephemeral event".
+    if gate(r, "OPT/EVENT-EPHEMERAL-04", EPHEMERAL_EVENTS)
+        && gate(r, "OPT/EVENT-EPHEMERAL-04", "event-subscriptions")
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-04", "verb-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-04", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephd")?;
+            let target = format!("confephd/r{}", run_uid());
+            let source = br#"function invoke(i){ obj.set(i.indexOf("eph-") < 0 ? "kept" : "eph", i); return "ok"; }"#;
+            evt_deploy(c, "confephd/%7Bid%7D:rec", source)?;
+            let json = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{target}"), &json, Some(br#"{"k":"v"}"#))?)?;
+            reaped(c, |reap| {
+                let body = serde_json::json!({"topic": e.topic, "target": format!("{target}:rec")}).to_string();
+                let reg = c.send("POST", "/act/subscriptions", &json, Some(body.as_bytes()))?;
+                reap.add_own_registration("subscriptions", &reg);
+                status(&reg, 201)?;
+                eph_sent(c, &e, &format!("eph-{}", run_uid()))?;
+                // The kept event is published again about once a second, since a server may space deliveries.
+                for n in 0..300 {
+                    if n % 10 == 0 {
+                        status(&evt_publish(c, &e, "ping", "{}")?, 200)?;
+                    }
+                    let got = c.send("GET", &format!("/act/{target}"), &[], None)?;
+                    let seen: serde_json::Value = serde_json::from_str(&got.body).map_err(|x| x.to_string())?;
+                    if !seen["eph"].is_null() {
+                        return Err(format!("the subscription was given an ephemeral event: {}", seen["eph"]));
+                    }
+                    if !seen["kept"].is_null() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err("the subscription was given no kept event within 30s, so the check shows nothing".into())
+            })
+        });
+    }
+    // Events, "Publishing events": "Every rule of this document for `publish` […] holds for it", so a function's call is
+    // refused. The same source as an action succeeds, which leaves the verb's kind as the reason.
+    if gate(r, "OPT/EVENT-EPHEMERAL-05", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-05", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-05", Level::Optional("ephemeral-events"), |c| {
+            let topic = evt_topic(c, "confephe")?;
+            let src = format!(r#"function invoke(i){{ publishEphemeral("{topic}", "typing", "{{}}"); return "ok"; }}"#);
+            for kind in ["action", "function"] {
+                let path = format!(
+                    "/act/modules?verb=confephe:{kind}&kind={kind}&event=allow&lang=text/javascript&wall_ms=30000"
+                );
+                deploy_replaced(&c.send(
+                    "POST",
+                    &path,
+                    &[("content-type", "text/javascript")],
+                    Some(src.as_bytes()),
+                )?)?;
+            }
+            status(&c.send("POST", "/act/confephe:action", &[], Some(b""))?, 200)
+                .map_err(|x| format!("control: an action: {x}"))?;
+            vnd_problem(&c.send("GET", "/act/confephe:function", &[], None)?, 403, "forbidden-side-effect")
+        });
+    }
+    // Core, "HTTP Method Semantics": "A server without that feature refuses the name as it would an unknown name." A
+    // server that ignores the name leaves a client waiting for events that never come.
+    if r.features.contains(EPHEMERAL_EVENTS) {
+        r.skip("OPT/EVENT-EPHEMERAL-UNKNOWN", "the server has ephemeral events");
+    } else if gate(r, "OPT/EVENT-EPHEMERAL-UNKNOWN", "object-data-access") {
+        r.run("OPT/EVENT-EPHEMERAL-UNKNOWN", Level::Optional("object-data-access"), |c| {
+            let path = format!("/act/{}", evt_topic(c, "confephu")?);
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|x| format!("control: without the name: {x}"))?;
+            for accept in ["application/json", "text/event-stream"] {
+                let got = c.send("GET", &format!("{path}?ephemeral=1"), &[("accept", accept)], None)?;
+                vnd_problem(&got, 400, "invalid-input").map_err(|x| format!("Accept {accept}: {x}"))?;
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Core "API root", "A leading / in a name": a route or object path a server is given with one leading '/' is the
 /// name without it, a second '/' is refused, and nothing stored or returned carries one. These are the places no
 /// other check reaches; the listing and query prefix, the `readers:` path and the write-scope member are pinned in
@@ -6279,6 +6478,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
     publish_policy_checks(r, disc.body.contains("text/javascript"));
+    ephemeral_event_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
     mcp_tool_checks(r, disc.body.contains("text/javascript"));
 
