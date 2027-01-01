@@ -823,6 +823,9 @@ mod inherit_form_tests;
 /// The `@shared` state a delete clears at its object's path and at the patterns anchored there.
 #[cfg(test)]
 pub(crate) mod leftover_state_tests;
+/// Who may create below a folder (`$policy.create`).
+#[cfg(test)]
+mod create_permission_tests;
 /// Who finds an object, apart from who reads it (`$policy.list`).
 #[cfg(test)]
 mod list_permission_tests;
