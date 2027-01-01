@@ -32,6 +32,10 @@ for off in $OFFSETS; do
 done
 OFFSETS="${norm# }"
 [ "${PLANT:-0}" != 1 ] || OFFSETS="${OFFSETS%% *}"
+# cargo-component installs this target when it is missing. The two builds start at once, so both would download it to the
+# same file, and one would fail.
+grep -qx wasm32-wasip1 <<<"$(rustup target list --installed)" \
+  || { echo "quickjs-differential: the Rust target wasm32-wasip1 is not installed (rustup target add wasm32-wasip1)" >&2; exit 2; }
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-differential.XXXXXX")"
 if [ "${KEEP:-0}" = 1 ]; then echo "work dir kept: $W"; else trap 'rm -rf "$W"' EXIT; fi
 mkdir -p "$W/wasm" "$W/cost"
@@ -124,10 +128,6 @@ run() { # $1 = runner, $2 = label
   echo "== T5a corpus on the $2 runner"
   QUICKJS_DIFFERENTIAL_WASM="$1" RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_differential
 }
-
-# cargo-component adds this target when it is missing, and the two builds below start at once: both would download it
-# to the same file, and one would fail.
-rustup target add wasm32-wasip1 || { echo "quickjs-differential: the wasm32-wasip1 target could not be added" >&2; exit 1; }
 
 first=1
 prev_off=""

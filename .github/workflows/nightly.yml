@@ -52,7 +52,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: update the tracking issue
-        if: ${{ !cancelled() }}
+        # A run from a branch leaves the issue alone.
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         shell: bash
         run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt" "${CHECK_RC:-1}"
         env:
@@ -123,6 +124,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
+        with:
+          extra-target: wasm32-wasip1
       - name: non-incremental cargo
         run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Install cargo-component
