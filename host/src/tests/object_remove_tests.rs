@@ -237,20 +237,20 @@ pub(super) struct Trace {
 
 impl Fx {
     pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
-        Fx::build(store, atomic, runner, None, true, false).await
+        Fx::build(store, atomic, runner, None, true, false, None).await
     }
     /// A second state over the same store that serves the first fixture's routes.
     async fn sharing_root(store: Arc<dyn Store>, first: &Fx) -> Fx {
-        Fx::build(store, false, None, Some(first.root.clone()), true, false).await
+        Fx::build(store, false, None, Some(first.root.clone()), true, false, None).await
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
     pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, false, false).await
+        Fx::build(store, atomic, None, None, false, false, None).await
     }
     /// A fixture with the governed-creation gate on.
     async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, true, true).await
+        Fx::build(store, atomic, None, None, true, true, None).await
     }
     async fn build(
         store: Arc<dyn Store>,
@@ -259,10 +259,18 @@ impl Fx {
         root: Option<String>,
         native_props: bool,
         governed: bool,
+        coordinator: Option<Arc<dyn crate::coordinator::Coordinator>>,
     ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
-        let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
+        let mut exec = match coordinator {
+            Some(c) => {
+                let quotas = Arc::new(crate::quota::Quotas::from_env());
+                WasmtimeExecutor::with_backends(dynstore.clone(), c, quotas, crate::wasm_exec::StoreRole::Worker)
+            }
+            None => WasmtimeExecutor::new(dynstore.clone()),
+        }
+        .expect("executor");
         exec.set_atomic_invocation(atomic);
         exec.set_governed_creation(governed);
         let tag: String = uniq("vr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
@@ -3596,18 +3604,23 @@ async fn remove_at_if_compares_and_removes_in_one_step() {
     }
 }
 
-/// The two calls on two hosts over one PostgreSQL database, so the lock that holds them apart is the
-/// cross-node one.
+/// The two calls on two hosts over one PostgreSQL database, each with its own node's coordinator, so the
+/// lock that holds them apart is the cross-node one.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn remove_at_if_compares_and_removes_in_one_step_across_two_hosts() {
-    let (backends, mut spare) = crate::tests::grants_tests::backends_with_spare(1);
-    for b in backends.into_iter().filter(|b| b.name == "postgres") {
+    use crate::pg::test_support as ts;
+    let (backends, mut spare) = crate::tests::grants_tests::backends_with_spare(2);
+    for _guard in backends.into_iter().filter(|b| b.name == "postgres") {
         let url = std::env::var("RESTACT_DATABASE_URL").expect("the PostgreSQL URL");
-        let budget = spare.take().expect("a spare node budget");
-        let second = crate::pg::test_support::connect_in(budget, &url).expect("connect a second node");
-        let one = lease_fx(b.store.clone(), false, None).await;
-        let two = Fx::sharing_root(second.store.clone(), &one).await;
+        let mut budget = spare.take().expect("two spare node budgets");
+        let first = ts::connect_in(budget.split(ts::POOLS_WEIGHT), &url).expect("node one");
+        let second = ts::connect_in(budget, &url).expect("node two");
+        let one = Fx::build(first.store.clone(), false, None, None, true, false, Some(first.coordinator.clone())).await;
+        let root = Some(one.root.clone());
+        let two =
+            Fx::build(second.store.clone(), false, None, root, true, false, Some(second.coordinator.clone())).await;
+        install_lease_verbs(&one);
         install_lease_verbs(&two);
         lease_race(&one, &two, "two hosts").await;
     }
