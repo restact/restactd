@@ -395,3 +395,56 @@ mod no_guest_code {
         }
     }
 }
+
+/// A getter of `maxBytes` stops a call as a getter anywhere else does, and the host is not reached (ADR-0240).
+mod options_getters {
+    use super::*;
+    use crate::host_double::{arm, take_calls};
+
+    const CALLS: [&str; 3] = [
+        "obj.getManyAt('p', ['a'], { get maxBytes() { return GET; } })",
+        "obj.query({ get maxBytes() { return GET; } })",
+        "obj.querySelect({ properties: [], get maxBytes() { return GET; } })",
+    ];
+
+    #[test]
+    fn a_recursing_max_bytes_getter_is_memory_limit_and_reaches_no_import() {
+        let _host = arm();
+        for call in CALLS {
+            let call = call.replace("GET", "r(0)");
+            let script = format!(
+                "function r(n){{ return r(n+1) + 1; }} function invoke(i){{ try {{ {call}; return 'no-error'; }} catch (e) {{ return 'caught'; }} }}"
+            );
+            let e = fail(run(script.as_bytes(), b""), &call);
+            assert_eq!((e.code.as_str(), e.message.as_str()), ("memory-limit", STACK_LIMIT_DETAIL), "{call}");
+            assert_eq!(take_calls(), Vec::<String>::new(), "{call}");
+        }
+    }
+
+    #[test]
+    fn a_throwing_max_bytes_getter_is_the_scripts_own_error_and_reaches_no_import() {
+        let _host = arm();
+        for call in CALLS {
+            let call = call.replace("GET", "boom()");
+            let script = format!(
+                "function boom(){{ throw new Error('mine'); }} function invoke(i){{ try {{ {call}; return 'no-error'; }} catch (e) {{ return e.message; }} }}"
+            );
+            let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{call}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "mine", "{call}");
+            assert_eq!(take_calls(), Vec::<String>::new(), "{call}");
+        }
+    }
+
+    /// A stop that the getter absorbed ends the call before the import.
+    #[test]
+    fn a_stop_absorbed_by_a_max_bytes_getter_reaches_no_import() {
+        let _host = arm();
+        for call in CALLS {
+            let call = call.replace("GET", "(__absorb(function () { while (true) {} }), 4)");
+            let script = format!("function invoke(){{ {call}; return 'ok'; }}");
+            let e = fail(run_with_tick_cap(script.as_bytes(), b"", 20), &call);
+            assert_eq!(e.code, "cpu-budget", "{call}");
+            assert_eq!(take_calls(), Vec::<String>::new(), "{call}");
+        }
+    }
+}

@@ -63,6 +63,8 @@ mod host_lazy_tests;
 mod internal_error_tests;
 mod lazy;
 #[cfg(test)]
+mod max_bytes_tests;
+#[cfg(test)]
 mod memlimit_fork_tests;
 #[cfg(test)]
 mod oom_shape_tests;
@@ -105,7 +107,13 @@ mod web_url_tests;
 use bindings::rest_act::plugin::host::LogLevel;
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::{api_root, log};
-use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
+#[cfg(not(test))]
+use bindings::rest_act::plugin::{compose, llm, object};
+use bindings::rest_act::plugin::{event, identity, request, response};
+#[cfg(test)]
+use host_double::{compose, llm, object};
+#[cfg(test)]
+mod host_double;
 use bindings::{Guest, InvocationError, Payload};
 #[cfg(test)]
 use console_tests::{api_root, log};
