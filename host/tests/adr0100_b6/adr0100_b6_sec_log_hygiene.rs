@@ -63,7 +63,7 @@
 //! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /act/things/x%0Afatal%20c7sforged` |
 //! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
 //! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
-//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /act/modules?verb=c7s%0Afatal%20c7sforged:go&kind=action` answers 201) | restart over a faulted record |
+//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (a stored route `c7s\nfatal c7sforged:go`) | restart over a faulted record |
 //!
 //! NEEDS FIX, not driven (source-scan pin
 //! `sec_p1_undriven_sites_route_their_value_through_escape_field`):
@@ -712,13 +712,23 @@ fn assert_refused_at_the_call_and_unlogged(
     );
 }
 
+// A new path may hold no control character (ADR-0234), so a pin that needs one stored puts it into the
+// store directly. Every rule but creation still applies to it.
+
+/// A stored object with neither `$owner` nor `$policy`: a write to it meets the creation gate.
+const UNOWNED: &[u8] = br#"{"a":"b"}"#;
+/// `FORGED_PATH_RAW` as a JSON problem body spells it.
+const FORGED_PATH_JSON: &str = r"things/x\nfatal c7sforged";
+
 /// CALLER-chosen: a `%0A` in the invoked route's object path.
 fn sec_p1_governed_create_refusal_caller_path_is_refused_at_the_call_and_unlogged() {
     let Some(runner) = js_runner() else { return };
     let env = governed_env(&runner);
     let host = HostProc::start(&as_refs(&env));
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, UNOWNED);
     let (status, body) = host.post(&format!("{FORGED_PATH_WIRE}:touch"), "");
+    assert!(body.contains(&format!("may not write '{FORGED_PATH_JSON}'")), "the gate names the path, escaped: {body}");
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
 }
 
@@ -738,7 +748,9 @@ fn sec_p1_governed_create_refusal_guest_composed_path_is_refused_at_the_call_and
         ),
         201
     );
+    write_state_file(&host.data_dir, "things/g\nfatal c7sforged", UNOWNED);
     let (status, body) = host.post("relay:go", "g\nfatal c7sforged");
+    assert!(body.contains(r"may not write 'things/g\nfatal c7sforged'"), "the gate names the path, escaped: {body}");
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
 }
 
@@ -755,6 +767,11 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
         "{body}"
     );
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
+    // The same gate over a stored object, as the two pins above meet it.
+    write_state_file(&host.data_dir, "things/plain", UNOWNED);
+    let (status, body) = host.post("things/plain:touch", "");
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("may not write 'things/plain'"), "{body}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -780,17 +797,13 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
         ("RESTACT_OBJECT_BINDING", "implicit"),
     ]);
-    // alice creates the governing anchor at a path carrying a raw newline
-    // (percent-encoded on the wire, decoded server-side -- the F-1 shape).
-    assert_eq!(
-        host.put_json(
-            FORGED_PATH_WIRE,
-            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
-            Some((ID_HEADER, "alice")),
-        ),
-        201,
-        "alice creates the governing anchor"
+    // alice's governing anchor at a path carrying a raw newline, and a stored object under it.
+    write_state_file(
+        &host.data_dir,
+        FORGED_PATH_RAW,
+        br#"{"$owner":"alice","$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
     );
+    write_state_file(&host.data_dir, &format!("{FORGED_PATH_RAW}/c"), UNOWNED);
     assert_eq!(
         host.deploy_js_with(
             "things/{a}/{b}:touch",
@@ -801,13 +814,23 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
         ),
         201
     );
-    // bob (not the anchor's owner, but admitted to READ it) triggers a
-    // bound create UNDER the anchor -- refused at the call.
-    let (status, body) = host.post_with(&format!("{FORGED_PATH_WIRE}/c:touch"), "", Some((ID_HEADER, "bob")));
+    // bob (not the anchor's owner, but admitted to READ it) is refused both ways: by the gate's
+    // own text on the data plane, and at a verb's bound write. The barrier follows both.
+    let (status, body) = body_of(
+        http()
+            .put(&format!("{}/act/{FORGED_PATH_WIRE}/c", host.base))
+            .header(ID_HEADER, "bob")
+            .header("Content-Type", "application/json")
+            .send(r#"{"a":"c"}"#),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(!body.contains('\n'), "the problem body is JSON: no raw newline: {body:?}");
     assert!(
-        body.contains("may not create objects under governed prefix"),
+        body.contains(&format!("may not create objects under governed prefix '{FORGED_PATH_JSON}'")),
         "presence control missing; the refusal names the anchor to a reader: {body}"
     );
+    let (status, body) = host.post_with(&format!("{FORGED_PATH_WIRE}/c:touch"), "", Some((ID_HEADER, "bob")));
+    assert!(body.contains(&format!("may not write '{FORGED_PATH_JSON}/c'")), "{body}");
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
@@ -838,6 +861,7 @@ fn sec_p1_persist_failed_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, UNOWNED);
     block_the_object_index(&host.data_dir);
     assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen("warning: object-data persist failed for 'things/x"));
@@ -941,7 +965,7 @@ fn sec_p1_hook_max_depth_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onChange", SELF_WRITING_HOOK), 201);
-    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None), 201, "create (onCreate: no hook)");
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, UNOWNED);
     assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"c"}"#, None), 204, "change (onChange recurses)");
     let stderr = host.stderr_when(record_seen("[hook things/x"));
     assert_one_escaped_record(
@@ -964,10 +988,11 @@ fn sec_p1_hook_max_depth_ordinary_path_byte_identical() {
 
 const ID_HEADER: &str = "x-c7s-user";
 
-/// Registrant `owner` deploys an `onCreate` hook (its one allowed call,
-/// `RESTACT_QUOTA_CALLS=1`, is the deploy), then a DIFFERENT principal's
-/// create fires it: the registrant is over quota.
-fn hook_over_quota(owner: &str, raw_path: &str) -> String {
+/// Registrant `owner` deploys a lifecycle hook (its one allowed call, `RESTACT_QUOTA_CALLS=1`, is
+/// the deploy), then a DIFFERENT principal's write fires it: the registrant is over quota. With
+/// `stored`, the object is put into the store first and the write changes it (`onChange`);
+/// without, the write creates it (`onCreate`).
+fn hook_over_quota(owner: &str, raw_path: &str, stored: Option<&str>) -> String {
     let Some(runner) = js_runner() else {
         return String::new();
     };
@@ -980,18 +1005,22 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
         // external subject with whitespace is refused by default (restact#325).
         ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
+    let (hook, answer) = if stored.is_some() { ("onChange", 204) } else { ("onCreate", 201) };
     assert_eq!(
         host.deploy_js_with(
-            "things/{id}:onCreate",
+            &format!("things/{{id}}:{hook}"),
             r#"function invoke(i){ return "ok"; }"#,
             &[],
             Some((ID_HEADER, owner))
         ),
         201
     );
-    // The hook runs as its registrant, who must be able to read the new object.
+    if let Some(path) = stored {
+        write_state_file(&host.data_dir, path, br#"{"$owner":"writer","$policy":{"read":["public"]},"a":"a"}"#);
+    }
+    // The hook runs as its registrant, who must be able to read the object.
     let body = r#"{"a":"b","$policy":{"read":["public"]}}"#;
-    assert_eq!(host.put_json(raw_path, body, Some((ID_HEADER, "writer"))), 201);
+    assert_eq!(host.put_json(raw_path, body, Some((ID_HEADER, "writer"))), answer);
     // True before the fix (the split record's second half) and after (the
     // one escaped record) alike.
     host.stderr_when(|s| s.contains("[hook things/") && s.lines().any(|l| l.ends_with("over quota")))
@@ -1005,10 +1034,10 @@ fn sec_p1_hook_over_quota_path_and_owner_are_one_escaped_record() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = hook_over_quota("owner c7s", FORGED_PATH_WIRE);
+    let stderr = hook_over_quota("owner c7s", FORGED_PATH_WIRE, Some(FORGED_PATH_RAW));
     assert_one_escaped_record(
         &stderr,
-        &format!("[hook {FORGED_PATH_ESC}:onCreate] not fired: registrant 'owner\\x20c7s' over quota"),
+        &format!("[hook {FORGED_PATH_ESC}:onChange] not fired: registrant 'owner\\x20c7s' over quota"),
         true,
     );
 }
@@ -1017,7 +1046,7 @@ fn sec_p1_hook_over_quota_ordinary_path_and_owner_byte_identical() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = hook_over_quota("ownerc7s", "things/plain");
+    let stderr = hook_over_quota("ownerc7s", "things/plain", None);
     let expected = "[hook things/plain:onCreate] not fired: registrant 'ownerc7s' over quota";
     assert!(has_line(&stderr, expected), "expected {expected:?}; full stderr:\n{stderr}");
 }
@@ -1037,13 +1066,14 @@ const THROWING_HOOK: &str = r#"function invoke(i){ throw new Error("hookboom"); 
 fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-    assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
-    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None), 201);
+    assert_eq!(host.deploy_js("things/{id}:onChange", THROWING_HOOK), 201);
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, UNOWNED);
+    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"c"}"#, None), 204);
     let stderr = host.stderr_when(|s| record_seen("[hook things/x")(s) && s.contains("at invoke ("));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:31)\\x0a"
+            "[hook {FORGED_PATH_ESC}:onChange] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:31)\\x0a"
         ),
         true,
     );
@@ -1152,27 +1182,27 @@ fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
 const FORGED_ROUTE: &str = "c7s\nfatal c7sforged:go";
 const FORGED_ROUTE_ESC: &str = "c7s\\x0afatal\\x20c7sforged:go";
 
-/// First boot: deploy one JS verb at `FORGED_ROUTE` (the deploy answers
-/// 201 -- F-1), stop. Returns the store dir and the record's `sha256`.
+/// First boot: deploy one JS verb and stop, then rename its record to `FORGED_ROUTE` (a deploy
+/// there is refused, ADR-0234; a stored verb still loads). Returns the store dir and the record's `sha256`.
 fn store_with_forged_route(runner: &Path) -> (tempfile::TempDir, String) {
+    const PLAIN_ROUTE: &str = "c7splain:go";
     let dir = private_tempdir::private_tempdir();
     {
         let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-        assert_eq!(host.deploy_js(FORGED_ROUTE, r#"function invoke(i){ return "ok"; }"#), 201, "F-1: the deploy lands");
+        assert_eq!(host.deploy_js(PLAIN_ROUTE, r#"function invoke(i){ return "ok"; }"#), 201, "F-1: the deploy lands");
     }
-    let man: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("store").join("deployments.json")).expect("read deployments.json"),
-    )
-    .expect("deployments.json is JSON");
-    let sha = man
-        .as_array()
+    let man_path = dir.path().join("store").join("deployments.json");
+    let mut man: serde_json::Value = serde_json::from_slice(&std::fs::read(&man_path).expect("read deployments.json"))
+        .expect("deployments.json is JSON");
+    let rec = man
+        .as_array_mut()
         .expect("array")
-        .iter()
-        .find(|r| r["route"] == FORGED_ROUTE)
-        .unwrap_or_else(|| panic!("no record for the forged route: {man}"))["sha256"]
-        .as_str()
-        .expect("sha256")
-        .to_string();
+        .iter_mut()
+        .find(|r| r["route"] == PLAIN_ROUTE)
+        .expect("a record for the deployed route");
+    rec["route"] = serde_json::Value::String(FORGED_ROUTE.to_string());
+    let sha = rec["sha256"].as_str().expect("sha256").to_string();
+    std::fs::write(&man_path, serde_json::to_vec(&man).expect("serialize")).expect("write deployments.json");
     (dir, sha)
 }
 
