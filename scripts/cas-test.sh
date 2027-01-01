@@ -643,12 +643,81 @@ update_cells() {
   fi
 }
 
+# ---- A removal that compares first (feature object-remove-if): a lease is taken, held and released ----------
+RMIF_JS='function invoke(i){ var o=JSON.parse(i);
+  try { obj.removeAtIf(o.path,o.name,o.expected,o.compare); return "ok"; }
+  catch(e){ return String((e&&e.message)||e); } }'
+RMIF_PY='import json
+def invoke(i):
+    o = json.loads(i)
+    try:
+        if "compare" in o:
+            obj.remove_at_if(o["path"], o["name"], o.get("expected"), o["compare"])
+        elif "expected" in o:
+            obj.remove_at_if(o["path"], o["name"], o["expected"])
+        else:
+            obj.remove_at_if(o["path"], o["name"])
+        return "ok"
+    except Exception as e:
+        return str(e)'
+
+# rmif_deploy LABEL LANG: deploys rmif<LANG>:run, the js or py form of the verb above.
+rmif_deploy() {
+  local p="$1" lang="$2" t=text/javascript src="$RMIF_JS"
+  [ "$lang" = py ] && { t=text/x-python; src="$RMIF_PY"; }
+  code "[$p] deploy rmif$lang:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=rmif$lang:run&kind=action&lang=$t&$WALL"
+}
+# rmif_is DESC WANT LANG PATH NAME [MEMBERS]: "ok" exactly, or an error whose text holds WANT.
+rmif_is() {
+  local d="$1" w="$2" g
+  g="$(curl -gs -X POST --data "{\"path\":\"$4\",\"name\":\"$5\"${6:-}}" "$B/act/rmif$3:run")"
+  if [ "$w" = ok ]; then same_val "$d" ok "$g"; else want_sub "$d" "$w" "$g"; fi
+}
+# unset_in DESC PATH MEMBER: the object answers and does not carry MEMBER.
+unset_in() {
+  local g; g="$(curl -gs "$B/act/$2")"
+  case "$g" in *"\"$3\""*) bad "$1: $g";; *'"other"'*) ok "$1";; *) bad "$1: unexpected record $g";; esac
+}
+
+lease_cells() {
+  local p="$1" lang="$2" r="rmif/$2/rec" gone="rmif/$2/gone"
+  rmif_deploy "$p" "$lang"
+  code "[$p] $lang: seed the lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","owner":"ann","other":"o"}' "$B/act/$r"
+  rmif_is "[$p] $lang another holder's release is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"holder-b"'
+  rmif_is "[$p] $lang a release that expects no lease is precondition-failed" precondition-failed "$lang" "$r" lease
+  body "[$p] $lang the refused releases left the lease" '"lease":"holder-a"' "$B/act/$r"
+  rmif_is "[$p] $lang the holder releases" ok "$lang" "$r" lease ',"expected":"holder-a"'
+  unset_in "[$p] $lang the lease is gone and the rest stays" "$r" lease
+  rmif_is "[$p] $lang a second release is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"holder-a"'
+  rmif_is "[$p] $lang expected not given matches a lease that is not set" ok "$lang" "$r" lease
+  rmif_is "[$p] $lang a null expected matches it too" ok "$lang" "$r" lease ',"expected":null'
+  upd_is "[$p] $lang the next holder takes the free lease" ok "$lang" if "$r" lease ',"value":"holder-b"'
+  rmif_is "[$p] $lang the former holder cannot release it" precondition-failed "$lang" "$r" lease ',"expected":"holder-a"'
+  body "[$p] $lang the next holder keeps it" '"lease":"holder-b"' "$B/act/$r"
+  rmif_is "[$p] $lang a differing compared property is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"bob","compare":"owner"'
+  rmif_is "[$p] $lang a matching compared property removes the name" ok "$lang" "$r" lease ',"expected":"ann","compare":"owner"'
+  unset_in "[$p] $lang it removed the name" "$r" lease
+  body "[$p] $lang the compared property stands" '"owner":"ann"' "$B/act/$r"
+  rmif_is "[$p] $lang an absent object is not-found" not-found "$lang" "$gone" lease
+  rmif_is "[$p] $lang an absent object with an expected is not-found" not-found "$lang" "$gone" lease ',"expected":"holder-a"'
+  code "[$p] $lang nothing was created" 404 "$B/act/$gone"
+  code "[$p] $lang: seed a read-only lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/rmif/$lang/ro"
+  rmif_is "[$p] $lang a release without write access is forbidden" forbidden "$lang" "rmif/$lang/ro" lease ',"expected":"holder-a"'
+  body "[$p] $lang and it stays" '"lease":"holder-a"' "$B/act/rmif/$lang/ro"
+  code "[$p] $lang: seed a hidden lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","$policy":{"read":["sub:nobody"],"write":["sub:nobody"]}}' "$B/act/rmif/$lang/hidden"
+  rmif_is "[$p] $lang an object it may not read is not-found" not-found "$lang" "rmif/$lang/hidden" lease ',"expected":"holder-a"'
+  rmif_is "[$p] $lang a reserved name is forbidden" forbidden "$lang" "$r" '$policy'
+}
+
 update_matrix() {
   local p="$1"
   say "[$p] writes that never create (feature object-update)"
   body "[$p] discovery advertises object-update" '"object-update"' "$B/.well-known/restact"
   need_js "[$p] update-at from JS" && update_cells "$p" js
   if [ "$HAVE_PY" = 1 ]; then update_cells "$p" py; else skip "[$p] update_at from Python: runner not built"; fi
+  body "[$p] discovery advertises object-remove-if" '"object-remove-if"' "$B/.well-known/restact"
+  need_js "[$p] remove-at-if from JS" && lease_cells "$p" js
+  if [ "$HAVE_PY" = 1 ]; then lease_cells "$p" py; else skip "[$p] remove_at_if from Python: runner not built"; fi
 }
 
 # Under atomic-invocation update-at is held with the frame and update-at-if is refused, as set-at-if is.
@@ -674,6 +743,21 @@ update_atomic_matrix() {
     upd_is "[$p] py update_at_if is unsupported-consistency" unsupported-consistency py if upd/held k ',"value":"x","expected":"new"'
     body "[$p] and py wrote nothing" '"k":"new"' "$B/act/upd/held"
   else skip "[$p] update_at_if from Python: runner not built"; fi
+  local disc; disc="$(curl -gs "$B/.well-known/restact")"
+  case "$disc" in
+    *'"object-remove-if"'*) bad "[$p] object-remove-if is advertised under atomic-invocation";;
+    *'"object-update"'*) ok "[$p] object-remove-if is not advertised at this level";;
+    *) bad "[$p] discovery did not answer: $disc";;
+  esac
+  code "[$p] seed a lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a"}' "$B/act/rmif/held"
+  rmif_deploy "$p" js
+  rmif_is "[$p] js remove-at-if is unsupported-consistency" unsupported-consistency js rmif/held lease ',"expected":"holder-a"'
+  body "[$p] and removed nothing" '"lease":"holder-a"' "$B/act/rmif/held"
+  if [ "$HAVE_PY" = 1 ]; then
+    rmif_deploy "$p" py
+    rmif_is "[$p] py remove_at_if is unsupported-consistency" unsupported-consistency py rmif/held lease ',"expected":"holder-a"'
+    body "[$p] and py removed nothing" '"lease":"holder-a"' "$B/act/rmif/held"
+  else skip "[$p] remove_at_if from Python: runner not built"; fi
 }
 
 # ---- A write refused under a declared `acl` or `final` ends the verb's frame --------------------

@@ -405,6 +405,26 @@ impl object::Host for Doubles {
         self.objects.remove(&name);
         Ok(())
     }
+    fn remove_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        expected: Option<object::PropertyValue>,
+        compare: Option<String>,
+    ) -> Result<(), types::InvocationError> {
+        self.note(format!(
+            "object.remove-at-if({path:?}, {name:?}, {:?}, {compare:?})",
+            expected.as_ref().map(pv_text)
+        ));
+        self.denied()?;
+        self.stored(&path)?;
+        let cur = self.objects.get(&format!("{path}#{}", compare.as_ref().unwrap_or(&name))).map(pv_text);
+        if cur != expected.as_ref().map(pv_text) {
+            return Err(err(("precondition-failed".into(), "expected value differs".into())));
+        }
+        self.objects.remove(&format!("{path}#{name}"));
+        Ok(())
+    }
     fn remove_at(&mut self, path: String, name: String) -> Result<(), types::InvocationError> {
         self.note(format!("object.remove-at({path:?}, {name:?})"));
         self.denied()?;

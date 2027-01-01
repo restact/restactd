@@ -261,13 +261,39 @@ impl NativeCtx {
         compare: Option<&str>,
     ) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let stored_form = |v: &serde_json::Value| {
-            crate::canonical_json::normalize_value(v.clone()).map_err(|e| ie("invalid-input", e.to_string()))
-        };
         let v = stored_form(value)?;
         let expected = expected.map(stored_form).transpose()?;
         let swap = super::Swap::Update { compare: compare.map(str::to_string) };
         self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, expected, swap))
+    }
+
+    /// [`Self::remove_at`], only if the property `compare` names (`name` with none) equals `expected`, or only if it
+    /// is absent when `expected` is `None` (`object.remove-at-if`). The removal commits at the call; refused
+    /// `unsupported-consistency` at the `atomic-invocation` level.
+    pub fn remove_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        expected: Option<&str>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        let expected = expected.map(|v| serde_json::Value::String(v.to_string()));
+        self.remove_value_at_if(path, name, expected.as_ref(), compare)
+    }
+    /// [`Self::remove_at_if`] with an `expected` of any JSON value but `null`, compared with its JSON type; the
+    /// number rule applies to it (`invalid-input`).
+    pub fn remove_value_at_if(
+        &mut self,
+        path: &str,
+        name: &str,
+        expected: Option<&serde_json::Value>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let expected = expected.map(stored_form).transpose()?;
+        let swap = super::Swap::Remove { compare: compare.map(str::to_string) };
+        let path = super::strip_leading_slash(path.to_string());
+        self.probed(|s| s.swap_at(path, name.to_string(), None, expected, swap))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -587,6 +613,11 @@ impl Drop for PoolMark {
     fn drop(&mut self) {
         ON_BLOCKING_POOL.with(|c| c.set(self.0));
     }
+}
+
+/// The form a value is stored and compared in.
+fn stored_form(v: &serde_json::Value) -> Result<serde_json::Value, InvocationError> {
+    crate::canonical_json::normalize_value(v.clone()).map_err(|e| ie("invalid-input", e.to_string()))
 }
 
 /// Run `f`, a closure the host passes to `spawn_blocking`, with the thread marked as a blocking-pool thread so a

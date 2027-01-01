@@ -175,7 +175,7 @@ const HIJACKS: &[(&str, &str)] = &[
     ),
 ];
 
-const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
+const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,removeAtIf,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
 
 #[test]
 fn a_build_after_the_script_replaced_what_it_can_reach_gives_the_same_globals() {

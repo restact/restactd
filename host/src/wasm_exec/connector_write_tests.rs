@@ -78,7 +78,7 @@ fn refused(r: Outcome, what: &str) {
 }
 
 /// Every call that writes the object it names.
-const BY_PATH: [(&str, Call); 9] = [
+const BY_PATH: [(&str, Call); 10] = [
     ("set-at", |st, t| st.set_at_value(t.into(), "destination".into(), json!("w"), false)),
     ("set-at-if", |st, t| {
         st.set_at_if_value(t.into(), "destination".into(), json!("w"), Some(json!("https://api.example")))
@@ -89,6 +89,10 @@ const BY_PATH: [(&str, Call); 9] = [
         st.swap_at(t.into(), "destination".into(), json!("w"), expected, Swap::Update { compare: None })
     }),
     ("remove-at", |st, t| st.remove_at(t.into(), "destination".into()).unwrap()),
+    ("remove-at-if", |st, t| {
+        let expected = Some(PropertyValue::Text("https://api.example".into()));
+        st.remove_at_if(t.into(), "destination".into(), expected, None).unwrap()
+    }),
     ("set-bytes-at", |st, t| st.set_bytes_at(t.into(), "image/png".into(), vec![1, 2, 3]).unwrap()),
     ("remove-bytes-at", |st, t| st.remove_bytes_at(t.into()).unwrap()),
     ("set-subject-at", |st, t| st.set_subject_at(t.into(), "destination".into()).unwrap()),
@@ -107,7 +111,7 @@ const BOUND: [(&str, Call); 6] = [
 
 fn admitted(atomic: bool, name: &str) -> bool {
     // The atomic level refuses a compare-and-swap for every target (ADR-0046).
-    !(atomic && matches!(name, "set-at-if" | "update-at-if"))
+    !(atomic && matches!(name, "set-at-if" | "update-at-if" | "remove-at-if"))
 }
 
 #[test]

@@ -5410,16 +5410,57 @@ impl ExecCtx {
         principal: &Principal,
         since: Option<&crate::registry::TrailMark>,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        let compare = self.compared_name(path, name, compare)?.to_string();
+        let pre = WritePrecondition::Cas { compare, expected, called: "update-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, 0, true, since)
+    }
+
+    /// `object.remove-at-if` (ADR-0127 D9): [`Self::object_update_at_if`] with a removal in place of the write.
+    /// `None`: the comparison held with `name` unset, so nothing was stored.
+    pub(crate) fn object_remove_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        expected: Option<serde_json::Value>,
+        compare: Option<&str>,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        let compare = self.compared_name(path, name, compare)?.to_string();
+        self.refuse_foreign_name(path, name)?;
+        let removals: BTreeSet<String> = std::iter::once(name.to_string()).collect();
+        let pre = WritePrecondition::Cas { compare, expected, called: "remove-at-if" };
+        self.write_object_props_row(
+            path,
+            principal,
+            BTreeMap::new(),
+            &removals,
+            true,
+            Some(pre),
+            CreateOrigin::VerbFrame,
+            0,
+            false,
+            false,
+            None,
+        )
+        .map(|(_, row)| row)
+    }
+
+    /// The property a swap of `name` compares. Another than `name` is refused as `name` is; the write core judges
+    /// `name` itself.
+    fn compared_name<'a>(
+        &self,
+        path: &str,
+        name: &'a str,
+        compare: Option<&'a str>,
+    ) -> std::result::Result<&'a str, InvokeError> {
         let compare = compare.unwrap_or(name);
         if compare != name {
-            // Refused as `name` is; the write core judges `name` itself.
             self.refuse_foreign_name(path, compare)?;
             if self.registry.resolve_property(path, compare).is_some_and(|r| r.is_shared()) {
                 return Err(InvokeError::Forbidden(format!("property '{compare}' is shared-scoped")));
             }
         }
-        let pre = WritePrecondition::Cas { compare: compare.to_string(), expected, called: "update-at-if" };
-        self.object_cas_at(path, name, value, pre, principal, 0, true, since)
+        Ok(compare)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6839,7 +6880,7 @@ pub(crate) enum WritePrecondition {
     /// nothing included.
     /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
-    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`): property `compare`'s current
+    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`, `remove-at-if`): property `compare`'s current
     /// committed value (as `get-at` returns) must equal `expected` (`None` = the property is
     /// currently absent). It need not be the property written; `called` names the function.
     Cas { compare: String, expected: Option<serde_json::Value>, called: &'static str },

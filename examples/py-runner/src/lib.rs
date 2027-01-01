@@ -32,6 +32,7 @@
 //!     `obj.update_at_if(path, name, value, expected=None, compare=None)` → the same writes,
 //!     never creating the object;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
+//!     `obj.remove_at_if(path, name, expected=None, compare=None)` → `remove_at` that compares first;
 //!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
 //!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
@@ -927,6 +928,12 @@ fn compose_limited_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
+/// A string parameter that must be given and may not be None.
+fn required_str(args: &CallArgs, index: usize, name: &str) -> Result<String, String> {
+    let v = raw_arg(args, index, name)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{name}` is required"))?;
+    v.as_str().map(str::to_string).ok_or_else(|| format!("`{name}` must be a string"))
+}
+
 /// The arguments of `obj.set`, `set_at`, `set_at_if`, `update_at` and `update_at_if`, each given
 /// positionally or by keyword. The string parameters are strict; `value` is any non-None Python
 /// value; `expected` None or left out means the property is absent. A bad one is `invalid-input`
@@ -941,8 +948,7 @@ fn write_args(
     let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
     let mut strs = Vec::with_capacity(n_str);
     for (i, n) in names.iter().enumerate().take(n_str) {
-        let v = get(i)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{n}` is required"))?;
-        strs.push(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?);
+        strs.push(required_str(args, i, n)?);
     }
     let value = monty_to_pv(get(n_str)?.ok_or("`value` is required")?)?;
     let expected = match names.get(n_str + 1) {
@@ -952,9 +958,9 @@ fn write_args(
     Ok((strs, value, expected))
 }
 
-/// `update_at_if`'s `compare`: a str, or None or left out for `name` itself.
-fn compare_arg(args: &CallArgs) -> Result<Option<String>, String> {
-    let v = arg_or_kw(args, 4, "compare")?;
+/// The `compare` of `update_at_if` and `remove_at_if`: a str, or None or left out for `name` itself.
+fn compare_arg(args: &CallArgs, index: usize) -> Result<Option<String>, String> {
+    let v = arg_or_kw(args, index, "compare")?;
     v.map(|v| v.as_str().map(str::to_string).ok_or_else(|| "`compare` must be a string".to_string())).transpose()
 }
 
@@ -966,7 +972,7 @@ fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
         _ => &["path", "name", "value", "expected", "compare"],
     };
     // `compare` is refused above for every method that does not name it.
-    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args)?))) {
+    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args, 4)?))) {
         Ok(((s, v, e), compare)) => unit_result(match method {
             "set" => object::set(&s[0], &v),
             "set_at" => object::set_at(&s[0], &s[1], &v),
@@ -974,6 +980,23 @@ fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
             "update_at" => object::update_at(&s[0], &s[1], &v),
             _ => object::update_at_if(&s[0], &s[1], &v, e.as_ref(), compare.as_deref()),
         }),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// `obj.remove_at_if(path, name, expected=None, compare=None)`: the arguments of `update_at_if` without a value.
+fn remove_at_if_call(args: &CallArgs) -> ExtFunctionResult {
+    let read = || -> Result<_, String> {
+        check_names("remove_at_if", args, &["path", "name", "expected", "compare"])?;
+        let path = required_str(args, 0, "path")?;
+        let name = required_str(args, 1, "name")?;
+        let expected = raw_arg(args, 2, "expected")?.filter(|v| !is_none(*v)).map(monty_to_pv).transpose()?;
+        Ok((path, name, expected, compare_arg(args, 3)?))
+    };
+    match read() {
+        Ok((path, name, expected, compare)) => {
+            unit_result(object::remove_at_if(&path, &name, expected.as_ref(), compare.as_deref()))
+        }
         Err(m) => invalid_input(m),
     }
 }
@@ -1116,6 +1139,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "remove_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
         }
+        // obj.remove_at_if(...): remove_at with the comparison of update_at_if (feature object-remove-if).
+        "remove_at_if" if on(OBJ_INSTANCE) => remove_at_if_call(args),
         // obj.delete() / obj.delete_at(path): delete the object (feature object-delete); obj.remove_bytes() /
         // obj.remove_bytes_at(path): remove its binary value only.
         "delete" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| unit_result(object::delete())),
@@ -2050,6 +2075,7 @@ mod tests {
             "query_select",
             "remove",
             "remove_at",
+            "remove_at_if",
             "remove_bytes",
             "remove_bytes_at",
             "roles",
@@ -2115,6 +2141,7 @@ mod tests {
             ("query_select", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_at_if", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),
             ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
@@ -2157,6 +2184,7 @@ mod tests {
             "def compose_limited",
             "def update_at(",
             "def update_at_if",
+            "def remove_at_if",
             "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
@@ -2491,6 +2519,21 @@ mod tests {
             ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
             ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
             ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            (
+                "remove_at_if_defaults",
+                "obj.remove_at_if('p', 'n')",
+                call("object::remove_at_if", &["p", "n", "<none>", "<none>"]),
+            ),
+            (
+                "remove_at_if_positional",
+                "obj.remove_at_if('p', 'n', 'old', 'k')",
+                call("object::remove_at_if", &["p", "n", "old", "k"]),
+            ),
+            (
+                "remove_at_if_kwargs",
+                "obj.remove_at_if(compare='k', expected=5, name='n', path='p')",
+                call("object::remove_at_if", &["p", "n", "json:5", "k"]),
+            ),
             ("delete", "obj.delete()", call("object::delete", &[])),
             ("delete_at", "obj.delete_at('p')", call("object::delete_at", &["p"])),
             ("delete_at_kwarg", "obj.delete_at(path='p')", call("object::delete_at", &["p"])),
@@ -2663,6 +2706,11 @@ mod tests {
             ("update_four", "obj.update_at('p', 'n', 'v', 'x')"),
             ("update_unknown_kwarg", "obj.update_at('p', 'n', 'v', expected='x')"),
             ("update_twice", "obj.update_at('p', 'n', 'v', path='q')"),
+            ("remove_if_no_name", "obj.remove_at_if('p')"),
+            ("remove_if_expected_tuple", "obj.remove_at_if('p', 'n', (1,))"),
+            ("remove_if_compare_int", "obj.remove_at_if('p', 'n', 'e', 1)"),
+            ("remove_if_five", "obj.remove_at_if('p', 'n', 'e', 'k', 'x')"),
+            ("remove_if_unknown_kwarg", "obj.remove_at_if('p', 'n', value='v')"),
             ("if_no_value", "obj.update_at_if('p', 'n')"),
             ("if_value_none", "obj.update_at_if('p', 'n', None)"),
             ("if_value_none_kwarg", "obj.update_at_if('p', 'n', value=None, expected='e')"),
@@ -2713,6 +2761,7 @@ mod tests {
             ("compose::invoke_limited", "compose_limited('v', fuel=1)"),
             ("object::update_at", "obj.update_at('p', 'n', 'v')"),
             ("object::update_at_if", "obj.update_at_if('p', 'n', 'v', 'e')"),
+            ("object::remove_at_if", "obj.remove_at_if('p', 'n', 'e')"),
         ];
         for code in ["not-found", "precondition-failed", "call-limit", "unsupported-feature"] {
             set_error(code, "double says no");
@@ -2872,6 +2921,7 @@ mod tests {
             ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
             ("caller_update_at", "caller.update_at('p', 'n', 'v')"),
             ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
+            ("caller_remove_at_if", "caller.remove_at_if('p', 'n', 'v')"),
             ("llm_query_select", "llm.query_select('p', [])"),
             ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),

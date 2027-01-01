@@ -320,6 +320,33 @@ update_cells() { # update_cells <label> <tier: js|py>
   r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"child"'*) ok "[$p/$t] control: the swap is stored";; *) bad "[$p/$t] control: not stored: $r";; esac
 }
 
+# remove-at-if (feature object-remove-if) is refused in an HTTP verb's frame, and an HTTP verb cannot require it.
+remove_if_cells() { # remove_if_cells <label> <tier: js|py>
+  local p="$1" t="$2" mt src child r o
+  if [ "$t" = js ]; then
+    mt=text/javascript
+    src='function handle(i){ let out = "ok"; try { obj.removeAtIf(String(i), "k", "v"); } catch (e) { out = String(e); } return {status: 200, body: out}; }'
+    child='function invoke(i){ try { obj.removeAtIf(String(i), "k", "v"); } catch (e) { return String(e); } return "ok"; }'
+  else
+    mt=text/x-python
+    src=$'def handle(i):\n    out = "ok"\n    try:\n        obj.remove_at_if(i, "k", "v")\n    except Exception as e:\n        out = str(e)\n    return {"status": 200, "body": out}\n'
+    child=$'def invoke(i):\n    try:\n        obj.remove_at_if(i, "k", "v")\n    except Exception as e:\n        return str(e)\n    return "ok"\n'
+  fi
+  say "[$p] $t handle: remove-at-if is refused"
+  hdep "[$p/$t] deploy the removing handle" "rm$t:act" "$mt" "$mt" "$src"
+  o="rmif/$t-$p"
+  code "[$p/$t] seed $o" 201 -X PUT -H "$JA" -d '{"k":"v","other":"o"}' "$B/act/$o"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "$o" "$B/act/rm$t:act")"
+  expect "[$p/$t] remove-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
+  r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k":"v"'*) ok "[$p/$t] the refused removal removed nothing";; *) bad "[$p/$t] a refused removal wrote: $r";; esac
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Content-Type: $mt" --data-binary "$src" "$B/act/modules?verb=rh$t:act&kind=action&lang=$mt&exec=public&http=true&requires=object-remove-if&$WALL")"
+  expect "[$p/$t] an HTTP verb cannot require object-remove-if" 400 object-remove-if '' "$r"
+  code "[$p/$t] deploy the plain remover" 201 -X POST -H "Content-Type: $mt" --data-binary "$child" "$B/act/modules?verb=rc$t:run&kind=action&lang=$mt&exec=public&requires=object-remove-if&$WALL"
+  r="$(curl -gs -X POST --data-binary "$o" "$B/act/rc$t:run")"
+  case "$r" in ok|'"ok"') ok "[$p/$t] control: a plain verb removes with remove-at-if";; *) bad "[$p/$t] control: wanted ok, got '$r'";; esac
+  r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k"'*) bad "[$p/$t] control: not removed: $r";; *'"other":"o"'*) ok "[$p/$t] control: the removal is stored";; *) bad "[$p/$t] control: unexpected record $r";; esac
+}
+
 open_matrix() { # open_matrix <label> <iso>
   local p="$1" iso="$2" st want out r hdrs ops sid subid seen
   start_host ${iso:+RESTACT_ISOLATION=process} || return 1
@@ -427,6 +454,8 @@ open_matrix() { # open_matrix <label> <iso>
   [ "$have_py" = 1 ] && handle_cells "$p" py
   [ "$have_js" = 1 ] && update_cells "$p" js
   [ "$have_py" = 1 ] && update_cells "$p" py
+  [ "$have_js" = 1 ] && remove_if_cells "$p" js
+  [ "$have_py" = 1 ] && remove_if_cells "$p" py
 
   # --- SDK HTTP verb (examples/http-sdk) ---
   say "[$p] examples/http-sdk (switch on)"

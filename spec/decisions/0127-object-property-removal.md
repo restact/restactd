@@ -1,22 +1,23 @@
 ---
 status: accepted
-amends: [23, 33, 46]
+amends: [23, 33, 46, 61]
 summary: >-
-  A property can be removed: the object interface gains remove and remove-at (feature
-  object-remove), and a null member in a data-plane PUT removes that property (feature
-  put-null-removes). Removal needs exactly the authority setting the property needs; a set final
-  property and $owner cannot be removed, and removing $policy needs the authority to rewrite it. An
-  effective removal is a change.
+  A property can be removed: by remove and remove-at (feature object-remove), by remove-at-if, which
+  compares a property first (feature object-remove-if), and by a null member in a data-plane PUT
+  (feature put-null-removes). Removing takes the authority that setting takes; for $policy, that of a
+  policy rewrite. A set final property and $owner cannot be removed. An effective removal is a
+  change.
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
 Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
 a downstream embedder. Amends [ADR-0023](0023-object-data-capability.md) and
-[ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
-and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
-(the atomic write set carries removals).
+[ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains three functions,
+and a data-plane `PUT` member may be `null`), [ADR-0046](0046-atomic-invocation-consistency.md)
+(the atomic write set carries removals) and [ADR-0061](0061-atomic-conditional-writes-and-cas.md)
+(a compare-and-swap can remove).
 
-The two functions are in `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2). The two
+The functions are in `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2). The
 feature tokens are in the feature-token registry of restact/restact and in the `featureToken` enum of
 `openapi/x-restact-extension.schema.json`. D8 names the draft sections that state the rules.
 
@@ -110,16 +111,13 @@ every refusal that does not depend on stored state ([ADR-0023](0023-object-data-
 the draft's non-reader rule), so a scoped call cannot use a removal to learn whether an object outside
 its scope exists.
 
-**Not included: `remove-at-if`.** No consumer asked for a conditional removal, and both #197 cases
-are one-time migrations. It would be refused at `atomic-invocation` as `set-at-if` is, for the same
-reason. Existing compare-and-swap loops already see a removal correctly, because `set-at-if`
-compares `expected` with what `get-at` returns for that caller (`check_precondition`,
+**Compare-and-swap.** A conditional removal is `remove-at-if` (D9). A loop that uses `set-at-if`
+sees a removal correctly, because `set-at-if` compares `expected` with what `get-at` returns for that caller (`check_precondition`,
 `host/src/wasm_exec/data.rs`). After a removal that is none for an ordinary property, so
 `expected = none` succeeds. For an `inherit` property it is the inherited value or the default, so
 `expected = none` succeeds only when neither exists, and `expected` must otherwise name that value.
 An `expected` holding the removed value gets `precondition-failed`, unless that value is also what
-`get-at` now returns. A conditional removal can be added later as one more function with its own
-token.
+`get-at` returns afterwards.
 
 ### D2. The data plane: `null` in a `PUT` removes
 
@@ -158,17 +156,18 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
   included. This rule governs only the host's own `PUT` merge, used when no `update` accessor
   resolves.
 
-### D3. Two feature tokens
+### D3. Three feature tokens
 
 - `object-remove`: the verb-tier `remove` and `remove-at`, in the WIT and in both script runners.
 - `put-null-removes`: D2's data-plane rule.
+- `object-remove-if`: the verb-tier `remove-at-if`, as D9 says.
 
-The registry's rule is one token per independently observable behaviour. A server can have one
+The registry's rule is one token per independently observable behaviour. A server can have one of the first two
 without the other (a data plane with no verb tier, or the reverse), and each has precedent as a
 pair: `binary-values` with `object-binary`, `object-query` with `verb-object-query`, and
 `atomic-conditional` with `object-cas`.
 
-The reference host advertises both unconditionally, with no environment variable, as it does
+The reference host advertises `object-remove` and `put-null-removes` unconditionally, with no environment variable, as it does
 `object-self-path`; the off-switch is the token's absence. Removal grants nothing beyond `set`. A
 malicious verb removes only what its caller could set, never `$owner` or `$policy`, and a `function`
 cannot remove at all. A malicious request removes only within its own write authority, and the
@@ -251,7 +250,7 @@ A removal joins the invocation's write set like a `set` of the same name.
   [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL), and survives a later trap.
 - **HTTP verbs.** An HTTP verb's removals are buffered and discarded with its other writes
   ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md)).
-- **`atomic-invocation`.** `remove` and `remove-at` are allowed (unlike `set-at-if`). A foreign
+- **`atomic-invocation`.** `remove` and `remove-at` are allowed (unlike `set-at-if` and `remove-at-if`). A foreign
   removal is buffered in the per-path foreign buffer and counts toward its 32-path cap. The whole
   write set commits on return or is discarded on a trap, and a removal refused at commit discards
   the whole set as a refused `set-at` does. An object deleted while the verb ran is not a refusal:
@@ -305,29 +304,58 @@ An effective removal is a change.
 
 ### D7. Runners, SDK and native verbs
 
-- JavaScript: `obj.remove(name)` and `obj.removeAt(path, name)`. Python: `obj.remove(name)` and
-  `obj.remove_at(path, name)`. Errors surface through the runners' existing host-error convention,
+- JavaScript: `obj.remove(name)`, `obj.removeAt(path, name)` and
+  `obj.removeAtIf(path, name, expected, compare)`. Python: `obj.remove(name)`, `obj.remove_at(path, name)` and
+  `obj.remove_at_if(path, name, expected, compare)`. Errors surface through the runners' existing host-error convention,
   as for `setAt`.
 - A script verb keeps the runner blob it was deployed with (ADR-0116 D4). One deployed before the
   runner gained these methods gets them only when its source is redeployed.
-- Rust SDK: `remove` and `remove_at` beside `set` and `set_at` under the `object` feature, with the
+- Rust SDK: `remove`, `remove_at` and `remove_at_if` beside `set`, `set_at` and `set_at_if` under the `object` feature, with the
   vendored WIT under `sdk/rust/wit/` (`make check-sdk-wit`).
 - The script-visible surface: rows in `sdk/bindings.json` and the stubs in `sdk/js/restact.d.ts`,
   `sdk/python/restact.pyi` and `sdk/python/__builtins__.pyi` (`make check-verb-types`); committed
   example bindings regenerated (`make check-bindings`).
-- Native verbs: `NativeCtx` (`host/src/wasm_exec/native.rs`) has `remove` and `remove_at`, so an
+- Native verbs: `NativeCtx` (`host/src/wasm_exec/native.rs`) has `remove`, `remove_at` and `remove_at_if`, so an
   embedder's verbs have the same primitive. This is a Rust API addition, not a standard change.
 
 ### D8. Where the Standard says it
 
-- **Objects draft.** "Object Data Access" has `remove` and `remove-at`, D1's order of checks and the
-  `disallowed-import` refusal of a server without `object-remove`. "Declared Data Properties" has D2's
+- **Objects draft.** "Object Data Access" has `remove`, `remove-at` and `remove-at-if`, D1's order of checks and the
+  `disallowed-import` refusal of a server without the function. "Declared Data Properties" has D2's
   `null` rule, the `$policy` and `$owner` cases, and `final` covering a removal of a value that is set. The
-  non-reader rule covers both functions and gives `not-found` as their answer at a free path.
+  non-reader rule covers the three functions and gives `not-found` as their answer at a free path.
 - **Core draft.** No server stores a `null` member as a value.
 - **Events draft.** An effective removal is a change of the object.
-- **Registries.** `feature-tokens.md` has `object-remove` and `put-null-removes`, and
-  `capability-interfaces.md` names both functions in the `rest-act:plugin/object` row.
+- **Registries.** `feature-tokens.md` has the three tokens, and
+  `capability-interfaces.md` names the three functions in the `rest-act:plugin/object` row.
+
+### D9. A conditional removal: `remove-at-if`
+
+`remove-at-if(path, name, expected, compare)` removes `name` from the object at `path` only if the property that
+`compare` names, or `name` where it is none, equals `expected`. It is `update-at-if`
+([ADR-0230](0230-write-only-to-an-existing-object.md)) with a removal in place of the write. The case for it is a
+lease: its holder clears it only while it is still its own, and a holder that was too slow does not clear the lease
+another one has taken since.
+
+- **Order.** D1's steps 1 and 2, then the refusal of the consistency level (below), then steps 3 to 6, then the
+  comparison. A caller who may not read the compared property gets `precondition-failed` after step 5, whatever is
+  stored and whatever `expected` is, so the answer tells it nothing.
+- **Existence** is judged on committed state, as for `update-at-if`. An object this invocation deleted is absent.
+- **The compared value** is what `get-at` returns to that caller: for an `inherit` property with no value of its own,
+  the inherited value or the default. The comparison can then hold with nothing stored to remove. The call succeeds
+  and changes nothing.
+- **Commit.** At the call, in one step with the comparison, under the object's write lock (and the cross-node lock of
+  [ADR-0072](0072-cross-process-write-coordination.md) on PostgreSQL). This holds for the verb's own bound object too.
+  It survives a later trap. Where `compare` is none, a repeat of a call that removed the property gets
+  `precondition-failed`, unless the value removed is also what `get-at` returns afterwards. Where `compare` names another
+  property that still holds, a repeat succeeds and changes nothing.
+- **Where it is refused.** At `atomic-invocation` and in the call tree of an HTTP verb it gets
+  `unsupported-consistency`, as `set-at-if` does.
+- **Token.** `object-remove-if` is advertised exactly where `object-cas` is, so a client that sees it can rely on the
+  call. A verb with `http=true` cannot require it, as it cannot require `object-cas`.
+
+It gives a verb nothing that `set-at-if` and `remove-at` did not: the authority is that of a write of `name`, and the
+comparison is open only to a caller who may read the compared property.
 
 ## Alternatives considered
 
@@ -345,8 +373,12 @@ An effective removal is a change.
   `PUT {}` and a same-value `PUT` are recorded, and a `PUT` that sometimes stamps and
   sometimes does not, depending on stored state, is harder to reason about. The verb tier differs
   because its commit is already per name and already drops names.
-- **Include `remove-at-if` now.** Rejected for now (D1): no consumer, and it inherits `set-at-if`'s
-  refusal at `atomic-invocation`.
+- **A `remove-at-if` that compares only the property it removes.** Rejected: a record with a holder and a note needs
+  "remove the note while the holder is still me", and `update-at-if` already compares another property.
+- **Writing a sentinel value through `set-at-if`.** Rejected: the dead value stays stored, and every reader has to know
+  it.
+- **Advertising `object-remove-if` at every consistency level.** Rejected: the token stands for one function, and at
+  `atomic-invocation` every call of it fails.
 - **Let verbs remove `$policy`.** Rejected: verbs stay policy-blind (ADR-0062 R2), and
   [ADR-0099](0099-object-create-private.md), which would relax that for creation, is still proposed.
 - **Allow `$policy` removal everywhere, relying on the manage gates.** The same authority could
@@ -383,8 +415,8 @@ An effective removal is a change.
 ## Testing
 
 The tests are `object_remove_tests.rs` (the verb tier) and `put_null_tests.rs` (the data plane) in
-`host/src/tests/`, the property-removal groups of `scripts/cas-test.sh`, `scripts/spike-smoke.sh`, and the conformance checks `OPT/PUTNULL-*` and
-`OPT/OBJREMOVE-*`, each gated on its token.
+`host/src/tests/`, the property-removal groups of `scripts/cas-test.sh`, `scripts/spike-smoke.sh`, and the conformance checks `OPT/PUTNULL-*`,
+`OPT/OBJREMOVE-*` and `OPT/OBJREMOVEIF-*`, each gated on its token.
 
 ## Residual risk
 
@@ -401,8 +433,8 @@ The tests are `object_remove_tests.rs` (the verb tier) and `put_null_tests.rs` (
    runner.
 3. **Change events name no property.** A subscriber that cares which property went must re-read and
    compare, as it already must for a set.
-4. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
-   sentinel value through `set-at-if`, which leaves a dead value stored.
+4. **No conditional removal inside an atomic commit.** At `atomic-invocation` and under an HTTP verb
+   `remove-at-if` is refused, so a lease taken there needs an expiry of its own.
 
 ## References
 

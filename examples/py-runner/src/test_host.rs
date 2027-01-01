@@ -255,6 +255,18 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
+    pub fn remove_at_if(
+        path: &str,
+        name: &str,
+        expected: Option<&PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        rec(
+            "object::remove_at_if",
+            vec![path.to_string(), name.to_string(), expected.map_or_else(|| "<none>".to_string(), pv), opt(compare)],
+        );
+        unit()
+    }
     pub fn delete() -> Result<(), InvocationError> {
         rec("object::delete", vec![]);
         unit()
@@ -437,6 +449,7 @@ mod pins {
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn(&str, &str, Option<&real::object::PropertyValue>, Option<&str>) -> Result<(), E>; real::object::remove_at_if, dbl::object::remove_at_if);
     pin!(fn() -> Result<(), E>; real::object::delete, dbl::object::delete);
     pin!(fn(&str) -> Result<(), E>; real::object::delete_at, dbl::object::delete_at);
     pin!(fn() -> Result<(), E>; real::object::remove_bytes, dbl::object::remove_bytes);

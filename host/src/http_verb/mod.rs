@@ -705,8 +705,9 @@ pub(crate) fn check_record(
     if h.verify.is_some() && (!h.request_query.is_empty() || h.request_query_any) {
         return sent(&["request_query"], "request_query must be absent or empty, with no '*', on a verify-gated verb: a signature covers the body and not the query, so a parameter on a verified delivery is not something the sender signed; use a route for each source you want to tell apart");
     }
-    if requires.iter().any(|t| t == "object-cas") {
-        return sent(&["http", "requires"], "http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them");
+    if let Some(t) = requires.iter().find(|t| matches!(t.as_str(), "object-cas" | "object-remove-if")) {
+        let detail = format!("http=true cannot be combined with requires={t}: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them");
+        return sent(&["http", "requires"], &detail);
     }
     if h.verify.is_none() {
         return Ok(());

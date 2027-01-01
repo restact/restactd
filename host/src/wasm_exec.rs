@@ -178,6 +178,7 @@ wasmtime::component::bindgen!({
         // A call started past the frame's wall ends the frame as a trap too, so a guest cannot catch the
         // refusal and go on.
         "rest-act:plugin/object.remove-at": trappable,
+        "rest-act:plugin/object.remove-at-if": trappable,
         "rest-act:plugin/object.delete-at": trappable,
         "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
@@ -5283,15 +5284,17 @@ impl HostState {
         self.swap_at(path, name, value, expected, Swap::Set)
     }
 
-    /// `set-at-if` and `update-at-if`: one compare-and-swap, committed at the call.
+    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call. `value` is
+    /// `None` for a removal.
     fn swap_at(
         &mut self,
         path: String,
         name: String,
-        value: serde_json::Value,
+        value: impl Into<Option<serde_json::Value>>,
         expected: Option<serde_json::Value>,
         swap: Swap,
     ) -> std::result::Result<(), InvocationError> {
+        let value = value.into();
         let called = swap.name();
         self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
@@ -5303,11 +5306,11 @@ impl HostState {
         if self.kind == VerbKind::Function {
             return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
         }
-        refuse_unstorable(Some(&path), &name, &[&value])?;
+        refuse_unstorable(Some(&path), &name, value.as_ref().as_slice())?;
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
         }
-        if let Swap::Update { compare: Some(c) } = &swap {
+        if let Swap::Update { compare: Some(c) } | Swap::Remove { compare: Some(c) } = &swap {
             refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
@@ -5338,7 +5341,7 @@ impl HostState {
                 ),
             ));
         }
-        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
+        // ADR-0061: at every OTHER level a swap ALWAYS commits synchronously,
         // even for the verb's OWN bound object — a CAS against committed state is
         // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
         // buffered-`set` reroute: the compare + write happen as one atomic step
@@ -5349,7 +5352,7 @@ impl HostState {
         if self.path_closed(&path) {
             return Err(match swap {
                 Swap::Set => write_after_delete_refusal(),
-                Swap::Update { .. } => removal_after_delete_refusal(),
+                Swap::Update { .. } | Swap::Remove { .. } => removal_after_delete_refusal(),
             });
         }
         // The bound object's swap is judged by its load too; another object is loaded now.
@@ -5358,27 +5361,41 @@ impl HostState {
             Swap::Set => {
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let ctx = &self.ctx;
-                ctx.object_set_at_if_since(&path, &name, value.clone(), expected, &self.principal, pending, since)
+                let (ctx, value) = (&self.ctx, value.clone().unwrap_or_default());
+                ctx.object_set_at_if_since(&path, &name, value, expected, &self.principal, pending, since)
             }
             Swap::Update { compare } => {
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let compare = compare.as_deref();
-                self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare, &self.principal, since)
+                let (compare, value) = (compare.as_deref(), value.clone().unwrap_or_default());
+                self.ctx.object_update_at_if(&path, &name, value, expected, compare, &self.principal, since)
+            }
+            Swap::Remove { compare } => {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+                self.ctx.object_remove_at_if(&path, &name, expected, compare.as_deref(), &self.principal)
             }
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
+        // A removal that found `name` unset stored nothing, so the frame's view and held writes stay (ADR-0127 D9).
+        if value.is_none() && row.is_none() {
+            return Ok(());
+        }
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
             Some(d) => {
                 d.wrote_instance.remove(&name);
                 d.swapped.insert(name.clone());
-                match row.filter(|_| d.pending_create) {
-                    Some(row) => d.adopt_created(row),
-                    None => {
+                match (row.filter(|_| d.pending_create), value) {
+                    (Some(row), _) => d.adopt_created(row),
+                    (None, Some(value)) => {
                         d.stored_instance.insert(name.clone(), value.clone());
                         d.instance_attrs.insert(name, value);
+                    }
+                    (None, None) => {
+                        d.stored_instance.remove(&name);
+                        d.instance_attrs.remove(&name);
+                        // The removal may have exposed a farther holder's value, or the default.
+                        d.forget_inherited();
                     }
                 }
             }
@@ -5868,6 +5885,10 @@ enum Swap {
     Update {
         compare: Option<String>,
     },
+    /// `remove-at-if`: as `update-at-if`, with a removal in place of the write.
+    Remove {
+        compare: Option<String>,
+    },
 }
 
 impl Swap {
@@ -5875,6 +5896,7 @@ impl Swap {
         match self {
             Swap::Set => "set-at-if",
             Swap::Update { .. } => "update-at-if",
+            Swap::Remove { .. } => "remove-at-if",
         }
     }
 }
@@ -6476,6 +6498,22 @@ impl rest_act::plugin::object::Host for HostState {
             self.forget_inherited();
             Ok(())
         })())
+    }
+
+    fn remove_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        expected: Option<PropertyValue>,
+        compare: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = (|| {
+            let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+            self.swap_at(path, name, None, expected, Swap::Remove { compare })
+        })();
+        trap_on_probe_timeout(r)
     }
 
     fn shape(&mut self) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
