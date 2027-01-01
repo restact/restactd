@@ -329,7 +329,7 @@ fn changing_rows() -> Vec<Row> {
         row("llm", "kind=action", "kind=action&llm=allow", with_llm),
         row("fuel", "kind=action", "kind=action&fuel=2000000", plain),
         row("mem_mb", "kind=action", "kind=action&mem_mb=16", plain),
-        row("wall_ms", "kind=action", "kind=action&wall_ms=2000", plain),
+        row("wall_ms", "kind=action", "kind=action&wall_ms=3000", plain),
         row("runs_as", "kind=action", "kind=action&runs_as=owner", plain),
         row("invoker", "kind=action", "kind=action&invoker=1", plain),
         row("requires", "kind=action", "kind=action&requires=data-plane", plain),
