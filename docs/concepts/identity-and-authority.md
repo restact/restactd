@@ -148,6 +148,8 @@ Name its readers in `$policy.read` to share it. An object that `anonymous` owns 
 so on a server without authentication every object is. Undeclared
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
+A property's read ACL hides its value. Whoever may read the object still learns that it was written, when and by whom,
+from its [events](../http-api.md#event-streams-sse). To keep that private too, store the value in an object of its own.
 
 `publish` decides who publishes events to the object's topic. It can name the code that publishes as well as the
 principal it runs as: `code:owner` admits verbs the object's owner wrote, whoever runs them. Without a list, only the

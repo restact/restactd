@@ -298,7 +298,7 @@ changes: ignored, it would remove a verb for a client that asked for the opposit
 Boundaries:
 
 - **The first writer owns the object.** Undeclared properties follow the effective object policy.
-  A declared property's ACL can further restrict access, and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
+  A declared property's ACL can further restrict access, and `final` makes it write-once. A read ACL hides the value, not the write: see [Event streams](#event-streams-sse). Without authentication everyone shares the `anonymous` identity,
   including ownership of objects it creates. With it, a caller who is not signed in is no owner of a
   [seeded object](seeding.md#what-the-host-does) for a write or a delete, inside a verb too. See [Configuration](configuration.md#security).
   With `RESTACT_CREATION_ALLOW` set, only the accounts it lists may create an object where no governing anchor reaches
@@ -592,6 +592,10 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   store, and is withheld from anyone that policy did not admit. The event carries that policy with each name of a
   `prop:` list in it, within `RESTACT_EVENT_MAX_DATA_BYTES`: where the list is too long for that (somewhat over
   1,000 names of 36 characters at the default), the `onDelete` is delivered to nobody and the server logs a warning.
+- **About the object, not its properties:** whoever may read the object gets `onCreate` and `onChange` for every write of
+  it, also when a property's read ACL hides what was written. The event names the object and the writer, never a property, and
+  `?meta=provenance` says who wrote last to the same readers. If nobody else may learn that a value changed, such as a
+  person's position, store it in an object of its own (`people/ann/position`) with its own `$policy`.
 - **Site checks:** an embedding application's [site checks](building-applications.md#site-checks) can leave an event out of a
   stream, live or replayed. The stream goes on and sends no `gap` for it.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or

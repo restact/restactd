@@ -273,19 +273,123 @@ sse_replay_checks() {
   case "$out" in *"event: onDelete"*|*"event: onChange"*) bad "[$p] binary re-create: alice's lifecycle events reached the replay (got: $out)";; *) ok "[$p] binary re-create: no onDelete/onChange in the replay";; esac
 }
 
+# sse_open <file> <who> <path>: a stream held in the background, returned once the server has answered, so a write
+# made next is one it is subscribed for. Its pid is added to STREAMS.
+sse_open() {
+  : >"$1.h"; : >"$1"
+  curl -gsN -m 60 -D "$1.h" -o "$1" -H "Authorization: Bearer $(mint "$2")" -H 'Accept: text/event-stream' "$B_URL/act/$3" 2>/dev/null &
+  STREAMS="$STREAMS $!"
+  for _ in $(seq 1 100); do grep -q '^HTTP/[^ ]* 200' "$1.h" && return 0; sleep 0.1; done
+  return 1
+}
+# frames_reach <file> <event> <n>: waits (bounded) until the stream holds n frames of that event.
+frames_reach() {
+  for _ in $(seq 1 100); do [ "$(grep -c "^event: $2" "$1")" -ge "$3" ] && return 0; sleep 0.1; done
+  return 1
+}
+# said <file> <pattern>: waits (bounded) until a data line of the stream matches.
+said() {
+  for _ in $(seq 1 100); do grep -q "^data: .*$2" "$1" && return 0; sleep 0.1; done
+  return 1
+}
+# change_frame <file> <n>: the nth onChange frame, whole (a stream also opens with the setup's creations).
+change_frame() { awk -v RS= -v n="$2" '/event: onChange/ && ++i == n' "$1"; }
+change_data()  { change_frame "$1" "$2" | sed -n 's/^data: *//p'; }
+frames_but_creations() { grep '^event: ' "$1" | grep -vc 'onCreate'; }
+members_of() { printf '%s' "$1" | python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(sys.stdin))))' 2>/dev/null; }
+
+# hidden_write_checks <label>: a change event is about the object, not its properties (ADR-0236). ann's people/ann is
+# public and `location` is declared as read by its owner and ops; sam is a signed-in stranger. <via> is "plane"
+# (data-plane PUT) or "verb" (ann's verb writes `location` through the object capability's set-at).
+hidden_write_checks() {
+  local p="$1" via="$2" A S O d pub data sub c st j STREAMS='' only='["owner","sub:ops"]' place='Reykjavik-marker'
+  A="Authorization: Bearer $(mint ann)"; S="Authorization: Bearer $(mint sam)"; O="Authorization: Bearer $(mint ops)"
+  d="$RUN_DIR/hidden-$p"; mkdir -p "$d"
+  pub='"$policy":{"read":["public"]}'
+  code "[$p] ann deploys people/{id}:card" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B_URL/act/modules?verb=people/%7Bid%7D:card&kind=action&$WALL"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$A" -H "$JA" -d "{\"dataProperties\":[{\"name\":\"location\",\"acl\":{\"read\":$only}}]}" "$B_URL/act/people%2F%7Bid%7D:card/props")"
+  case "$c" in 2??) ok "[$p] ann declares location ($c)";; *) bad "[$p] declare location: HTTP $c";; esac
+  code "[$p] ann creates people" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",$pub}" "$B_URL/act/people"
+  code "[$p] ann creates people/ann" 201 -X PUT -H "$A" -H "$JA" -d "{\"name\":\"Ann\",\"location\":\"start\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\",\"sub:ops\"]}}" "$B_URL/act/people/ann"
+  st="$(curl -gs -H "$S" "$B_URL/act/people/ann")"; j="$(curl -gs -H "$O" "$B_URL/act/people/ann")"
+  case "$st" in
+    *location*) bad "[$p] control: sam reads location (got: $st)";;
+    *'"name"'*) case "$j" in *location*) ok "[$p] control: ops reads location and sam does not";; *) bad "[$p] control: ops does not read location (got: $j)";; esac;;
+    *) bad "[$p] control: sam does not read people/ann (got: $st)";;
+  esac
+  if [ "$via" = verb ]; then
+    code "[$p] ann deploys the writer verb" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B_URL/act/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
+  fi
+
+  sse_open "$d/exact" sam people/ann && sse_open "$d/tree" sam 'people?scope=subtree' \
+    && ok "[$p] sam's object and subtree streams are open" || bad "[$p] sam's streams did not open"
+  if [ "$via" = verb ]; then
+    code "[$p] ann's verb writes only location" 200 -X POST -H "$A" --data-binary "setat people/ann location $place" "$B_URL/act/poke:probe"
+  else
+    code "[$p] ann writes only location" 204 -X PUT -H "$A" -H "$JA" -d "{\"location\":\"$place\"}" "$B_URL/act/people/ann"
+  fi
+  frames_reach "$d/exact" onChange 1
+  j="$(curl -gs -H "$S" "$B_URL/act/people/ann?meta=provenance")"
+  case "$j" in *'"updated"'*'"ann"'*) ok "[$p] provenance names ann";; *) bad "[$p] provenance: $j";; esac
+  case "$j" in ''|*location*|*"$place"*) bad "[$p] provenance is empty or names the property: $j";; *) ok "[$p] provenance names no property";; esac
+
+  # The marker write is ops', so its frame is not one the location write could have made.
+  code "[$p] ops writes a public property" 204 -X PUT -H "$O" -H "$JA" -d '{"name":"Ann again"}' "$B_URL/act/people/ann"
+  said "$d/exact" '"subject":"ops"'; said "$d/tree" '"subject":"ops"'
+  [ "$(frames_but_creations "$d/exact")" = 2 ] && [ "$(grep -c '^event: onChange' "$d/exact")" = 2 ] \
+    && change_data "$d/exact" 1 | grep -q '"subject":"ann"' && change_data "$d/exact" 2 | grep -q '"subject":"ops"' \
+    && ok "[$p] the location write is one onChange on sam's stream" || bad "[$p] sam's stream: $(cat "$d/exact")"
+  data="$(change_data "$d/exact" 1)"
+  [ "$(members_of "$data")" = '$publisher event object subject' ] \
+    && ok "[$p] the payload members are \$publisher, event, object and subject" || bad "[$p] payload: $data"
+  if [ ! -s "$d/exact" ] || [ ! -s "$d/tree" ]; then bad "[$p] a stream holds nothing"
+  elif grep -qe location -e "$place" "$d/exact" "$d/tree"; then bad "[$p] a frame shows the property"
+  else ok "[$p] no frame shows the property or its value"; fi
+  sub="$(change_data "$d/tree" 1)"
+  [ "$(frames_but_creations "$d/tree")" = 2 ] && [ -n "$sub" ] && [ "$sub" = "$data" ] && ! change_frame "$d/tree" 1 | grep -q '^id:' \
+    && ok "[$p] the subtree stream has the same frame, without an id" || bad "[$p] subtree stream: $(cat "$d/tree")"
+
+  # Data in an object of its own: that object's policy decides who gets its events and record.
+  code "[$p] ann creates people/ann/position, closed" 201 -X PUT -H "$A" -H "$JA" -d "{\"at\":\"one\",\"\$policy\":{\"read\":$only,\"list\":$only}}" "$B_URL/act/people/ann/position"
+  sse_open "$d/own" ops people/ann/position && sse_open "$d/ops" ops 'people?scope=subtree' \
+    && ok "[$p] ops' streams are open" || bad "[$p] ops' streams did not open"
+  code "[$p] ann writes people/ann/position" 204 -X PUT -H "$A" -H "$JA" -d '{"at":"two"}' "$B_URL/act/people/ann/position"
+  code "[$p] sam gets no stream on position" 404 -H "$S" -H 'Accept: text/event-stream' -m 10 "$B_URL/act/people/ann/position"
+  code "[$p] sam gets no provenance of position" 404 -H "$S" "$B_URL/act/people/ann/position?meta=provenance"
+  code "[$p] ops gets position's provenance" 200 -H "$O" "$B_URL/act/people/ann/position?meta=provenance"
+  frames_reach "$d/own" onChange 1 && ok "[$p] ops gets position's event" || bad "[$p] ops' stream: $(cat "$d/own")"
+  frames_reach "$d/ops" onChange 1 && grep -q '"object":"people/ann/position"' "$d/ops" \
+    && ok "[$p] ops' subtree stream gets it" || bad "[$p] ops' subtree stream: $(cat "$d/ops")"
+  # Frames reach a stream in publish order, so once this later write is there, an earlier one would be too.
+  code "[$p] ann writes people/ann again" 204 -X PUT -H "$A" -H "$JA" -d '{"name":"Ann later"}' "$B_URL/act/people/ann"
+  for c in exact tree; do
+    frames_reach "$d/$c" onChange 3 && [ "$(frames_but_creations "$d/$c")" = 3 ] && ! grep -q position "$d/$c" \
+      && ok "[$p] sam's $c stream has the later write and nothing of position" || bad "[$p] sam's $c stream: $(cat "$d/$c")"
+  done
+  # shellcheck disable=SC2086  # one word per pid
+  { kill $STREAMS; wait $STREAMS; } 2>/dev/null
+}
+
 say "Hook read gate: a registrant that cannot read the object is skipped (HS256, in-process)"
 B_URL="$B"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 gate_checks "gate-inproc" plane
 say "SSE replay does not cross an object deletion (in-process)"
 sse_replay_checks "sse-inproc"
+say "A write of a property with a read list is an ordinary change event (in-process)"
+hidden_write_checks "event-inproc" plane
 say "Hook read gate: process isolation, data plane then a verb's capability write"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso" plane
 say "SSE replay does not cross an object deletion (process isolation)"
 sse_replay_checks "sse-iso"
+say "A write of a property with a read list is an ordinary change event (process isolation)"
+hidden_write_checks "event-iso" plane
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso-verb" verb
+say "The same change event when a verb in a worker makes the write (process isolation)"
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
+hidden_write_checks "event-iso-verb" verb
 
 # restart_keep [KEY=VAL...]: a host over the SAME data dir (start_host wipes it), so the persisted event log survives.
 restart_keep() {
