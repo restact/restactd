@@ -966,7 +966,7 @@ async fn handle_act_inner(
             } else {
                 None
             };
-            // ADR-0175: a property read (`code`, `policy`, `meta`, `props`, `history`) takes a read permit
+            // ADR-0175: a property read (`code`, `policy`, `meta`, `access`, `props`, `history`) takes a read permit
             // before the hop; the validating writes keep their wasm permit and other writes keep the bare hop.
             let read_permit = if !validates && method == Method::GET {
                 match state.acquire_read(&principal, &route).await {

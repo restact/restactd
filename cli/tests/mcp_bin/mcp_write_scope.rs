@@ -35,6 +35,7 @@ const FEATURES: &[&str] = &[
     "verb-subscriptions",
     "object-provenance",
     "object-access-read",
+    "verb-access-read",
     "object-policy-read",
     "binary-values",
     "async-operations",
@@ -320,6 +321,7 @@ fn family_calls() -> Vec<(&'static str, &'static str, Value)> {
         ("a policy read", "get_policy", json!({"path": "agent/notes/a"})),
         ("a verb read", "get_verb", json!({"object": "demo", "verb": "act"})),
         ("a verb history read", "verb_history", json!({"object": "demo", "verb": "act"})),
+        ("a verb access read", "get_verb_access", json!({"object": "demo", "verb": "act"})),
         (
             "a deploy",
             "deploy_verb",
@@ -420,6 +422,7 @@ const BUILTIN_CLASSES: &[(&str, Class)] = &[
     ("list_objects", Class::Plain),
     ("get_verb", Class::Plain),
     ("verb_history", Class::Plain),
+    ("get_verb_access", Class::Plain),
     ("list_registrations", Class::Plain),
     ("get_operation", Class::Plain),
     ("deploy_verb", Class::Refuse),

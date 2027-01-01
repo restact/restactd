@@ -876,8 +876,8 @@ impl ObjectPolicyRecord {
         self.list.as_deref().map(parse_subjects)
     }
 
-    /// The properties the `prop:` matchers of its lists name.
-    fn named_properties(&self) -> std::collections::BTreeSet<String> {
+    /// The properties the `prop:` matchers of its lists name, every list counted.
+    pub(crate) fn named_properties(&self) -> std::collections::BTreeSet<String> {
         let policy = self.to_policy();
         let list = self.list_subjects().unwrap_or_default();
         let lists = [&policy.read, &policy.write, &policy.delete, &list];

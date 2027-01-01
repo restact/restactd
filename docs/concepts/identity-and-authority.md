@@ -154,7 +154,7 @@ principal it runs as: `code:owner` admits verbs the object's owner wrote, whoeve
 owner and the owner's code may publish, unless the operator sets another default. See
 [Who may publish to a topic](../http-api.md#who-may-publish-to-a-topic).
 
-A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)). `GET /act/<object>:<verb>/access` does the same for a verb: which definition the path runs, whether it runs as its owner, and whether the caller may read and run it ([details](../http-api.md#your-own-access-to-a-verb)).
 
 ### Share what is below a folder
 
