@@ -619,15 +619,15 @@ async fn a2_a_committing_set_bytes_at_puts_back_the_blob_the_tree_committed() {
     }
 }
 
-/// B: a child's bound commit that the host drops silently (the object grew past its size cap between
-/// the child's calls and its commit, so the merged write is over the cap) returns `Ok` but lands
-/// nothing. Its bytes are not a committed blob, so they stay counted for the rest of the tree.
+/// B: a child's bound commit that the object refuses (it grew past its size cap between the child's calls
+/// and its commit) fails the child and lands nothing. Its bytes are not a committed blob, so they stay
+/// counted for the rest of the tree.
 ///
-/// The drop is forced from verbs: `home` is seeded to leave a few KiB under the 1 MiB object cap;
+/// The refusal is forced from verbs: `home` is seeded to leave a few KiB under the 1 MiB object cap;
 /// child A stages `set p2` and a 30-byte blob (each call fits), then has child B commit `set p4` (fits);
-/// A's own commit then no longer fits and is dropped. Nobody holds A's 30, so 30 pinned + `x` 71 > 100.
+/// A's own commit then no longer fits. Nobody holds A's 30, so 30 pinned + `x` 71 > 100.
 #[tokio::test]
-async fn b_a_silently_dropped_commit_leaves_its_bytes_counted() {
+async fn b_a_refused_commit_leaves_its_bytes_counted() {
     let Some(wasm) = have_probe() else { return };
     // Bytes under the object cap: p2 + the blob reference fits, p4 fits, p2 + p4 + reference does not.
     // With P the size of one property, the gap is P + reference <= slack < 2P + reference; the middle,
@@ -674,18 +674,18 @@ async fn b_a_silently_dropped_commit_leaves_its_bytes_counted() {
             let a = fx.attrs(&home);
             assert!(
                 !a.contains_key("p2") && a.contains_key("p4") && fx.blob_ref(&home).is_none(),
-                "[{n}] A's commit was dropped silently and B's landed (without this the case is vacuous): {out:?}"
+                "[{n}] A's commit was refused and B's landed (without this the case is vacuous): {out:?}"
             );
-            assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] A and B reported success: {out:?}");
+            assert_eq!(code(&out[0]), "object-too-large", "[{n}] the root gets A's refusal: {out:?}");
             if refused {
                 assert_eq!(
-                    code(&out[3]),
+                    code(&out[1]),
                     "quota",
                     "[{n}] A's 30 never landed, so they stay pinned: 30 + 71 > 100: {out:?}"
                 );
                 assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] only A's blob reached put_blob");
             } else {
-                assert_eq!(out[3], "ok", "[{n}] control: 30 + 70 is exactly the cap: {out:?}");
+                assert_eq!(out[1], "ok", "[{n}] control: 30 + 70 is exactly the cap: {out:?}");
             }
         }
     }

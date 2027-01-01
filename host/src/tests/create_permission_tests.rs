@@ -835,8 +835,12 @@ impl World {
             Between::FolderLosesTheEntry => None,
             Between::AnotherCreatesIt => Some(json!("theirs")),
         };
-        // A write the commit no longer admits is discarded silently (ADR-0046).
-        if !r.status.is_success() || stored != want {
+        // A write the commit no longer admits ends the call with its own code (ADR-0046). She may read here.
+        let answered = match between {
+            Between::Nothing => r.status.is_success(),
+            _ => r.status == StatusCode::FORBIDDEN && r.text.contains("\"forbidden\""),
+        };
+        if !answered || stored != want {
             wrong.push(format!("{what}: want {want:?}, got {} and {stored:?}", r.brief()));
         }
     }

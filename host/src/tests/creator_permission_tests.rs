@@ -582,12 +582,8 @@ async fn held_change(w: &World, command: &str, passes: bool, wrong: &mut Vec<Str
     let r = w.release(&flag, call, &what).await;
     let stored = w.stored(&target);
     let right = if passes {
-        // A delete refused at the commit says so. A refused set of puts alone is discarded silently (ADR-0046).
-        let answered = match command.starts_with("delete") {
-            true => r.status == StatusCode::FORBIDDEN,
-            false => r.status.is_success(),
-        };
-        stored == theirs && answered
+        // A write or a delete refused at the commit ends the call with its own code (ADR-0046).
+        stored == theirs && r.status == StatusCode::FORBIDDEN && r.text.contains("\"forbidden\"")
     } else {
         let done = match command {
             "delete" | "deleteat" => stored.is_empty(),

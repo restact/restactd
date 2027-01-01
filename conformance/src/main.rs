@@ -5681,6 +5681,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // `set-at-if` compares with what `get-at` returns (objects draft, "Object Data Access"): for an `inherit` property
+    // the object does not store, the value of the object above it or, where nothing is inherited, the declared default.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/CAS-INHERITED", "object-cas")
+        && gate(r, "OPT/CAS-INHERITED", "property-inheritance")
+    {
+        r.run("OPT/CAS-INHERITED", Optional("object-cas"), |c| {
+            let decl = r#"[{"name":"hue","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            cas_unstored(c, &format!("confcasinh{}", run_uid()), decl, Some("amber"), "amber")
+        });
+    }
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/CAS-DEFAULT", "object-cas")
+        && gate(r, "OPT/CAS-DEFAULT", "property-inheritance")
+    {
+        r.run("OPT/CAS-DEFAULT", Optional("object-cas"), |c| {
+            let decl =
+                r#"[{"name":"hue","default":"teal","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            cas_unstored(c, &format!("confcasdef{}", run_uid()), decl, None, "teal")
+        });
+    }
+
     // A verb that writes only to an object that exists (feature object-update). The data plane reads back every case,
     // so an answer that lies about what was stored fails. A server without object-cas must refuse update-at-if.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJUPDATE-01", "object-update") {
@@ -7624,6 +7644,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         }
     }
+}
+
+/// Reads `hue` with `getAt`, or swaps it with `setAtIf` and answers `swapped` or the refusal.
+const CAS_HUE_JS: &[u8] = br#"function invoke(i){ var o=JSON.parse(i);
+    if (o.op==="get") { var v=obj.getAt(o.path,"hue"); return v===null||v===undefined ? "none" : "got:"+v; }
+    try { obj.setAtIf(o.path,"hue",o.v,o.exp); return "swapped"; }
+    catch(e) { var m=String((e&&e.message)||e); return m.indexOf("precondition-failed")>=0 ? "precondition-failed" : "other:"+m; } }"#;
+
+/// `set-at-if` of `hue`, declared by `decl`, on `<base>/item`, which does not store it. `above` is what `<base>`
+/// stores, and `current` what the item therefore has. The data plane reads back what each call left.
+fn cas_unstored(c: &Client, base: &str, decl: &str, above: Option<&str>, current: &str) -> Result<(), String> {
+    let verb = format!("{base}:swap");
+    dp_deploy(c, &verb, CAS_HUE_JS)?;
+    props_exposed(c, &verb, &["PUT"])?;
+    dp_props(c, &verb, decl)?;
+    let j = &[("content-type", "application/json")];
+    if let Some(v) = above {
+        let body = serde_json::json!({"hue": v}).to_string();
+        stored(&c.send("PUT", &format!("/act/{base}"), j, Some(body.as_bytes()))?)?;
+    }
+    for name in ["item", "beside"] {
+        stored(&c.send("PUT", &format!("/act/{base}/{name}"), j, Some(br#"{"x":"1"}"#))?)?;
+    }
+    let call = |mut args: serde_json::Value, want: &str, what: &str| -> Result<(), String> {
+        args["path"] = format!("{base}/item").into();
+        let got = c.send("POST", &format!("/act/{verb}"), &[], Some(args.to_string().as_bytes()))?;
+        status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+        match got.body == want {
+            true => Ok(()),
+            false => Err(format!("{what}: wanted {want}, got {}", truncate(&got.body))),
+        }
+    };
+    let holds = |path: &str, want: &str, what: &str| -> Result<(), String> {
+        let got = c.send("GET", &format!("/act/{path}"), &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        match v["hue"] == want {
+            true => Ok(()),
+            false => Err(format!("{what}: wanted hue={want}: {}", truncate(&got.body))),
+        }
+    };
+    let item = format!("{base}/item");
+    call(
+        serde_json::json!({"op":"get"}),
+        &format!("got:{current}"),
+        "control: getAt of the property the item does not store",
+    )?;
+    call(serde_json::json!({"v":"own"}), "precondition-failed", "expected none where there is a current value")?;
+    call(serde_json::json!({"v":"own","exp":"other"}), "precondition-failed", "a wrong expected")?;
+    holds(&item, current, "a refused call must write nothing")?;
+    call(serde_json::json!({"v":"own","exp":current}), "swapped", "expected = the current value")?;
+    holds(&item, "own", "the swap must store the value")?;
+    holds(
+        &format!("{base}/beside"),
+        current,
+        "the swap must leave the object above, so the item beside keeps its value",
+    )?;
+    call(serde_json::json!({"v":"again","exp":current}), "precondition-failed", "the value from before the swap")
 }
 
 /// An `updateAtIf` of `k` that answers `swapped`, or the host's own code taken from the error's tag.
@@ -13253,6 +13331,77 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         succeeded(&c.send("DELETE", "/act/conf:cvc/code", &del, None)?)?;
         Ok(no_rollback.map(|why| Note(format!("rollback leg not run: {why}"))))
     });
+    // `If-Match` on `POST /act/modules` against the deployment tag: replaces only while the code and the
+    // declarations are the ones the caller read.
+    let deployment_tag = |r: &Resp| -> Result<String, String> {
+        let body: serde_json::Value = serde_json::from_str(&r.body).map_err(|e| format!("not JSON: {e}"))?;
+        body["deploymentTag"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("no deploymentTag: {}", truncate(&r.body)))
+    };
+    let has_vcond = r.features.contains("verb-conditional-requests");
+    r.run("AUTHZ/COND-VERB-DEPLOY", Level::Optional("verb-conditional-deployment"), |c| {
+        if !has_vcond {
+            return Err("verb-conditional-deployment is advertised without verb-conditional-requests".into());
+        }
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let uid = run_uid();
+        let uri = format!("/act/modules?verb=conf-dt-{uid}:v&kind=action");
+        let meta = format!("/act/conf-dt-{uid}:v/meta");
+        let a = [("authorization", ah.as_str())];
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let matching = |tag: &str, uri: &str, body: &[u8]| -> Result<Resp, String> {
+            let h = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-match", tag)];
+            c.send("POST", uri, &h, Some(body))
+        };
+        // No verb there: neither a tag nor `*` creates it.
+        status(&matching("*", &uri, &demo)?, 412)?;
+        status(&matching("\"absent\"", &uri, &demo)?, 412)?;
+        let made = c.send("POST", &uri, &h, Some(&demo))?;
+        status(&made, 201)?;
+        let first = deployment_tag(&made)?;
+        if deployment_tag(&c.send("GET", &meta, &a, None)?)? != first {
+            return Err("the 201 and meta carry different deployment tags".into());
+        }
+        // A match replaces, and the tag follows the code.
+        let second = matching(&first, &uri, &wc)?;
+        deploy_replaced(&second)?;
+        let second = deployment_tag(&second)?;
+        if second == first {
+            return Err("the tag did not change with the code".into());
+        }
+        // A stale tag is 412 and changes nothing.
+        status(&matching(&first, &uri, &demo)?, 412)?;
+        if deployment_tag(&c.send("GET", &meta, &a, None)?)? != second {
+            return Err("a refused deploy changed the verb".into());
+        }
+        deploy_replaced(&matching("*", &uri, &demo)?)?;
+        // Both preconditions, and `exec`, whose policy the tag does not cover.
+        let cur = deployment_tag(&c.send("GET", &meta, &a, None)?)?;
+        let both = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-match", cur.as_str()),
+            ("if-none-match", "*"),
+        ];
+        status(&c.send("POST", &uri, &both, Some(&demo))?, 400)?;
+        status(&matching(&cur, &format!("{uri}&exec=owner"), &demo)?, 400)
+    });
+    // A server with conditional verb requests and no deployment tag refuses the field, never ignores it.
+    if r.features.contains("verb-conditional-deployment") {
+        r.skip("AUTHZ/COND-VERB-DEPLOY-ABSENT", "the server advertises verb-conditional-deployment");
+    } else {
+        r.run("AUTHZ/COND-VERB-DEPLOY-ABSENT", vcond, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let uri = format!("/act/modules?verb=conf-nodt-{}:v&kind=action", run_uid());
+            let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            status(&c.send("POST", &uri, &h, Some(&demo))?, 201)?;
+            let with = [("authorization", ah.as_str()), ("content-type", "application/wasm"), ("if-match", "*")];
+            status(&c.send("POST", &uri, &with, Some(&demo))?, 400)
+        });
+    }
     // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
     // under its owner's authority) is the OWNER's to replace or roll back, for every
     // caller, whatever `$policy` grants. The rule itself is not gated on any delegation
@@ -19191,7 +19340,9 @@ mod tests {
     }
 
     /// The checks that leave state on the server, so a second run must name other objects.
-    const LASTING_STATE_IDS: [&str; 23] = [
+    const LASTING_STATE_IDS: [&str; 25] = [
+        "OPT/CAS-INHERITED",
+        "OPT/CAS-DEFAULT",
         "OPT/DATAPROP-01",
         "OPT/DATAPROP-02",
         "OPT/DATAPROP-SHARED-RACE",

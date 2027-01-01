@@ -275,9 +275,13 @@ advertise the token ignores those headers.
 **Bridge:** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
 `deploy_verb` offers `if_none_match: "*"` (create-only), each in the tool schema only when a host advertises
 `verb-conditional-requests` and refused at call time, naming the token, against a host that does not (never sent,
-never silently unconditional). `if_match` on a `deploy_verb` that creates a route or redeploys with options stays
-refused: `POST /act/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
-(`PUT :code`). `put_object`/`delete_object` keep needing `conditional-requests`.
+never silently unconditional). `if_match` on a `deploy_verb` that creates a route stays refused.
+`put_object`/`delete_object` keep needing `conditional-requests`.
+
+**Closed with it: an options redeploy is conditional.** Under `verb-conditional-deployment` (ADR-0108 D15)
+`POST /act/modules` compares `If-Match` with the verb's deployment tag. The bridge sends the caller's `if_match`,
+or else the tag of the `meta` it rebuilt the declarations from, except beside `exec`. Over an inherited verb it sends
+`If-None-Match: *` instead, under `verb-conditional-requests`.
 
 **Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host
 advertises `verb-private-default` (an owner replacement keeps the verb's policy and `exec` sets `execute` alone, D2/D3,
@@ -288,8 +292,9 @@ so the bridge sends one request and reads or restores no policy); without the to
 `If-None-Match: *` on every create, so a verb another caller made after the discovery check is never replaced (the host
 answers 412). Without the token the race remains, and the bridge does not claim otherwise.
 
-**The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
-token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.
+**The values to send:** `get_verb` returns `etags: {code, policy, props, deployment}` (the first three under
+`verb-conditional-requests`, `deployment` under `verb-conditional-deployment`; a facet whose read carried no ETag
+is omitted), and every `if_match` description points at it.
 
 ## (l) A declared `application/octet-stream` is indistinguishable from an undeclared body — OPEN
 
