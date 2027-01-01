@@ -103,7 +103,7 @@ record by `management::resolve_verify`, inside the verb's critical section:
 - `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
 - `http_verb::check_record` holds the record's invariants and runs from the commit in
   `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
-  refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
+  refuses `http` with `object-cas` or `object-remove-if`, and `llm` on a verify-gated verb, keyed on the effective grant.
 - `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
   closures: the deployer's own read of the secret and the backend's resolve.
 - Each deploy refusal type carries the parameter that caused it, set where the rule knows it, and
@@ -247,19 +247,19 @@ commits them together when it returns. A frame whose stored status is 400 or mor
 (`HttpFrame::discards_commit`) commits nothing, fires no hook and publishes nothing, and its body
 is still served. A trap or a returned error discards the same way.
 
-`event.publish` in an HTTP frame is checked at the call and appended to the frame's buffer. A frame
+`event.publish` and `event.publish-ephemeral` in an HTTP frame are checked at the call and appended to the frame's buffer. A frame
 that can publish reserves `S0` with `EventBus::dispatch_mark` and takes `deletion_mark` when it
 starts (`FrameMarks`). After a successful commit `ExecCtx::publish_frame_events` asks
 `late_verdicts` for each topic, in call order: a deleted topic's events are dropped, a topic whose
 `$policy` or `$owner` floor reached `S0` since is dropped with one sequence-0 `gap`, and the rest
-are published. A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
+are published. An ephemeral event follows the same verdicts but causes no `gap` (ADR-0233 D6). A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
 capturing bus (an isolation worker) takes no marks and publishes as is, since the parent dates the
 run.
 
 An HTTP frame composes functions only. At run time a compose to an action, or one admitted only by
-a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if` or `update-at-if` in an HTTP frame
+a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if`, `update-at-if` or `remove-at-if` in an HTTP frame
 is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
-`object-cas` stays advertised. From a function beneath the frame it is refused as a function's
+`object-cas` and `object-remove-if` stay advertised. From a function beneath the frame it is refused as a function's
 write.
 
 A frame that is not the entry's root and stored a status of 400 or more fails

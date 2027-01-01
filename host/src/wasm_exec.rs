@@ -185,6 +185,7 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.delete-at": trappable,
         "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
+        "rest-act:plugin/event.publish-ephemeral": trappable,
         "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
         // answering the real value (ADR-0173).
@@ -5757,20 +5758,17 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
-        self.swap_at(path, name, value, expected, Swap::Set)
+        self.swap_at(path, name, expected, Swap::Set { value })
     }
 
-    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call. `value` is
-    /// `None` for a removal.
+    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call.
     fn swap_at(
         &mut self,
         path: String,
         name: String,
-        value: impl Into<Option<serde_json::Value>>,
         expected: Option<serde_json::Value>,
         swap: Swap,
     ) -> std::result::Result<(), InvocationError> {
-        let value = value.into();
         let called = swap.name();
         self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
@@ -5782,11 +5780,11 @@ impl HostState {
         if self.kind == VerbKind::Function {
             return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
         }
-        refuse_unstorable(Some(&path), &name, value.as_ref().as_slice())?;
+        refuse_unstorable(Some(&path), &name, swap.value().as_slice())?;
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
         }
-        if let Swap::Update { compare: Some(c) } | Swap::Remove { compare: Some(c) } = &swap {
+        if let Swap::Update { compare: Some(c), .. } | Swap::Remove { compare: Some(c) } = &swap {
             refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
@@ -5827,22 +5825,22 @@ impl HostState {
         self.target_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(match swap {
-                Swap::Set => write_after_delete_refusal(),
+                Swap::Set { .. } => write_after_delete_refusal(),
                 Swap::Update { .. } | Swap::Remove { .. } => removal_after_delete_refusal(),
             });
         }
         // The bound object's swap is judged by its load too; another object is loaded now.
         let since = self.data.as_ref().filter(|d| d.object_path == path).map(|d| &d.trail);
         let swapped = match &swap {
-            Swap::Set => {
+            Swap::Set { value } => {
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let (ctx, value) = (&self.ctx, value.clone().unwrap_or_default());
+                let (ctx, value) = (&self.ctx, value.clone());
                 ctx.object_set_at_if_since(&path, &name, value, expected, &self.principal, pending, since)
             }
-            Swap::Update { compare } => {
+            Swap::Update { value, compare } => {
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let (compare, value) = (compare.as_deref(), value.clone().unwrap_or_default());
+                let (compare, value) = (compare.as_deref(), value.clone());
                 self.ctx.object_update_at_if(&path, &name, value, expected, compare, &self.principal, since)
             }
             Swap::Remove { compare } => {
@@ -5852,9 +5850,10 @@ impl HostState {
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
         // A removal that found `name` unset stored nothing, so the frame's view and held writes stay (ADR-0127 D9).
-        if value.is_none() && row.is_none() {
+        if matches!(swap, Swap::Remove { .. }) && row.is_none() {
             return Ok(());
         }
+        let value = swap.into_value();
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -6354,11 +6353,14 @@ impl PropWrite {
     }
 }
 
-/// Which compare-and-swap a verb called.
+/// Which compare-and-swap a verb called, with the value it stores.
 enum Swap {
-    Set,
+    Set {
+        value: serde_json::Value,
+    },
     /// `update-at-if`: never creates, and may compare another property.
     Update {
+        value: serde_json::Value,
         compare: Option<String>,
     },
     /// `remove-at-if`: as `update-at-if`, with a removal in place of the write.
@@ -6370,9 +6372,24 @@ enum Swap {
 impl Swap {
     fn name(&self) -> &'static str {
         match self {
-            Swap::Set => "set-at-if",
+            Swap::Set { .. } => "set-at-if",
             Swap::Update { .. } => "update-at-if",
             Swap::Remove { .. } => "remove-at-if",
+        }
+    }
+
+    /// The value the swap stores, `None` for a removal.
+    fn value(&self) -> Option<&serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
+        }
+    }
+
+    fn into_value(self) -> Option<serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
         }
     }
 }
@@ -6817,7 +6834,7 @@ impl rest_act::plugin::object::Host for HostState {
         let r = (|| {
             let value = value_in(value).map_err(invoke_error_to_ie)?;
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-            self.swap_at(path, name, value, expected, Swap::Update { compare })
+            self.swap_at(path, name, expected, Swap::Update { value, compare })
         })();
         trap_on_probe_timeout(r)
     }
@@ -6994,7 +7011,7 @@ impl rest_act::plugin::object::Host for HostState {
         let _probe = write_probe_scope(self.wall.deadline);
         let r = (|| {
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-            self.swap_at(path, name, None, expected, Swap::Remove { compare })
+            self.swap_at(path, name, expected, Swap::Remove { compare })
         })();
         trap_on_probe_timeout(r)
     }
@@ -7235,6 +7252,28 @@ impl rest_act::plugin::event::Host for HostState {
         name: String,
         data: String,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, false)
+    }
+
+    fn publish_ephemeral(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, true)
+    }
+}
+
+impl HostState {
+    /// Both event publishes: the same checks, in one order, with the same codes (ADR-0233 D1).
+    fn publish_event(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+        ephemeral: bool,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
@@ -7288,13 +7327,19 @@ impl rest_act::plugin::event::Host for HostState {
                 None
             };
             let publisher = crate::events::verb_publisher(&self.route_pattern);
+            let cap = if ephemeral {
+                crate::events::max_ephemeral_data_bytes()
+            } else {
+                crate::events::max_event_data_bytes()
+            };
             // The payload plus the stamp it will carry is already a floor on the stored size, so an
             // oversized payload is refused before it is parsed or copied.
-            crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
+            crate::events::check_event_data_floor(data.len(), &publisher, cap)
+                .map_err(|m| ie("payload-too-large", m))?;
             let data =
                 crate::events::stamp_publisher(&data, &publisher).map_err(|m| ie("invalid-input", m.to_string()))?;
-            // The cap counts the data as stored, `$publisher` included.
-            crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
+            // The cap counts the data as sent, `$publisher` included.
+            crate::events::check_event_data_len(&data, cap).map_err(|m| ie("payload-too-large", m))?;
             // What one invocation publishes in total is bounded too.
             crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
             // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
@@ -7307,11 +7352,14 @@ impl rest_act::plugin::event::Host for HostState {
             }
             // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
             if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(topic, name, data, second_look);
+                h.buffer_event(crate::http_verb::frame::BufferedEvent { topic, name, data, second_look, ephemeral });
                 return Ok(());
             }
             match second_look {
-                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, who),
+                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, ephemeral, who),
+                None if ephemeral => {
+                    self.ctx.event_bus.publish_ephemeral(&topic, &name, &data, None);
+                }
                 None => {
                     self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
                 }
@@ -10257,7 +10305,11 @@ impl ExecCtx {
         let bus = &self.event_bus;
         let Some(marks) = marks else {
             for e in &events {
-                bus.publish_by_verb(&e.topic, &e.name, &e.data);
+                if e.ephemeral {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, None);
+                } else {
+                    bus.publish_by_verb(&e.topic, &e.name, &e.data);
+                }
             }
             return;
         };
@@ -10268,14 +10320,18 @@ impl ExecCtx {
         let mut gapped: HashSet<&str> = HashSet::new();
         for e in &events {
             match verdicts.get(&e.topic) {
+                // The deletion check is decided again where the event takes its seq.
+                Some(LateVerdict::Deliver) if e.ephemeral => {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, Some(marks.deletion));
+                }
                 Some(LateVerdict::Deliver) => {
-                    // The deletion check is decided again where the event takes its seq.
                     bus.publish_unless_deleted_since(&e.topic, &e.name, &e.data, marks.deletion);
                 }
                 Some(LateVerdict::Deleted) => {}
                 // Every topic has a verdict; a missing one withholds rather than delivers.
                 Some(LateVerdict::Withheld) | None => {
-                    if gapped.insert(e.topic.as_str()) {
+                    // A withheld ephemeral event causes no gap (ADR-0233 D6).
+                    if !e.ephemeral && gapped.insert(e.topic.as_str()) {
                         bus.signal_topic_gap(&e.topic);
                     }
                 }

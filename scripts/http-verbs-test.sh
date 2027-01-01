@@ -347,6 +347,43 @@ remove_if_cells() { # remove_if_cells <label> <tier: js|py>
   r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k"'*) bad "[$p/$t] control: not removed: $r";; *'"other":"o"'*) ok "[$p/$t] control: the removal is stored";; *) bad "[$p/$t] control: unexpected record $r";; esac
 }
 
+# ephemeral_cells <label>: events for the open streams only (ADR-0233), from the publisher probe on ptev/t.
+ephemeral_cells() {
+  local p="$1" live="$RUN_DIR/ephemeral-$1" sp r big row name data want out
+  say "[$p] ephemeral events from an HTTP verb"
+  curl -gsN --max-time 120 -D "$live.hdr" -H 'Accept: text/event-stream' "$B/act/ptev/t?ephemeral=1" >"$live" 2>/dev/null &
+  sp=$!
+  # The response head is sent once the stream is subscribed.
+  for _ in $(seq 1 100); do grep -q '^HTTP/' "$live.hdr" 2>/dev/null && break; sleep 0.1; done
+  grep -q '^HTTP/[0-9.]* 200' "$live.hdr" 2>/dev/null && ok "[$p] ?ephemeral=1 opens the stream" || bad "[$p] ?ephemeral=1 did not open a stream: $(head -1 "$live.hdr" 2>/dev/null)"
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/t","name":"eph-dropped","data":"{}"},{"op":"set-status","value":409}]')"
+  expect "[$p] a 409 after an ephemeral event" 409 '' 'ERR:' "$r"
+  big="$(printf '%4096s' '' | tr ' ' x)"
+  for row in 'eph-big|{\"m\":\"'"$big"'\"}|payload-too-large' 'gap|{}|forbidden' 'onDelete|{}|forbidden' '|{}|invalid-input' 'eph-list|[]|invalid-input'; do
+    IFS='|' read -r name data want <<<"$row"
+    r="$(pcall ptev:act "[{\"op\":\"publish-ephemeral\",\"topic\":\"ptev/t\",\"name\":\"$name\",\"data\":\"$data\"}]")"
+    expect "[$p] ephemeral '$name' with ${#data} bytes is refused" 200 "ERR:$want" '' "$r"
+  done
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/nothing","name":"eph-nowhere","data":"{}"}]')"
+  expect "[$p] an ephemeral event on a path with nothing stored is refused" 200 'ERR:forbidden' '' "$r"
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/t","name":"eph-sent","data":"{}"},{"op":"set-status","value":202}]')"
+  expect "[$p] control: a 202 after an ephemeral event" 202 '' 'ERR:' "$r"
+  for _ in $(seq 1 100); do grep -q 'event: eph-sent' "$live" && break; sleep 0.1; done
+  sleep 0.1; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  out="$(cat "$live")"
+  case "$out" in
+    *'event: eph-sent'*)
+      ok "[$p] control: a status below 400 sends its ephemeral event"
+      case "$out" in *eph-dropped*) bad "[$p] a 409's ephemeral event was sent: $out";; *) ok "[$p] a status of 400 or more sends none";; esac
+      case "$out" in *eph-big*|*eph-list*|*'event: gap'*|*'event: onDelete'*) bad "[$p] a refused ephemeral event was sent: ${out:0:400}";; *) ok "[$p] no refused one was sent";; esac ;;
+    *) bad "[$p] control: the 202's ephemeral event did not arrive: ${out:0:400}"; bad "[$p] so nothing shows that the 409's was dropped"; bad "[$p] nor the refused ones" ;;
+  esac
+  r="$(printf '%s' "$out" | awk 'BEGIN{RS=""} /event: eph-sent/{print; exit}')"
+  case "$r" in '') bad "[$p] no frame to look for an id in";; 'id:'*|*$'\nid:'*) bad "[$p] the ephemeral frame has an id: $r";; *) ok "[$p] the ephemeral frame has no id";; esac
+  r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/act/ptev/t?ephemeral=1" 2>/dev/null || true)"
+  case "$r" in *eph-*) bad "[$p] an ephemeral event was replayed: $r";; *'event: kept'*) ok "[$p] a new stream replays the kept event only";; *) bad "[$p] the kept event did not replay: $r";; esac
+}
+
 open_matrix() { # open_matrix <label> <iso>
   local p="$1" iso="$2" st want out r hdrs ops sid subid seen
   start_host ${iso:+RESTACT_ISOLATION=process} || return 1
@@ -448,6 +485,7 @@ open_matrix() { # open_matrix <label> <iso>
   r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/act/ptev/t" 2>/dev/null || true)"
   case "$r" in *"event: kept"*) ok "[$p] control: a status below 400 publishes its event";; *) bad "[$p] control: the 200 event is not on the stream (the intercept is vacuous): $r";; esac
   case "$r" in *"event: dropped"*) bad "[$p] a 409's event reached the stream: $r";; *) ok "[$p] a status of 400 or more publishes no event";; esac
+  ephemeral_cells "$p"
 
   # --- Script `handle` (JS + Python) ---
   [ "$have_js" = 1 ] && handle_cells "$p" js

@@ -69,6 +69,7 @@ owner-only, `403` for others).
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
 | `verb-object-query` / `verb-object-query-select` | verb `query` / `query-select` (the same page with named properties only) |
 | `object-update` | verb `update-at` / `update-at-if`: write only if the object exists |
+| `object-remove-if` | verb `remove-at-if`: remove a property only if a value matches |
 | `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`readMask=` |
 | `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |
@@ -94,6 +95,7 @@ owner-only, `403` for others).
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /act/subscriptions` |
 | `event-publish-policy` | `$policy.publish` and its `code:` entries decide who publishes to an object's topic; absent with eventing off |
+| `ephemeral-events` | `event.publish-ephemeral` and a stream's `?ephemeral=1`: events for open streams only, never stored; absent with eventing off |
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
 | `delegated-tokens` | grants API `/act/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /act/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens), with `restact_bound_by`: `[{id, expires_at}]` for the grants binding it (at most 16, latest expiry first) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /act/tokens/grants/redeem` |

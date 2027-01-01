@@ -143,6 +143,9 @@ macro_rules! trap_interfaces {
             fn publish(&mut self, _: String, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
+            fn publish_ephemeral(&mut self, _: String, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
         }
 
         impl identity::Host for $t {

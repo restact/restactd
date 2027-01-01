@@ -58,7 +58,7 @@ additions rather than a version bump or a sibling package.
   `actor` names the delegation actor whose grant bounds the frame, and is
   ambient — it discloses the actor id only, never the delegating subject
   (`identity-actor`). Every verb a delegated tree reaches can read it, other owners' included.
-- **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`,
+- **`event`** — `publish(topic, name, data)` to the event bus, and `publish-ephemeral` for an event that only open streams get; **gated** like `compose`/`object`,
   and subject to function purity (a `function` may not publish). Added additively in
   [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.
 - **`llm`** — `complete(request)` one bounded, synchronous, text-only model completion through a

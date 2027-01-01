@@ -34,7 +34,7 @@ a later meaning breaks those clients, so the rule lands before the first public 
 **D1. One parse.** `host/src/query_params.rs` splits the raw query once, at `&` then the first `=`, reads `+` as a space,
 percent-decodes (a `%` not followed by two hex digits stands for itself), skips empty segments, keeps repeats in request order and
 compares names after decoding, case-sensitively (`%5Fx` is the reserved name `_x`). `flag` has an empty value; `=x` has the
-name `""`, which is never admitted. The existing `HashMap` extractor still feeds `input`, `meta`, `raw`, `scope`, `after` and the
+name `""`, which is never admitted. The existing `HashMap` extractor still feeds `input`, `meta`, `raw`, `scope`, `after`, `ephemeral` and the
 listing names, unchanged. The query is bounded by the 128 KiB head limit (ADR-0166).
 
 **D2. Declaration.** `request_query=<name,...>` on `POST /act/modules`, only with `http=true`, at most 16 names, each 1 to 64 of
@@ -85,8 +85,8 @@ warning that a shared link with an added tracking or cache-busting parameter is 
 in `check_record`, so a later `verify` redeploy is refused too. The detail says why and suggests a route per source.
 
 **D8. Accessors.** A deployed accessor may declare the listing's names but not a name the server answers before it picks an accessor
-(`meta`, `raw`, `scope`, `after`; `PRE_DISPATCH_NAMES`, shared with restactd#2255). A dispatched HTTP accessor reads its declared
-names. The object path's own rule is ADR-0216. `scope` and `after` are refused on an accessor name
+(`meta`, `raw`, `scope`, `after`, `ephemeral`; `PRE_DISPATCH_NAMES`, shared with restactd#2255). A dispatched HTTP accessor reads its declared
+names. The object path's own rule is ADR-0216. `scope`, `after` and `ephemeral` are refused on an accessor name
 even when events are off.
 
 **D9. Token and switch.** `verb-http-query` is advertised exactly when `verb-http-handler` is, and `RESTACT_VERB_HTTP_HANDLERS=off`

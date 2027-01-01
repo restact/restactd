@@ -186,7 +186,7 @@ switch off that the `object` grant does not already gate per verb.
 `remove`, `remove-at` and `set-bytes` of the bound object) from its own buffer, through the read gate the bound `get` applies,
 so a caller who may not read the object gets from it what `get` gives. Every other name is a fresh read of the stored
 object, exactly as a `get-at` of any other path, so a compare-and-swap retry loop on `path()` re-reads what other
-writers, a composed child or this call's own `set-at-if` committed (ADR-0061: the comparand is what `get-at` returns).
+writers, a composed child or this call's own `set-at-if` committed (ADR-0061: the comparand is the committed value).
 A name this call wrote keeps reading the buffered value, so a loop on self converges only for names this call has not
 written.
 

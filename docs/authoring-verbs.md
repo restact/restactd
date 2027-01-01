@@ -210,7 +210,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
   own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
-  still held, and after a successful `set-at-if` or `update-at-if` on the bound object's own path `get` returns the new
+  still held, and after a successful `set-at-if` or `update-at-if` (or a `remove-at-if` that removes) on the bound object's own path `get` returns the new
   value, which replaces an earlier `set` or `remove` of that name by this call. In a verb that runs as
   its caller, the host loads the inherited values the verb declares before it runs. When those the caller
   may read take more than 32 MiB once parsed together, it loads none and each `get` resolves its own
@@ -247,7 +247,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
   does and under the same read gate, and every other name is a fresh read of the stored object, so a
   `set-at-if` or `update-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
-  reading the buffered value until a `set-at-if` or `update-at-if` of it succeeds, so such a loop converges only for names
+  reading the buffered value until a `set-at-if` or `update-at-if` of it succeeds or a `remove-at-if` removes it, so such a loop converges only for names
   the call has not written. The
   exception: while the call is creating the object and the store does not hold it yet, an inherited member
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
@@ -284,6 +284,11 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data.
   One call can hold removals of at most 1,024 distinct properties of one object, with 1 MiB of names in all; past that a held removal returns `object-too-large`. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
+- `remove-at-if(path, name, expected, compare)` (feature `object-remove-if`) is `remove-at` only if an object is stored at `path`
+  and its property `compare` (`name` when none) equals `expected` (`none` means not set): `not-found` for an absent object,
+  `precondition-failed` for a differing value, and also, without comparing, for a property the caller may not read. When the
+  comparison holds and `name` is not set, it succeeds and changes nothing. It commits at the call and is refused with `unsupported-consistency` under
+  `atomic-invocation` and in an HTTP verb. See [Remove a property](guides/object-data.md#remove-a-property).
 - `delete()` and `delete-at(path)` delete the bound object or another object (feature `object-delete`; JavaScript `obj.delete()` and
   `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
   actions only, a `function` gets `forbidden-side-effect`). A delete is authorized and refused exactly as a data-plane `DELETE` of that
@@ -360,7 +365,7 @@ Two kinds of write are then refused with `unavailable`, at the latest when the c
 This holds for the object the verb is bound to and for writes to other objects that the call holds until its end. A write
 to another object that is stored at once follows the declarations it finds.
 
-A `set-at-if` or `update-at-if` can compare a value that the object does not store itself, such as an inherited one. When
+A `set-at-if`, `update-at-if` or `remove-at-if` can compare a value that the object does not store itself, such as an inherited one. When
 that property's declaration changes during the comparison, the verb gets `unavailable`, not `precondition-failed`, and
 nothing is stored. Try it again a few times at most: once the declaration is removed, every try can fail until the call
 ends.
@@ -386,7 +391,7 @@ the verb's call, on every tier and also when the verb catches the error:
   may catch it and keeps its own writes.
 
 A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
-`set-at-if`, `update-at`, `update-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
+`set-at-if`, `update-at`, `update-at-if`, `remove-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
 undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
@@ -492,7 +497,7 @@ composed yours gets an ordinary `forbidden` error.
 
 ### When the caller scopes your writes
 
-A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
+A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, `remove-at-if`, the byte and subject writes, object creation, `event.publish` and `event.publish-ephemeral` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
 
 ### Publishing to a topic
 
@@ -501,6 +506,11 @@ a [publish list](http-api.md#who-may-publish-to-a-topic) only the owner and code
 before you publish to it. A redeploy with a delegated token stops the code from matching a `code:` entry until its
 owner saves it again. A verb that publishes a topic and a payload taken from its input lets anyone who may run it
 publish wherever its code is admitted, so fix the topic in the code and check the payload.
+
+For a signal that is worthless a moment later, such as "someone is typing", publish with `publishEphemeral` (Python and
+Rust `publish_ephemeral`, feature `ephemeral-events`). Only the streams open on the topic with `?ephemeral=1` receive it,
+nothing is stored, and its data is at most 4096 bytes. See
+[Events for open streams only](http-api.md#events-for-open-streams-only).
 
 ## Link to an object or a verb
 
@@ -621,6 +631,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
 | `obj.updateAt(path, name, value)` / `obj.updateAtIf(path, name, value, expected, compare)` | `object.update-at`/`update-at-if` | writes that never create (feature `object-update`): `not-found` for an absent object; `updateAtIf` writes only if the property `compare` (default `name`) equals `expected` (`null` means not set), else `precondition-failed`; a `null` or `undefined` `value` is `invalid-input` |
+| `obj.removeAtIf(path, name, expected, compare)` | `object.remove-at-if` | removes only if the property `compare` (default `name`) equals `expected` (`null` means not set), else `precondition-failed`; `not-found` for an absent object (feature `object-remove-if`) |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `undefined` when anonymous |
 | `caller.subjectKind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -630,6 +641,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `undefined` when nobody is signed in |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
+| `publishEphemeral(topic, name, data?)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
@@ -807,6 +819,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
+| `obj.remove_at_if(path, name, expected=None, compare=None)` | `object.remove-at-if` | removes only if the property `compare` (default `name`) equals `expected` (`None` means not set), else `precondition-failed`; `not-found` for an absent object (feature `object-remove-if`) |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.update_at(path, name, value)` / `obj.update_at_if(path, name, value, expected=None, compare=None)` | `object.update-at`/`update-at-if` | writes that never create (feature `object-update`): `not-found` for an absent object; `update_at_if` writes only if the property `compare` (default `name`) equals `expected` (`None` means not set), else `precondition-failed`; a `None` `value` is `invalid-input` |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
@@ -819,18 +832,19 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant and the topic's [publish list](http-api.md#who-may-publish-to-a-topic), raises when denied |
+| `publish_ephemeral(topic, name, data)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: ends the verb with `403` unless it was deployed with `?invoker=1` and may ask here ([Who started the call](#who-started-the-call)); `None` when nobody is signed in |
 
-The `obj` and `caller` methods, `compose`, `compose_limited`, `publish` and `llm.complete` check
+The `obj` and `caller` methods, `compose`, `compose_limited`, `publish`, `publish_ephemeral` and `llm.complete` check
 their arguments before they call the host. A missing argument, a value that is not a string where
 one is required (`None` included), an extra positional argument or an unknown keyword raises
 `invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`, `verb`,
 `input`, `topic`, `data`; `req` for `llm.complete`). The `input` of `compose` and `compose_limited`
-and the `data` of `publish` may be left out, and then read as empty. If one is given it must be a
+and the `data` of `publish` and `publish_ephemeral` may be left out, and then read as empty. If one is given it must be a
 string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
-wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `query`
+wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `remove_at_if`, `query`
 and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. The
 `prefix` of `query_select` must be given, and `None` there is the whole store. A
 limit must be an int; a bool or a float raises `invalid-input`. A method belongs to its own object,
@@ -1121,7 +1135,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
 ### Composition, hooks and schedules
 
 An HTTP verb composes functions only: a call to an action, or one admitted only by a `*:` pattern, is refused
-`forbidden-side-effect`. `set-at-if` and `update-at-if` are refused in an HTTP verb (`unsupported-consistency`), because its writes
+`forbidden-side-effect`. `set-at-if`, `update-at-if` and `remove-at-if` are refused in an HTTP verb (`unsupported-consistency`), because its writes
 commit when it returns. A composed HTTP verb's header fields and content type are dropped; if it answered `400` or
 more, the caller sees an error code that status names (`400`, `415`, `422` `invalid-input`; `403` `forbidden`;
 `404`, `410` `not-found`; `409` `conflict`). A hook, schedule or subscription that runs an HTTP verb records the

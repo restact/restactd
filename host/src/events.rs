@@ -275,20 +275,28 @@ pub fn max_event_data_bytes() -> usize {
     })
 }
 
-/// Refuse a payload of `payload_len` bytes whose stamped form must pass the per-event cap: the stamp
+/// The most data an ephemeral event carries, so that one PostgreSQL notification can hold it (ADR-0233 D7).
+const EPHEMERAL_MAX_DATA_BYTES: usize = 4096;
+
+/// The most events an ephemeral channel holds for its slowest stream (ADR-0233 D4).
+const EPHEMERAL_CHANNEL_CAP: usize = 32;
+
+pub fn max_ephemeral_data_bytes() -> usize {
+    max_event_data_bytes().min(EPHEMERAL_MAX_DATA_BYTES)
+}
+
+/// Refuse a payload of `payload_len` bytes whose stamped form must pass `cap`: the stamp
 /// alone adds `"$publisher":<value>` to whatever the verb sent.
-pub fn check_event_data_floor(payload_len: usize, publisher: &serde_json::Value) -> Result<(), String> {
+pub fn check_event_data_floor(payload_len: usize, publisher: &serde_json::Value, cap: usize) -> Result<(), String> {
     let stamp = "\"$publisher\":".len() + publisher.to_string().len();
-    let cap = max_event_data_bytes();
     if payload_len.saturating_add(stamp) > cap {
         return Err(format!("event data is {payload_len} bytes before the host stamps it; limit is {cap} stamped"));
     }
     Ok(())
 }
 
-/// Refuse stored event data (stamp included) over the per-event cap.
-pub fn check_event_data_len(data: &str) -> Result<(), String> {
-    let cap = max_event_data_bytes();
+/// Refuse stored event data (stamp included) over `cap`.
+pub fn check_event_data_len(data: &str, cap: usize) -> Result<(), String> {
     if data.len() > cap {
         return Err(format!("event data is {} bytes; limit is {cap}", data.len()));
     }
@@ -413,6 +421,8 @@ pub fn charge_invocation_event(topic: &str, name: &str, data: &str) -> Result<()
 /// namespace, so it is not a client-addressable object and is filtered from
 /// listings (ADR-0028).
 const DURABLE_KEY: &str = "@events/log";
+/// The counter stored beside the durable log and its epoch, when ephemeral events passed the log's own numbers.
+const DURABLE_COUNTER: &str = "counter";
 
 /// The sizes a push is bounded by.
 #[derive(Clone, Copy)]
@@ -635,6 +645,12 @@ pub trait EventTransport: Send + Sync {
             _ => None,
         }
     }
+    /// Send an ephemeral event to every node and store nothing (ADR-0233 D8). With a mark, one whose topic was
+    /// deleted after it is dropped, and `false` says so. A failure is logged and is no such drop. A transport that
+    /// carries none drops it silently.
+    fn publish_ephemeral(&self, _topic: &str, _name: &str, _data: &str, _unless_deleted_since: Option<u64>) -> bool {
+        true
+    }
     /// Which of `topics` had an `onDelete` committed with a seq above `mark`, or may have lost history past it
     /// (a prune mark above it, or the marks floor above it, which answers every topic). `None` when the log
     /// cannot be read, which callers treat as deleted.
@@ -741,6 +757,74 @@ impl LiveReceiver {
     }
 }
 
+/// A topic's live-only channel, there while a stream holds a receiver of it (ADR-0233 D5).
+struct EphemeralTopic {
+    tx: broadcast::Sender<std::sync::Arc<Event>>,
+    /// The sizes of the last events sent, so a test can tell what waits.
+    #[cfg(test)]
+    sizes: VecDeque<usize>,
+}
+
+type EphemeralTopics = std::sync::Arc<Mutex<HashMap<String, EphemeralTopic>>>;
+
+/// One stream's receiver of a topic's ephemeral events. One that falls behind loses the oldest and is not told.
+pub struct EphemeralReceiver {
+    /// `None` only while it drops.
+    rx: Option<broadcast::Receiver<std::sync::Arc<Event>>>,
+    topics: EphemeralTopics,
+    topic: String,
+}
+
+impl EphemeralReceiver {
+    /// The next event without waiting.
+    #[cfg(test)]
+    pub fn try_recv(&mut self) -> Option<std::sync::Arc<Event>> {
+        use broadcast::error::TryRecvError as E;
+        loop {
+            match self.rx.as_mut()?.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(E::Lagged(_)) => {}
+                Err(E::Empty | E::Closed) => return None,
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> Option<std::sync::Arc<Event>> {
+        use broadcast::error::RecvError as E;
+        loop {
+            match self.rx.as_mut()?.recv().await {
+                Ok(ev) => return Some(ev),
+                Err(E::Lagged(_)) => {}
+                Err(E::Closed) => return None,
+            }
+        }
+    }
+
+    /// The events as a stream, ending when the channel closes.
+    pub fn into_stream(self) -> impl futures_util::Stream<Item = std::sync::Arc<Event>> {
+        futures_util::stream::unfold(self, |mut r| async move { r.recv().await.map(|ev| (ev, r)) })
+    }
+}
+
+impl Drop for EphemeralReceiver {
+    fn drop(&mut self) {
+        let mut topics = self.topics.lock_safe();
+        self.rx = None;
+        if topics.get(&self.topic).is_some_and(|t| t.tx.receiver_count() == 0) {
+            topics.remove(&self.topic);
+        }
+    }
+}
+
+/// What an ephemeral channel holds, for a test.
+#[cfg(test)]
+pub struct EphemeralChannel {
+    pub streams: usize,
+    /// Events that some stream has not taken.
+    pub waiting: usize,
+    pub bytes: usize,
+}
+
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
@@ -754,6 +838,10 @@ pub struct EventBus {
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
     transport: std::sync::OnceLock<std::sync::Arc<dyn EventTransport>>,
     topics: Mutex<Rings>,
+    /// The channels of the topics whose ephemeral events a stream asked for. Locked after `topics`.
+    ephemeral: EphemeralTopics,
+    /// The highest number an ephemeral event took here. Written and read under `topics`.
+    ephemeral_high: AtomicU64,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
     /// Byte budget of one topic's ring.
@@ -848,10 +936,18 @@ struct PendingMarks {
     paths: Vec<String>,
 }
 
-/// A captured publish: `(topic, name, data, by_verb, read_set)`. `read_set` is the encoded pre-delete read set
-/// of an `onDelete` (ADR-0159) and absent for every other event.
+/// A captured publish: `(topic, name, data, by_verb, read_set, ephemeral)`. `read_set` is the encoded pre-delete
+/// read set of an `onDelete` (ADR-0159) and absent for every other event. `ephemeral` marks a `publish-ephemeral`
+/// (ADR-0233 D9) and is left off the wire when false, so a kept event's bytes do not change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CapturedEvent(pub String, pub String, pub String, pub bool, #[serde(default)] pub Option<String>);
+pub struct CapturedEvent(
+    pub String,
+    pub String,
+    pub String,
+    pub bool,
+    #[serde(default)] pub Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bool,
+);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
@@ -860,6 +956,8 @@ struct DurableLog {
     recent: Mutex<(VecDeque<Event>, usize)>,
     cap: usize,
     max_bytes: usize,
+    /// The stored [`DURABLE_COUNTER`], 0 for none. Read and written under `recent`.
+    counter: AtomicU64,
 }
 
 impl Default for EventBus {
@@ -884,6 +982,8 @@ impl EventBus {
             boot_seq: 0,
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
+            ephemeral: EphemeralTopics::default(),
+            ephemeral_high: AtomicU64::new(0),
             ring_cap: 256,
             ring_max_bytes,
             total_max_bytes,
@@ -949,6 +1049,7 @@ impl EventBus {
         let cap = bus.ring_cap;
         let max_bytes = bus.ring_max_bytes;
         let mut recent = (VecDeque::new(), 0usize);
+        let mut counter = 0;
         // One read gives the log and its epoch together (ADR-0158 D2). A read that fails, or a log that does
         // not parse, adopts neither and writes nothing: this boot keeps its minted epoch, so every mark made
         // under the old one is foreign next boot and withholds what predates it.
@@ -957,7 +1058,8 @@ impl EventBus {
                 None => Some(Vec::new()),
                 Some(s) => serde_json::from_str::<Vec<Event>>(s).ok(),
             };
-            if let Some(log) = log {
+            if let (Some(log), Some(high)) = (log, stored_counter(&stored)) {
+                counter = high;
                 for ev in log {
                     DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
                 }
@@ -967,8 +1069,8 @@ impl EventBus {
                 }
             }
         }
-        // Resume the seq counter past the highest persisted id (monotonic cursors).
-        let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
+        // Resume the seq counter past the highest persisted id (monotonic cursors), and any mark stored past it.
+        let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0).max(counter);
         bus.seq = AtomicU64::new(max_seq);
         bus.boot_seq = max_seq;
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
@@ -979,7 +1081,14 @@ impl EventBus {
                 rings.push(ev, lim);
             }
         }
-        bus.durable = Some(DurableLog { store, epoch: bus.epoch.clone(), recent: Mutex::new(recent), cap, max_bytes });
+        bus.durable = Some(DurableLog {
+            store,
+            epoch: bus.epoch.clone(),
+            recent: Mutex::new(recent),
+            cap,
+            max_bytes,
+            counter: AtomicU64::new(counter),
+        });
         bus
     }
 
@@ -1040,8 +1149,21 @@ impl EventBus {
         }
         match self.transport.get() {
             Some(t) => t.replay_mark(),
-            None => Some((self.epoch.clone(), self.seq.load(Ordering::SeqCst))),
+            None => Some((self.epoch.clone(), self.marked_seq())),
         }
+    }
+
+    /// The counter for a mark, stored first when it is past ephemeral numbers the store does not cover: the log
+    /// holds no such event, so a boot would resume below the mark (ADR-0158 residual 5).
+    fn marked_seq(&self) -> u64 {
+        let Some(d) = &self.durable else { return self.seq.load(Ordering::SeqCst) };
+        let (seq, ephemeral) = {
+            // Ephemeral numbers are taken and noted under this lock, so the two agree.
+            let _rings = self.topics.lock_safe();
+            (self.seq.load(Ordering::SeqCst), self.ephemeral_high.load(Ordering::SeqCst))
+        };
+        d.cover(ephemeral, seq);
+        seq
     }
 
     /// The `(epoch, boot high-water)` a replay floor is read against (ADR-0158 D2, D5): a mark of this epoch
@@ -1125,14 +1247,19 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
+        ephemeral: bool,
         who: std::sync::Arc<crate::policy::Publishing>,
     ) {
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             self.held.lock_safe().push((cap.len(), who));
-            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None));
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None, ephemeral));
             return;
         }
-        self.publish_by_verb(topic, name, data);
+        if ephemeral {
+            self.publish_ephemeral(topic, name, data, None);
+        } else {
+            self.publish_by_verb(topic, name, data);
+        }
     }
 
     /// Drop each held event `admits` refuses, before the capture is drained.
@@ -1227,7 +1354,7 @@ impl EventBus {
         // descendants of a marked anchor, whose pending tombstone fails closed (ADR-0180).
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             let read_set = pre_delete_read.as_deref().map(|s| s.encode().to_string());
-            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set));
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set, false));
             return (
                 Event {
                     seq: 0,
@@ -1367,6 +1494,76 @@ impl EventBus {
             }
         }
         (ev, persisted)
+    }
+
+    /// A receiver of `topic`'s ephemeral events from now on (ADR-0233 D4).
+    pub fn subscribe_ephemeral(&self, topic: &str) -> EphemeralReceiver {
+        let mut topics = self.ephemeral.lock_safe();
+        let t = topics.entry(topic.to_string()).or_insert_with(|| EphemeralTopic {
+            tx: broadcast::channel(EPHEMERAL_CHANNEL_CAP).0,
+            #[cfg(test)]
+            sizes: VecDeque::new(),
+        });
+        EphemeralReceiver { rx: Some(t.tx.subscribe()), topics: self.ephemeral.clone(), topic: topic.to_string() }
+    }
+
+    /// Send an event to the streams open on `topic` and keep it nowhere (ADR-0233): no ring, log, gap, subscription
+    /// or hook. With a mark, one whose topic was deleted after it is dropped, and `false` says so. A worker hands it
+    /// to its parent.
+    pub fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) -> bool {
+        if let Some(cap) = self.capture.lock_safe().as_mut() {
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None, true));
+            return true;
+        }
+        // Every node, this one included, gets it from the listen loop, as it gets a kept event (ADR-0233 D8).
+        if let Some(t) = self.transport.get() {
+            return t.publish_ephemeral(topic, name, data, unless_deleted_since);
+        }
+        let ev =
+            Event { topic: topic.to_string(), name: name.to_string(), data: data.to_string(), ..Default::default() };
+        self.send_ephemeral(ev, true, unless_deleted_since)
+    }
+
+    /// An ephemeral event the shared log numbered, for this node's streams (PostgreSQL's listen loop).
+    #[cfg(feature = "postgres")]
+    pub fn publish_local_ephemeral(&self, ev: Event) {
+        self.send_ephemeral(ev, false, None);
+    }
+
+    fn send_ephemeral(&self, mut ev: Event, allocate: bool, unless_deleted_since: Option<u64>) -> bool {
+        let class = crate::telemetry::facade::topic_class(&ev.topic);
+        {
+            // The number is taken under the lock a kept event takes, in one step with the deletion check (D6).
+            let rings = self.topics.lock_safe();
+            if unless_deleted_since.is_some_and(|m| rings.deleted_since(&ev.topic, m)) {
+                return false;
+            }
+            if let Some(t) = self.ephemeral.lock_safe().get_mut(&ev.topic) {
+                if allocate {
+                    ev.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.ephemeral_high.store(ev.seq, Ordering::SeqCst);
+                }
+                #[cfg(test)]
+                {
+                    t.sizes.push_back(event_bytes(&ev));
+                    if t.sizes.len() > EPHEMERAL_CHANNEL_CAP {
+                        t.sizes.pop_front();
+                    }
+                }
+                let _ = t.tx.send(std::sync::Arc::new(ev));
+            }
+        }
+        crate::telemetry::facade::record_events_published(class);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn ephemeral_channel(&self, topic: &str) -> Option<EphemeralChannel> {
+        let topics = self.ephemeral.lock_safe();
+        let t = topics.get(topic)?;
+        let waiting = t.tx.len();
+        let bytes = t.sizes.iter().rev().take(waiting).sum();
+        Some(EphemeralChannel { streams: t.tx.receiver_count(), waiting, bytes })
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -1723,8 +1920,12 @@ impl EventBus {
             }
         }
         *self.topics.lock_safe() = Rings::new();
+        self.ephemeral.lock_safe().clear();
         if let Some(d) = &self.durable {
-            *d.recent.lock_safe() = (VecDeque::new(), 0);
+            // Held over the wipe, so no mark stores the counter between the delete and its zeroing here.
+            let mut recent = d.recent.lock_safe();
+            *recent = (VecDeque::new(), 0);
+            d.counter.store(0, Ordering::SeqCst);
             let _ = d.store.delete_attrs(DURABLE_KEY);
             // The executor reset wipes the objects and their marks; the epoch stays valid because the seq counter
             // survives, so a mark written after the reset never meets a reused number (ADR-0158 D2).
@@ -1764,7 +1965,20 @@ impl DurableLog {
 
     fn append_locked(&self, guard: &mut (VecDeque<Event>, usize), ev: &Event) -> bool {
         Self::push_bounded(guard, ev.clone(), self.cap, self.max_bytes);
-        let json = match serde_json::to_string(&guard.0.iter().collect::<Vec<_>>()) {
+        self.write(&guard.0, self.counter.load(Ordering::SeqCst))
+    }
+
+    /// Store `seq` as the counter when `ephemeral` is past the stored one. A failure is logged and changes nothing.
+    fn cover(&self, ephemeral: u64, seq: u64) {
+        let recent = self.recent.lock_safe();
+        if ephemeral > self.counter.load(Ordering::SeqCst) && self.write(&recent.0, seq) {
+            self.counter.store(seq, Ordering::SeqCst);
+        }
+    }
+
+    /// Write the record: the log, the epoch and a non-zero counter. The caller holds `recent`.
+    fn write(&self, log: &VecDeque<Event>, counter: u64) -> bool {
+        let json = match serde_json::to_string(&log.iter().collect::<Vec<_>>()) {
             Ok(j) => j,
             Err(e) => {
                 tracing::warn!(
@@ -1777,6 +1991,9 @@ impl DurableLog {
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
         attrs.insert("epoch".to_string(), self.epoch.clone().into());
+        if counter > 0 {
+            attrs.insert(DURABLE_COUNTER.to_string(), counter.to_string().into());
+        }
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_EVENTS,
@@ -1814,6 +2031,11 @@ fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
     if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
         tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
     }
+}
+
+/// The stored counter of a durable record: 0 when it has none, `None` when it does not parse.
+fn stored_counter(attrs: &Attrs) -> Option<u64> {
+    attrs.str_of(DURABLE_COUNTER).map_or(Some(0), |c| c.parse().ok())
 }
 
 /// The events held in the durable log record on `store`, which a later durable boot serves (ADR-0158 D4), under
@@ -1895,8 +2117,9 @@ impl Retained {
 }
 
 /// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
-/// the stored epoch and the largest retained seq, from one read. `Ok(None)` when there is no log, so nothing
-/// retained needs a mark; `Err` when the store cannot be read or the log cannot be parsed, so the write stops.
+/// the stored epoch and the larger of the largest retained seq and the stored counter, from one read. `Ok(None)`
+/// when there is no log, so nothing retained needs a mark; `Err` when the store cannot be read or the record cannot
+/// be parsed, so the write stops.
 pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> {
     let attrs = store.get_attrs(DURABLE_KEY).map_err(|e| format!("the durable event log could not be read: {e}"))?;
     let Some(epoch) = attrs.str_of("epoch").filter(|e| !e.is_empty()) else { return Ok(None) };
@@ -1909,7 +2132,8 @@ pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> 
             .max()
             .unwrap_or(0),
     };
-    Ok(Some((epoch.to_string(), high)))
+    let counter = stored_counter(&attrs).ok_or("the durable event log counter could not be parsed")?;
+    Ok(Some((epoch.to_string(), high.max(counter))))
 }
 
 /// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
@@ -2023,7 +2247,7 @@ mod tests {
         assert!(cbus.subscribe("rooms/1", 0).0.is_empty(), "capture mode must not populate ring");
         let drained = cbus.drain_captured();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None));
+        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None, false));
         cbus.start_capture();
         cbus.publish_by_verb("rooms/4", "say", "v");
         assert!(cbus.drain_captured()[0].3, "verb publish recorded as verb's");
@@ -2810,6 +3034,79 @@ mod tests {
             store.put_attrs(DURABLE_KEY, &bad).expect("seed");
             assert!(stored_log(&*store).is_err());
         }
+    }
+
+    /// `false` is a drop for the deletion mark alone: a topic nobody streams is not one.
+    #[test]
+    fn publish_ephemeral_says_when_the_deletion_mark_dropped_it() {
+        let bus = EventBus::new();
+        let before = bus.deletion_mark();
+        bus.publish_delete("eph/old", "onDelete", "{}", read_set(vec![]));
+        assert!(!bus.publish_ephemeral("eph/old", "typing", "{}", Some(before)));
+        assert!(bus.publish_ephemeral("eph/old", "typing", "{}", Some(bus.deletion_mark())));
+        assert!(bus.publish_ephemeral("eph/none", "typing", "{}", Some(before)));
+        assert!(bus.publish_ephemeral("eph/old", "typing", "{}", None));
+    }
+
+    /// A mark stores the counter only when ephemeral events took numbers above the stored one, and an append keeps
+    /// it: the durable log holds no ephemeral event, so a boot would otherwise resume below the mark.
+    #[test]
+    fn a_mark_past_ephemeral_numbers_stores_the_counter() {
+        let mem = std::sync::Arc::new(crate::store::MemStore::new());
+        let fault = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let bus = EventBus::with_store(fault.clone());
+        let writes = || fault.put_attrs_log().iter().filter(|p| *p == DURABLE_KEY).count();
+        for _ in 0..5 {
+            bus.publish("ctr/a", "note", "{}");
+        }
+        let before = writes();
+        // No stream is open, so no number is taken.
+        bus.publish_ephemeral("ctr/a", "typing", "{}", None);
+        assert_eq!(bus.replay_mark().expect("mark").1, 5);
+        assert_eq!(writes(), before, "a mark with no ephemeral number writes nothing");
+
+        let _stream = bus.subscribe_ephemeral("ctr/a");
+        for _ in 0..1000 {
+            bus.publish_ephemeral("ctr/a", "typing", "{}", None);
+        }
+        assert_eq!(writes(), before, "publishing writes nothing");
+        fault.refuse_next_put_attrs(DURABLE_KEY);
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005, "a failed write does not fail the mark");
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(writes(), before + 2, "a failed write is tried again");
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(writes(), before + 2, "a stored counter is not written again");
+
+        // A number taken before the mark and appended after it.
+        let late = Event { seq: 3, topic: "ctr/late".into(), name: "note".into(), ..Default::default() };
+        bus.publish_local(late);
+        let next = EventBus::with_store(fault.clone());
+        assert_eq!(next.replay_mark().expect("mark").1, 1005, "the counter resumes at the stored one");
+        assert_eq!(next.floor_basis().expect("basis").1, 1005, "and so does the boot high-water");
+        assert_eq!(durable_mark(&*fault).expect("readable").expect("a log").1, 1005);
+
+        // The wipe drops the stored counter; the running counter goes on, so the next mark stores it again.
+        bus.reset();
+        assert_eq!(bus.replay_mark().expect("mark").1, 1005);
+        assert_eq!(EventBus::with_store(fault.clone()).replay_mark().expect("mark").1, 1005);
+    }
+
+    /// A counter that does not parse is no counter of 0: the boot adopts nothing of the record, and an offline mark
+    /// fails.
+    #[test]
+    fn a_stored_counter_that_does_not_parse_adopts_nothing() {
+        let store = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store.clone());
+        bus.publish("ctr/a", "note", "{}");
+        let (epoch, _) = bus.replay_mark().expect("mark");
+        let mut attrs = store.get_attrs(DURABLE_KEY).expect("record");
+        attrs.insert("counter".to_string(), serde_json::json!("x"));
+        store.put_attrs(DURABLE_KEY, &attrs).expect("seed");
+        let next = EventBus::with_store(store.clone());
+        let (fresh, seq) = next.replay_mark().expect("mark");
+        assert_ne!(fresh, epoch, "the stored epoch is not adopted");
+        assert_eq!(seq, 0, "nor is the log");
+        assert!(durable_mark(&*store).is_err());
     }
 
     /// `publish_unless_deleted_since_refuses_a_topic_deleted_after_the_mark`: ADR-0156 D8: the republish's check and its seq allocation share the rings' lock, so a delete that lands

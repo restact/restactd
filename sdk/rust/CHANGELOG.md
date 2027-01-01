@@ -7,8 +7,10 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Added
 
+- `publish_ephemeral` wraps the `event` interface's `publish-ephemeral`: an event for the streams open now, never stored. Needs a host that advertises `ephemeral-events`.
 - `compose_limited` (with `CallLimits`) wraps the `compose` interface's `invoke-limited`: one composed call under its own fuel and time limits. Needs a host that advertises `composition-limits`.
 - `object::update_at` and `object::update_at_if` wrap `update-at` and `update-at-if`, writes that never create an object, the second conditional on a property's value. Need a host that advertises `object-update`.
+- `object::remove_at_if` wraps `remove-at-if`: a `remove_at` that first compares a property's value. Needs a host that advertises `object-remove-if`.
 - `object::query_select` wraps `query-select`: a `query` whose rows carry only the named properties. Needs a host that advertises `verb-object-query-select`.
 - `caller::subject_kind` (with the `caller::SubjectForm` enum) and `object::set_subject` / `object::set_subject_at`, wrapping the `identity` and `object` additions of ADR-0173.
 - An `http` Cargo feature and `restact_sdk::http` (`request::method`, `request::header`, `response::set_status`, `set_header`, `set_content_type`). `http` alone builds `plugin-http-handler`, `http,object` builds `plugin-object-http-handler`, and any combination with `compose` or `event` builds `plugin-object-compose-event-http-handler`. A verb that uses it must be deployed with `http=true` on a host that advertises `verb-http-handler`.

@@ -86,6 +86,7 @@ against the identity the verb runs as. By default that’s the caller. With
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
 | `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. More than 1,024 distinct names, or 1 MiB of names, removed from one object in a call is `object-too-large`. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. When it is held until the invocation succeeds (`atomic-invocation`, an HTTP verb), the limit of `remove` applies to each object. | `object-remove` |
+| `remove-at-if(path, name, expected, compare)` | `remove-at` only if the object exists and its property `compare` (`name` when none) equals `expected` (`none` means not set). `not-found` or `precondition-failed`; commits at the call. When the comparison holds and `name` is not set, it succeeds and changes nothing. | `object-remove-if` |
 | `delete()` / `delete-at(path)` | Delete the bound object / another object, authorized and refused as a data-plane `DELETE` by the principal the verb runs as. Under strict object binding, refused `object-binding` when a definition is anchored at the object. `not-found` where nothing is stored; a write to a deleted path in the same invocation is `conflict`, and an `update-at` or `update-at-if` of it is `not-found`. | `object-delete` |
 | `remove-bytes()` / `remove-bytes-at(path)` | Remove a binary value only, authorized as `set-bytes`. Succeeds, changing nothing, where there is none; `not-found` where no object is stored. | `object-binary-write` |
 | `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. A caller who may write but not read the property always gets `precondition-failed` and `expected` is never compared. | `object-cas` |
@@ -111,7 +112,7 @@ because a stored property can’t be null. A `json` payload that parses to a
 string is stored as that string. The host converts integral doubles to
 integers and `-0` to `0`.
 
-`set-at-if` and `update-at-if` compare `text` values byte for byte and `json` values in
+`set-at-if`, `update-at-if` and `remove-at-if` compare `text` values byte for byte and `json` values in
 canonical form. A `text` value never equals a `json` value.
 
 In a `query` or `query-select` row, both `properties` and `order-value` use `property-value`.
@@ -123,7 +124,7 @@ reverses the entire order, including ties. If read permissions vary by row
 and the query requires examining more rows than one call allows, the host
 returns `unsupported-feature`.
 
-`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. `update-at-if` is refused in the same two places. The host still advertises `object-update` at `atomic-invocation`, so check `consistency` before you rely on `update-at-if`. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+`set-at-if` is refused with `unsupported-consistency` under the `atomic-invocation` consistency level, where the host stops advertising `object-cas`, and in an HTTP verb (`http=true`) at every level. `update-at-if` and `remove-at-if` are refused in the same two places, and `object-remove-if` is withdrawn with `object-cas`. The host still advertises `object-update` at `atomic-invocation`, so check `consistency` before you rely on `update-at-if`. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
 
 ### identity
 
@@ -150,6 +151,7 @@ Publishing events requires a grant.
 | Function | Meaning |
 |---|---|
 | `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. The name is 1-128 bytes with no ASCII control characters; anything else is refused with `invalid-input`. A `function` verb cannot publish. A publish that the topic's [publish list](../http-api.md#who-may-publish-to-a-topic) does not admit fails `forbidden`, or `not-found` where the frame's principal may not learn that the object exists. |
+| `publish-ephemeral(topic, name, data)` | `publish` for an event that only the streams open on the topic with `?ephemeral=1` receive: no id, no replay, no verb subscription, nothing stored. Same checks and errors; `data` is at most 4096 bytes, `$publisher` counted. Feature `ephemeral-events`. See [Events for open streams only](../http-api.md#events-for-open-streams-only). |
 
 Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
 

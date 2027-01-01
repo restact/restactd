@@ -37,7 +37,7 @@ const imports = {
     settle: () => {},
   },
   'rest-act:plugin/host': { log: () => {}, ...family('host', ['apiRoot']) },
-  'rest-act:plugin/event': family('event', ['publish']),
+  'rest-act:plugin/event': family('event', ['publish', 'publishEphemeral']),
   'rest-act:plugin/identity': family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject', 'subjectKind']),
   'rest-act:plugin/llm': family('llm', ['complete']),
   'rest-act:plugin/request': family('request', ['header', 'method', 'query', 'queryAll']),

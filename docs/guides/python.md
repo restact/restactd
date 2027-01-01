@@ -179,7 +179,7 @@ The runner stores each property as text or JSON.
 | an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
 | a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
 
-For `obj.set_at_if` and `obj.update_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
+For `obj.set_at_if`, `obj.update_at_if` and `obj.remove_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 
 | Call | Does |
 |---|---|
@@ -188,6 +188,7 @@ For `obj.set_at_if` and `obj.update_at_if`, `expected` maps the same way, and `N
 | `obj.delete()`, `obj.delete_at(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Raises `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path raises `conflict`. See [Authoring verbs](../authoring-verbs.md). |
 | `obj.remove_bytes()`, `obj.remove_bytes_at(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.remove_at(path, name)` | Remove a property of the bound object or of another object, checked against the caller like a write. Removing an unset property succeeds. `remove` raises `not-found` when the bound object holds no data, and `remove_at` raises `not-found` when no object is stored at `path`. |
+| `obj.remove_at_if(path, name, expected=None, compare=None)` | `remove_at` only if the property `compare` (default `name`) equals `expected` (feature `object-remove-if`). Raises `not-found` for an absent object and `precondition-failed` for a differing value. See [Remove a property](object-data.md#remove-a-property). |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
@@ -222,6 +223,11 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
 cursors independent of pending writes. Use `get` to read back a pending change.
+
+`obj.set_at_if`, `obj.update_at_if` and `obj.remove_at_if` compare with committed data too.
+After `obj.set("status", "closed")`, a comparison on the verb's own object still sees the
+old status, although `obj.get_at` shows the new one. Do not set or remove a property and then
+compare it in the same call.
 
 On the bound object, the host holds `set`, `remove`, `delete` and `remove_bytes`
 until the call succeeds. On another object, `set_at`, `update_at`, `remove_at`, `delete_at`
@@ -375,7 +381,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 ## Editor completion and type checks
 
-`obj`, `caller`, `llm`, `log`, `api_root`, `compose`, `compose_limited` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. A release carries both files too: in `share/restactd/types/python/` in the `restactd` archives (and at `/usr/local/share/restactd/types/python/` in the images), in `share/restact/types/python/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
+`obj`, `caller`, `llm`, `log`, `api_root`, `compose`, `compose_limited`, `publish` and `publish_ephemeral` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. A release carries both files too: in `share/restactd/types/python/` in the `restactd` archives (and at `/usr/local/share/restactd/types/python/` in the images), in `share/restact/types/python/` in the `restact` client archive. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
 
 ## Next steps
 

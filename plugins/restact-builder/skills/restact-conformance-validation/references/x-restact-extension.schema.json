@@ -59,6 +59,7 @@
         "lifecycle-hooks",
         "event-subscriptions",
         "event-publish-policy",
+        "ephemeral-events",
         "async-operations",
         "conditional-requests",
         "atomic-conditional",

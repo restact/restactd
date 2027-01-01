@@ -200,6 +200,9 @@ impl event::Host for ForwardHost {
     fn publish(&mut self, topic: String, name: String, data: String) -> Reply<()> {
         self.reply(o_event::publish(&topic, &name, &data))
     }
+    fn publish_ephemeral(&mut self, topic: String, name: String, data: String) -> Reply<()> {
+        self.reply(o_event::publish_ephemeral(&topic, &name, &data))
+    }
 }
 
 impl identity::Host for ForwardHost {

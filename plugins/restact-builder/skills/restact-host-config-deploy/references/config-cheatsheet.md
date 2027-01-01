@@ -116,7 +116,7 @@ cached keys can still verify tokens. A token that needs a missing key gets `401`
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply), except a delete still records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or Postgres) and is refused `503` if it cannot (ADR-0156); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
+| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` and `event.publish-ephemeral` publish nothing, their input checks still apply; no `ephemeral-events`), except a delete still records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or Postgres) and is refused `503` if it cannot (ADR-0156); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`; an object last marked outside the log gets no pre-restart replay until its next policy or owner change. Ignored under Postgres (always durable). A delete whose `onDelete` cannot be recorded is refused `503`. |
 | `RESTACT_EVENT_PUBLISH_DEFAULT` | `owner,code:owner` | Who publishes to an object's topic where its `$policy` has no `publish` list: comma list of subject and `code:` tokens, or a JSON array in the form of `publish`. `public` opens every such topic. Unparseable or empty refuses boot. |
 | `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `payload-too-large`. Zero or non-numeric refuses boot. |

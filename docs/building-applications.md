@@ -305,7 +305,8 @@ The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
 verb starts a call chain, its deadline also limits the verbs it calls.
 
 - After the deadline, `set_at`, `set_value_at`, `update_at`, `update_at_if` (and their `update_value_*` forms), `set_subject_at`, `remove_at`,
-  `delete_at`, `remove_bytes_at`, `publish`, `compose`, `compose_limited` and `block_on` fail with
+  `remove_at_if`, `remove_value_at_if`,
+  `delete_at`, `remove_bytes_at`, `publish`, `publish_ephemeral`, `compose`, `compose_limited` and `block_on` fail with
   `timeout` and take no effect.
 - On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
   return `Ok`. The host discards those buffered writes.
@@ -368,6 +369,7 @@ identical capability cores so native and wasm behavior match:
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `update_at` / `update_at_if`, `update_value_at` / `update_value_at_if` | write only to an object that exists, and compare a property first (feature `object-update`), with string or JSON values; see [Write only to an object that exists](guides/object-data.md#write-only-to-an-object-that-exists) |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
+| `remove_at_if`, `remove_value_at_if` | remove a property only if a property matches (feature `object-remove-if`), with a string or JSON `expected`; see [Remove a property](guides/object-data.md#remove-a-property) |
 | `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
@@ -375,6 +377,7 @@ identical capability cores so native and wasm behavior match:
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `compose_limited(verb, input, limits)` | `compose` with a [limit on this call](guides/composition.md#limit-one-call) (`CallLimits`: `fuel`, `wall_ms` or both, neither zero) |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`; the topic's [publish list](http-api.md#who-may-publish-to-a-topic) must admit it |
+| `publish_ephemeral(topic, name, data)` | `publish` for the [streams open on the topic](http-api.md#events-for-open-streams-only) only, never stored; same grant and checks, data at most 4096 bytes stamped |
 | `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none when anonymous). `invoker()` fails the invocation with `forbidden` unless the spec sets `invoker_grant`, and below another owner's `runs_as=owner` verb unless `invoker_via` lists that owner. Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
 | `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). `real_invoker()` returns a `Result` and is refused where `invoker()` is. The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
@@ -619,7 +622,7 @@ A check that refuses, fails or is late on an action's answer drops the writes he
 
 | Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| `conditional` | Writes to other objects and a `set-at-if` or `update-at-if` on any object, with the lifecycle hooks they fired |
+| `conditional` | Writes to other objects and a `set-at-if`, `update-at-if` or `remove-at-if` on any object, with the lifecycle hooks they fired |
 | Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
 
 `Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave

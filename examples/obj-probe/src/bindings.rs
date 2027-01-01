@@ -1035,9 +1035,11 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// Conditional write — a per-property compare-and-swap (feature
             /// `object-cas`). Write property `name` on the object at `path` to `value`
-            /// ONLY IF its current committed value (exactly what `get-at` would return for
-            /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
-            /// property is currently absent" (a create-if-absent). Two values are equal
+            /// ONLY IF its current committed value (what `get-at` would return for this
+            /// runs-as-caller if this invocation held no writes) equals `expected`;
+            /// `expected = none` means "iff the property is currently absent" (a
+            /// create-if-absent). A write or removal that this invocation still holds is
+            /// not seen, although `get-at` shows it. Two values are equal
             /// when their stored forms are equal: `text` byte-for-byte, `json` by its
             /// canonical form, and a `text` never equals a `json`. Fails with the
             /// `precondition-failed` code on a mismatch — the guest's signal to re-read and

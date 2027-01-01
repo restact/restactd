@@ -16,7 +16,7 @@ type Outcome = std::result::Result<(), InvocationError>;
 type Call = fn(&mut HostState) -> Outcome;
 
 /// Every call that writes the bound object, and every call that names it by the empty path.
-const CALLS: [(&str, Call); 14] = [
+const CALLS: [(&str, Call); 15] = [
     ("set", |st| st.set_value("k".into(), json!("w"), false)),
     ("remove", |st| st.remove("k".into())),
     ("set-subject", |st| st.set_subject("k".into()).unwrap()),
@@ -31,8 +31,10 @@ const CALLS: [(&str, Call); 14] = [
     ("delete-at", |st| st.delete_at(String::new()).unwrap()),
     ("set-at-if", |st| st.set_at_if_value(String::new(), "k".into(), json!("w"), None)),
     ("update-at-if", |st| {
-        st.swap_at(String::new(), "k".into(), json!("w"), Some(json!("v0")), Swap::Update { compare: None })
+        let swap = Swap::Update { value: json!("w"), compare: None };
+        st.swap_at(String::new(), "k".into(), Some(json!("v0")), swap)
     }),
+    ("remove-at-if", |st| st.swap_at(String::new(), "k".into(), Some(json!("v0")), Swap::Remove { compare: None })),
 ];
 
 #[test]

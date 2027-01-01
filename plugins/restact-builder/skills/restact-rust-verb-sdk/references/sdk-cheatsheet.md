@@ -76,6 +76,10 @@ let out = compose_limited("docs:wordCount", input_bytes, CallLimits { fuel: Some
 ```rust
 use restact_sdk::publish;
 publish("rooms/lobby", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; the topic is an object path: its `publish` list, else the owner and the owner's code, must admit this publish (`forbidden`), and with nothing stored and no anchor above it a path has no owner ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
+// For the streams open now with `?ephemeral=1` only, never stored (host feature `ephemeral-events`): same arguments,
+// grant, checks and errors, data at most 4096 bytes stamped. A component that calls it links only on a host that has it.
+use restact_sdk::publish_ephemeral;
+publish_ephemeral("rooms/lobby", "typing", "{}")?;
 ```
 
 `http` feature (feature `verb-http-handler`; the verb must be deployed with `http=true`, which a host without the token refuses):
@@ -116,6 +120,7 @@ object::path()                     -> Option<String>          // the CONCRETE pa
 object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch (always, uncompared, for a caller who may write but not read the property: bound retries)
 object::update_at(p, n, v)         -> Result<(), Error> // set_at that never creates: `not-found` for an absent object; a held write whose object is gone at the commit fails `conflict`; feature `object-update`
 object::update_at_if(p, n, v, Some(e), None) -> Result<(), Error> // update_at plus a comparison of property `compare` (last argument, None = n; expected None = not set): `not-found` or `precondition-failed` (always, uncompared, for a property the caller may not read: bound retries); commits at the call; `unsupported-consistency` under `atomic-invocation` and in an HTTP verb; feature `object-update`
+object::remove_at_if(p, n, Some(e), None) -> Result<(), Error>  // remove_at plus the comparison of update_at_if: `not-found` or `precondition-failed`; with the comparison met, unset n = Ok, nothing changes; commits at the call; `unsupported-consistency` under `atomic-invocation` and in an HTTP verb; feature `object-remove-if`
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged until it is None (a short page is not the end); past the wall-clock limit the invocation ends with `timeout`
 object::query_select(prefix, Some("ord"), false, None, 200, cursor, &["title"]) -> QueryPage // query whose rows carry only the named properties (&[] = none; over 1024 names `invalid-input`); feature `verb-object-query-select`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob

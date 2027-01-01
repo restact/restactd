@@ -23,7 +23,8 @@
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
 //!   * `compose_limited(verb, input="", fuel=None, wall_ms=None)` → compose.invoke-limited
-//!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
+//!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant);
+//!     `publish_ephemeral(…)` → event.publish-ephemeral (ADR-0233)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
@@ -1122,7 +1123,7 @@ fn ret(v: MontyObject) -> ExtFunctionResult {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish"];
+const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish", "publish_ephemeral"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
 /// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
@@ -1150,6 +1151,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
             unit_result(event::publish(&t, &n, &d))
+        }),
+        // publish_ephemeral(topic, name, data?) → event.publish-ephemeral (feature ephemeral-events).
+        "publish_ephemeral" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
+            unit_result(event::publish_ephemeral(&t, &n, &d))
         }),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
         "get" if on(OBJ_INSTANCE) => {
@@ -1830,7 +1835,7 @@ mod tests {
         // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         let mut externals = EXTERNALS.to_vec();
         externals.sort_unstable();
-        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish"]);
+        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish", "publish_ephemeral"]);
         // restact#558: `llm` resolves as a global, like `obj` and `caller`.
         assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
@@ -2004,6 +2009,7 @@ mod tests {
             "compose",
             "compose_limited",
             "publish",
+            "publish_ephemeral",
             "log",
             "api_root",
             "obj",
@@ -2168,6 +2174,7 @@ mod tests {
             ("method", "on(REQUEST_INSTANCE)"),
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
+            ("publish_ephemeral", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
             ("query", "on(REQUEST_INSTANCE)"),
             ("query_all", "on(REQUEST_INSTANCE)"),
@@ -2229,7 +2236,7 @@ mod tests {
     }
 
     /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`api_root`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
+    /// `log`/`api_root`/`compose`/`publish`/`publish_ephemeral` and the `obj`/`caller`/`llm` host dataclasses.
     const PINNED_NAMES: &[&str] = &[
         "ArithmeticError",
         "AssertionError",
@@ -2335,6 +2342,7 @@ mod tests {
         "compose",
         "compose_limited",
         "publish",
+        "publish_ephemeral",
         "request",
         "response",
     ];
@@ -2600,6 +2608,16 @@ mod tests {
             ("publish_kwargs", "publish(topic='t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
             ("publish_kwargs_no_data", "publish(topic='t', name='n')", call("event::publish", &["t", "n", ""])),
             ("publish_mixed", "publish('t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
+            (
+                "publish_ephemeral",
+                "publish_ephemeral('t', 'n', 'd')",
+                call("event::publish_ephemeral", &["t", "n", "d"]),
+            ),
+            (
+                "publish_ephemeral_no_data",
+                "publish_ephemeral('t', 'n')",
+                call("event::publish_ephemeral", &["t", "n", ""]),
+            ),
         ];
         for (label, src, want) in valid {
             assert_eq!(recorded(label, src), vec![want.clone()], "{label}");

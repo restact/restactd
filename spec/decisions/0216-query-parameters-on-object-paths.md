@@ -3,8 +3,8 @@ status: accepted
 amends: [207]
 summary: >-
   A request to an object path or to GET /act refuses a query name it does not take: 400 invalid-input. Built-in reads
-  and writes take none, the listing six, ?meta= itself and raw, an event stream scope and after, an accessor input and
-  its declared names. What the request alone decides comes first; what the object decides comes after authorization.
+  and writes take none, the listing six, ?meta= itself and raw, an event stream scope, after and ephemeral, an accessor
+  input and its declared names. What the request alone decides comes first; what the object decides comes after authorization.
   A verb property takes none.
 ---
 # ADR-0216 — Query parameters on object paths; undeclared names are refused (restactd#2255)
@@ -20,7 +20,7 @@ A verb property takes no parameter either ([below](#a-verb-property-takes-no-par
 
 ADR-0207 made a verb call refuse a query name nobody declared. A request to the object itself also carries a query: a listing pages, a
 `?meta=` read names a facet, a stream resumes, an accessor reads input. The standard gives one rule for all of them. The server answers
-`meta`, `raw`, `scope` and `after` before it chooses an accessor; the chosen accessor admits the rest, and the built-in handling of a
+`meta`, `raw`, `scope`, `after` and `ephemeral` before it chooses an accessor; the chosen accessor admits the rest, and the built-in handling of a
 method counts as an accessor with a fixed list. Any other name is refused `400`. Where the refusal depends on what is at the path, the
 server checks authorization first, so the refusal tells a caller nothing the same request without the parameter would not.
 
@@ -28,7 +28,7 @@ server checks authorization first, so the refusal tells a caller nothing the sam
 
 **D1. The allowed names.** The built-in `get`, `put` and `delete` take none. The listing takes `prefix`, `pageSize`, `pageToken`, `filter`,
 `readMask` and its alias `read_mask`. `?meta=policy` takes `meta` and `raw`; every other `?meta=` takes `meta`. A `GET` that opens an event
-stream takes `scope` and `after`. A function accessor takes `input` and the names it declared, an action accessor only the names it
+stream takes `scope`, `after` and `ephemeral`. A function accessor takes `input` and the names it declared, an action accessor only the names it
 declared. `access_token` and a `_` name the host does not define are refused on all of them.
 
 **D2. Two classes.** What the request alone decides (`access_token`, `_` names, and every name on a `?meta=` read, a stream or the listing)
@@ -43,7 +43,7 @@ refuse a malformed `If-Match`: after the read for a `GET`, and under the object'
 `DELETE`. It is answered before a malformed header, `412` and `304`. An object the caller may not read answers as an absent one. A refused
 write stores no blob, calls no secrets backend, fires no hook and costs no quota.
 
-**D5. A name outside its context is an unknown name.** `meta` on a write, `raw` without `meta=policy`, `scope` or `after` without a stream, and both
+**D5. A name outside its context is an unknown name.** `meta` on a write, `raw` without `meta=policy`, `scope`, `after` or `ephemeral` without a stream, and all three
 with events off, are refused by the built-in handling and dropped only by an accessor that declares `*`.
 
 **D6. Method and preflight.** `PATCH` and `POST` with no accessor stay `405`, except that an `access_token` or `_` name is `400` as in D2.

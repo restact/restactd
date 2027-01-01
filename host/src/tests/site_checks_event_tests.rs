@@ -427,6 +427,31 @@ async fn a_subscription_target_gets_an_event_the_stream_leaves_out() {
     assert_eq!(log.only().name.as_deref(), Some("ping"), "the one call is the stream's");
 }
 
+/// An ephemeral event passes the same check as a kept one, and a refused one is left out.
+#[tokio::test]
+async fn a_refused_ephemeral_event_is_left_out() {
+    let log = Log::default();
+    let say: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        let a: Value = serde_json::from_slice(ctx.input()).expect("json input");
+        ctx.publish_ephemeral(TOPIC, a["n"].as_str().unwrap(), a["d"].as_str().unwrap())?;
+        Ok(Vec::new())
+    });
+    let mut granted = spec(VerbKind::Action);
+    granted.granted_event = true;
+    let b = HostBuilder::new().register_native_verb("zz:say", granted, say);
+    let mut site = world(check_events(b, Scope::under("club"), &log, refuse_marker));
+    // The verb publishes on the engine's bus, so the streams must read that one.
+    Arc::get_mut(&mut site.st).expect("unshared state").event_bus = site.exec.event_bus();
+    let mut f = open(&site, "/act/club/room?ephemeral=1", "alice", None).await;
+    for (name, data) in [("ping", MARKED), ("pong", PLAIN)] {
+        invoke(&site, "zz:say", &json!({"n": name, "d": data}).to_string()).expect("published");
+    }
+    let frames = f.through("pong").await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(names(&log), ["ping", "pong"], "each was judged once");
+    assert!(log.all().iter().all(|s| s.kind == SiteKind::Event && s.route == TOPIC), "{:?}", log.all());
+}
+
 #[tokio::test]
 async fn skip_events_calls_no_hook() {
     let log = Log::default();

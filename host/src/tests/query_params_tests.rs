@@ -175,10 +175,10 @@ fn the_refusal_names_the_first_offender_and_bounds_the_name() {
 }
 
 #[test]
-fn the_pre_dispatch_names_are_the_four_the_server_answers_first() {
+fn the_pre_dispatch_names_are_the_five_the_server_answers_first() {
     let mut got = PRE_DISPATCH_NAMES.to_vec();
     got.sort_unstable();
-    assert_eq!(got, ["after", "meta", "raw", "scope"]);
+    assert_eq!(got, ["after", "ephemeral", "meta", "raw", "scope"]);
 }
 
 #[test]

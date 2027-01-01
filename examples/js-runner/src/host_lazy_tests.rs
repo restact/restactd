@@ -5,12 +5,13 @@ use super::web_text_tests::{js, js_heap};
 use super::{lazy, run};
 
 /// Every host global, in the order it is defined.
-const NAMES: &str = "log,console,apiRoot,compose,composeLimited,publish,obj,llm,caller,request,response";
+const NAMES: &str =
+    "log,console,apiRoot,compose,composeLimited,publish,publishEphemeral,obj,llm,caller,request,response";
 
 /// Captures what the dump needs before a cell tampers with it, then describes each host global: its attributes, its
 /// prototype, and for a namespace every member with its own attributes, length and own names.
 const DUMP: &str = r#"
-var __names = 'log,console,apiRoot,compose,composeLimited,publish,obj,llm,caller,request,response'.split(',');
+var __names = 'log,console,apiRoot,compose,composeLimited,publish,publishEphemeral,obj,llm,caller,request,response'.split(',');
 var __dump = (function () {
     var gopd = Object.getOwnPropertyDescriptor, gopn = Object.getOwnPropertyNames, gpo = Object.getPrototypeOf;
     var ext = Object.isExtensible, FP = Function.prototype, OP = Object.prototype, G = globalThis;

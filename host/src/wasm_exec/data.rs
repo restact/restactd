@@ -5905,8 +5905,8 @@ impl ExecCtx {
 
     /// `object.set-at-if` (ADR-0061, feature `object-cas`): a per-property
     /// compare-and-swap. Write `value` to property `name` on `path` ONLY IF the
-    /// property's current committed value (exactly what `get-at` would return for
-    /// this caller) equals `expected` — `None` meaning "iff absent". The compare and
+    /// property's current committed value (what `get-at` would return for this caller
+    /// when the call holds no writes) equals `expected` — `None` meaning "iff absent". The compare and
     /// the write are one atomic step under the object's write lock, so two racing
     /// CAS writers can never both succeed (the loser gets `PreconditionFailed`),
     /// giving verbs a lost-update-free read-modify-write retry loop over JSON-encoded
@@ -6061,7 +6061,7 @@ impl ExecCtx {
             }
             WritePrecondition::Cas { compare, expected, called } => {
                 // Compare against precisely what a `get-at` would return for this
-                // caller (ACL- and inheritance-consistent), so the verb's retry loop
+                // caller when the call holds no writes (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
                 // Noted before any holder's row is read.
@@ -7419,8 +7419,8 @@ pub(crate) enum WritePrecondition {
     /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
     /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`, `remove-at-if`): property `compare`'s current
-    /// committed value (as `get-at` returns) must equal `expected` (`None` = the property is
-    /// currently absent). It need not be the property written; `called` names the function.
+    /// committed value (as `get-at` returns it when the call holds no writes) must equal `expected` (`None` = the
+    /// property is currently absent). It need not be the property written; `called` names the function.
     Cas { compare: String, expected: Option<serde_json::Value>, called: &'static str },
 }
 

@@ -119,12 +119,10 @@ world plugin-object-llm {
     import llm;
 }
 
-/// The full superset the reference host binds: object data, gated `compose`,
-/// ambient `identity`, gated `event` publish, AND the gated `llm` typed
-/// connector. Wasmtime links only the imports a component actually declares, so
-/// a verb built against any narrower world (including the earlier
-/// `plugin-object-compose-event`, and every world above) still instantiates
-/// against this superset.
+/// Object data, gated `compose`, ambient `identity`, gated `event` publish, AND
+/// the gated `llm` typed connector. A host links only the imports a component
+/// actually declares, so a verb built against a narrower world also runs on a
+/// host that binds a wider one.
 world plugin-object-compose-event-llm {
     include plugin-object-compose-event;
     import llm;

@@ -65,7 +65,7 @@ per-property ACL** — the same posture as `host.log`.
 A verb still *imports* the interface to call it, so `identity` is visible in the verb's capability
 manifest (`interfaces`) and discovery. The `plugin-identity` world serves a leaf verb that wants only
 the caller; the `plugin-object` and `plugin-object-compose` worlds also gain the `identity` import,
-and the reference host binds a superset world (`plugin-object-compose-event-llm`).
+and the reference host binds the superset of all worlds.
 
 **Alternative considered — gate it like `object`** (a `CapSet` bit + per-verb grant + attenuation).
 Rejected: it adds machinery to protect a read-only value that grants no authority and cannot leave the

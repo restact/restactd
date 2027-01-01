@@ -237,20 +237,20 @@ pub(super) struct Trace {
 
 impl Fx {
     pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
-        Fx::build(store, atomic, runner, None, true, false).await
+        Fx::build(store, atomic, runner, None, true, false, None).await
     }
     /// A second state over the same store that serves the first fixture's routes.
     async fn sharing_root(store: Arc<dyn Store>, first: &Fx) -> Fx {
-        Fx::build(store, false, None, Some(first.root.clone()), true, false).await
+        Fx::build(store, false, None, Some(first.root.clone()), true, false, None).await
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
     pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, false, false).await
+        Fx::build(store, atomic, None, None, false, false, None).await
     }
     /// A fixture with the governed-creation gate on.
     async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, true, true).await
+        Fx::build(store, atomic, None, None, true, true, None).await
     }
     async fn build(
         store: Arc<dyn Store>,
@@ -259,10 +259,18 @@ impl Fx {
         root: Option<String>,
         native_props: bool,
         governed: bool,
+        coordinator: Option<Arc<dyn crate::coordinator::Coordinator>>,
     ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
-        let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
+        let mut exec = match coordinator {
+            Some(c) => {
+                let quotas = Arc::new(crate::quota::Quotas::from_env());
+                WasmtimeExecutor::with_backends(dynstore.clone(), c, quotas, crate::wasm_exec::StoreRole::Worker)
+            }
+            None => WasmtimeExecutor::new(dynstore.clone()),
+        }
+        .expect("executor");
         exec.set_atomic_invocation(atomic);
         exec.set_governed_creation(governed);
         let tag: String = uniq("vr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
@@ -1987,8 +1995,8 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     }
 }
 
-/// `set-at-if` compares `expected` with what `get-at` returns, so after a removal `expected = none` succeeds
-/// and an `expected` holding the removed value is a precondition failure.
+/// `set-at-if` compares `expected` with what `get-at` returns when the call holds no writes, so after a committed
+/// removal `expected = none` succeeds and an `expected` holding the removed value is a precondition failure.
 async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -3392,6 +3400,144 @@ async fn remove_at_if_survives_a_trap_and_fires_once_per_effective_removal() {
     }
 }
 
+/// A removal that finds the property unset stores nothing, so what the frame holds for that name is still
+/// committed when it returns: a held write, and a held removal that then meets another request's value.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_that_removes_nothing_keeps_the_held_write_of_the_name() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let o = fx.p("hw-set");
+        fx.seed(&o, json!({"k":"1"})).await;
+        let before = fx.trace(&o).await;
+        // The comparison holds on the unset name itself, then on another property.
+        let ops = format!("set x v\nrmif {o} x - -\nget x\nset y w\nrmif {o} y 1 k\nget y");
+        assert_eq!(fx.run("bob", "run", &o, &ops), ["ok", "ok", "v", "ok", "ok", "w"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!((row.get("x"), row.get("y")), (Some(&json!("v")), Some(&json!("w"))), "[{n}] both are stored");
+        assert_eq!(row.get("k"), Some(&json!("1")), "[{n}]");
+        assert_eq!(fx.trace(&o).await.change_events, before.change_events + 1, "[{n}] the commit alone is a change");
+
+        let o = fx.p("hw-rm");
+        fx.seed(&o, json!({"k":"1"})).await;
+        let ops = format!("rm x\nrmif {o} x - -\n{}", fx.gate_line());
+        let (res, _) = fx
+            .held("bob", &o, &ops, || async {
+                fx.must_put(&fx.alice, &o, r#"{"x":"late"}"#).await;
+                assert_eq!(fx.stored(&o).expect("stored").get("x"), Some(&json!("late")), "[{n}] control");
+            })
+            .await;
+        assert_eq!(res.unwrap_or_else(|e| panic!("[{n}] {e:?}")), ["ok", "ok", "1"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!((row.get("x"), row.get("k")), (None, Some(&json!("1"))), "[{n}] the held removal is committed");
+    }
+}
+
+/// A shared name is refused from the path and the name alone: on the verb's own object, whose shared state it
+/// is, and on a free path, where it is not answered as an absent object.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_refuses_a_shared_name_on_the_bound_object_and_on_a_free_path() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (o, free) = (fx.p("sn-own"), fx.p("sn-nil"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        assert_eq!(fx.run("alice", "run", &o, "set cnt 7"), ["ok"], "[{n}] control: the verb's own shared state");
+        let before = fx.trace(&o).await;
+        for target in [&o, &free] {
+            for args in ["cnt 7 -", "cnt - -", "cnt 1 a", "a 7 cnt", "a - cnt"] {
+                let out = fx.run("alice", "run", &o, &format!("rmif {target} {args}"));
+                assert_eq!(codes(&out), ["forbidden"], "[{n}] {target} {args}: {out:?}");
+            }
+        }
+        assert_eq!(fx.run("alice", "run", &o, "get cnt"), ["7"], "[{n}] the shared value stays");
+        assert_eq!(fx.stored(&o).expect("stored").get("a"), Some(&json!("1")), "[{n}]");
+        assert_eq!(fx.trace(&o).await, before, "[{n}] no stamp, event or ETag change");
+        assert_absent(&fx, &free, n).await;
+    }
+}
+
+/// The bound object is absent when the frame loads it, and another request creates it during the call. The removal
+/// finds it, the frame then sees the stored object under its own held write, and it is no longer its creator.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_takes_over_a_bound_object_created_during_the_call() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let o = fx.p("ac-own");
+        let ops = format!("get k\nset note mine\n{}\nrmif {o} lease me -\nget k\nget lease\nget note", fx.gate_line());
+        let (res, _) = fx
+            .held("bob", &o, &ops, || async {
+                assert!(fx.stored(&o).is_none(), "[{n}] control: absent until the other request");
+                fx.seed(&o, json!({"lease":"me","k":"1","note":"theirs"})).await;
+            })
+            .await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(out, ["<none>", "ok", "1", "ok", "1", "<none>", "mine"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!(row.get("$owner"), Some(&json!("alice")), "[{n}] the creator owns it");
+        assert_eq!(
+            (row.get("lease"), row.get("k"), row.get("note")),
+            (None, Some(&json!("1")), Some(&json!("mine"))),
+            "[{n}]"
+        );
+        let t = fx.trace(&o).await;
+        assert_eq!((t.create_events, t.change_events), (1, 2), "[{n}] the other's creation, the removal, the commit");
+    }
+}
+
+/// An inherited value the frame has read is not answered again once the frame removed the property where it was
+/// held, nor once it removed the object's own value over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_drops_the_inherited_value_the_frame_has_read() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (holder, child) = (fx.p("iv-p"), fx.p("iv-p/c"));
+        fx.seed(&holder, json!({"inh":"up","a":"1"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let ops = format!("get inh\nrmif {holder} inh up -\nget inh\ngetat {child} inh");
+        assert_eq!(fx.run("bob", "run", &child, &ops), ["up", "ok", "dflt", "dflt"], "[{n}] removed at the holder");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), None, "[{n}]");
+
+        // The holder's value changes while the child's own one lies over the value read before.
+        fx.seed(&holder, json!({"inh":"up"})).await;
+        let ops = format!(
+            "get inh\n{}\nupdif {child} inh mine 1 a\nget inh\nrmif {child} inh mine -\nget inh",
+            fx.gate_line()
+        );
+        let (res, _) =
+            fx.held("bob", &child, &ops, || async { fx.must_put(&fx.alice, &holder, r#"{"inh":"new"}"#).await }).await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(out, ["up", "1", "ok", "mine", "ok", "new"], "[{n}] removed on the child");
+        assert_eq!(fx.stored(&child).expect("stored").get("inh"), None, "[{n}]");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), Some(&json!("new")), "[{n}]");
+    }
+}
+
+/// The comparison reads the value inherited now, not the one the frame read before another request removed it at
+/// the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_the_inherited_value_after_another_request_removed_it() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (holder, child) = (fx.p("ir-p"), fx.p("ir-p/c"));
+        fx.seed(&holder, json!({"inh":"up","a":"1"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let before = fx.trace(&child).await;
+        let ops = format!("get inh\n{}\nrmif {child} inh up -\nrmif {child} inh dflt -", fx.gate_line());
+        let (res, _) =
+            fx.held("bob", &child, &ops, || async { fx.must_put(&fx.alice, &holder, r#"{"inh":null}"#).await }).await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(codes(&out), ["up", "1", "precondition-failed", "ok"], "[{n}] {out:?}");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), None, "[{n}] control: removed at the holder");
+        assert_eq!(fx.stored(&child).expect("stored").get("a"), Some(&json!("1")), "[{n}]");
+        let after = fx.trace(&child).await;
+        assert_eq!((after.change_events, after.updated), (before.change_events, before.updated), "[{n}] no change");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The lease race
 // ---------------------------------------------------------------------------------------------
@@ -3458,18 +3604,23 @@ async fn remove_at_if_compares_and_removes_in_one_step() {
     }
 }
 
-/// The two calls on two hosts over one PostgreSQL database, so the lock that holds them apart is the
-/// cross-node one.
+/// The two calls on two hosts over one PostgreSQL database, each with its own node's coordinator, so the
+/// lock that holds them apart is the cross-node one.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn remove_at_if_compares_and_removes_in_one_step_across_two_hosts() {
-    let (backends, mut spare) = crate::tests::grants_tests::backends_with_spare(1);
-    for b in backends.into_iter().filter(|b| b.name == "postgres") {
+    use crate::pg::test_support as ts;
+    let (backends, mut spare) = crate::tests::grants_tests::backends_with_spare(2);
+    for _guard in backends.into_iter().filter(|b| b.name == "postgres") {
         let url = std::env::var("RESTACT_DATABASE_URL").expect("the PostgreSQL URL");
-        let budget = spare.take().expect("a spare node budget");
-        let second = crate::pg::test_support::connect_in(budget, &url).expect("connect a second node");
-        let one = lease_fx(b.store.clone(), false, None).await;
-        let two = Fx::sharing_root(second.store.clone(), &one).await;
+        let mut budget = spare.take().expect("two spare node budgets");
+        let first = ts::connect_in(budget.split(ts::POOLS_WEIGHT), &url).expect("node one");
+        let second = ts::connect_in(budget, &url).expect("node two");
+        let one = Fx::build(first.store.clone(), false, None, None, true, false, Some(first.coordinator.clone())).await;
+        let root = Some(one.root.clone());
+        let two =
+            Fx::build(second.store.clone(), false, None, root, true, false, Some(second.coordinator.clone())).await;
+        install_lease_verbs(&one);
         install_lease_verbs(&two);
         lease_race(&one, &two, "two hosts").await;
     }

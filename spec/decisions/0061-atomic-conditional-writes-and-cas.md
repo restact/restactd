@@ -76,8 +76,9 @@ set-at-if: func(path: string, name: string, value: string,
 ```
 
 It writes property `name` on the object at `path` to `value` iff its current committed value
-(exactly what `get-at` returns for this runs-as-caller) equals `expected`; `none` means "iff the
-property is absent". Compare and write are one atomic step under the target's write lock
+(what `get-at` returns for this runs-as-caller when the invocation holds no writes) equals `expected`;
+`none` means "iff the property is absent". A write or removal that the invocation still holds is not
+seen, although `get-at` shows it. Compare and write are one atomic step under the target's write lock
 (`ExecCtx::object_set_at_if` into `write_object_props_held` with a `Cas` precondition), so two
 racing writers never both succeed; the loser gets `precondition-failed`.
 

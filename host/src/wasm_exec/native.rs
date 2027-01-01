@@ -274,10 +274,10 @@ impl NativeCtx {
         compare: Option<&str>,
     ) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = stored_form(value)?;
+        let value = stored_form(value)?;
         let expected = expected.map(stored_form).transpose()?;
-        let swap = super::Swap::Update { compare: compare.map(str::to_string) };
-        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, expected, swap))
+        let swap = super::Swap::Update { value, compare: compare.map(str::to_string) };
+        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), expected, swap))
     }
 
     /// [`Self::remove_at`], only if the property `compare` names (`name` with none) equals `expected`, or only if it
@@ -306,7 +306,7 @@ impl NativeCtx {
         let expected = expected.map(stored_form).transpose()?;
         let swap = super::Swap::Remove { compare: compare.map(str::to_string) };
         let path = super::strip_leading_slash(path.to_string());
-        self.probed(|s| s.swap_at(path, name.to_string(), None, expected, swap))
+        self.probed(|s| s.swap_at(path, name.to_string(), expected, swap))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -373,6 +373,13 @@ impl NativeCtx {
         self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
         _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string())
+            .map_err(|e| self.trap_ie(e))?
+    }
+
+    /// [`Self::publish`] for the streams open on the topic only, kept nowhere (`event.publish-ephemeral`, ADR-0233).
+    pub fn publish_ephemeral(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _EventHost::publish_ephemeral(&mut self.inner, topic.to_string(), name.to_string(), data.to_string())
             .map_err(|e| self.trap_ie(e))?
     }
 

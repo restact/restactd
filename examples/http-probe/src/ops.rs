@@ -21,6 +21,7 @@
 //! `http-probe`'s component never imports `event` or those `object` functions.
 //!
 //!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
+//!   {"op":"publish-ephemeral","topic":..,"name":..,"data":<string, default "">} -> event.publish-ephemeral
 //!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
 //!   {"op":"update-at","path":..,"value":<json>}        -> object.update-at(path, "value", ..)
 //!   {"op":"update-at-if","path":..,"value":<json>,"expected":<json, optional>,"compare":<string, optional>} -> object.update-at-if(path, "value", ..)
@@ -157,6 +158,13 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "publish" => {
                 let data = op.get("data").and_then(Value::as_str).unwrap_or("");
                 if let Err(e) = event::publish(text(op, "topic")?, text(op, "name")?, data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "publish-ephemeral" => {
+                let data = op.get("data").and_then(Value::as_str).unwrap_or("");
+                if let Err(e) = event::publish_ephemeral(text(op, "topic")?, text(op, "name")?, data) {
                     note(&mut out, &e.code, &e.message);
                 }
             }

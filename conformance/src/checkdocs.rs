@@ -427,6 +427,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-SHAPE-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-SHAPE-02" Objects "Declared Data Properties";
     "OPT/EVENT-BINARY" Objects "Binary values";
+    "OPT/EVENT-EPHEMERAL-01" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-EPHEMERAL-02" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-EPHEMERAL-03" Events "Publishing events";
+    "OPT/EVENT-EPHEMERAL-04" Events "Verb subscriptions";
+    "OPT/EVENT-EPHEMERAL-05" Events "Publishing events";
+    "OPT/EVENT-EPHEMERAL-UNKNOWN" Core "HTTP Method Semantics";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";

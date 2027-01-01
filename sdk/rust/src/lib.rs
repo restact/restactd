@@ -225,6 +225,14 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)
 }
 
+/// [`publish`] for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored
+/// (feature `ephemeral-events`, ADR-0233). The checks and errors of [`publish`]; `data` may be at most 4096
+/// bytes, with the `$publisher` member counted. A component that calls it links only on a host that has it.
+#[cfg(feature = "event")]
+pub fn publish_ephemeral(topic: &str, name: &str, data: &str) -> Result<(), Error> {
+    bindings::rest_act::plugin::event::publish_ephemeral(topic, name, data)
+}
+
 /// The HTTP request that started this frame and the verb's own HTTP response (the gated
 /// `request`/`response` capabilities, feature `verb-http-handler`, ADR-0161). Available with the
 /// `http` feature. Only a verb deployed with `http=true` may set a response, and the host validates

@@ -92,6 +92,7 @@ fn object_binding_token_is_absent_on_an_unconfigured_open_host() {
 const EVENT_TOKENS: &[&str] = &[
     "event-subscriptions",
     "event-publish-policy",
+    "ephemeral-events",
     "verb-subscriptions",
     "verb-subscriptions-read-gate",
     "targeted-invalidation",

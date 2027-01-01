@@ -217,6 +217,7 @@ fn direct_denying_double_and_clock_wait_clamping() {
         ("obj-update-at /p k v", "object.update-at("),
         ("obj-update-at-if /p k - - v", "object.update-at-if("),
         ("publish t n d", "event.publish("),
+        ("publish-ephemeral t n d", "event.publish-ephemeral("),
         ("obj-set k v", "object.set("),
         ("obj-set-at /p k v", "object.set-at("),
         ("obj-set-at-if /p k - v", "object.set-at-if("),

@@ -130,7 +130,7 @@ A request to an object path or to `GET /act` takes only the names below. Any oth
 | `GET /act` (the listing) | `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`, `read_mask` |
 | `GET ?meta=policy` | `meta`, `raw` |
 | any other `GET ?meta=` | `meta` |
-| a `GET` that opens an event stream | `scope`, `after` |
+| a `GET` that opens an event stream | `scope`, `after`, `ephemeral` |
 | served by a function accessor (`:get`, `:list`) | `input`, and the names the verb declares in `request_query` |
 | served by an action accessor (`:update`, `:set`, `:create`, `:delete`) | the names the verb declares in `request_query` |
 
@@ -378,7 +378,7 @@ Boundaries:
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
   character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
-  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `update-at`, `update-at-if`, `set-bytes-at`, `remove-at`, `delete-at` and `remove-bytes-at`; the detail
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `update-at`, `update-at-if`, `set-bytes-at`, `remove-at`, `remove-at-if`, `delete-at` and `remove-bytes-at`; the detail
   names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
   stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
   an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
@@ -574,7 +574,7 @@ object's events instead of its representation:
 curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
 ```
 
-- **Query:** `?after=` and `?scope=` are the only names a stream takes ([Query parameters on an object path](#query-parameters-on-an-object-path)).
+- **Query:** `?after=`, `?scope=` and `?ephemeral=` are the only names a stream takes ([Query parameters on an object path](#query-parameters-on-an-object-path)).
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
   event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
   event published before a later change to who may read the object is withheld.
@@ -588,7 +588,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   person's position, store it in an object of its own (`people/ann/position`) with its own `$policy`.
 - **Site checks:** an embedding application's [site checks](building-applications.md#site-checks) can leave an event out of a
   stream, live or replayed. The stream goes on and sends no `gap` for it.
-- **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
+- **Replay + resume:** each event carries a monotonic `id`, [ephemeral ones](#events-for-open-streams-only) aside; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
   last deleted, and neither does a live stream: an event published before the deletion that the stream has
   not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
@@ -644,7 +644,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   `readyState` `EventSource.CLOSED` in its `error` handler and open a new one later, or read the stream with `fetch`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch), which refuses
-  `after` and `scope`. A delete still
+  `after`, `scope` and `ephemeral`. A delete still
   records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL) and is
   refused `503` if it cannot, so the object's earlier events never replay after re-enabling.
 
@@ -659,6 +659,38 @@ invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over eithe
 with nothing stored or broadcast. A verb that publishes to a topic
 others read thereby discloses its deployed route to them. The object's owner also has to admit the publish
 ([Who may publish to a topic](#who-may-publish-to-a-topic)). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+
+### Events for open streams only
+
+With eventing enabled, the server advertises `ephemeral-events`. A verb can then publish an event with
+`event.publish-ephemeral(topic, name, data)` (`publishEphemeral` in JavaScript, `publish_ephemeral` in Python and
+Rust) that only the streams open at that moment receive, and that is never stored. Use it for a signal that has no
+value a moment later, such as "someone is typing", so that it takes no room in the topic's history.
+
+It needs the same `event` grant as `publish` and makes the same checks in the same order with the same codes, the
+[publish list](#who-may-publish-to-a-topic) included, and the host adds `$publisher`. The data is at most 4096 bytes,
+counted as sent with `$publisher`, or `RESTACT_EVENT_MAX_DATA_BYTES` where that is smaller; more is
+`413 payload-too-large`. Those bytes count toward what one invocation may publish. Success means that the server
+accepted the event, not that anyone received it. In an [HTTP verb](#http-verbs) the event waits for the commit and is
+dropped when the writes are.
+
+A stream asks for these events with `?ephemeral=1`; any other value is read as absent:
+
+```sh
+curl -N -H 'Accept: text/event-stream' 'localhost:8080/act/rooms/lobby?ephemeral=1'
+```
+
+- Only a stream open on the topic itself receives them. A `?scope=subtree` stream on an ancestor does not.
+- The frame has the event's name and data and no `id`, so it never moves the client's `Last-Event-ID`.
+- Nothing is kept: no replay, no verb subscription and no hook. A stream opened later does not get the event.
+- A stream that falls more than 32 ephemeral events behind misses the oldest of them, and no `gap` says so. A node
+  holds at most 32 for each topic that a stream has asked for.
+- The order between an ephemeral event and the topic's other events is not defined.
+- Each delivery is judged as a stored event's is: the read check, the deletion boundary and the authorization floor
+  below. A refused one is dropped and causes no `gap`, and so is one the server cannot finish checking.
+- On PostgreSQL the event reaches every node. A node that is reconnecting misses it.
+
+A client has to work without any of them, because a lost one is not reported.
 
 ### Who may publish to a topic
 
@@ -950,7 +982,7 @@ The `201` body's `imports` lists the interfaces the verb holds: what it declares
 interface the deployment withheld. Its `warnings` has one string for each declared capability
 withheld because its flag was omitted (`event is withheld: …`). A function can hold neither
 `event` nor `llm`, whatever its flags say, so neither is listed or named for one, and its
-`event.publish` gets `403` `forbidden-side-effect`. A stated `event=allow` is still stored, so a
+`event.publish` or `event.publish-ephemeral` gets `403` `forbidden-side-effect`. A stated `event=allow` is still stored, so a
 redeploy of the route as an action holds it. Deploy refuses a `function`-kind wasm component that
 declares `llm` at all.
 
@@ -1072,7 +1104,7 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 ```
 
 `http=true` declares an HTTP verb (feature `verb-http-handler`, offered when discovery lists the token). The
-other four parameters are refused without it: `request_query` names the query parameters the verb reads (feature `verb-http-query`; at most 16 names of 1 to 64 unreserved characters, never `input`, `access_token` or a name starting with `_`; `*` makes the verb accept and drop the others; refused with `verify`; an accessor may not name `meta`, `raw`, `scope` or `after`), `request_headers` names the request header fields the verb reads
+other four parameters are refused without it: `request_query` names the query parameters the verb reads (feature `verb-http-query`; at most 16 names of 1 to 64 unreserved characters, never `input`, `access_token` or a name starting with `_`; `*` makes the verb accept and drop the others; refused with `verify`; an accessor may not name `meta`, `raw`, `scope`, `after` or `ephemeral`), `request_headers` names the request header fields the verb reads
 (at most 16, each in the ceiling listed in discovery as `service.httpVerbs.requestHeaders` and off the host's deny list), `http_produces` the media types it may set besides `produces` (at most 16, none
 that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
 On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to
@@ -1471,8 +1503,8 @@ is also wrong. On every other route, including a `:verb/<property>` route, the f
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
 and the asynchronous operation the request starts, whose target lies outside the scope is `403 forbidden`. The
-writes are `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
-creation, `event.publish` (its target is the topic) and the request's own data-plane write. The target of a `shared` property
+writes are `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`, `remove`, `remove-at`, `remove-at-if`, `delete`, `delete-at`, `remove-bytes`, `remove-bytes-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
+creation, `event.publish` and `event.publish-ephemeral` (their target is the topic) and the request's own data-plane write. The target of a `shared` property
 is the object it is declared on. The answer is decided from the path before any stored state at the target is read, so it is
 the same whether or not the object exists, and it carries the fixed detail "outside this request's write scope". The
 guest sees its ordinary `forbidden` error; there is no new `restact_code`. Reads are not scoped, and a lifecycle hook

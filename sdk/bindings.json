@@ -22,6 +22,10 @@
       "js": "publish",
       "py": "publish"
     },
+    "event.publish-ephemeral": {
+      "js": "publishEphemeral",
+      "py": "publish_ephemeral"
+    },
     "llm.complete": {
       "js": "llm.complete",
       "py": "llm.complete"

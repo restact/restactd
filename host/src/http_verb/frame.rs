@@ -391,7 +391,7 @@ impl Spelling {
     }
 }
 
-/// An `event.publish` an HTTP frame holds until its commit (ADR-0161 D10).
+/// An event publish an HTTP frame holds until its commit (ADR-0161 D10).
 #[derive(Debug)]
 pub(crate) struct BufferedEvent {
     pub topic: String,
@@ -399,6 +399,8 @@ pub(crate) struct BufferedEvent {
     pub data: String,
     /// Set where nothing was stored at the topic: who to judge again after the commit (ADR-0223 D9).
     pub second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
+    /// For the streams open at the commit only, and never kept (ADR-0233).
+    pub ephemeral: bool,
 }
 
 /// The marks an HTTP frame takes when it starts, so a late publish is judged against the moment the
@@ -569,14 +571,8 @@ impl HttpFrame {
     }
 
     /// Hold an event the call checked, to publish after the commit (ADR-0161 D10).
-    pub(crate) fn buffer_event(
-        &mut self,
-        topic: String,
-        name: String,
-        data: String,
-        second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
-    ) {
-        self.events.push(BufferedEvent { topic, name, data, second_look });
+    pub(crate) fn buffer_event(&mut self, event: BufferedEvent) {
+        self.events.push(event);
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<BufferedEvent> {

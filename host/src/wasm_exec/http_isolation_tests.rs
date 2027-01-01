@@ -1395,6 +1395,7 @@ fn the_worker_is_handed_only_the_declared_query_pairs() {
     );
 }
 
+mod ephemeral;
 mod webhook_account;
 
 /// A policy that names each of two `readers:` objects in several entries costs the parent one read of each
