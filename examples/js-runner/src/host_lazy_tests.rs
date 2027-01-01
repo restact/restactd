@@ -238,7 +238,7 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
         assert!(!names.contains(&"publish"), "a catch clause ran: {filler} {read}");
         (r, names)
     };
-    for (name, last, members) in [("obj", "shapeAt", 22), ("caller", "subjectKind", 9), ("console", "error", 5)] {
+    for (name, last, members) in [("obj", "shapeAt", 23), ("caller", "subjectKind", 9), ("console", "error", 5)] {
         // The largest filler that still fits when the call builds nothing.
         let (mut fits, mut over) = (0, HEAP);
         while over - fits > 64 {
@@ -304,7 +304,7 @@ fn a_build_at_the_end_of_the_stack_is_whole_or_ends_the_call() {
     for spare in 0..16 {
         match call(fits - spare, "typeof obj + Object.keys(obj).length + typeof obj.shapeAt") {
             Ok(v) => {
-                assert_eq!(v, "object22function", "{spare} frames to spare");
+                assert_eq!(v, "object23function", "{spare} frames to spare");
                 whole += 1;
             }
             Err(e) => assert_eq!(e, overflow, "{spare} frames to spare"),
