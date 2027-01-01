@@ -140,17 +140,19 @@ pub(crate) fn parse_kind(kind: Option<&str>, verb: &str) -> Result<VerbKind, Ref
 /// A route's object path must be canonical. The registry ignores empty segments, so
 /// `/x`, `x/`, `a//b` and `/` (also after percent decoding) all alias a different spelling's registration; refuse
 /// them on the verb-defining and verb-property routes, for every caller. The empty object path (the service
-/// root, `:verb`) is canonical.
+/// root, `:verb`) is canonical. A `:` is refused here and not in the shared path check: no request can name such a
+/// verb, but a verb may store an object whose name holds one.
 pub(crate) fn non_canonical_object_path(route: &str) -> bool {
     let (object_path, _verb) = crate::wasm_exec::split_route(route);
     !object_path.is_empty()
-        && object_path.split('/').any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
+        && (object_path.contains(':')
+            || object_path.split('/').any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@')))
 }
 
 pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
     if non_canonical_object_path(route) {
         return Err(Refusal::invalid(
-            "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'",
+            "the object path must be canonical: no empty, '.', '..' or '@' segment, no ':' and no leading or trailing '/'",
             route,
         )
         .about("verb"));
@@ -178,12 +180,13 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
     format!("{}:{verb}", path.join("/"))
 }
 
-/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable,
-/// and its verb name is one a definition may have.
+/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable
+/// and without a `:`, and its verb name is one a definition may have.
 fn is_callable_entry(e: &str) -> bool {
     let e = canonical_call_entry(e);
     let (path, verb) = crate::wasm_exec::split_route(&e);
-    (path.is_empty() || crate::wasm_exec::is_addressable_object_path(path)) && crate::wasm_exec::is_verb_name(verb)
+    (path.is_empty() || (crate::wasm_exec::is_addressable_object_path(path) && !path.contains(':')))
+        && crate::wasm_exec::is_verb_name(verb)
 }
 
 /// The start of an entry, enough to find it in the request without repeating a long one.
@@ -663,8 +666,9 @@ impl WriteRules {
         }
         if let Some(e) = entries.iter().find(|e| !e.contains('*') && !is_callable_entry(e)) {
             let detail = format!(
-                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a \
-                 '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*)",
+                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a ':' \
+                 or a '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); entries \
+                 are separated by a ',' that is not percent-encoded",
                 shown_entry(e),
                 crate::wasm_exec::MAX_OBJECT_PATH_BYTES
             );
