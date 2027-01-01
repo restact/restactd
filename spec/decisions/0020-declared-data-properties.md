@@ -39,6 +39,8 @@ Add an OPTIONAL **Declared Data Properties** profile (feature token `data-proper
   member must satisfy the object's own read/write grant AND its ACL. `owner` in a property ACL is
   the object's `$owner`; a `shared` read through an object path needs that object's `read`; an
   inherited value needs the caller's read on the ancestor that holds it.
+- **`maxBytes`**: the largest value a write may store in the property; a larger one fails `object-too-large` (413).
+  [ADR-0238](0238-a-declaration-limits-the-size-of-a-value.md) has the rules.
 
 An **undeclared** property keeps the default behavior exactly (instance, mutable, public read), so
 the feature is backward-compatible — opting into shared/global/restricted state is the act of
