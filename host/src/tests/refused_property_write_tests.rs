@@ -98,6 +98,7 @@ fn interpreter(seen: Seen) -> NativeHandler {
                 "rm" => line(ctx.remove(a(1))),
                 "getat" => ctx.get_at(a(1), a(2)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "setat" => line(ctx.set_at(a(1), a(2), a(3))),
+                "upd" => line(ctx.update_at(a(1), a(2), a(3))),
                 "rmat" => line(ctx.remove_at(a(1), a(2))),
                 "subj" => line(ctx.set_subject(a(1))),
                 "subjat" => line(ctx.set_subject_at(a(1), a(2))),
@@ -146,6 +147,7 @@ pub(super) struct Fx {
 
 pub(super) struct Resp {
     pub(super) status: StatusCode,
+    pub(super) headers: axum::http::HeaderMap,
     pub(super) body: String,
 }
 
@@ -218,6 +220,14 @@ impl Fx {
         format!("{}/{rest}", self.root)
     }
 
+    /// The `run` verb for the objects of another folder, with no declaration.
+    pub(super) fn run_below(&self, folder: &str) {
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+        spec.granted_data = true;
+        spec.limits.wall_clock_ms = 60_000;
+        self.exec.register_native_verb(&format!("{folder}/{{id}}:run"), spec, interpreter(self.seen.clone()));
+    }
+
     /// Store an object owned by alice, past the declarations the data plane would enforce.
     pub(super) fn seed(&self, path: &str, members: Value, policy: &str) {
         let mut m: crate::store::Attrs =
@@ -263,9 +273,9 @@ impl Fx {
             .oneshot(b.body(Body::from(body.to_string())).expect("request"))
             .await
             .expect("response");
-        let status = resp.status();
+        let (status, headers) = (resp.status(), resp.headers().clone());
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-        Resp { status, body: String::from_utf8_lossy(&bytes).to_string() }
+        Resp { status, headers, body: String::from_utf8_lossy(&bytes).to_string() }
     }
 
     pub(super) async fn run(&self, path: &str, verb: &str, ops: &str) -> Resp {

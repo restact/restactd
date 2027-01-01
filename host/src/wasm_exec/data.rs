@@ -5036,9 +5036,8 @@ impl ExecCtx {
         // is re-asked, except a store fault told to the row's recorded owner.
         let reask = match &decided {
             Err(Deny::Forbidden(_) | Deny::PropertyForbidden(_)) => true,
-            Err(Deny::Refused { code, .. }) => {
-                past_new_object_depth(object_path)
-                    && (code == "not-found" || (code == "unavailable" && !is_recorded_owner(instance_attrs, principal)))
+            Err(Deny::Refused { code, .. }) if code == "not-found" || code == "unavailable" => {
+                depth_answers_first(object_path, instance_attrs, principal, code == "unavailable")
             }
             _ => false,
         };
@@ -6517,13 +6516,11 @@ impl ExecCtx {
         never_creates: bool,
         refused: InvokeError,
     ) -> InvokeError {
+        let deep = |fault| !never_creates && depth_answers_first(object_path, current, principal, fault);
         let reshaped = match &refused {
-            InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
-            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if never_creates => true,
-            InvokeError::NotFound
-            | InvokeError::Forbidden(_)
-            | InvokeError::PropertyForbidden(_)
-            | InvokeError::Unavailable(_) => !never_creates && past_new_object_depth(object_path),
+            InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) => never_creates || deep(false),
+            InvokeError::NotFound => deep(false),
+            InvokeError::Unavailable(_) => deep(true),
             _ => false,
         };
         // The policy is resolved only for a refusal that could change, so no other write reads more.
@@ -8628,6 +8625,18 @@ pub(crate) fn change_announces(only_blob_removal: bool) -> bool {
 /// reserved `anonymous`, never is.
 fn is_recorded_owner(current: &crate::store::Attrs, principal: &Principal) -> bool {
     principal.subject.as_deref().is_some_and(|s| s != "anonymous" && current.str_of("$owner") == Some(s))
+}
+
+/// Whether a creating write of `path` meets the depth limit before the gate that refused it on the stored row
+/// `current`, which a caller who may not read that row must not learn of. `fault`: the refusal is a store fault, which
+/// the row's recorded owner is told.
+pub(super) fn depth_answers_first(
+    path: &str,
+    current: &crate::store::Attrs,
+    principal: &Principal,
+    fault: bool,
+) -> bool {
+    past_new_object_depth(path) && !(fault && is_recorded_owner(current, principal))
 }
 
 /// What `remove-bytes` answers where no object is in view: `not-found`, as a removal of a property does.

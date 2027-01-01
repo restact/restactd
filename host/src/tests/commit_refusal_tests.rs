@@ -417,6 +417,164 @@ async fn cr_a_committed_foreign_write_stays() {
     none(&bad);
 }
 
+/// One held write, and the row another request leaves at its path while the call is open: one the caller may not
+/// read, or none.
+struct Pair {
+    label: &'static str,
+    deep: bool,
+    /// The row before the call, its `$owner` and `$policy` included.
+    seed: Value,
+    hidden: Value,
+    /// The folder's policy before the call, and while it is open.
+    folder: Option<(&'static str, &'static str)>,
+    /// The command; `@` is the path.
+    bound: &'static str,
+    foreign: &'static str,
+    status: u16,
+    code: &'static str,
+}
+
+fn row_of(v: &Value) -> Attrs {
+    v.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+fn pairs() -> Vec<Pair> {
+    let keeper = |policy: &str| json!({"$owner":"alice","$policy":policy,"keeper":"bob"});
+    let plain = |policy: &str| json!({"$owner":"alice","$policy":policy,"k":"old"});
+    vec![
+        Pair {
+            label: "a property's own list",
+            deep: false,
+            seed: keeper(OPEN),
+            hidden: keeper(OWNER_ONLY),
+            folder: None,
+            bound: "set gated v",
+            foreign: "setat @ gated v",
+            status: 403,
+            code: "forbidden",
+        },
+        Pair {
+            label: "an update",
+            deep: false,
+            seed: plain(OPEN),
+            hidden: plain(OWNER_ONLY),
+            folder: None,
+            bound: "upd @ k new",
+            foreign: "upd @ k new",
+            status: 409,
+            code: "conflict",
+        },
+        Pair {
+            label: "past the depth limit",
+            deep: true,
+            seed: plain(OPEN),
+            hidden: plain(OWNER_ONLY),
+            folder: None,
+            bound: "set k new",
+            foreign: "setat @ k new",
+            status: 422,
+            code: "invalid-input",
+        },
+        Pair {
+            label: "past the depth limit, a row with no owner",
+            deep: true,
+            seed: json!({"k":"old"}),
+            hidden: json!({"k":"old"}),
+            folder: Some((ANCHOR_OPEN, ANCHOR_OWNER_ONLY)),
+            bound: "set k new",
+            foreign: "setat @ k new",
+            status: 422,
+            code: "invalid-input",
+        },
+    ]
+}
+
+/// What one side of a pair answers, without the fixture's own names, and how often a repeated key ran the verb.
+async fn answer_of(b: &Arc<dyn Store>, atomic: bool, foreign: bool, c: &Pair, after: Option<&Value>) -> (Resp, String) {
+    let fx = Fx::build(b.clone(), atomic, c.folder.is_some(), None).await;
+    if let Some((before, _)) = c.folder {
+        fx.seed(&fx.root, json!({}), before);
+    }
+    fx.seed(&fx.p("home"), json!({"k":"0"}), OPEN);
+    let x = if c.deep { fx.p(&["d"; 32].join("/")) } else { fx.p("x") };
+    if c.deep {
+        fx.run_below(x.rsplit_once('/').expect("a folder").0);
+    }
+    fx.st.store.put_attrs(&x, &row_of(&c.seed)).expect("seed");
+    let (store, root, p) = (fx.st.store.clone(), fx.root.clone(), x.clone());
+    let (folder, row) = (c.folder.map(|f| f.1), after.map(row_of));
+    fx.mid(move || {
+        if let Some(policy) = folder {
+            poke(&store, &root, "$policy", policy);
+        }
+        match &row {
+            Some(row) => store.put_attrs(&p, row).expect("hide"),
+            None => store.delete_attrs(&p).map(|_| ()).expect("delete"),
+        }
+    });
+    let on = if foreign { fx.p("home") } else { x.clone() };
+    let ops = format!("{}\nmid", if foreign { c.foreign } else { c.bound }.replace('@', &x));
+    let key = format!("\"pair-{}\"", fx.root);
+    let headers = [("Idempotency-Key", key.as_str())];
+    let first = fx.run_as("bob", &on, "run", &headers, &ops).await;
+    let held = fx.st.store.get_attrs(&x).unwrap_or_default();
+    assert_eq!(held, after.map(row_of).unwrap_or_default(), "{}: the refused write is stored", c.label);
+    fx.run_as("bob", &on, "run", &headers, &ops).await;
+    let runs = fx.seen.runs.load(Ordering::SeqCst);
+    let mut names: Vec<String> = first.headers.iter().map(|(k, v)| format!("{k}: {v:?}")).collect();
+    names.sort();
+    let all = format!("{} {} {names:?} {runs} runs", first.status, first.body).replace(&fx.root, "ROOT");
+    (first, all)
+}
+
+/// A caller who may not read the object gets what the same write gets with nothing stored there.
+async fn cr_an_unreadable_object_answers_as_an_empty_path() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for c in pairs() {
+            for (atomic, foreign) in [(false, false), (true, false), (true, true)] {
+                let what = format!("[{} {} atomic={atomic} foreign={foreign}]", b.name, c.label);
+                let (empty, expect) = answer_of(&b.store, atomic, foreign, &c, None).await;
+                check(&mut bad, empty.is(c.status, c.code), || format!("{what} empty: {expect:.400}"));
+                let (_, got) = answer_of(&b.store, atomic, foreign, &c, Some(&c.hidden)).await;
+                check(&mut bad, got == expect, || format!("{what}:\n  got  {got:.400}\n  want {expect:.400}"));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// A refused creation takes no place in the caller's object count.
+async fn cr_a_refused_creation_is_not_counted() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for (atomic, foreign) in [(false, false), (true, false), (true, true)] {
+            let what = format!("[{} atomic={atomic} foreign={foreign}]", b.name);
+            let fx = Fx::build(b.store.clone(), atomic, true, None).await;
+            let who = format!("eve{}", fx.root);
+            let open = ANCHOR_OPEN.replace("bob", &who);
+            fx.seed(&fx.root, json!({}), &open);
+            fx.seed(&fx.p("home"), json!({"k":"0"}), OPEN);
+            let (store, root) = (fx.st.store.clone(), fx.root.clone());
+            fx.mid(move || poke(&store, &root, "$policy", ANCHOR_OWNER_WRITES));
+            let x = fx.p("x");
+            let on = if foreign { fx.p("home") } else { x.clone() };
+            let ops = if foreign { format!("setat {x} k new\nmid") } else { "set k new\nmid".to_string() };
+            let count = || fx.st.store.owner_object_count(&who).expect("count");
+            let r = fx.run_as(&who, &on, "run", &[], &ops).await;
+            check(&mut bad, r.is(403, "forbidden") && count() == 0, || {
+                format!("{what}: {} {} counts {}", r.status, r.body, count())
+            });
+            poke(&fx.st.store, &fx.root, "$policy", &open);
+            let r = fx.run_as(&who, &on, "run", &[], &ops).await;
+            check(&mut bad, r.status == StatusCode::OK && count() == 1, || {
+                format!("{what} control: {} {} counts {}", r.status, r.body, count())
+            });
+        }
+    }
+    none(&bad);
+}
+
 macro_rules! cases {
     ($($name:ident => $case:ident,)+) => {
         $(
@@ -431,6 +589,8 @@ macro_rules! cases {
 cases! {
     commit_refusal_each_cause => cr_a_refusal_at_commit_ends_the_call,
     commit_refusal_depth => cr_a_deeper_object_deleted_since_the_call,
+    commit_refusal_unreadable => cr_an_unreadable_object_answers_as_an_empty_path,
+    commit_refusal_count => cr_a_refused_creation_is_not_counted,
     commit_refusal_shared_record => cr_a_shared_record_over_its_cap,
     commit_refusal_composed_fill => cr_a_composed_verb_fills_the_object,
     commit_refusal_caught => cr_a_parent_catches_a_childs_refused_commit,

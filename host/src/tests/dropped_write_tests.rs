@@ -296,7 +296,7 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
 }
 
 /// Status of the invocation whose write the object's `$policy` refused at the commit: the caller learns of it.
-fn assert_dropped_status(case: &str, status: StatusCode) {
+fn assert_refused_status(case: &str, status: StatusCode) {
     assert_eq!(status, StatusCode::FORBIDDEN, "{case}: a refusal at the commit is the call's answer");
 }
 
@@ -336,7 +336,7 @@ async fn grant_withdrawn(atomic: bool) {
             })
             .await;
         assert_eq!(before.provenance["updated"]["subject"], "alice", "{case}: the withdrawal is alice's own write");
-        assert_dropped_status(&case, status);
+        assert_refused_status(&case, status);
         assert_no_trace(&case, &before, &after);
     }
 }
