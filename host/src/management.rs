@@ -4237,15 +4237,23 @@ fn verb_access(
     route: &str,
 ) -> Response {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
-    let readers = crate::discovery::RequestReaders::new(&exec_readers);
+    let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
     let trusted = state.exec.trusted_authors();
     let author = vi.author_facts();
-    let read = vi.policy.allows(policy::Action::Read, principal, &readers);
+    let read = vi.policy.allows(policy::Action::Read, principal, &readers_resolver);
     let admitted = match read {
         policy::Decision::Refuses => {
             let advertised = state.exec.advertised_features();
             let advertised = advertised.as_deref();
-            crate::discovery::listing(&vi.requires, &vi.policy, advertised, principal, &readers, trusted, &author)
+            crate::discovery::listing(
+                &vi.requires,
+                &vi.policy,
+                advertised,
+                principal,
+                &readers_resolver,
+                trusted,
+                &author,
+            )
         }
         decided => decided,
     };
@@ -4254,7 +4262,7 @@ fn verb_access(
     }
     // The checks an invocation of the root makes: the execute policy, the trusted authors (a signed delivery never
     // meets them) and, for an action, the read-only grant.
-    let execute = match vi.policy.allows(policy::Action::Execute, principal, &readers) {
+    let execute = match vi.policy.allows(policy::Action::Execute, principal, &readers_resolver) {
         policy::Decision::Unknown => {
             return unavailable_problem(crate::wasm_exec::UNDECIDED_DETAIL.into(), Retry::Invited, route)
         }
