@@ -88,6 +88,14 @@ declare function composeLimited(verb: string, input: string | undefined, limits:
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
 
+/**
+ * `publish` for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored: no
+ * id, no replay, no verb subscription. The checks and errors of `publish`; `data` may be at most 4096 bytes, with
+ * the `$publisher` member counted. Needs the ephemeral-events feature.
+ */
+declare function publishEphemeral(topic: string, name: string): void;
+declare function publishEphemeral(topic: string, name: string, data: string): void;
+
 /** A property value: a string, or a JSON value. null is allowed inside an array or object, never as the value itself. */
 type RestactValue = string | number | boolean | (RestactValue | null)[] | { [key: string]: RestactValue | null };
 

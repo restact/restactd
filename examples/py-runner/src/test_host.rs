@@ -128,6 +128,10 @@ pub mod event {
         rec("event::publish", vec![topic.to_string(), name.to_string(), data.to_string()]);
         unit()
     }
+    pub fn publish_ephemeral(topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        rec("event::publish_ephemeral", vec![topic.to_string(), name.to_string(), data.to_string()]);
+        unit()
+    }
 }
 
 pub mod llm {
@@ -427,6 +431,7 @@ mod pins {
     pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
     pin!(fn(&str, &[u8], real::compose::CallLimits) -> Result<Vec<u8>, E>; real::compose::invoke_limited, dbl::compose::invoke_limited);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
+    pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish_ephemeral, dbl::event::publish_ephemeral);
     pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
     pin!(fn() -> Option<String>; real::identity::subject, dbl::identity::subject);
     pin!(fn() -> bool; real::identity::is_anonymous, dbl::identity::is_anonymous);

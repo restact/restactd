@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
+`log`, `api_root`, `compose`, `compose_limited`, `publish`, `publish_ephemeral`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values are typed (`PropertyValue`): a `str` reads back as the same `str`, so the string "5" is not
@@ -61,6 +61,15 @@ def publish(topic: str, name: str, data: str = "") -> None:
     """Publish an event on a topic, an object path.
 
     The verb needs the event grant, and the object's publish list (without one, the server's default) must admit it.
+    """
+    ...
+
+def publish_ephemeral(topic: str, name: str, data: str = "") -> None:
+    """`publish` for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored:
+    no id, no replay, no verb subscription.
+
+    The checks and errors of `publish`; `data` may be at most 4096 bytes, with the `$publisher` member counted.
+    Needs the `ephemeral-events` feature.
     """
     ...
 

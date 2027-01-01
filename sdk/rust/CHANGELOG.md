@@ -7,6 +7,7 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Added
 
+- `publish_ephemeral` wraps the `event` interface's `publish-ephemeral`: an event for the streams open now, never stored. Needs a host that advertises `ephemeral-events`.
 - `compose_limited` (with `CallLimits`) wraps the `compose` interface's `invoke-limited`: one composed call under its own fuel and time limits. Needs a host that advertises `composition-limits`.
 - `object::update_at` and `object::update_at_if` wrap `update-at` and `update-at-if`, writes that never create an object, the second conditional on a property's value. Need a host that advertises `object-update`.
 - `object::query_select` wraps `query-select`: a `query` whose rows carry only the named properties. Needs a host that advertises `verb-object-query-select`.

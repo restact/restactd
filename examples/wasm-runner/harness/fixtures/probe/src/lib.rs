@@ -108,6 +108,7 @@ impl Guest for Probe {
                 format!("{answer}|done")
             }
             "publish" => return unit(event::publish(a, b, c)),
+            "publish-ephemeral" => return unit(event::publish_ephemeral(a, b, c)),
             "obj-path" => opt(object::path(), |s| s.clone()),
             "obj-get" => opt(object::get(a), pv),
             "obj-set" => return unit(object::set(a, &PropertyValue::Text(bc))),

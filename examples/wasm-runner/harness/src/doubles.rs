@@ -263,6 +263,11 @@ impl event::Host for Doubles {
         self.denied()?;
         Ok(())
     }
+    fn publish_ephemeral(&mut self, topic: String, name: String, data: String) -> Result<(), types::InvocationError> {
+        self.note(format!("event.publish-ephemeral({topic:?}, {name:?}, {data:?})"));
+        self.denied()?;
+        Ok(())
+    }
 }
 
 impl identity::Host for Doubles {

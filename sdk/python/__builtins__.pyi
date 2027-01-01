@@ -8,5 +8,6 @@ from restact import llm as llm
 from restact import log as log
 from restact import obj as obj
 from restact import publish as publish
+from restact import publish_ephemeral as publish_ephemeral
 from restact import request as request
 from restact import response as response

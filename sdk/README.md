@@ -101,7 +101,7 @@ features. See the Rust SDK README for those combinations.
 | `compose` | `plugin-compose` | `host`, `compose` (`restact_sdk::compose`, `compose_limited`) |
 | `object` | `plugin-object` | `host`, `object` (`restact_sdk::object`), `identity` (`restact_sdk::caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
-| `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`) |
+| `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`, `publish_ephemeral`) |
 | `compose,event` | `plugin-object-compose-event` | all the capabilities above |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
@@ -131,7 +131,7 @@ Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (functi
 ## Editor types for JavaScript and Python verbs
 
 The runners make `obj`, `caller`, `log`, `apiRoot` (Python `api_root`), `compose`,
-`composeLimited` (Python `compose_limited`), `publish` and `llm` available without an import. If your editor flags them as undefined,
+`composeLimited` (Python `compose_limited`), `publish`, `publishEphemeral` (Python `publish_ephemeral`) and `llm` available without an import. If your editor flags them as undefined,
 add the type files below. Run `make check-verb-types` to check the runners, WIT and type
 files against [`bindings.json`](bindings.json).
 
@@ -179,7 +179,7 @@ Pyright, which otherwise warns that the stub has no source module:
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, api_root, compose, compose_limited, publish, llm  # pyright: ignore[reportMissingModuleSource]
+    from restact import obj, caller, log, api_root, compose, compose_limited, publish, publish_ephemeral, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
@@ -200,7 +200,7 @@ stub, `PropertyValue` in the Python one). A string reads back as the same string
 
 - **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper
   (ADR-0036) are verified end-to-end by the examples and the host integration tests. Ergonomic
-  wrappers cover `compose`, `event` (`publish`), `object` (`restact_sdk::object`) and `identity`
+  wrappers cover `compose`, `event` (`publish`, `publish_ephemeral`), `object` (`restact_sdk::object`) and `identity`
   (`restact_sdk::caller`). `invoker` and `actor` have no `caller` wrapper; call them raw under
   `restact_sdk::bindings::rest_act::plugin::identity`. The SDK has no world with the `llm` import.
 - **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as

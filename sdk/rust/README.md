@@ -62,7 +62,7 @@ the component's actual imports against its grants.
 | `compose` | `host`, `compose` (call other verbs under the shared budget, with limits for one call through `compose_limited`) |
 | `object` | `host`, `object` (the bound object's data), `identity` (the caller) |
 | `compose,object` | all of the above |
-| `event` (implies `object`) | `host`, `object`, `identity`, `event` (publish to a topic) |
+| `event` (implies `object`) | `host`, `object`, `identity`, `event` (publish to a topic, stored or ephemeral) |
 | `compose,event` | all the capabilities above |
 | `http` (with any of the above) | adds `request` and `response`, the verb's HTTP request and response; the world is the smallest HTTP world that includes the rest |
 

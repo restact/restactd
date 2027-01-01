@@ -22,7 +22,7 @@
 //! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `composeLimited(verb, input, {fuel, wallMs})`,
-//! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
+//! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant) and `publishEphemeral(…)`,
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
 //! `obj.query(opts)`/`obj.querySelect(opts)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`/`obj.removeAtIf(…)`, `obj.delete()`/`obj.deleteAt(path)`,
@@ -925,13 +925,14 @@ fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
 /// The host-capability globals a script may call, in the order it enumerates them. Each is built on its first read, so a call
 /// pays only for those it uses. A build therefore runs after script code: it creates fresh objects and functions and defines
 /// their properties, and consults nothing the script can replace (see [`member`]).
-static HOST_GLOBALS: [Lazy; 11] = [
+static HOST_GLOBALS: [Lazy; 12] = [
     Lazy { name: c"log", init: log_global },
     Lazy { name: c"console", init: console_global },
     Lazy { name: c"apiRoot", init: api_root_global },
     Lazy { name: c"compose", init: compose_global },
     Lazy { name: c"composeLimited", init: compose_limited_global },
     Lazy { name: c"publish", init: publish_global },
+    Lazy { name: c"publishEphemeral", init: publish_ephemeral_global },
     Lazy { name: c"obj", init: obj_global },
     Lazy { name: c"llm", init: llm_global },
     Lazy { name: c"caller", init: caller_global },
@@ -1022,6 +1023,21 @@ fn publish_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
             live(&ctx)?;
             match event::publish(&topic, &name, &data.0.unwrap_or_default()) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        },
+    )?;
+    Ok(f.into_value())
+}
+
+/// publishEphemeral(topic, name, data?) → event.publish-ephemeral (feature `ephemeral-events`, ADR-0233).
+fn publish_ephemeral_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            match event::publish_ephemeral(&topic, &name, &data.0.unwrap_or_default()) {
                 Ok(()) => Ok(()),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
@@ -2623,7 +2639,7 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own
+    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `publishEphemeral`, `llm`, `request`, `response`) and the script's own
     /// `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
@@ -2709,6 +2725,7 @@ mod tests {
         "parseInt",
         "performance",
         "publish",
+        "publishEphemeral",
         "queueMicrotask",
         "reportError",
         "request",

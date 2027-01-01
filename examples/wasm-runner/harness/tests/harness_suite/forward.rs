@@ -35,12 +35,13 @@ fn plain() -> Doubles {
 }
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 20] = [
+const FALLIBLE: [(&str, &str); 21] = [
     ("compose other:verb x", "compose.invoke("),
     ("compose-limited other:verb 5,7 x", "compose.invoke-limited("),
     ("obj-update-at /p k v", "object.update-at("),
     ("obj-update-at-if /p k - - v", "object.update-at-if("),
     ("publish t n d", "event.publish("),
+    ("publish-ephemeral t n d", "event.publish-ephemeral("),
     ("obj-set k v", "object.set("),
     ("obj-set-at /p k v", "object.set-at("),
     ("obj-set-at-if /p k - v", "object.set-at-if("),
@@ -73,6 +74,8 @@ fn forwarded_host_compose_event_llm_and_identity_functions() {
 
     same("publish topic.one name.two {\"k\":\"v ✓\"}", "event.publish(", plain);
     same("publish t n ", "event.publish(", plain);
+    same("publish-ephemeral topic.one name.two {\"k\":\"v ✓\"}", "event.publish-ephemeral(", plain);
+    same("publish-ephemeral t n ", "event.publish-ephemeral(", plain);
 
     let r = same("llm conn-a summarise this", "llm.complete(", plain);
     assert!(String::from_utf8_lossy(r.ok()).contains("summarise this"));

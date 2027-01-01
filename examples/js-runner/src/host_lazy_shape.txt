@@ -9,6 +9,7 @@ apiRoot wec fn(length=0--c)
 compose wec fn(length=1--c)
 composeLimited wec fn(length=1--c)
 publish wec fn(length=2--c)
+publishEphemeral wec fn(length=2--c)
 obj wec object symbols=0
   path wec fn(length=0--c)
   get wec fn(length=1--c)
