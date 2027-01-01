@@ -765,6 +765,9 @@ pub(crate) mod sse_event_gate_tests;
 /// ADR-0144: one account's and the anonymous callers' shares of the open event streams.
 #[cfg(test)]
 pub(crate) mod sse_share_tests;
+/// `If-Match` on `POST /act/modules` against the `deploymentTag`.
+#[cfg(test)]
+pub(crate) mod verb_conditional_deployment_tests;
 /// ADR-0206: the `meta` body (route/verb equal the discovery entry, grants, limits, owner) and `HEAD` on verb properties.
 #[cfg(test)]
 pub(crate) mod verb_meta_2229_tests;

@@ -60,18 +60,19 @@ pub(crate) const ALL: [&str; 17] = [
 /// The feature tokens of which any one makes the host enforce `If-Match` on the route
 /// `name` writes, or `None` for a tool whose route ignores it. The data plane has
 /// `conditional-requests`; the verb plane has `verb-conditional-requests` (ADR-0108 D12) on
-/// `DELETE :code`, `POST :rollback`, `PUT :policy` and `PUT :props`. `deploy_verb`'s plain
-/// redeploy is `PUT :code`, which has always enforced it, so either token qualifies; a NEW
-/// route or an options redeploy goes through `POST /act/modules`, which refuses `If-Match`
-/// (D10), so `deploy_impl` refuses it there. Every other built-in refuses the option rather
-/// than send it unenforced.
+/// `DELETE :code`, `POST :rollback`, `PUT :policy` and `PUT :props`. `deploy_verb` writes two
+/// routes, `PUT :code` (either of those) and `POST /act/modules` (`verb-conditional-deployment`,
+/// D15), so any of the three qualifies here and `deploy_impl` checks the one its route needs.
+/// Every other built-in refuses the option rather than send it unenforced.
 pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
-    use restact::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
+    use restact::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_DEPLOYMENT, VERB_CONDITIONAL_REQUESTS};
     match name {
         crate::mcp::tools::PUT_OBJECT_TOOL_NAME | crate::mcp::tools::DELETE_OBJECT_TOOL_NAME => {
             Some(&[CONDITIONAL_REQUESTS])
         }
-        crate::mcp::tools::DEPLOY_VERB_TOOL_NAME => Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS]),
+        crate::mcp::tools::DEPLOY_VERB_TOOL_NAME => {
+            Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS, VERB_CONDITIONAL_DEPLOYMENT])
+        }
         crate::mcp::tools::DELETE_VERB_TOOL_NAME | ROLLBACK_VERB | SET_VERB_POLICY | SET_VERB_PROPS => {
             Some(&[VERB_CONDITIONAL_REQUESTS])
         }
@@ -203,7 +204,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: GET <object>:<verb>/meta passed through (`route`, `verb` = the discovery descriptor, `owner`, `grants`, `limits`, `sourceMediaType` for a source verb, `paused` while a paused hook, and `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session), its `policy` (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error) and `props` (GET <object>:<verb>/props: the data properties with their defaults and ACLs; `propsUnreadable` names the HTTP status when it cannot be read), read only when the host advertises `data-properties`. A `meta` member already named `policy` or `props` is kept and the read lands under `policyFacet` or `propsFacet`; the other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name. With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to RESTACT_MCP_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
+            "Reads a verb: GET <object>:<verb>/meta passed through (`route`, `verb` = the discovery descriptor, `owner`, `grants`, `limits`, `sourceMediaType` for a source verb, `paused` while a paused hook, and `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session), its `policy` (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error) and `props` (GET <object>:<verb>/props: the data properties with their defaults and ACLs; `propsUnreadable` names the HTTP status when it cannot be read), read only when the host advertises `data-properties`. A `meta` member already named `policy` or `props` is kept and the read lands under `policyFacet` or `propsFacet`; the other members the bridge adds (`reachable`, `policyUnreadable`, `propsUnreadable`, `source`, `etags`) replace a `meta` member of the same name. With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to RESTACT_MCP_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props). When the host advertises `verb-conditional-deployment`, `etags.deployment` is the verb's deployment tag: pass it as `if_match` to a deploy_verb that names an option.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),

@@ -11,6 +11,9 @@
 # examples/js-runner/quickjs).
 #
 # quickjs-upstream: quickjs-ng's own tests on the pinned commit plus the patch series, under ASan and UBSan.
+#
+# quickjs-differential: the pristine and the patched JS runner agree on the corpus, and each patched builtin costs no more
+# than its budget (ADR-0182).
 name: nightly
 
 on:
@@ -21,6 +24,9 @@ on:
 # Least privilege: the job below adds `issues: write` for itself only.
 permissions:
   contents: read
+
+env:
+  CARGO_NET_RETRY: 10
 
 jobs:
   pins:
@@ -46,7 +52,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: update the tracking issue
-        if: ${{ !cancelled() }}
+        # A run from a branch leaves the issue alone.
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         shell: bash
         run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt" "${CHECK_RC:-1}"
         env:
@@ -105,3 +112,25 @@ jobs:
           persist-credentials: false
       - name: quickjs-ng's tests under ASan and UBSan (ADR-0182)
         run: make quickjs-upstream-test
+
+  quickjs-differential:
+    name: pristine and patched JS runner agree, cost within budget
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          extra-target: wasm32-wasip1
+      - name: non-incremental cargo
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Install cargo-component
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-component@0.21.1
+      - name: results and cost of the patched QuickJS against the pristine one (ADR-0182)
+        run: make quickjs-differential

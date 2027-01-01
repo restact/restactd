@@ -165,6 +165,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY-ABSENT" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
     "AUTHZ/CREATE-ONLY" Objects "Conditional verb management";
     "AUTHZ/DELEG-ACTOR" Delegation "Delegated tokens";
@@ -366,6 +368,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/ATOMICCOND-02" Core "Consistency";
     "OPT/ATOMICCOND-03" Core "Consistency";
     "OPT/CAP-01" Core "Capability Model";
+    "OPT/CAS-DEFAULT" Objects "Object Data Access";
+    "OPT/CAS-INHERITED" Objects "Object Data Access";
     "OPT/CODE-01" Core "Verb properties (the program itself)";
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";
