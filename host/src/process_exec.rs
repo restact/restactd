@@ -6006,8 +6006,8 @@ mod tests {
             let held = f.snapshot().to_string();
             assert!(!held.contains(R14_MARK), "{ctx}: the failure was taken: {held}");
         }
-        let (_, code, detail) = crate::http_util::invoke_error_parts(e);
-        assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+        let (_, _, detail) = crate::http_util::invoke_error_parts(e);
+        assert!(!detail.contains(R14_MARK), "{ctx}: the caller reads the worker's text: {shown}");
     }
 
     /// A busy host's answer keeps its `Retry-After` across the worker reply, and a verb's own `unavailable` gains none.
@@ -6207,10 +6207,13 @@ mod tests {
     fn a_failed_worker_exchange_names_nothing_to_the_caller() {
         fn check(what: &str, sentence: &str, r: Result<Vec<u8>, InvokeError>) {
             let (status, code, detail) = crate::http_util::invoke_error_parts(r.expect_err(what));
-            assert_eq!((status.as_u16(), code.as_str()), (500, "internal"), "{what}: {detail}");
-            assert_eq!(detail, sentence, "{what}: the caller acts on whether the call may have run");
+            assert_eq!(
+                (status.as_u16(), code.as_str(), detail.as_str()),
+                (500, "internal", sentence),
+                "{what}: the caller acts on whether the call may have run"
+            );
             for banned in [R14_MARK, "stderr", "os error", "No such file", "decode", "line 1"] {
-                assert!(!detail.contains(banned), "{what}: `{banned}` in {detail:?}");
+                assert!(!detail.contains(banned), "{what}: `{banned}` in {sentence:?}");
             }
         }
         let invoke =
