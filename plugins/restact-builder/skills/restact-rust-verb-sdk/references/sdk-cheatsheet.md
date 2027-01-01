@@ -76,6 +76,10 @@ let out = compose_limited("docs:wordCount", input_bytes, CallLimits { fuel: Some
 ```rust
 use restact_sdk::publish;
 publish("rooms/lobby", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; the topic is an object path: its `publish` list, else the owner and the owner's code, must admit this publish (`forbidden`), and with nothing stored and no anchor above it a path has no owner ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
+// For the streams open now with `?ephemeral=1` only, never stored (host feature `ephemeral-events`): same arguments,
+// grant, checks and errors, data at most 4096 bytes stamped. A component that calls it links only on a host that has it.
+use restact_sdk::publish_ephemeral;
+publish_ephemeral("rooms/lobby", "typing", "{}")?;
 ```
 
 `http` feature (feature `verb-http-handler`; the verb must be deployed with `http=true`, which a host without the token refuses):

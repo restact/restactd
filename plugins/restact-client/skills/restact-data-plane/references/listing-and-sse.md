@@ -42,8 +42,8 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
 ```
 
 - **Read-gated** exactly like a data-plane `GET`.
-- A stream takes only `?after=` and `?scope=`; any other query name is `400`.
-- Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
+- A stream takes only `?after=`, `?scope=` and `?ephemeral=`; any other query name is `400`.
+- Each stored event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
   behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}` and never carries a count; reconcile with a full `GET`, then resume.
 - Replay also stops at an authorization change: events published before the latest edit of the object's
@@ -79,3 +79,15 @@ them (feature `event-publish-policy`; without a list, the owner and the owner's 
 not read the topic can get `404 not-found`). The host also auto-publishes data-plane changes. If you need a *verb invoked* on an
 event instead of a client stream, that's a subscription — see the
 `restact-schedules-events` skill.
+
+### Events for open streams only (feature `ephemeral-events`)
+
+A verb can publish with `event.publish-ephemeral` for signals such as "someone is typing". Grant, checks and error
+codes are those of `publish`; `data` is at most 4096 bytes with `$publisher` counted (less if the server's event cap is
+smaller). Add `?ephemeral=1` to the stream's URL to receive them.
+
+- Only streams open on the topic itself get them, not a `?scope=subtree` stream on an ancestor.
+- The frame has a name and data and no `id`. Nothing is stored, replayed or delivered to a subscription.
+- A stream more than 32 such events behind misses the oldest, with no `gap`. Order against other events is undefined.
+- The read check and both replay floors apply to each delivery; a refused event is dropped without a `gap`.
+- A lost one is not reported, so the client must work without them.
