@@ -214,6 +214,29 @@ fn a_composed_call_counts_against_the_callers_account() {
     assert_eq!(rig.exec.pool_shares().live_accounts(), 0);
 }
 
+/// A hook is billed to its owner, so its frames count against the owner and not against the writer.
+#[test]
+fn a_hook_counts_against_its_owner() {
+    let rig = Rig::new(true);
+    rig.deploy_waiting("alice", "many:go", 8, 0);
+    let open = serde_json::json!(r#"{"read":["public"],"write":["public"]}"#);
+    let attrs = crate::store::Attrs::from([("$policy".to_string(), open)]);
+    rig.exec.object_put("box", &who("alice"), attrs, None).expect("plant the object");
+    rig.deploy_waiting("alice", "box:onChange", 1, 0);
+    let writer = wat::parse_str(chain_wat(0, 0, None, true, Late::Nothing)).expect("fixture is valid WAT");
+    rig.deploy("alice", "box:put", &writer, None, true);
+
+    let bob = rig.start(1, "bob", "box:put");
+    if rig.parked.load(Ordering::SeqCst) != 1 {
+        panic!("the hook of bob's write did not reach the gate: {:?}", rig.finish(bob));
+    }
+    let shares = rig.exec.pool_shares();
+    assert_eq!(shares.held(&CostAccount::principal("alice")), (1, 0), "the hook");
+    assert_eq!(shares.held(&CostAccount::principal("bob")), (1, 0), "the write");
+    assert_eq!(rig.finish(bob).0, 1);
+    assert_eq!(shares.live_accounts(), 0);
+}
+
 /// Slots come back however a verb ends.
 #[test]
 fn a_trap_gives_the_slots_back() {
