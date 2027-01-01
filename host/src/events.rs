@@ -421,6 +421,8 @@ pub fn charge_invocation_event(topic: &str, name: &str, data: &str) -> Result<()
 /// namespace, so it is not a client-addressable object and is filtered from
 /// listings (ADR-0028).
 const DURABLE_KEY: &str = "@events/log";
+/// The counter stored beside the durable log and its epoch, when ephemeral events passed the log's own numbers.
+const DURABLE_COUNTER: &str = "counter";
 
 /// The sizes a push is bounded by.
 #[derive(Clone, Copy)]
@@ -838,6 +840,8 @@ pub struct EventBus {
     topics: Mutex<Rings>,
     /// The channels of the topics whose ephemeral events a stream asked for. Locked after `topics`.
     ephemeral: EphemeralTopics,
+    /// The highest number an ephemeral event took here. Written and read under `topics`.
+    ephemeral_high: AtomicU64,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
     /// Byte budget of one topic's ring.
@@ -952,6 +956,8 @@ struct DurableLog {
     recent: Mutex<(VecDeque<Event>, usize)>,
     cap: usize,
     max_bytes: usize,
+    /// The stored [`DURABLE_COUNTER`], 0 for none. Read and written under `recent`.
+    counter: AtomicU64,
 }
 
 impl Default for EventBus {
@@ -977,6 +983,7 @@ impl EventBus {
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
             ephemeral: EphemeralTopics::default(),
+            ephemeral_high: AtomicU64::new(0),
             ring_cap: 256,
             ring_max_bytes,
             total_max_bytes,
@@ -1042,6 +1049,7 @@ impl EventBus {
         let cap = bus.ring_cap;
         let max_bytes = bus.ring_max_bytes;
         let mut recent = (VecDeque::new(), 0usize);
+        let mut counter = 0;
         // One read gives the log and its epoch together (ADR-0158 D2). A read that fails, or a log that does
         // not parse, adopts neither and writes nothing: this boot keeps its minted epoch, so every mark made
         // under the old one is foreign next boot and withholds what predates it.
@@ -1050,7 +1058,8 @@ impl EventBus {
                 None => Some(Vec::new()),
                 Some(s) => serde_json::from_str::<Vec<Event>>(s).ok(),
             };
-            if let Some(log) = log {
+            if let (Some(log), Some(high)) = (log, stored_counter(&stored)) {
+                counter = high;
                 for ev in log {
                     DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
                 }
@@ -1060,8 +1069,8 @@ impl EventBus {
                 }
             }
         }
-        // Resume the seq counter past the highest persisted id (monotonic cursors).
-        let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
+        // Resume the seq counter past the highest persisted id (monotonic cursors), and any mark stored past it.
+        let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0).max(counter);
         bus.seq = AtomicU64::new(max_seq);
         bus.boot_seq = max_seq;
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
@@ -1072,7 +1081,14 @@ impl EventBus {
                 rings.push(ev, lim);
             }
         }
-        bus.durable = Some(DurableLog { store, epoch: bus.epoch.clone(), recent: Mutex::new(recent), cap, max_bytes });
+        bus.durable = Some(DurableLog {
+            store,
+            epoch: bus.epoch.clone(),
+            recent: Mutex::new(recent),
+            cap,
+            max_bytes,
+            counter: AtomicU64::new(counter),
+        });
         bus
     }
 
@@ -1133,8 +1149,21 @@ impl EventBus {
         }
         match self.transport.get() {
             Some(t) => t.replay_mark(),
-            None => Some((self.epoch.clone(), self.seq.load(Ordering::SeqCst))),
+            None => Some((self.epoch.clone(), self.marked_seq())),
         }
+    }
+
+    /// The counter for a mark, stored first when it is past ephemeral numbers the store does not cover: the log
+    /// holds no such event, so a boot would resume below the mark (ADR-0158 residual 5).
+    fn marked_seq(&self) -> u64 {
+        let Some(d) = &self.durable else { return self.seq.load(Ordering::SeqCst) };
+        let (seq, ephemeral) = {
+            // Ephemeral numbers are taken and noted under this lock, so the two agree.
+            let _rings = self.topics.lock_safe();
+            (self.seq.load(Ordering::SeqCst), self.ephemeral_high.load(Ordering::SeqCst))
+        };
+        d.cover(ephemeral, seq);
+        seq
     }
 
     /// The `(epoch, boot high-water)` a replay floor is read against (ADR-0158 D2, D5): a mark of this epoch
@@ -1512,6 +1541,7 @@ impl EventBus {
             if let Some(t) = self.ephemeral.lock_safe().get_mut(&ev.topic) {
                 if allocate {
                     ev.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.ephemeral_high.store(ev.seq, Ordering::SeqCst);
                 }
                 #[cfg(test)]
                 {
@@ -1892,7 +1922,10 @@ impl EventBus {
         *self.topics.lock_safe() = Rings::new();
         self.ephemeral.lock_safe().clear();
         if let Some(d) = &self.durable {
-            *d.recent.lock_safe() = (VecDeque::new(), 0);
+            // Held over the wipe, so no mark stores the counter between the delete and its zeroing here.
+            let mut recent = d.recent.lock_safe();
+            *recent = (VecDeque::new(), 0);
+            d.counter.store(0, Ordering::SeqCst);
             let _ = d.store.delete_attrs(DURABLE_KEY);
             // The executor reset wipes the objects and their marks; the epoch stays valid because the seq counter
             // survives, so a mark written after the reset never meets a reused number (ADR-0158 D2).
@@ -1932,7 +1965,20 @@ impl DurableLog {
 
     fn append_locked(&self, guard: &mut (VecDeque<Event>, usize), ev: &Event) -> bool {
         Self::push_bounded(guard, ev.clone(), self.cap, self.max_bytes);
-        let json = match serde_json::to_string(&guard.0.iter().collect::<Vec<_>>()) {
+        self.write(&guard.0, self.counter.load(Ordering::SeqCst))
+    }
+
+    /// Store `seq` as the counter when `ephemeral` is past the stored one. A failure is logged and changes nothing.
+    fn cover(&self, ephemeral: u64, seq: u64) {
+        let recent = self.recent.lock_safe();
+        if ephemeral > self.counter.load(Ordering::SeqCst) && self.write(&recent.0, seq) {
+            self.counter.store(seq, Ordering::SeqCst);
+        }
+    }
+
+    /// Write the record: the log, the epoch and a non-zero counter. The caller holds `recent`.
+    fn write(&self, log: &VecDeque<Event>, counter: u64) -> bool {
+        let json = match serde_json::to_string(&log.iter().collect::<Vec<_>>()) {
             Ok(j) => j,
             Err(e) => {
                 tracing::warn!(
@@ -1945,6 +1991,9 @@ impl DurableLog {
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
         attrs.insert("epoch".to_string(), self.epoch.clone().into());
+        if counter > 0 {
+            attrs.insert(DURABLE_COUNTER.to_string(), counter.to_string().into());
+        }
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_EVENTS,
@@ -1982,6 +2031,11 @@ fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
     if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
         tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
     }
+}
+
+/// The stored counter of a durable record: 0 when it has none, `None` when it does not parse.
+fn stored_counter(attrs: &Attrs) -> Option<u64> {
+    attrs.str_of(DURABLE_COUNTER).map_or(Some(0), |c| c.parse().ok())
 }
 
 /// The events held in the durable log record on `store`, which a later durable boot serves (ADR-0158 D4), under
@@ -2063,8 +2117,9 @@ impl Retained {
 }
 
 /// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
-/// the stored epoch and the largest retained seq, from one read. `Ok(None)` when there is no log, so nothing
-/// retained needs a mark; `Err` when the store cannot be read or the log cannot be parsed, so the write stops.
+/// the stored epoch and the larger of the largest retained seq and the stored counter, from one read. `Ok(None)`
+/// when there is no log, so nothing retained needs a mark; `Err` when the store cannot be read or the record cannot
+/// be parsed, so the write stops.
 pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> {
     let attrs = store.get_attrs(DURABLE_KEY).map_err(|e| format!("the durable event log could not be read: {e}"))?;
     let Some(epoch) = attrs.str_of("epoch").filter(|e| !e.is_empty()) else { return Ok(None) };
@@ -2077,7 +2132,8 @@ pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> 
             .max()
             .unwrap_or(0),
     };
-    Ok(Some((epoch.to_string(), high)))
+    let counter = stored_counter(&attrs).ok_or("the durable event log counter could not be parsed")?;
+    Ok(Some((epoch.to_string(), high.max(counter))))
 }
 
 /// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
