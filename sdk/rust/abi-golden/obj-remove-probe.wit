@@ -58,6 +58,8 @@ package rest-act:plugin@0.1.0 {
 
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    remove-at-if: func(path: string, name: string, expected: option<property-value>, compare: option<string>) -> result<_, invocation-error>;
+
     delete: func() -> result<_, invocation-error>;
 
     delete-at: func(path: string) -> result<_, invocation-error>;
