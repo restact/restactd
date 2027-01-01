@@ -322,6 +322,7 @@ table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
 .prop-table th.c-name, .prop-table td.c-name { width: 17%; }
 .prop-table th.c-type, .prop-table td.c-type,
 .prop-table th.c-default, .prop-table td.c-default { width: 12%; }
+.prop-table th.c-max, .prop-table td.c-max { width: 9%; }
 .prop-table th.c-flag, .prop-table td.c-flag,
 .prop-table th.c-rm, .prop-table td.c-rm { width: 6%; }
 
