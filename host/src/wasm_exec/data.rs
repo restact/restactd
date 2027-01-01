@@ -4525,6 +4525,9 @@ impl ExecCtx {
     /// `note` is [`object_get_at_in`](Self::object_get_at_in)'s.
     ///
     /// One attempt: the caller settles `turn`, and keeps what was noted only for the answer that counts.
+    /// `view` gives, from the stored row, what the value is judged by and whether the call is creating it. A lock
+    /// wait ends at `until`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn object_get_at_noted(
         &self,
         path: &str,
@@ -4533,6 +4536,8 @@ impl ExecCtx {
         held: Held<'_>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
         turn: &Turn<'_>,
+        until: Option<std::time::Instant>,
+        view: impl FnOnce(crate::store::Attrs) -> std::result::Result<(crate::store::Attrs, bool), InvokeError>,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !may_be_bound(path) || is_reserved_property(name) {
             return Ok(None);
@@ -4540,9 +4545,24 @@ impl ExecCtx {
         // The target's attrs are loaded BEFORE the ACL gate: a `prop:` matcher in
         // the property's ACL resolves against THIS concrete object's instance
         // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
-        // elsewhere (that branch now costs one extra attrs read).
-        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        let found = self.object_get_at_in(path, name, principal, &attrs, false, held, note);
+        // elsewhere, and is read with the row as of one moment.
+        let rule = self.registry.resolve_property(path, name);
+        let record = rule.as_ref().and_then(PropertyRule::shared_path).map(|home| format!("@shared/{home}"));
+        let (row, record) = match record {
+            Some(key) => {
+                let (row, record) = self.read_beside(path, &key, name, until)?;
+                (row, Some((key, record)))
+            }
+            None => {
+                let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+                #[cfg(test)]
+                inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, path, name);
+                (row, None)
+            }
+        };
+        // Outside the object's lock: the view may read the policies above.
+        let (attrs, pending_create) = view(row)?;
+        let found = self.object_get_at_in(path, name, principal, &attrs, pending_create, held, record.as_ref(), note);
         turn.check_read(path, name);
         found
     }
@@ -4556,7 +4576,10 @@ impl ExecCtx {
         principal: &Principal,
         held: Held<'_>,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        settle_read(&self.registry, |turn| self.object_get_at_noted(path, name, principal, held, &mut |_, _| (), turn))
+        settle_read(&self.registry, |turn| {
+            let stored = |row: crate::store::Attrs| Ok((row, false));
+            self.object_get_at_noted(path, name, principal, held, &mut |_, _| (), turn, None, stored)
+        })
     }
 
     /// [`object_get_at_checked`](Self::object_get_at_checked) read as lossy: a store fault is no
@@ -4570,8 +4593,9 @@ impl ExecCtx {
     /// or, in atomic-invocation mode, the invocation's buffered snapshot of a
     /// foreign path it has written (read-your-writes, ADR-0046). The gates are
     /// identical; only where the values come from differs. `held` is the same
-    /// for the ancestors an `inherit` member is looked for on. `note` gets the definition and the stored value
-    /// (`None`: absent) of a `shared` name the principal may read, and nothing for a refused one.
+    /// for the ancestors an `inherit` member is looked for on. `read` is a `shared` record already read, with its
+    /// key. `note` gets the definition and the stored value (`None`: absent) of a `shared` name the principal may
+    /// read, and nothing for a refused one.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn object_get_at_in(
         &self,
@@ -4581,6 +4605,7 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         pending_create: bool,
         held: Held<'_>,
+        read: Option<&(String, crate::store::Attrs)>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !may_be_bound(path) || is_reserved_property(name) {
@@ -4613,9 +4638,15 @@ impl ExecCtx {
                         return Ok(None);
                     }
                     let key = format!("@shared/{home}");
-                    let row = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
-                    note(home, row.get(name));
-                    return Ok(row.get(name).cloned());
+                    let value = match read.filter(|(read, _)| *read == key) {
+                        Some((_, record)) => record.get(name).cloned(),
+                        None => {
+                            let record = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
+                            record.get(name).cloned()
+                        }
+                    };
+                    note(home, value.as_ref());
+                    return Ok(value);
                 }
                 // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
                 // gate): the nearest holder value the caller could read on the holder (ADR-0112 A1),
@@ -4691,6 +4722,67 @@ impl ExecCtx {
         })?
     }
 
+    /// Whether what is above `path` has a say in who reads the object `attrs` is a copy of, when `principal` asks.
+    pub(super) fn read_from_above(&self, path: &str, attrs: &crate::store::Attrs, principal: &Principal) -> bool {
+        if ancestor_paths(path).is_empty() {
+            return false;
+        }
+        if attrs.contains_key("$policy") {
+            return takes_from_above(attrs.get("$policy"));
+        }
+        !self.owner_needs_no_walk(attrs, principal)
+    }
+
+    /// Whether no object is stored at `path` now.
+    pub(super) fn is_absent(&self, path: &str) -> std::result::Result<bool, InvokeError> {
+        Ok(self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty())
+    }
+
+    /// The row of `path` and the `shared` record at `beside` as of one moment, the record holding a value the row
+    /// judges. Waits for a writer of `path` no longer than `until`. Never called under a lock, and runs no guest
+    /// code under its own.
+    pub(super) fn read_beside(
+        &self,
+        path: &str,
+        beside: &str,
+        #[cfg_attr(not(test), allow(unused_variables))] name: &str,
+        until: Option<std::time::Instant>,
+    ) -> std::result::Result<(crate::store::Attrs, crate::store::Attrs), InvokeError> {
+        if self.store.reads_pairs_whole() {
+            return self.store.get_attrs_pair(path, beside).map_err(|e| store_fault(path, "read", &e));
+        }
+        let read = || -> std::result::Result<_, InvokeError> {
+            let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            #[cfg(test)]
+            inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, path, name);
+            Ok((row, self.store.get_attrs(beside).map_err(|e| store_fault_def_key(beside, "read", &e))?))
+        };
+        // The read may run more than once, so each run replaces the one before, its error included.
+        let mut last = None;
+        let taken = self.coordinator.read_settled(path, until, &mut || {
+            last = Some(read());
+            Ok(())
+        });
+        match taken {
+            // A coordinator that ran no read has nothing to answer with.
+            Ok(true) => last.unwrap_or(Err(InvokeError::Timeout)),
+            Ok(false) => Err(InvokeError::Timeout),
+            // The body answers `Ok`, so the lock itself failed: the store could not be read.
+            Err(e) => Err(store_fault(path, "read", &std::io::Error::other(lock_error_text(&e)))),
+        }
+    }
+
+    /// Compares `copy`, an object as a frame loaded it, with the stored row. Asked after the object's policy let the
+    /// caller read.
+    pub(super) fn compare_stored(
+        &self,
+        path: &str,
+        copy: &crate::store::Attrs,
+    ) -> std::result::Result<Compared, InvokeError> {
+        let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        Ok(Compared::of(copy, &row))
+    }
+
     /// The holder-gated inherited value for a bound `get` of `name` when the frame
     /// keeps none: the snapshot did not seed it (a member only ANOTHER verb declares
     /// `inherit`, restact#451, or declared values past the bound) or it did not fit.
@@ -4745,9 +4837,6 @@ impl ExecCtx {
     /// (so a key another verb declared on this object is honored) — never from the single
     /// invoking verb's props/owner.
     ///
-    /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
-    /// never "no value".
-    ///
     /// The whole-object `$policy.read` gate and the hidden names are [`bound_read_allowed`](Self::bound_read_allowed)'s,
     /// which the caller has asked. `note` gets the `shared_attrs` value (`None`: absent) of a `shared` name of
     /// `def_path` the principal may read, and nothing for a refused one.
@@ -4763,24 +4852,15 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
         note: &mut dyn FnMut(Option<&serde_json::Value>),
-    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        Ok(match self.registry.resolve_property(object_path, name) {
+    ) -> Option<serde_json::Value> {
+        match self.registry.resolve_property(object_path, name) {
             Some(rule) => {
                 // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
                 // shared rule names its verb owners instead.
                 let owner = acl_owner_of(instance_attrs, pending_create.then(|| principal.label()));
-                if let Some(home) = rule.shared_path().filter(|home| *home != def_path) {
-                    // Shared state declared by ANOTHER verb: ACL-gated, read from that
-                    // verb's own `@shared` key (the invoking verb's buffer never holds
-                    // it). The bound object's `$policy` does not gate component-private
-                    // shared state of a foreign verb. A `prop:` matcher resolves
-                    // against the BOUND object's instance attrs (ADR-0042).
-                    if !rule.admits_read(principal, &owner, instance_attrs) {
-                        return Ok(None);
-                    }
-                    let key = format!("@shared/{home}");
-                    let shared = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
-                    return Ok(shared.get(name).cloned());
+                // Another definition's shared state is not in the buffer: the caller reads it from the store.
+                if rule.shared_path().is_some_and(|home| home != def_path) {
+                    return None;
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACLs,
                 // scope routing and the `inherit`-only default are the same decision
@@ -4793,13 +4873,13 @@ impl ExecCtx {
                 // An absent object (nothing stored or buffered) has no inherited value
                 // and no default (restact#539).
                 if rule.inherits() && instance_attrs.is_empty() {
-                    return Ok(None);
+                    return None;
                 }
                 if rule.inherits() && !instance_attrs.contains_key(name) {
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
-                        return Ok(Some(v));
+                        return Some(v);
                     }
                 }
                 if rule.is_shared() && rule.admits_read(principal, &owner, instance_attrs) {
@@ -4810,10 +4890,10 @@ impl ExecCtx {
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (`bound_read_allowed` already asked the object's `$policy.read`.)
             None => instance_attrs.get(name).cloned(),
-        })
+        }
     }
 
-    /// [`buffered_prop_read_checked`](Self::buffered_prop_read_checked) read as lossy: a store
+    /// [`buffered_prop_read_checked`](Self::buffered_prop_read_checked) after the object's gate, where a store
     /// fault is no value. Test fixtures only.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -4842,8 +4922,6 @@ impl ExecCtx {
             pending_create,
             &mut |_| (),
         )
-        .ok()
-        .flatten()
     }
 
     /// `final` (write-once) for an instance-scoped member is decided against the
@@ -5393,6 +5471,7 @@ impl ExecCtx {
                     current,
                     false,
                     Held::NOTHING,
+                    None,
                     &mut |_, _| (),
                 )?;
                 // An unstored member is what the declarations give, so one of them changing during the look-up
@@ -9048,10 +9127,9 @@ mod tests {
                 Ok(false)
             ));
         }
-        /// A shared member another verb declares, with a default and no stored `@shared`
-        /// value, reads absent through the bound `get`; the default never applies to
-        /// shared state (ADR-0040).
-        fn buffered_read_foreign_shared_default_is_absent() {
+        /// A shared value another verb declares is not the buffer's to answer, stored or not: `get` reads it from
+        /// the store.
+        fn buffered_read_leaves_a_foreign_shared_value_to_the_store() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("executor");
             let mut d = acl_pdef("tally", PropScope::Shared, Subject::Public, Subject::Public);
@@ -9060,37 +9138,23 @@ mod tests {
             let mut attrs = BTreeMap::new();
             attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
             exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
+            let mut sh = BTreeMap::new();
+            sh.insert("tally".to_string(), serde_json::json!(3));
+            exec.ctx.store.put_attrs("@shared/doc/1", &sh).expect("seed shared");
             let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
-            // def_path names a different verb, so the foreign-shared arm runs.
             assert_eq!(
                 exec.ctx.buffered_prop_read(
                     "doc/1",
                     &instance,
                     &BTreeMap::new(),
                     &BTreeMap::new(),
+                    // Another definition than the one that declares the name.
                     "other/1",
                     &alice(),
                     "tally",
                     false
                 ),
                 None
-            );
-            // control: a stored foreign value is still returned
-            let mut sh = BTreeMap::new();
-            sh.insert("tally".to_string(), serde_json::json!(3));
-            exec.ctx.store.put_attrs("@shared/doc/1", &sh).expect("seed shared");
-            assert_eq!(
-                exec.ctx.buffered_prop_read(
-                    "doc/1",
-                    &instance,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    "other/1",
-                    &alice(),
-                    "tally",
-                    false
-                ),
-                Some(serde_json::json!(3))
             );
         }
         /// ADR-0042 (`prop:` per-instance matcher) on the CAPABILITY path: a property
@@ -9156,7 +9220,7 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             buffered_write_honors_declared_property_acl,
-            buffered_read_foreign_shared_default_is_absent,
+            buffered_read_leaves_a_foreign_shared_value_to_the_store,
             buffered_read_honors_prop_matcher,
         );
     }
@@ -11082,6 +11146,7 @@ mod tests {
                 deleted: false,
                 noted: u64::MAX,
                 trail: Default::default(),
+                compared: Default::default(),
             };
             assert_eq!(get(&ForeignBufs::from([("ws/h".to_string(), buffer)])), None);
             assert_eq!(get(&none), Some(serde_json::json!("v")));
@@ -15378,6 +15443,7 @@ mod tests {
                 deleted: false,
                 noted: u64::MAX,
                 trail: Default::default(),
+                compared: Default::default(),
             };
             let commit = |bound: &str, foreign_path: &str| {
                 exec.ctx.registry.insert(bound, "edit", mk());
@@ -16258,6 +16324,7 @@ mod tests {
                     deleted: false,
                     noted: u64::MAX,
                     trail: Default::default(),
+                    compared: Default::default(),
                 },
             );
             let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");

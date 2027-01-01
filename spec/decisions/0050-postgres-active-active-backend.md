@@ -139,9 +139,10 @@ connection is held separately from the query pool.
   set back (all-or-nothing) and a reader on another node sees only the pre- or post-commit state,
   never a torn subset — the cross-node isolation a per-key autocommit path lacks. The
   reload→revalidate runs under the keys' session advisory locks (cross-node write exclusion), so
-  two writers of the same set can't interleave (no lost update). The default `conditional` level
-  stays per-key last-writer-wins (one short write per key). Note this is *write-set* atomicity +
-  isolation, not a single all-encompassing transaction over lock+reload+write; the advisory lock
+  two writers of the same set can't interleave (no lost update). At the default `conditional`
+  level a call's bound object and its shared scope commit in one transaction too; every other
+  write is one short write per key, and both are last-writer-wins. Note this is *write-set*
+  atomicity + isolation, not a single all-encompassing transaction over lock+reload+write; the advisory lock
   (not `pg_advisory_xact_lock`) provides the mutual exclusion and the transaction provides the
   commit guarantee. The realized guarantee is the multi-key commit, matching FsStore's per-key
   durability for the single-key `conditional` path.

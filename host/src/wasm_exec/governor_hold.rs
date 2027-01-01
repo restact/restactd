@@ -29,8 +29,10 @@ fn marked(policy: Option<&Value>) -> bool {
 
 /// Whether a stored `$policy` leaves reading, or part of it, to what is above the object (ADR-0062).
 pub(super) fn takes_from_above(policy: Option<&Value>) -> bool {
-    let own = policy.and_then(Value::as_str).and_then(crate::store::parse_object_policy);
-    own.is_some_and(|r| r.to_policy().read.contains(&crate::policy::Subject::Inherited))
+    // Only a policy that can hold the word is parsed; a JSON escape can spell it.
+    let raw = policy.and_then(Value::as_str).filter(|raw| raw.contains("inherited") || raw.contains('\\'));
+    raw.and_then(crate::store::parse_object_policy)
+        .is_some_and(|r| r.to_policy().read.contains(&crate::policy::Subject::Inherited))
 }
 
 /// What one write or delete holds and needs, across the passes of [`with_governor_hold`].

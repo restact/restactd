@@ -187,7 +187,7 @@ fn ceil_secs(d: Duration) -> u64 {
 /// stored bytes, or contact the operator.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, or one of ADR-0094 D6's three egress
+    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, `"instances"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
@@ -233,6 +233,11 @@ impl QuotaHit {
         Self { dimension: "verbs", retry_after_secs: None, pre_run: false, webhook_account: false }
     }
 
+    /// The account's running verbs hold its share of the instance pool. A call that ends frees some of it.
+    pub(crate) fn instances() -> Self {
+        Self { dimension: "instances", retry_after_secs: Some(1), pre_run: false, webhook_account: false }
+    }
+
     /// The problem-details `detail` line (shared by the HTTP mapping, the
     /// worker wire mapping, and `InvokeError`'s `Display`).
     pub fn detail(&self) -> String {
@@ -245,6 +250,9 @@ impl QuotaHit {
                 .into(),
             ("verbs", _) => "per-tenant verbs quota exhausted; the deployed-verb count does not \
                              expire with time — delete verbs to free budget"
+                .into(),
+            ("instances", _) => "this caller's running verbs hold their share of the server's instance pool; \
+                                 retry when one of them has finished"
                 .into(),
             (d, Some(n)) if self.webhook_account => {
                 format!("the owner's webhook account {d} quota exhausted; window resets in ~{n}s")

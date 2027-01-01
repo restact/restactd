@@ -205,6 +205,9 @@ pub(crate) mod bootstrap_allowlist_tests;
 /// A closed read rule is not dropped while objects it may cover are stored.
 #[cfg(test)]
 mod declared_read_rules_tests;
+/// A default-level save stores its object and the shared values beside it together.
+#[cfg(test)]
+mod default_save_tests;
 #[cfg(test)]
 pub(crate) mod delegation_advert_tests;
 #[cfg(test)]
@@ -372,6 +375,12 @@ mod running_read_rules_case_tests;
 mod running_read_rules_change_tests;
 #[cfg(test)]
 mod running_read_rules_moment_tests;
+#[cfg(test)]
+mod running_read_rules_policy_node_tests;
+#[cfg(test)]
+mod running_read_rules_policy_tests;
+#[cfg(test)]
+mod running_read_rules_stored_tests;
 #[cfg(test)]
 mod running_read_rules_tests;
 #[cfg(test)]
@@ -835,3 +844,9 @@ mod registration_allow_tests;
 pub(crate) mod secrets_rig;
 #[cfg(test)]
 pub(crate) mod secrets_tests;
+
+/// A read of two rows takes both from one save, on every coordinator.
+#[cfg(test)]
+mod lock_mark_read_tests;
+#[cfg(test)]
+mod lock_mark_tests;

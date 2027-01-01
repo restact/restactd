@@ -42,7 +42,8 @@ const PINNED: [(&str, &str, usize); 28] = [
     ("wasm_exec.rs", "check_object_size", 4),
     ("wasm_exec.rs", "check_object_size_with", 1),
     ("wasm_exec.rs", "no_subject_refusal", 1),
-    ("wasm_exec.rs", "past_new_object_depth", 2),
+    // The third is a read asking whether the commit would take the call's writes.
+    ("wasm_exec.rs", "past_new_object_depth", 3),
     ("wasm_exec.rs", "creation_gate_anchor", 2),
     ("wasm_exec.rs", "connector_birth_refusal", 2),
     // The same rechecks, a held `set-at` of a stored row, and a held removal, which creates nothing.

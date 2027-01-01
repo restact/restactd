@@ -37,11 +37,12 @@ fn the_slots_cover_every_admitted_call_composed_to_the_full_depth() {
     {
         let slots = PoolSlots::for_inflight(raw);
         let frames = (inflight * MAX_DEPTH) as u32;
-        assert!(slots.component_instances >= frames, "{raw:?}: {slots:?}");
+        // A store may link 1000 core instances, and an instance is only counted, so the pool never runs out of them.
+        assert_eq!(slots.core_instances, frames * 1000, "{raw:?}: {slots:?}");
+        assert_eq!(slots.component_instances, slots.core_instances, "{raw:?}: {slots:?}");
         assert!(slots.memories >= frames, "{raw:?}: {slots:?}");
-        // The shapes of the shipped runners and SDK verbs: two tables, and four core instances with the adapter.
+        // The shape of the shipped runners and SDK verbs.
         assert!(slots.tables >= 2 * frames, "{raw:?}: {slots:?}");
-        assert!(slots.core_instances >= 4 * frames, "{raw:?}: {slots:?}");
     }
     let most = PoolSlots::for_inflight(Some("1024"));
     for raw in ["0", "1025", "18446744073709551615"] {
@@ -52,15 +53,16 @@ fn the_slots_cover_every_admitted_call_composed_to_the_full_depth() {
     assert!(u64::from(most.memories) * (4 << 30) <= 1 << 45, "{most:?}");
 }
 
-/// The production pool of a default host is really reserved, and holds more live composed frames than the 256
-/// memories it once had.
+/// The production pool of a default host is really reserved, and one account's share of it holds every call its cap
+/// admits, composed to the full depth.
 #[test]
 fn concurrent_deeply_composed_calls_all_get_an_instance() {
-    const CALLS: usize = 40;
+    const CALLS: usize = 64;
     const WASM_FRAMES: usize = MAX_DEPTH - 1;
-    const { assert!(CALLS * WASM_FRAMES > 256) };
     let exec = Arc::new(WasmtimeExecutor::new_fresh_engine(Arc::new(MemStore::new())).expect("executor"));
     assert!(pooled(&exec), "a default host must not fall back to on-demand");
+    exec.pool_shares().set_call_caps(Some(CALLS as u32), Some(128), true);
+    let alice = Principal { subject: Some("alice".into()), ..Principal::default() };
 
     // The last frame waits until every call has reached it, so all the callers are alive at once.
     let arrived = Arc::new(AtomicUsize::new(0));
@@ -97,8 +99,8 @@ fn concurrent_deeply_composed_calls_all_get_an_instance() {
     let calls: Vec<_> = (0..CALLS)
         .map(|_| {
             let exec = exec.clone();
-            let root = route(0);
-            std::thread::spawn(move || exec.invoke(&root, Some(VerbKind::Action), &Principal::anonymous(), Vec::new()))
+            let (root, alice) = (route(0), alice.clone());
+            std::thread::spawn(move || exec.invoke(&root, Some(VerbKind::Action), &alice, Vec::new()))
         })
         .collect();
     let failed: Vec<_> = calls.into_iter().filter_map(|c| c.join().expect("no panic").err()).collect();
