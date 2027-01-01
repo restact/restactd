@@ -296,6 +296,7 @@ impl Fx {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
             }];
@@ -2806,6 +2807,7 @@ fn bound_delete_commit_refusal_answers_unavailable(mode: u8) {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];

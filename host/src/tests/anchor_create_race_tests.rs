@@ -500,6 +500,7 @@ impl Fx {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: crate::policy::PropAcl {
                 read: vec![crate::policy::Subject::Public],

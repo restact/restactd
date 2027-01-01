@@ -402,6 +402,7 @@ fn pg_fr_a_declared_owner_only_property_stays_hidden_when_the_declaring_blob_is_
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: AclRecord { read: vec!["owner".into()], write: vec!["owner".into()] },
         };

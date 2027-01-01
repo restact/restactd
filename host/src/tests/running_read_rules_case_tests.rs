@@ -50,6 +50,7 @@ pub(super) fn declare(fx: &Fx, route: &str, scope: &str, inherit: bool, read: &[
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit,
         acl: AclRecord { read: strings(read), write: strings(write) },
     };
@@ -363,6 +364,7 @@ async fn a_held_inherited_value_is_read_again_after_the_rule_changes() {
                     final_: false,
                     ty: None,
                     default: None,
+                    max_bytes: None,
                     inherit: true,
                     acl: crate::policy::PropAcl::default_acl(),
                 }];

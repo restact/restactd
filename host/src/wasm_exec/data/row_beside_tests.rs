@@ -225,6 +225,7 @@ fn a_row_is_never_older_than_an_inherited_value() {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: true,
                 acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Owner] },
             };

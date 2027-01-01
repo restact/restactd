@@ -3146,7 +3146,7 @@ impl ExecCtx {
             // not read the property keeps its `precondition-failed`.
             if matches!(origin, CreateOrigin::VerbFrame)
                 && !host_row
-                && matches!(judged, Ok(()) | Err(InvokeError::PropertyFinal(_)))
+                && !matches!(&judged, Err(e) if !e.passed_property_lists())
             {
                 if let Err(e) = super::member_list::check_all(&fresh, incoming.keys().chain(&removals), incoming) {
                     return Err(match precondition {
@@ -3161,10 +3161,10 @@ impl ExecCtx {
             }
             judged.or_else(|e| {
                 Err(match (e, precondition) {
-                    // A compare-and-swap on a final property would tell a non-reader the member is already set.
-                    (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { compare, called, .. })) => {
+                    // On a compare-and-swap, `final` or the size would tell a non-reader whether the member is set.
+                    (e, Some(WritePrecondition::Cas { compare, called, .. })) if e.passed_property_lists() => {
                         if self.may_read_property(object_path, compare, principal, &fresh)? {
-                            hide(InvokeError::PropertyFinal(m))
+                            hide(e)
                         } else {
                             cas_unmet(called, compare, object_path)
                         }
@@ -5000,6 +5000,7 @@ impl ExecCtx {
             def_path,
             principal,
             name,
+            None,
             pending_create,
         )?;
         match decided {
@@ -5021,6 +5022,7 @@ impl ExecCtx {
         def_path: &str,
         principal: &Principal,
         name: &str,
+        value: Option<&serde_json::Value>,
         pending_create: bool,
     ) -> Result<BoundDecision, Deny> {
         let decided = self.buffered_prop_write_decide(
@@ -5030,6 +5032,7 @@ impl ExecCtx {
             def_path,
             principal,
             name,
+            value,
             pending_create,
         );
         // Past the depth limit the empty path answers before any gate, so every gate's refusal
@@ -5050,7 +5053,13 @@ impl ExecCtx {
         }
         // A shared property refused above is refused here too, so what follows is an object write.
         let empty = BTreeMap::new();
-        self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true)?;
+        self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, value, true)
+            // The absent path's size answer is not a pass of the lists of what is stored, so no later rule of the
+            // stored object is asked for it.
+            .map_err(|e| match e {
+                Deny::PropertyTooLarge(detail) => Deny::Refused { code: "object-too-large".to_string(), detail },
+                other => other,
+            })?;
         Ok(BoundDecision::Hidden)
     }
 
@@ -5063,6 +5072,7 @@ impl ExecCtx {
         def_path: &str,
         principal: &Principal,
         name: &str,
+        value: Option<&serde_json::Value>,
         pending_create: bool,
     ) -> Result<bool, Deny> {
         let shared = self.buffered_prop_write_authz(
@@ -5072,6 +5082,7 @@ impl ExecCtx {
             def_path,
             principal,
             name,
+            value,
             pending_create,
         )?;
         // ADR-0094: a verb's call was refused by `connector_write_check` before this; it only backs that rule.
@@ -5179,6 +5190,7 @@ impl ExecCtx {
         def_path: &str,
         principal: &Principal,
         name: &str,
+        value: Option<&serde_json::Value>,
         pending_create: bool,
     ) -> Result<bool, Deny> {
         if is_reserved_property(name) {
@@ -5223,7 +5235,7 @@ impl ExecCtx {
                         (pending_create || instance_attrs.is_empty()).then(|| principal.label()),
                     )
                 };
-                prop_write_check(Some(&rule), principal, &acl_owner, instance_attrs, shared_attrs, name)
+                prop_write_check(Some(&rule), principal, &acl_owner, instance_attrs, shared_attrs, name, value)
             }
             None => {
                 // Undeclared → instance-scoped, governed by the object-level
@@ -8516,14 +8528,8 @@ pub(crate) fn check_object_write(
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(current, (pending_create || current.is_empty()).then_some(caller));
                 let named = named.get_or_init(|| crate::policy::naming(principal, current.iter()));
-                if !rule.admits_write(principal, &acl_owner, named) {
-                    return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
-                }
-                if rule.is_final() && current.contains_key(name) {
-                    return Err(InvokeError::PropertyFinal(format!(
-                        "property '{name}' is final (write-once) and already set"
-                    )));
-                }
+                rule.check_write(principal, &acl_owner, named, current.contains_key(name), incoming.get(name))
+                    .map_err(|r| InvokeError::refused_property(r, name))?;
             }
             None => {
                 if name == "$owner" {
@@ -8795,6 +8801,7 @@ mod tests {
             final_: false,
             ty: None,
             default: Some(serde_json::Value::from(default)),
+            max_bytes: None,
             inherit: true,
             acl: PropAcl::default_acl(),
         }
@@ -8939,6 +8946,7 @@ mod tests {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![read], write: vec![write] },
         }
@@ -15779,6 +15787,7 @@ mod tests {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: PropAcl { read, write },
         }

@@ -37,6 +37,7 @@ fn rig(store: Arc<dyn Store>, read: Subject) -> Rig {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     };

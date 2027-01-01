@@ -212,6 +212,7 @@ fn a_shared_member_of_a_verb_under_the_prefix_is_written() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         }];

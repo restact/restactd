@@ -100,6 +100,7 @@ pub(super) fn native_prop(scope: PropScope) -> PropertyDef {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Owner], write: vec![Subject::Public] },
     }
@@ -113,6 +114,7 @@ pub(super) fn record(scope: &str, read: &[&str], write: &[&str]) -> PropertyDefR
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: AclRecord { read: strings(read), write: strings(write) },
     }

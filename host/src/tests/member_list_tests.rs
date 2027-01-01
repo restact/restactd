@@ -77,6 +77,7 @@ fn declared() -> Vec<PropertyDef> {
         final_,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read, write: vec![Subject::Public] },
     };

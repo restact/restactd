@@ -190,6 +190,7 @@ fn get_at_shared_scope_store_fault_fails_the_invocation_503_not_no_value() {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -285,6 +286,7 @@ pub(crate) fn snapshot_exec_on(
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         },
@@ -294,6 +296,7 @@ pub(crate) fn snapshot_exec_on(
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         },
@@ -635,6 +638,7 @@ fn foreign_shared_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: public(),
     };
@@ -914,6 +918,7 @@ pub(crate) fn inherit_exec_on(
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -1208,6 +1213,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: crate::store::AclRecord { read: vec!["public".into()], write: vec!["public".into()] },
         };

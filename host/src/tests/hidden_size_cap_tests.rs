@@ -1011,6 +1011,7 @@ fn deploy_scripted(r: &Rig, root: &str, home: &str) {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Owner] },
     }];

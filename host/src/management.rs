@@ -4001,6 +4001,8 @@ const MAX_PROP_TYPE_BYTES: usize = 256;
 const MAX_DECLARED_PROPS: usize = 256;
 /// #1204: a `default`'s size after normalization, measured as `store::value_size` (as toward `MAX_OBJECT_BYTES`).
 const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
+/// The largest `maxBytes` a declaration may name: a whole object's cap (ADR-0238).
+const MAX_PROP_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Parse the body of a `PUT …/props`: a JSON object whose only member is `dataProperties`, the
 /// array of declarations (the Objects draft's wire shape). A bare array is refused, not read.
@@ -4025,21 +4027,29 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
         ));
     }
-    for d in arr.as_array().into_iter().flatten() {
+    // The declarations with each `maxBytes` as the integer serde reads: `200.0` is `200`, and `null` is no number.
+    let mut decls = arr.clone();
+    for d in decls.as_array_mut().into_iter().flatten() {
         // serde also reads a record from an array, by position, which would skip the member checks below.
-        let Some(d) = d.as_object() else {
+        let Some(d) = d.as_object_mut() else {
             return Err("a declaration in dataProperties must be an object, for example {\"name\": \"title\"}".into());
         };
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
-        if let Some(k) = d
-            .keys()
-            .find(|k| !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "inherit" | "acl"))
-        {
+        if let Some(k) = d.keys().find(|k| {
+            !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "maxBytes" | "inherit" | "acl")
+        }) {
             return Err(format!(
-                "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, inherit and acl",
+                "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, maxBytes, inherit and acl",
                 esc(k)
             ));
+        }
+        if let Some(v) = d.get_mut("maxBytes") {
+            let n = v.as_f64().filter(|n| n.fract() == 0.0 && (1.0..=MAX_PROP_MAX_BYTES as f64).contains(n));
+            let Some(n) = n else {
+                return Err(format!("property '{name}': maxBytes must be an integer from 1 to {MAX_PROP_MAX_BYTES}"));
+            };
+            *v = serde_json::Value::from(n as u64);
         }
         if let Some(acl) = d.get("acl") {
             let Some(acl) = acl.as_object() else {
@@ -4053,7 +4063,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             }
         }
     }
-    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(arr.clone()).map_err(|e| {
+    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(decls).map_err(|e| {
         // serde quotes a value of the wrong type whole (escaped).
         let e: String = e.to_string().chars().take(200).collect();
         format!("invalid data properties: {e}")
@@ -4130,6 +4140,9 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             let n = store::value_size(&d);
             if n > MAX_PROP_DEFAULT_BYTES {
                 return Err(format!("property '{}': default exceeds {MAX_PROP_DEFAULT_BYTES} bytes (got {n})", p.name));
+            }
+            if let Some(max) = p.max_bytes.filter(|max| n > max.get() as usize) {
+                return Err(format!("property '{}': default exceeds its maxBytes of {max} (got {n})", p.name));
             }
             p.default = Some(d);
         }

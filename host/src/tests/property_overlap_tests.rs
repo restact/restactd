@@ -1006,6 +1006,7 @@ fn worlds_with_native(n: &str) -> Vec<W> {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
             }];
