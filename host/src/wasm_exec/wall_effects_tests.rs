@@ -170,6 +170,32 @@ fn remove_at_after_the_wall_removes_nothing() {
 }
 
 #[test]
+fn remove_at_if_after_the_wall_removes_nothing() {
+    for (backend, store, _keep) in stores() {
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
+        seed(&exec, "ws/target", &[("a", "1"), ("b", "2")]);
+        let mut st = bound_frame(&exec);
+        ahead_wall(&mut st);
+        st.remove_at_if("ws/target".into(), "a".into(), Some(text("1")), None)
+            .expect("no trap")
+            .expect("the control removal with the wall ahead");
+        assert!(
+            member(&store, "ws/target", "a").is_none(),
+            "remove-at-if ({backend}): the control did not remove, so the cell proves nothing"
+        );
+
+        past_wall(&mut st);
+        let r = st.remove_at_if("ws/target".into(), "b".into(), Some(text("2")), None);
+        assert!(trapped(&r), "remove-at-if ({backend}): the refusal must be a trap, got {r:?}");
+        assert!(refused(r), "remove-at-if ({backend}): a removal started after the wall succeeded");
+        assert!(
+            member(&store, "ws/target", "b").is_some(),
+            "remove-at-if ({backend}): a removal started after the wall took effect"
+        );
+    }
+}
+
+#[test]
 fn set_bytes_at_after_the_wall_stores_nothing() {
     cell(
         "set-bytes-at",
