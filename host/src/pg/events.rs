@@ -568,29 +568,31 @@ impl EventTransport for PgEventTransport {
         }
     }
 
-    fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) {
+    fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) -> bool {
         let pool = self.backend.pool();
         let (t, body) = (topic.to_string(), ephemeral_body(topic, name, data));
         let key = crate::events::topic_key(topic).to_vec();
         let mark = unless_deleted_since.map(|m| i64::try_from(m).unwrap_or(i64::MAX));
-        let r: io::Result<()> = self.backend.block(async move {
+        // No number back: the event was dropped for the deletion mark.
+        let r: io::Result<Option<i64>> = self.backend.block(async move {
             // One statement: under the ledger lock, the deletion check, the number and the NOTIFY (ADR-0233 D6).
-            sqlx::query("SELECT restact_event_send_ephemeral($1, $2, $3, $4)")
+            sqlx::query_scalar("SELECT restact_event_send_ephemeral($1, $2, $3, $4)")
                 .bind(&t)
                 .bind(&key[..])
                 .bind(mark)
                 .bind(&body)
-                .execute(&pool)
+                .fetch_one(&pool)
                 .await
-                .map_err(to_io)?;
-            Ok(())
+                .map_err(to_io)
         });
+        let dropped = matches!(r, Ok(None));
         if let Err(e) = r {
             #[cfg(test)]
             self.publish_errors.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{:?}: {e}", e.kind()));
             // Best-effort: the call succeeds, and the line holds nothing of the event (ADR-0233 D8).
             tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "ephemeral event send failed: {e}");
         }
+        !dropped
     }
 
     fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, bool, u64) {

@@ -2116,9 +2116,12 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            if *ephemeral {
-                bus.publish_ephemeral(topic, name, data, Some(mark));
-            } else if !bus.publish_unless_deleted_since(topic, name, data, mark) {
+            let sent = if *ephemeral {
+                bus.publish_ephemeral(topic, name, data, Some(mark))
+            } else {
+                bus.publish_unless_deleted_since(topic, name, data, mark)
+            };
+            if !sent {
                 dropped_deleted += 1;
             }
         }

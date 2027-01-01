@@ -6335,7 +6335,9 @@ impl HostState {
             }
             match second_look {
                 Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, ephemeral, who),
-                None if ephemeral => self.ctx.event_bus.publish_ephemeral(&topic, &name, &data, None),
+                None if ephemeral => {
+                    self.ctx.event_bus.publish_ephemeral(&topic, &name, &data, None);
+                }
                 None => {
                     self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
                 }

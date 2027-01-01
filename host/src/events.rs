@@ -644,8 +644,11 @@ pub trait EventTransport: Send + Sync {
         }
     }
     /// Send an ephemeral event to every node and store nothing (ADR-0233 D8). With a mark, one whose topic was
-    /// deleted after it is dropped. A failure is logged and never returned. A transport that carries none drops it.
-    fn publish_ephemeral(&self, _topic: &str, _name: &str, _data: &str, _unless_deleted_since: Option<u64>) {}
+    /// deleted after it is dropped, and `false` says so. A failure is logged and is no such drop. A transport that
+    /// carries none drops it silently.
+    fn publish_ephemeral(&self, _topic: &str, _name: &str, _data: &str, _unless_deleted_since: Option<u64>) -> bool {
+        true
+    }
     /// Which of `topics` had an `onDelete` committed with a seq above `mark`, or may have lost history past it
     /// (a prune mark above it, or the marks floor above it, which answers every topic). `None` when the log
     /// cannot be read, which callers treat as deleted.
@@ -1476,20 +1479,20 @@ impl EventBus {
     }
 
     /// Send an event to the streams open on `topic` and keep it nowhere (ADR-0233): no ring, log, gap, subscription
-    /// or hook. With a mark, one whose topic was deleted after it is dropped. A worker hands it to its parent.
-    pub fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) {
+    /// or hook. With a mark, one whose topic was deleted after it is dropped, and `false` says so. A worker hands it
+    /// to its parent.
+    pub fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) -> bool {
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), true, None, true));
-            return;
+            return true;
         }
         // Every node, this one included, gets it from the listen loop, as it gets a kept event (ADR-0233 D8).
         if let Some(t) = self.transport.get() {
-            t.publish_ephemeral(topic, name, data, unless_deleted_since);
-            return;
+            return t.publish_ephemeral(topic, name, data, unless_deleted_since);
         }
         let ev =
             Event { topic: topic.to_string(), name: name.to_string(), data: data.to_string(), ..Default::default() };
-        self.send_ephemeral(ev, true, unless_deleted_since);
+        self.send_ephemeral(ev, true, unless_deleted_since)
     }
 
     /// An ephemeral event the shared log numbered, for this node's streams (PostgreSQL's listen loop).
@@ -1498,13 +1501,13 @@ impl EventBus {
         self.send_ephemeral(ev, false, None);
     }
 
-    fn send_ephemeral(&self, mut ev: Event, allocate: bool, unless_deleted_since: Option<u64>) {
+    fn send_ephemeral(&self, mut ev: Event, allocate: bool, unless_deleted_since: Option<u64>) -> bool {
         let class = crate::telemetry::facade::topic_class(&ev.topic);
         {
             // The number is taken under the lock a kept event takes, in one step with the deletion check (D6).
             let rings = self.topics.lock_safe();
             if unless_deleted_since.is_some_and(|m| rings.deleted_since(&ev.topic, m)) {
-                return;
+                return false;
             }
             if let Some(t) = self.ephemeral.lock_safe().get_mut(&ev.topic) {
                 if allocate {
@@ -1521,6 +1524,7 @@ impl EventBus {
             }
         }
         crate::telemetry::facade::record_events_published(class);
+        true
     }
 
     #[cfg(test)]
