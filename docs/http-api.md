@@ -1106,24 +1106,6 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 
 Every property that serves `GET` serves `HEAD` under the `GET`'s authorization (the same status, `ETag` and `Content-Length`, no body), and `OPTIONS` and a `405` list `HEAD` in `Allow` beside `GET`.
 
-<a id="your-own-access-to-a-verb"></a>
-**Your own access to a verb (feature `verb-access-read`).** `GET …/access` says which definition a path runs and what you
-may do with it, without running it. `GET /act/lists/42:tidy/access` answers, for example:
-
-```json
-{"route": "lists/{id}:tidy", "kind": "action", "runsAs": "owner", "invoker": false, "read": false, "execute": true}
-```
-
-- `route` is the pattern of the definition that would run, as discovery shows it, and `kind` is `function` or `action`.
-  `runsAs` is `owner` or `caller`, and `invoker` says whether the verb can learn who called it. All six members are always there.
-- `read` is whether you may read `…/meta` and `…/code`. `execute` is whether the verb's policy and the operator's trusted
-  authors let you run it. It is `false` for an action when you hold a read-only delegated grant.
-- `"execute": true` is no promise. The call can still be refused, for example by a quota or because the verb cannot run as
-  its owner now. A verb that checks a webhook signature also needs a valid signature.
-- Whoever may read `…/meta`, or is shown the verb in discovery, gets this answer. Anyone else gets what `GET …/meta` gives
-  them (`401`, `403` or `404`), and a policy the server cannot decide is `503`.
-- The answer names no owner, has no `ETag`, carries `Cache-Control: no-store` and ignores preconditions.
-
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
 same vocabulary as per-property ACLs and object `$policy`), plus, in verb policy only,
@@ -1226,6 +1208,25 @@ curl -i localhost:8080/act/docs:summarize/policy               # -> 200, ETag: "
 curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
+
+#### Your own access to a verb
+
+`GET …/access` (feature `verb-access-read`) says which definition a path runs and what you
+may do with it, without running it. `GET /act/lists/42:tidy/access` answers, for example:
+
+```json
+{"route": "lists/{id}:tidy", "kind": "action", "runsAs": "owner", "invoker": false, "read": false, "execute": true}
+```
+
+- `route` is the pattern of the definition that would run, as discovery shows it, and `kind` is `function` or `action`.
+  `runsAs` is `owner` or `caller`, and `invoker` says whether the verb can learn who called it. All six members are always there.
+- `read` is whether you may read `…/meta` and `…/code`. `execute` is whether the verb's policy and the operator's trusted
+  authors let you run it. It is `false` for an action when you hold a read-only delegated grant.
+- `"execute": true` is no promise. The call can still be refused, for example by a quota or because the verb cannot run as
+  its owner now. A verb that checks a webhook signature also needs a valid signature.
+- Whoever may read `…/meta`, or is shown the verb in discovery, gets this answer. Anyone else gets what `GET …/meta` gives
+  them (`401`, `403` or `404`), and a policy the server cannot decide is `503`.
+- The answer names no owner, has no `ETag`, carries `Cache-Control: no-store` and ignores preconditions.
 
 #### Keeping a closed data property
 
