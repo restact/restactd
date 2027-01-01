@@ -617,7 +617,8 @@ impl PgStore {
         *self.release_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some((point, kill));
     }
 
-    /// One write set in one transaction, the counts moving with the rows. The old owners are read
+    /// One write set in one transaction, the counts moving with the rows. A write that moves no count is
+    /// tried first without that work ([`short_list_sql`] for a small list, whose blobs must stay too). Otherwise the old owners are read
     /// with the rows locked, the net per-owner change is checked against the object and storage caps
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
@@ -632,7 +633,7 @@ impl PgStore {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
         // Each row: path, owner, the bytes it charges that owner (ADR-0152 D1), the value.
-        let rows: Vec<(String, Option<String>, i64, serde_json::Value)> = writes
+        let rows: Vec<WriteRow> = writes
             .iter()
             .map(|(k, a)| {
                 let charge = i64::try_from(crate::store::row_charge(a)).unwrap_or(i64::MAX);
@@ -650,9 +651,8 @@ impl PgStore {
             if let ([(key, owner, charge, value)], true, false) = (rows.as_slice(), deletes.is_empty(), fresh) {
                 // The old row must charge the same bytes too, else the owner's tally moves.
                 let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE object_attrs SET attrs = $2 \
-                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text \
-                     AND ({ROW_CHARGE_SQL}) = $4::bigint"
+                    "UPDATE object_attrs SET attrs = $2 WHERE object_path = $1 AND {}",
+                    same_tally_sql("$3::text", "$4::bigint")
                 )))
                 .bind(key)
                 .bind(value)
@@ -664,6 +664,28 @@ impl PgStore {
                 if updated.rows_affected() == 1 {
                     return Ok(false);
                 }
+            }
+            // The same for a small list, whose rows are all stored or none: a row that does not match, or is not
+            // there, sends the whole set down the full path.
+            if deletes.is_empty() && !fresh && is_short_list(&rows) {
+                let paths: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+                let owners: Vec<Option<String>> = rows.iter().map(|r| r.1.clone()).collect();
+                let charges: Vec<i64> = rows.iter().map(|r| r.2).collect();
+                let values: Vec<serde_json::Value> = rows.iter().map(|r| r.3.clone()).collect();
+                let mut tx = pool.begin().await.map_err(to_io)?;
+                let updated = sqlx::query(sqlx::AssertSqlSafe(short_list_sql()))
+                    .bind(&paths)
+                    .bind(&values)
+                    .bind(&owners)
+                    .bind(&charges)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_blob_write_err)?;
+                if updated.rows_affected() == rows.len() as u64 {
+                    tx.commit().await.map_err(to_io)?;
+                    return Ok(false);
+                }
+                tx.rollback().await.map_err(to_io)?;
             }
             let mut drifted = false;
             let mut tx = pool.begin().await.map_err(to_io)?;
@@ -848,6 +870,47 @@ impl PgStore {
 /// The estimated size past which the rows of a write set go in a further statement: PostgreSQL takes at most 1 GiB in one message.
 const MAX_UPSERT_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most rows a list may hold to be tried as one update.
+const MAX_SHORT_ROWS: usize = 4;
+
+/// A row of a write set: path, owner, the bytes it charges that owner, the value.
+type WriteRow = (String, Option<String>, i64, serde_json::Value);
+
+/// Whether a stored row has the owner `owner` and charges `charge` bytes, so that replacing it moves no count.
+fn same_tally_sql(owner: &str, charge: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM {owner} \
+         AND ({ROW_CHARGE_SQL}) = {charge}"
+    )
+}
+
+/// One update of a list's rows, each only while its owner, charge and `$blob` are those of its new value.
+/// `UPDATE ... FROM` promises no row order, so `held` locks the rows, in the full path's order. It is materialized
+/// and a row is updated only once joined to it, so each row is locked after every row before it.
+fn short_list_sql() -> String {
+    format!(
+        "WITH held AS MATERIALIZED (SELECT object_path FROM object_attrs WHERE object_path = ANY($1) \
+             ORDER BY object_path FOR UPDATE) \
+         UPDATE object_attrs SET attrs = t.v \
+         FROM held, unnest($1::text[], $2::jsonb[], $3::text[], $4::bigint[]) AS t(k, v, owner, charge) \
+         WHERE object_attrs.object_path = held.object_path AND t.k = held.object_path \
+           AND object_attrs.attrs->'$blob' IS NOT DISTINCT FROM t.v->'$blob' AND {}",
+        same_tally_sql("t.owner", "t.charge")
+    )
+}
+
+/// Whether [`short_list_sql`] may take `rows`: a few, no path twice, within one statement's size.
+fn is_short_list(rows: &[WriteRow]) -> bool {
+    (2..=MAX_SHORT_ROWS).contains(&rows.len())
+        && rows.iter().enumerate().all(|(i, r)| rows[..i].iter().all(|q| q.0 != r.0))
+        && rows.iter().fold(0usize, |n, r| n.saturating_add(row_size(&r.0, &r.3))) <= MAX_UPSERT_BYTES
+}
+
+/// The estimated size of one row in a statement.
+fn row_size(path: &str, value: &serde_json::Value) -> usize {
+    path.len().saturating_add(crate::strict_json::parsed_size(value))
+}
+
 /// `rows` cut into what one upsert each can take, in order. An upsert cannot touch a row twice, so a path that comes again
 /// starts the next one, as does a row that would take the estimate past `max`.
 fn upsert_runs(
@@ -858,7 +921,7 @@ fn upsert_runs(
     let mut seen = std::collections::HashSet::new();
     let mut bytes = 0usize;
     for (path, value) in rows {
-        let size = path.len().saturating_add(crate::strict_json::parsed_size(&value));
+        let size = row_size(&path, &value);
         bytes = bytes.saturating_add(size);
         if runs.is_empty() || bytes > max || seen.contains(&path) {
             runs.push(Default::default());

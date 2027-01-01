@@ -225,9 +225,9 @@ async fn a_call_starts_with_two_rows_of_one_save() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The row is stored and the value is not: a read that starts here waits for the rest of the save.
+/// A save hands over the row and the value together: a read that starts while it is under way waits for its end.
 #[tokio::test]
-async fn a_shared_read_waits_for_the_second_put_of_a_save() {
+async fn a_shared_read_waits_for_a_save_that_is_under_way() {
     for lane in [in_process(false).await, file_locks(false).await] {
         for change in [Change::Close, Change::Open] {
             let (fx, name) = (&lane.fx, lane.name);
@@ -240,10 +240,9 @@ async fn a_shared_read_waits_for_the_second_put_of_a_save() {
             };
             let ops: Vec<String> = ops.lines().map(String::from).collect();
             let saving = start(fx, &format!("{}/{{id}}", fx.root), &fx.o(), "alice", &ops);
-            assert!(park.wait_reached(STEP), "[{name}] {change:?}: the save never came to its second put");
+            assert!(park.wait_reached(STEP), "[{name}] {change:?}: the save never came to its store call");
             let row = fx.st.store.get_attrs(&fx.o()).expect("read");
-            let now = if editor == "bob" { "alice" } else { "bob" };
-            assert_eq!(row.get("editor"), Some(&json!(now)), "[{name}] {change:?}: the row is stored first");
+            assert_eq!(row.get("editor"), Some(&json!(editor)), "[{name}] {change:?}: no row goes ahead of the other");
 
             let call = begin_read(fx);
             std::thread::sleep(BRIEF);
