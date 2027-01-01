@@ -91,6 +91,9 @@ pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: boo
         noted: u64::MAX,
         trail: Default::default(),
         swapped: HashSet::new(),
+        compared: Default::default(),
+        shared_differs: Default::default(),
+        row_asked: false,
     }
 }
 
@@ -423,6 +426,7 @@ fn foreign_buf(wrote: &[&str]) -> ForeignBuf {
         deleted: false,
         noted: u64::MAX,
         trail: Default::default(),
+        compared: Default::default(),
     }
 }
 

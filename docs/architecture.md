@@ -188,6 +188,10 @@ below are relative to `store/` unless they say otherwise.
   boot and isolation workers load it, so every process on the directory maps a key to the same
   stripe. Without process isolation, and on PostgreSQL, the host draws a random seed per process
   and writes no file.
+- **`locks/marks`** — under `RESTACT_ISOLATION=process`, one 8-byte counter per write-lock stripe
+  (32 KiB). A save moves its stripes' counters as it starts and as it ends, so a read of two records
+  can tell whether a save ran beside it without taking the lock. The server makes it at boot when it
+  is missing or short. While it is absent, those reads take the stripe lock.
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
   `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.log` path index backs
   the ordered listing.

@@ -258,6 +258,28 @@ impl WasmtimeExecutor {
         )
     }
 
+    /// Tests only: [`new`](Self::new) over an engine of its own whose pool holds `frames` ordinary frames.
+    #[cfg(test)]
+    pub(super) fn new_with_pool(store: Arc<dyn VerbStore>, frames: u32) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::build(
+            store,
+            coordinator,
+            quotas,
+            StoreRole::Worker,
+            test_shared_cache(),
+            key,
+            identity,
+            WasiLimits::default(),
+            component_charge::default_bound(),
+            |limits: &WasiLimits| Self::pooled_engine(limits, PoolSlots::for_frames(frames)),
+        )
+    }
+
     /// Tests only: [`new`](Self::new) with a dedicated engine (bypassing the shared test engine) so
     /// engine-lifetime tests can observe the pooling allocator and ticker thread dropping with the executor.
     #[cfg(test)]
@@ -318,7 +340,7 @@ impl WasmtimeExecutor {
 
     /// Starts the epoch ticker for `engine` and builds the component linker ONCE (wasi + host + compose +
     /// object), reused for every per-component `InstancePre`.
-    fn start_engine(engine: Engine) -> Result<EngineParts> {
+    fn start_engine(engine: Engine, slots: Option<PoolSlots>) -> Result<EngineParts> {
         // Weak, so dropping the executor frees the engine and its pool reservation, and the
         // ticker ends (restact#828).
         let weak = engine.weak();
@@ -333,7 +355,7 @@ impl WasmtimeExecutor {
             }
         });
         let linker = Arc::new(build_linker(&engine)?);
-        Ok((engine, linker, clock))
+        Ok((engine, linker, clock, slots))
     }
 
     /// The serving engine. In-process runtime hardening (E-4, ADR-0018): cross-tenant address-space
@@ -347,17 +369,17 @@ impl WasmtimeExecutor {
     /// An engine over a pool of `slots`, or the on-demand allocator when the pool cannot be reserved.
     fn pooled_engine(wasi_limits: &WasiLimits, slots: PoolSlots) -> Result<EngineParts> {
         let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes(), slots);
-        let engine = match Self::new_engine(Some(pool)) {
-            Ok(e) => e,
+        let (engine, slots) = match Self::new_engine(Some(pool)) {
+            Ok(e) => (e, Some(slots)),
             Err(e) => {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: pooling allocator unavailable ({e}); using on-demand"
                 );
-                Self::new_engine(None)?
+                (Self::new_engine(None)?, None)
             }
         };
-        Self::start_engine(engine)
+        Self::start_engine(engine, slots)
     }
 
     /// Tests only: an engine over a small pool whose memories hold at most `max_memory` bytes.
@@ -378,12 +400,12 @@ impl WasmtimeExecutor {
         pool.total_memories(1);
         let engine = Self::new_engine(Some(pool))
             .map_err(|e| anyhow::anyhow!("single-slot pooling allocator unavailable: {e}"))?;
-        Self::start_engine(engine)
+        Self::start_engine(engine, Some(PoolSlots { component_instances: 1, memories: 1, ..slots }))
     }
 
     /// An engine on the on-demand allocator. An artifact the pooled engine made opens in it, and the reverse.
     fn on_demand_engine() -> Result<EngineParts> {
-        Self::start_engine(Self::new_engine(None)?)
+        Self::start_engine(Self::new_engine(None)?, None)
     }
 
     /// Tests only: the one engine every stock-limit test executor in the process shares, so the pool is
@@ -400,17 +422,17 @@ impl WasmtimeExecutor {
             let scale = shared_pool_scale();
             let slots = PoolSlots::for_frames(PoolSlots::for_inflight(None).memories * scale);
             let pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES, slots);
-            let engine = match Self::new_engine(Some(pool)) {
-                Ok(e) => e,
+            let (engine, slots) = match Self::new_engine(Some(pool)) {
+                Ok(e) => (e, Some(slots)),
                 Err(e) => {
                     eprintln!("test engine: a pool of {scale}x the production slots could not be reserved ({e}); the shared engine is on-demand, so pool-limit behaviour is not exercised");
-                    Self::new_engine(None).map_err(|e| e.to_string())?
+                    (Self::new_engine(None).map_err(|e| e.to_string())?, None)
                 }
             };
-            Self::start_engine(engine).map_err(|e| e.to_string())
+            Self::start_engine(engine, slots).map_err(|e| e.to_string())
         });
         match res {
-            Ok((e, l, c)) => Ok((e.clone(), Arc::clone(l), Arc::clone(c))),
+            Ok((e, l, c, slots)) => Ok((e.clone(), Arc::clone(l), Arc::clone(c), *slots)),
             Err(msg) => Err(anyhow::anyhow!("{msg}")),
         }
     }
@@ -432,7 +454,7 @@ impl WasmtimeExecutor {
         let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("engine_init"));
         let tick_ms = EPOCH_TICK_MS;
-        let (engine, linker, epoch) = make_engine(&wasi_limits)?;
+        let (engine, linker, epoch, slots) = make_engine(&wasi_limits)?;
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         drop(engine_init);
         let ctx = ExecCtx {
@@ -456,6 +478,7 @@ impl WasmtimeExecutor {
             identity: Arc::new(identity),
             linker,
             epoch,
+            pool_shares: Arc::new(super::pool_share::PoolShares::new(slots)),
             // The anonymous share follows whether authentication is configured, which the cache learns where the
             // invoking key is carried to the load; the constructor has only the bound.
             pre_cache: Arc::new(Mutex::new(super::pre_cache::PreCache::new(loaded_bound, false))),
@@ -1246,6 +1269,11 @@ impl WasmtimeExecutor {
         move || cache.lock_safe().stats().pinned_bytes
     }
 
+    /// The accounts' shares of the instance pool, which the boot sets once it has read the caps on concurrent calls.
+    pub(crate) fn pool_shares(&self) -> Arc<super::pool_share::PoolShares> {
+        self.ctx.pool_shares.clone()
+    }
+
     /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
     pub(crate) fn set_loaded_auth(&self, auth: bool) {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
@@ -1507,8 +1535,8 @@ fn nanos(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// An engine, its linker and the clock of its epoch.
-type EngineParts = (Engine, Arc<Linker<HostState>>, Arc<EpochClock>);
+/// An engine, its linker, the clock of its epoch and the slots of its pool, `None` for the on-demand allocator.
+type EngineParts = (Engine, Arc<Linker<HostState>>, Arc<EpochClock>, Option<PoolSlots>);
 
 /// Keeps the engine's epoch in step with elapsed time. A sleep can end late (macOS does this with short ones, and so
 /// does any starved machine), so a wake adds every tick that has passed and not one.
@@ -1564,10 +1592,7 @@ impl EpochClock {
     }
 }
 
-/// What one frame of an ordinary verb holds: a Rust, JavaScript or Python verb links three or four core
-/// instances, one memory and two tables (its own and the import shim's). A core instance is only counted,
-/// never reserved, so its share is generous.
-const FRAME_CORE_INSTANCES: u32 = 8;
+/// What one frame of an ordinary verb holds besides its one memory: its own table and the import shim's.
 const FRAME_TABLES: u32 = 2;
 /// The most invocations the pool is sized for. At `MAX_DEPTH` frames each their memories reserve about 32 TiB
 /// of address space, a quarter of the 47 bits a process has. A higher `RESTACT_MAX_WASM_INFLIGHT`, or none,
@@ -1615,9 +1640,12 @@ pub(super) struct PoolSlots {
 impl PoolSlots {
     /// Slots for `frames` verb frames alive at once.
     pub(super) fn for_frames(frames: u32) -> Self {
+        // Wasmtime only counts live instances and reserves nothing for them, so the room is what the stores' own
+        // limiters let as many frames create. It never runs out before the memories or the tables do.
+        let instances = frames * STORE_CORE_INSTANCES as u32;
         PoolSlots {
-            component_instances: frames,
-            core_instances: frames * FRAME_CORE_INSTANCES,
+            component_instances: instances,
+            core_instances: instances,
             memories: frames,
             tables: frames * FRAME_TABLES,
         }

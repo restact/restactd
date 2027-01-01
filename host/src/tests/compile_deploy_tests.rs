@@ -774,7 +774,7 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
 
 async fn t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), cpu_seconds: 2, ..RigOpts::default() });
-    let verb = "t1b:owned:run";
+    let verb = "t1b/owned:run";
     // Carol keeps the one slot busy with a compile that never answers.
     let s = r.st.clone();
     let busy =
@@ -1036,8 +1036,8 @@ async fn owned_verb(r: &Rig, verb: &str) {
 
 async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged() {
     let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), ..RigOpts::default() });
-    owned_verb(&r, "t1b:own1:run").await;
-    let reply = deploy_at(&r.st, "bob", "t1b:own1:run", &tables(100), Some(Duration::from_secs(60))).await;
+    owned_verb(&r, "t1b/own1:run").await;
+    let reply = deploy_at(&r.st, "bob", "t1b/own1:run", &tables(100), Some(Duration::from_secs(60))).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "the authorization answer comes first: {}", reply.text);
     assert!(exceeded(&r, "bob"), "the compile ran, so the non-writer is charged");
 }
@@ -1057,20 +1057,20 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     // Each of alice and bob pays one legitimate setup charge, and the cap is exactly two: one wrong charge to
     // either of them trips it.
     let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(2 * 50_000_000), cpu_seconds: 2, ..RigOpts::default() });
-    owned_verb(&r, "t1b:own2:run").await;
-    let own = deploy_at(&r.st, "bob", "t1b:bobs:run", &wat_unique(79), Some(Duration::from_secs(60))).await;
+    owned_verb(&r, "t1b/own2:run").await;
+    let own = deploy_at(&r.st, "bob", "t1b/bobs:run", &wat_unique(79), Some(Duration::from_secs(60))).await;
     assert_eq!(own.status, StatusCode::CREATED, "{}", own.text);
     assert!(!exceeded(&r, "alice") && !exceeded(&r, "bob"), "one setup charge each is under the cap");
     let _held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
     // No slot before the deadline minus the CPU limit: 503 for a writer, 403 for a non-writer.
-    let writer = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(81), Some(Duration::from_millis(1500))).await;
+    let writer = deploy_at(&r.st, "alice", "t1b/own2:run", &wat_unique(81), Some(Duration::from_millis(1500))).await;
     assert_eq!(
         writer.status,
         StatusCode::SERVICE_UNAVAILABLE,
         "the intercept fired: the slot is really unavailable: {}",
         writer.text
     );
-    let late = deploy_at(&r.st, "bob", "t1b:own2:run", &wat_unique(82), Some(Duration::from_millis(1500))).await;
+    let late = deploy_at(&r.st, "bob", "t1b/own2:run", &wat_unique(82), Some(Duration::from_millis(1500))).await;
     assert_eq!(late.status, StatusCode::FORBIDDEN, "{}", late.text);
     // A full queue: 429 for a writer's fresh verb, 403 for a non-writer's replacement.
     let mut waiting = Vec::new();
@@ -1088,7 +1088,7 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
         "the intercept fired: the queue is really full: {}",
         fresh.text
     );
-    let replace = deploy_at(&r.st, "bob", "t1b:own2:run", &wat_unique(98), Some(Duration::from_secs(60))).await;
+    let replace = deploy_at(&r.st, "bob", "t1b/own2:run", &wat_unique(98), Some(Duration::from_secs(60))).await;
     assert_eq!(replace.status, StatusCode::FORBIDDEN, "{}", replace.text);
     assert!(!exceeded(&r, "bob"), "no admission refusal is charged");
     for w in waiting {
@@ -1097,9 +1097,9 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     // Nothing was charged to alice either: her next deploy runs, and the one after it meets her cap.
     drop(_held);
     until("the queue is empty", Duration::from_secs(5), || r.sched.waiting() == 0).await;
-    let next = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(83), Some(Duration::from_secs(60))).await;
+    let next = deploy_at(&r.st, "alice", "t1b/own2:run", &wat_unique(83), Some(Duration::from_secs(60))).await;
     assert_eq!(next.status, StatusCode::CREATED, "alice was not charged for the refusals: {}", next.text);
-    let over = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(84), Some(Duration::from_secs(60))).await;
+    let over = deploy_at(&r.st, "alice", "t1b/own2:run", &wat_unique(84), Some(Duration::from_secs(60))).await;
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.text);
 }
 
@@ -1317,10 +1317,10 @@ async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
 
 async fn t1b_u16_a_source_upload_that_reaches_validation_is_charged_once() {
     let Some(r) = js_rig(RigOpts { fuel_cap: Some(100_000_000), ..RigOpts::default() }) else { return };
-    let one = deploy_js(&r.st, "alice", "t1b:js1:run").await;
+    let one = deploy_js(&r.st, "alice", "t1b/js1:run").await;
     assert_eq!(one.status, StatusCode::CREATED, "{}", one.text);
     assert!(!exceeded(&r, "alice"), "one upload is one charge, not the closure's ledger and the compile charge both");
-    let two = deploy_js(&r.st, "alice", "t1b:js2:run").await;
+    let two = deploy_js(&r.st, "alice", "t1b/js2:run").await;
     assert_eq!(two.status, StatusCode::CREATED, "{}", two.text);
     assert!(exceeded(&r, "alice"), "two uploads are two charges");
 }
@@ -1336,14 +1336,14 @@ async fn t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_
         return;
     };
     let st = r.st.clone();
-    let first = tokio::spawn(async move { deploy_js(&st, "alice", "t1b:js3:run").await.status });
+    let first = tokio::spawn(async move { deploy_js(&st, "alice", "t1b/js3:run").await.status });
     until("the validation run is in the closure", Duration::from_secs(10), || gate.entered() == 1).await;
     first.abort();
     let _ = first.await;
     gate.release();
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(!exceeded(&r, "alice"), "one charge for the dropped upload, not two");
-    let next = deploy_js(&r.st, "alice", "t1b:js4:run").await;
+    let next = deploy_js(&r.st, "alice", "t1b/js4:run").await;
     assert_eq!(next.status, StatusCode::CREATED, "{}", next.text);
     assert!(exceeded(&r, "alice"), "the dropped upload was charged exactly once: with the next one, two charges");
 }

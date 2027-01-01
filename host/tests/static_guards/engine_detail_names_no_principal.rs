@@ -27,6 +27,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", ".or_insert_with(|| principal.label().to_string().into())", 2, "$owner stamp on create"),
     ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 2, "$owner stamp on create"),
     ("wasm_exec.rs", "", "pending_create.then(|| self.principal.label())", 1, "read gate owner input"),
+    ("wasm_exec.rs", "", "pending.then(|| self.principal.label())", 1, "read gate owner input for a held object"),
     ("wasm_exec.rs", "", "principal.label() == \"anonymous\"", 2, "comparison"),
     ("wasm_exec/anchor_delete.rs", "", "principal.label() != \"anonymous\"", 1, "comparison"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),

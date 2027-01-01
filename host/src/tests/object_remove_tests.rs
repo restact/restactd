@@ -2804,8 +2804,8 @@ async fn ga_js_get_at_on_the_bound_path_reads_foreign_commits() {
                 .held_verb("bob", "cas", &o, &ops, || async { fx.seed(&o, json!({"n":"6","w":"foreign"})).await })
                 .await;
             let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
-            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
-            if got != ["ok", "1", "6", "mine", "5"] {
+            // The call wrote to the object and somebody else changed it, so `get` reads the stored value too.
+            if got != ["ok", "1", "6", "mine", "6"] {
                 bad.push(format!("[{n}] get-at(self) after a foreign commit: got {got:?}"));
             }
         }
@@ -2869,8 +2869,8 @@ async fn ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_o
                 .held("bob", &o, &ops, || async { assert_eq!(fx.run("bob", "run", &other, "set cnt 7"), ["ok"]) })
                 .await;
             let got = res.unwrap_or_else(|e| panic!("held read: {e:?}"));
-            // `get` answers from the snapshot, which is what the bound view is; get-at(self) reads past it.
-            if got != ["1", "7", "<none>"] {
+            // The shared record was loaded before it held the value, so `get` reads the store as well.
+            if got != ["1", "7", "7"] {
                 bad.push(format!(
                     "[{n}] get-at(self) of a shared name on an absent object, after a commit: got {got:?}"
                 ));
