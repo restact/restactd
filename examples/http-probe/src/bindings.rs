@@ -935,6 +935,122 @@ pub mod rest_act {
                     result12
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// `publish` for an event that has no value later (feature `ephemeral-events`): the host
+            /// gives it to the streams that are open on `topic` and asked for ephemeral events, and
+            /// keeps it nowhere. It carries no event id, is never replayed and fires no verb
+            /// subscription. A stream that reads too slowly misses it and is not told. The grant, the
+            /// checks, their order and the errors are those of `publish`; the host may allow less
+            /// `data` (`payload-too-large`). Success means that the host accepted the event, not that
+            /// anyone received it.
+            pub fn publish_ephemeral(
+                topic: &str,
+                name: &str,
+                data: &str,
+            ) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = topic;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let vec2 = data;
+                    let ptr2 = vec2.as_ptr().cast::<u8>();
+                    let len2 = vec2.len();
+                    let ptr3 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/event@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "publish-ephemeral"]
+                        fn wit_import4(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import4(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import4(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            ptr2.cast_mut(),
+                            len2,
+                            ptr3,
+                        )
+                    };
+                    let l5 = i32::from(*ptr3.add(0).cast::<u8>());
+                    let result12 = match l5 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l6 = *ptr3
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr3
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                let bytes8 = _rt::Vec::from_raw_parts(
+                                    l6.cast(),
+                                    len8,
+                                    len8,
+                                );
+                                let l9 = *ptr3
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l10 = *ptr3
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len11 = l10;
+                                let bytes11 = _rt::Vec::from_raw_parts(
+                                    l9.cast(),
+                                    len11,
+                                    len11,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes8),
+                                    message: _rt::string_lift(bytes11),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result12
+                }
+            }
         }
         /// REST:ACT object-data access capability.
         ///
@@ -5415,8 +5531,8 @@ pub(crate) use __export_plugin_object_compose_event_http_handler_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2550] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd7\x12\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2572] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xed\x12\x01A\x02\x01\
 A\x18\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
@@ -5428,52 +5544,53 @@ uest@0.1.0\x05\x02\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\
 \x01j\0\x01\x01\x01@\x01\x06status{\0\x02\x04\0\x0aset-status\x01\x03\x01@\x02\x04\
 names\x05values\0\x02\x04\0\x0aset-header\x01\x04\x01@\x01\x05values\0\x02\x04\0\
 \x10set-content-type\x01\x05\x03\0\x1erest-act:plugin/response@0.1.0\x05\x03\x01\
-B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\
-\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:pl\
-ugin/event@0.1.0\x05\x04\x01BF\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01\
-ps\x01r\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\
-\x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01\
-o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0border-value\x03\x04\0\
-\x0cquery-object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\
-\x04\0\x0aquery-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\
-\x01@\x01\x04names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05\
-value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06g\
-et-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\
-\x01@\x04\x04paths\x04names\x05value\x03\x08expected\x13\0\x15\x04\0\x09set-at-i\
-f\x01\x19\x04\0\x09update-at\x01\x18\x01@\x05\x04paths\x04names\x05value\x03\x08\
-expected\x13\x07compare\x11\0\x15\x04\0\x0cupdate-at-if\x01\x1a\x01@\x01\x04name\
-s\0\x15\x04\0\x06remove\x01\x1b\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove\
--at\x01\x1c\x01@\x04\x04paths\x04names\x08expected\x13\x07compare\x11\0\x15\x04\0\
-\x0cremove-at-if\x01\x1d\x01@\0\0\x15\x04\0\x06delete\x01\x1e\x01@\x01\x04paths\0\
-\x15\x04\0\x09delete-at\x01\x1f\x04\0\x0bset-subject\x01\x1b\x04\0\x0eset-subjec\
-t-at\x01\x1c\x01@\0\0\x06\x04\0\x05shape\x01\x20\x01@\x01\x04paths\0\x06\x04\0\x08\
-shape-at\x01!\x01p}\x01o\x02s\"\x01k#\x01@\0\0$\x04\0\x09get-bytes\x01%\x01@\x01\
-\x04paths\0$\x04\0\x0cget-bytes-at\x01&\x01@\x02\x0ccontent-types\x04data\"\0\x15\
-\x04\0\x09set-bytes\x01'\x01@\x03\x04paths\x0ccontent-types\x04data\"\0\x15\x04\0\
-\x0cset-bytes-at\x01(\x04\0\x0cremove-bytes\x01\x1e\x04\0\x0fremove-bytes-at\x01\
-\x1f\x01o\x02ss\x01k)\x01@\x06\x06prefixs\x08order-by\x11\x0adescending\x7f\x09p\
-redicate*\x05limity\x06cursor\x0e\0\x10\x04\0\x05query\x01+\x01@\x07\x06prefixs\x08\
-order-by\x11\x0adescending\x7f\x09predicate*\x05limity\x06cursor\x0e\x0aproperti\
-es\x04\0\x10\x04\0\x0cquery-select\x01,\x03\0\x1crest-act:plugin/object@0.1.0\x05\
-\x05\x01B\x12\x01m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01\
-@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01\
-ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\
-\x06\x01@\x01\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\
-\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act\
-:plugin/identity@0.1.0\x05\x06\x02\x03\0\0\x07payload\x01B\x0d\x02\x03\x02\x01\x07\
-\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\
-\x01kw\x01ky\x01r\x02\x04fuel\x04\x07wall-ms\x05\x04\0\x0bcall-limits\x03\0\x06\x01\
-j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x08\x04\0\x06invoke\x01\x09\x01\
-@\x03\x04verbs\x05input\x01\x06limits\x07\0\x08\x04\0\x0einvoke-limited\x01\x0a\x03\
-\0\x1drest-act:plugin/compose@0.1.0\x05\x08\x03\0\x07payload\x03\0\x07\x03\0\x10\
-invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x06\x02\x03\x02\x01\x0b\
-\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\
-\x01\x02\x01@\0\0s\x04\0\x08api-root\x01\x03\x03\0\x1arest-act:plugin/host@0.1.0\
-\x05\x0c\x01j\x01\x09\x01\x0a\x01@\x01\x05input\x09\0\x0d\x04\0\x06invoke\x01\x0e\
-\x04\0>rest-act:plugin/plugin-object-compose-event-http-handler@0.1.0\x04\0\x0b.\
-\x01\0(plugin-object-compose-event-http-handler\x03\0\0\0G\x09producers\x01\x0cp\
-rocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+B\x06\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\
+\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\x03\x04\0\x11publish-eph\
+emeral\x01\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x04\x01BF\x02\x03\x02\x01\
+\x01\x04\0\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\
+\0\x0eproperty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\x08children\x04\x05\
+verbs\x04\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\
+\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0apropertie\
+s\x0a\x0border-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\
+\x07objects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\
+\0\x04path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\
+\x01\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\
+\x04names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\
+\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05value\x03\x08expected\
+\x13\0\x15\x04\0\x09set-at-if\x01\x19\x04\0\x09update-at\x01\x18\x01@\x05\x04pat\
+hs\x04names\x05value\x03\x08expected\x13\x07compare\x11\0\x15\x04\0\x0cupdate-at\
+-if\x01\x1a\x01@\x01\x04names\0\x15\x04\0\x06remove\x01\x1b\x01@\x02\x04paths\x04\
+names\0\x15\x04\0\x09remove-at\x01\x1c\x01@\x04\x04paths\x04names\x08expected\x13\
+\x07compare\x11\0\x15\x04\0\x0cremove-at-if\x01\x1d\x01@\0\0\x15\x04\0\x06delete\
+\x01\x1e\x01@\x01\x04paths\0\x15\x04\0\x09delete-at\x01\x1f\x04\0\x0bset-subject\
+\x01\x1b\x04\0\x0eset-subject-at\x01\x1c\x01@\0\0\x06\x04\0\x05shape\x01\x20\x01\
+@\x01\x04paths\0\x06\x04\0\x08shape-at\x01!\x01p}\x01o\x02s\"\x01k#\x01@\0\0$\x04\
+\0\x09get-bytes\x01%\x01@\x01\x04paths\0$\x04\0\x0cget-bytes-at\x01&\x01@\x02\x0c\
+content-types\x04data\"\0\x15\x04\0\x09set-bytes\x01'\x01@\x03\x04paths\x0cconte\
+nt-types\x04data\"\0\x15\x04\0\x0cset-bytes-at\x01(\x04\0\x0cremove-bytes\x01\x1e\
+\x04\0\x0fremove-bytes-at\x01\x1f\x01o\x02ss\x01k)\x01@\x06\x06prefixs\x08order-\
+by\x11\x0adescending\x7f\x09predicate*\x05limity\x06cursor\x0e\0\x10\x04\0\x05qu\
+ery\x01+\x01@\x07\x06prefixs\x08order-by\x11\x0adescending\x7f\x09predicate*\x05\
+limity\x06cursor\x0e\x0aproperties\x04\0\x10\x04\0\x0cquery-select\x01,\x03\0\x1c\
+rest-act:plugin/object@0.1.0\x05\x05\x01B\x12\x01m\x02\x04real\x08pairwise\x04\0\
+\x0csubject-form\x03\0\0\x01ks\x01@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\0\x7f\
+\x04\0\x0cis-anonymous\x01\x04\x01ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\0\x06\
+scopes\x01\x06\x04\0\x06groups\x01\x06\x01@\x01\x04names\0\x02\x04\0\x05claim\x01\
+\x07\x04\0\x07invoker\x01\x03\x04\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0csubje\
+ct-kind\x01\x08\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x06\x02\x03\0\0\x07p\
+ayload\x01B\x0d\x02\x03\x02\x01\x07\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\
+\x04\0\x10invocation-error\x03\0\x02\x01kw\x01ky\x01r\x02\x04fuel\x04\x07wall-ms\
+\x05\x04\0\x0bcall-limits\x03\0\x06\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05in\
+put\x01\0\x08\x04\0\x06invoke\x01\x09\x01@\x03\x04verbs\x05input\x01\x06limits\x07\
+\0\x08\x04\0\x0einvoke-limited\x01\x0a\x03\0\x1drest-act:plugin/compose@0.1.0\x05\
+\x08\x03\0\x07payload\x03\0\x07\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09\
+log-level\x01B\x06\x02\x03\x02\x01\x0b\x04\0\x09log-level\x03\0\0\x01@\x02\x05le\
+vel\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x01@\0\0s\x04\0\x08api-root\x01\x03\
+\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0c\x01j\x01\x09\x01\x0a\x01@\x01\x05in\
+put\x09\0\x0d\x04\0\x06invoke\x01\x0e\x04\0>rest-act:plugin/plugin-object-compos\
+e-event-http-handler@0.1.0\x04\0\x0b.\x01\0(plugin-object-compose-event-http-han\
+dler\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\
+\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {
