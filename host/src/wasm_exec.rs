@@ -4759,20 +4759,17 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
-        self.swap_at(path, name, value, expected, Swap::Set)
+        self.swap_at(path, name, expected, Swap::Set { value })
     }
 
-    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call. `value` is
-    /// `None` for a removal.
+    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call.
     fn swap_at(
         &mut self,
         path: String,
         name: String,
-        value: impl Into<Option<serde_json::Value>>,
         expected: Option<serde_json::Value>,
         swap: Swap,
     ) -> std::result::Result<(), InvocationError> {
-        let value = value.into();
         let called = swap.name();
         self.open_after_refusal()?;
         // Attenuation + deny-by-default, same as get/set/get-at/set-at.
@@ -4784,11 +4781,11 @@ impl HostState {
         if self.kind == VerbKind::Function {
             return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
         }
-        refuse_unstorable(Some(&path), &name, value.as_ref().as_slice())?;
+        refuse_unstorable(Some(&path), &name, swap.value().as_slice())?;
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
         }
-        if let Swap::Update { compare: Some(c) } | Swap::Remove { compare: Some(c) } = &swap {
+        if let Swap::Update { compare: Some(c), .. } | Swap::Remove { compare: Some(c) } = &swap {
             refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
@@ -4829,22 +4826,22 @@ impl HostState {
         self.target_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(match swap {
-                Swap::Set => write_after_delete_refusal(),
+                Swap::Set { .. } => write_after_delete_refusal(),
                 Swap::Update { .. } | Swap::Remove { .. } => removal_after_delete_refusal(),
             });
         }
         // The bound object's swap is judged by its load too; another object is loaded now.
         let since = self.data.as_ref().filter(|d| d.object_path == path).map(|d| &d.trail);
         let swapped = match &swap {
-            Swap::Set => {
+            Swap::Set { value } => {
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let (ctx, value) = (&self.ctx, value.clone().unwrap_or_default());
+                let (ctx, value) = (&self.ctx, value.clone());
                 ctx.object_set_at_if_since(&path, &name, value, expected, &self.principal, pending, since)
             }
-            Swap::Update { compare } => {
+            Swap::Update { value, compare } => {
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let (compare, value) = (compare.as_deref(), value.clone().unwrap_or_default());
+                let (compare, value) = (compare.as_deref(), value.clone());
                 self.ctx.object_update_at_if(&path, &name, value, expected, compare, &self.principal, since)
             }
             Swap::Remove { compare } => {
@@ -4854,9 +4851,10 @@ impl HostState {
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
         // A removal that found `name` unset stored nothing, so the frame's view and held writes stay (ADR-0127 D9).
-        if value.is_none() && row.is_none() {
+        if matches!(swap, Swap::Remove { .. }) && row.is_none() {
             return Ok(());
         }
+        let value = swap.into_value();
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -5356,11 +5354,14 @@ impl PropWrite {
     }
 }
 
-/// Which compare-and-swap a verb called.
+/// Which compare-and-swap a verb called, with the value it stores.
 enum Swap {
-    Set,
+    Set {
+        value: serde_json::Value,
+    },
     /// `update-at-if`: never creates, and may compare another property.
     Update {
+        value: serde_json::Value,
         compare: Option<String>,
     },
     /// `remove-at-if`: as `update-at-if`, with a removal in place of the write.
@@ -5372,9 +5373,24 @@ enum Swap {
 impl Swap {
     fn name(&self) -> &'static str {
         match self {
-            Swap::Set => "set-at-if",
+            Swap::Set { .. } => "set-at-if",
             Swap::Update { .. } => "update-at-if",
             Swap::Remove { .. } => "remove-at-if",
+        }
+    }
+
+    /// The value the swap stores, `None` for a removal.
+    fn value(&self) -> Option<&serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
+        }
+    }
+
+    fn into_value(self) -> Option<serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
         }
     }
 }
@@ -5812,7 +5828,7 @@ impl rest_act::plugin::object::Host for HostState {
         let r = (|| {
             let value = value_in(value).map_err(invoke_error_to_ie)?;
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-            self.swap_at(path, name, value, expected, Swap::Update { compare })
+            self.swap_at(path, name, expected, Swap::Update { value, compare })
         })();
         trap_on_probe_timeout(r)
     }
@@ -5989,7 +6005,7 @@ impl rest_act::plugin::object::Host for HostState {
         let _probe = write_probe_scope(self.wall.deadline);
         let r = (|| {
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-            self.swap_at(path, name, None, expected, Swap::Remove { compare })
+            self.swap_at(path, name, expected, Swap::Remove { compare })
         })();
         trap_on_probe_timeout(r)
     }

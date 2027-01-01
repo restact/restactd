@@ -86,7 +86,7 @@ const BY_PATH: [(&str, Call); 10] = [
     ("update-at", |st, t| st.write_at(t.into(), "destination".into(), json!("w"), PropWrite::Update)),
     ("update-at-if", |st, t| {
         let expected = Some(json!("https://api.example"));
-        st.swap_at(t.into(), "destination".into(), json!("w"), expected, Swap::Update { compare: None })
+        st.swap_at(t.into(), "destination".into(), expected, Swap::Update { value: json!("w"), compare: None })
     }),
     ("remove-at", |st, t| st.remove_at(t.into(), "destination".into()).unwrap()),
     ("remove-at-if", |st, t| {

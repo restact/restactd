@@ -156,7 +156,7 @@ The runner stores each property as text or JSON.
 | a number, boolean, array or object | `json` (via `JSON.stringify`) | the `JSON.parse`d value |
 | `undefined` or `null` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
 
-For `obj.setAtIf` and `obj.updateAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
+For `obj.setAtIf`, `obj.updateAtIf` and `obj.removeAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
 
 The `obj` object has these methods:
 
@@ -167,6 +167,7 @@ The `obj` object has these methods:
 | `obj.delete()`, `obj.deleteAt(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Throws `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path throws `conflict`. See [Authoring verbs](../authoring-verbs.md). |
 | `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
+| `obj.removeAtIf(path, name, expected, compare)` | `removeAt` only if the property `compare` (default `name`) equals `expected` (feature `object-remove-if`). Throws `not-found` for an absent object and `precondition-failed` for a differing value. See [Remove a property](object-data.md#remove-a-property). |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.updateAt(path, name, value)`, `obj.updateAtIf(path, name, value, expected, compare)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Throws `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
