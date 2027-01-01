@@ -207,6 +207,7 @@ each operation against the identity the verb runs as, usually the caller.
 | Read a property of this object | `obj.get(n)` | `obj.get(n)` | `get(n)` |
 | Write a property of this object | `obj.set(n, v)` | `obj.set(n, v)` | `set(n, v)` |
 | Read a property of another object | `obj.getAt(p, n)` | `obj.get_at(p, n)` | `get_at(p, n)` |
+| Read several properties of one object | `obj.getManyAt(p, names)` | `obj.get_many_at(p, names)` | `get_many_at(p, names)` |
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
@@ -226,6 +227,21 @@ each operation against the identity the verb runs as, usually the caller.
 `shape` and `shape_at` examine at most the first 10,000 direct children in path order, readable or not, and list the readable ones among them, so the bound counts children the caller cannot read. Use `query` to see them all.
 
 Reads of an absent or unreadable property return `undefined` (JavaScript), `None` (Python, Rust) and are indistinguishable from each other. A write the caller may not make throws `forbidden`. Only actions may write: a `kind=function` verb that calls a write is refused with `403` and `forbidden-side-effect`.
+
+### Read several properties at once
+
+`getManyAt(path, names)` (Python `get_many_at`, Rust `object::get_many_at`; feature `object-get-many`) reads several properties of one object in one call. Use it instead of one `getAt` for each name. Each name answers as `getAt` would, so a name that is not set, that the caller may not read or that is reserved is left out.
+
+All values that the object itself stores come from one version of it. An inherited or `shared` value is read in the same call and may be of another moment.
+
+One call takes at most 2048 names. More fail with `invalid-input` (`422` for a verb call). Inherited and `shared` values together have a bound of 32 MiB, past which the call fails with `memory-limit`.
+
+```js
+function invoke() {
+  const page = obj.getManyAt(obj.path(), ["title", "status"]);
+  return { title: page.title, status: page.status };
+}
+```
 
 ### Find the object's own path
 
@@ -373,7 +389,7 @@ Like `setAt`, `updateAt` on another object commits at the call. On the verb's ow
 
 ### Delete an object
 
-`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`, except `updateAt` and `updateAtIf`, which answer `not-found`. `shape`, `query` and `query_select` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted; otherwise the delete also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it. Inside the invocation, `get`, `get_at`, `get_many_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`, except `updateAt` and `updateAtIf`, which answer `not-found`. `shape`, `query` and `query_select` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 

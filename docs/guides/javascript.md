@@ -164,6 +164,7 @@ The `obj` object has these methods:
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
+| `obj.getManyAt(path, names)` | Read several properties of one object in one call (feature `object-get-many`). The answer is an object without a prototype, with a key for each name in `names` that `getAt` would give a value for. See [Read several properties at once](object-data.md#read-several-properties-at-once). |
 | `obj.delete()`, `obj.deleteAt(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Throws `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path throws `conflict`. See [Authoring verbs](../authoring-verbs.md). |
 | `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
@@ -188,7 +189,7 @@ function invoke(input) {
 
 ### What a read sees after a write
 
-`obj.get` and `obj.getAt` see writes from the current call. `obj.query`,
+`obj.get`, `obj.getAt` and `obj.getManyAt` see writes from the current call. `obj.query`,
 `obj.querySelect`, `obj.shape` and `obj.shapeAt` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and

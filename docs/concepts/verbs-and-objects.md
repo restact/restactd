@@ -50,6 +50,8 @@ If two routes match at the same level, compare their segments from the left. At 
 
 A verb can read the concrete path of the object it is bound to, so it can address itself without being told its own name. See the `path` function in [`wit/object.wit`](../../wit/object.wit).
 
+A verb can also [read several properties of one object in one call](../guides/object-data.md#read-several-properties-at-once).
+
 > [!TIP]
 > In `curl`, pass `-g` or encode the braces as `%7Bid%7D`, or curl treats `{id}` as a glob.
 

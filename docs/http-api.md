@@ -304,7 +304,7 @@ Boundaries:
   With `RESTACT_CREATION_ALLOW` set, only the accounts it lists may create an object where no governing anchor reaches
   the path: any other caller gets `403` `forbidden`, `creating '<path>' is limited to the accounts the operator allows (RESTACT_CREATION_ALLOW)`, also for a path that holds an object the caller may neither read nor write.
 - **Inherited values are bounded.** When the inherited values and declared defaults the caller may read take more than 32 MiB once parsed, `GET`, `HEAD` and a write that sends `If-Match` (or an `If-None-Match` other than `*`) answer `507` `memory-limit`. A verb bound to the object is not refused: past the bound, each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription firing read an inherited value each time they ask ([Inherited values](guides/object-data.md#inherited-values)).
-- **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /act` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs (a listing, `query` and a subtree subscription also under its `$policy.list`), and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
+- **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-many-at`, `get-bytes-at` and `query`, the `GET /act` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs (a listing, `query` and a subtree subscription also under its `$policy.list`), and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete, publish}` baseline policy (canonical matchers; [`publish`](#who-may-publish-to-a-topic) also takes `code:` entries) with an optional [`list`](concepts/identity-and-authority.md#who-finds-an-object) and `inherit`.
@@ -381,7 +381,7 @@ Boundaries:
   `:verb` invocation and in a verb's `set-at`, `set-at-if`, `update-at`, `update-at-if`, `set-bytes-at`, `remove-at`, `remove-at-if`, `delete-at` and `remove-bytes-at`; the detail
   names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
   stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
-  an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
+  an empty shape, and `get-many-at` an empty list; a compose target over the cap answers `not-found`, and a schedule or subscription
   `target` or `topic` over it is `400 invalid-input` naming the cap. A deploy refuses a route whose
   object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
   cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
@@ -485,7 +485,7 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`, with two exceptions: an
   object the caller may list but not read is `403` `forbidden`, and a governing policy that cannot be resolved is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
-  A verb's `get`, `get-at`, `shape` and `shape-at`, and the load of its bound object before it runs, do the same
+  A verb's `get`, `get-at`, `get-many-at`, `shape` and `shape-at`, and the load of its bound object before it runs, do the same
   for a store fault: the invocation fails `503`, and absent or unreadable still reads as no value.
 - Bytes are deleted once no object references them (see [Binary values and reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
   reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers

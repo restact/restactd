@@ -142,6 +142,7 @@ or slow upstream service, return `unavailable` (503).
 | `object_path() -> &str` | the bound object's path (for accessor verbs) |
 | `get(name) -> Result<Option<String>, InvocationError>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success; a non-string reads as its canonical text. `get_value`/`set_value`/`get_value_at`/`set_value_at` carry `serde_json::Value` (typed values) |
 | `get_at(path, name) -> Result<Option<String>, InvocationError>` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller); `Ok(None)` for absent or unreadable, `unavailable` on a store fault. `get_value_at` is the typed form |
+| `get_many_at(path, &[name]) -> Result<Vec<(String, serde_json::Value)>, InvocationError>` | several properties of one object in one read, a pair for each name `get_value_at` would give a value for, by name; over 2048 names `invalid-input`, inherited and `shared` values too large together `memory-limit` |
 | `delete()` / `delete_at(path)` | delete `this` / another object, authorized as a data-plane `DELETE` (a verb never removes a verb under strict binding) |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |

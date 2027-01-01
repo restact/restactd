@@ -185,6 +185,7 @@ For `obj.set_at_if`, `obj.update_at_if` and `obj.remove_at_if`, `expected` maps 
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
+| `obj.get_many_at(path, names)` | Read several properties of one object in one call (feature `object-get-many`). Returns a `dict` with a key for each name in `names`, a list or tuple, that `get_at` would give a value for. See [Read several properties at once](object-data.md#read-several-properties-at-once). |
 | `obj.delete()`, `obj.delete_at(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Raises `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path raises `conflict`. See [Authoring verbs](../authoring-verbs.md). |
 | `obj.remove_bytes()`, `obj.remove_bytes_at(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.remove_at(path, name)` | Remove a property of the bound object or of another object, checked against the caller like a write. Removing an unset property succeeds. `remove` raises `not-found` when the bound object holds no data, and `remove_at` raises `not-found` when no object is stored at `path`. |
@@ -218,7 +219,7 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ### What a read sees after a write
 
-`obj.get` and `obj.get_at` see writes from the current call. `obj.query`,
+`obj.get`, `obj.get_at` and `obj.get_many_at` see writes from the current call. `obj.query`,
 `obj.query_select`, `obj.shape` and `obj.shape_at` see only committed data. Until a write commits,
 a query still filters and sorts on the old value. New objects don’t appear
 yet, and objects marked for deletion still do. This keeps page order and
