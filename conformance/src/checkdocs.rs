@@ -236,6 +236,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/READ-UNLISTED" Objects "A separate list permission";
     "AUTHZ/LIST-HANDDOWN" Objects "A separate list permission";
     "AUTHZ/LIST-REFUSED-FORMS" Objects "A separate list permission";
+    "AUTHZ/CREATE-RIGHT-ONLY" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-EXACT" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-OWN" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NOT-OTHERS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NO-VERB" Objects "Prefix-inherited object policy";
     "AUTHZ/READ-INHERITED" Objects "Prefix-inherited object policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/PY-OTHER-403" Core "Execution identity";
