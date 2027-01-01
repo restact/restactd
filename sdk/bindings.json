@@ -81,6 +81,11 @@
       "py": "obj.get_at",
       "value_return": true
     },
+    "object.get-many-at": {
+      "js": "obj.getManyAt",
+      "py": "obj.get_many_at",
+      "value_return": true
+    },
     "object.set-at": {
       "js": "obj.setAt",
       "py": "obj.set_at",

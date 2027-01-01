@@ -1159,6 +1159,9 @@ impl Record {
     }
 }
 
+/// Where [`Store::reads_pairs_whole`], [`Store::load_rows`] reads at least this many records as of one moment.
+pub(crate) const ONE_MOMENT_ROWS: usize = 64;
+
 /// What [`Store::load_rows`] is asked to build of each record.
 #[derive(Clone, Copy, Debug)]
 pub enum Want<'a> {

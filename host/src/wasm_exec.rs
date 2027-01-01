@@ -19,7 +19,7 @@
 //! faithful to the frozen §Errors table (Milestone 0).
 
 use crate::store::AttrsExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -162,6 +162,7 @@ wasmtime::component::bindgen!({
         // snapshot: a store fault is an unavailable trap, never "no value" / an empty shape.
         "rest-act:plugin/object.get": trappable,
         "rest-act:plugin/object.get-at": trappable,
+        "rest-act:plugin/object.get-many-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
         // The ancestor-creation probe's deadline ends the frame as a trap, so a guest cannot catch it and
@@ -2194,6 +2195,25 @@ impl ObjData {
 /// A value from the loaded copy, with the shared value read for it (`Some(None)`: absent).
 type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
 
+/// The names of a path that one view judges: the view, whether the call is creating the object, and the names.
+type JudgedView<'n> = (crate::store::Attrs, bool, Vec<&'n str>);
+
+/// The values one attempt of `get-many-at` gave, and the shared values of the verb's own definition it read.
+type ManySeen = (Vec<(String, data::Given)>, Vec<(String, Option<serde_json::Value>)>);
+
+/// The most names one `get-many-at` takes (ADR-0237 D5).
+const MAX_GET_MANY_NAMES: usize = 2048;
+
+/// What a read of several names of the bound object decides once: whether its policy lets the caller read, and the
+/// holder values for the names.
+#[derive(Default)]
+struct BoundRead {
+    admitted: bool,
+    inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// [`LoadedCopy::same`] for the names.
+    looked: std::cell::Cell<bool>,
+}
+
 /// [`Copied`], with what the object's policy said and read.
 #[derive(Default)]
 struct CopiedOf {
@@ -2254,6 +2274,7 @@ impl ObjData {
             compared: &self.compared,
             noted: self.noted,
             bound: Some(self),
+            same: None,
         }
     }
 
@@ -2382,6 +2403,7 @@ impl ForeignBuf {
             compared: &self.compared,
             noted: self.noted,
             bound: None,
+            same: None,
         }
     }
 
@@ -2406,6 +2428,8 @@ struct LoadedCopy<'a> {
     noted: u64,
     /// The bound object, for its swaps and the shared record it loaded.
     bound: Option<&'a ObjData>,
+    /// For a read of several names: set once the stored row was found the same, so it is read for one of them.
+    same: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl LoadedCopy<'_> {
@@ -2471,10 +2495,14 @@ impl LoadedCopy<'_> {
         }
         // A read the object refused keeps a difference it finds, never that all is the same.
         let settles = |now: &Compared| admitted.is_some() || !now.all_same();
-        if self.compared.get().is_none() || (again && !self.differs(ctx, name)) {
+        // Nothing kept and `same` set: this read of several already found the row as the copy has it.
+        let looked = self.compared.get().is_none() && self.same.is_some_and(std::cell::Cell::get);
+        if !looked && (self.compared.get().is_none() || (again && !self.differs(ctx, name))) {
             let now = ctx.compare_stored(self.path, self.row, row)?;
             if settles(&now) {
                 Compared::keep(self.compared, now);
+            } else if let Some(same) = self.same {
+                same.set(true);
             }
         }
         if let Some(d) = shared_copy {
@@ -4722,6 +4750,16 @@ impl HostState {
     }
 
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.get_value_in(name, None)
+    }
+
+    /// [`get_value`](Self::get_value), where a read of several names has already asked the object's policy and
+    /// walked its ancestors.
+    fn get_value_in(
+        &mut self,
+        name: String,
+        several: Option<&BoundRead>,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
             return Ok(None);
@@ -4734,10 +4772,18 @@ impl HostState {
         if from_store {
             return self.get_from_store(&name);
         }
-        let CopiedOf { found, seen, admitted, row } = self.copy_value(&name, true)?;
+        let CopiedOf { found, seen, admitted, row } = match several {
+            None => self.copy_value(&name, true)?,
+            Some(read) if read.admitted => self.read_copy(&name, Some(&read.inherited), None)?,
+            Some(_) => CopiedOf::default(),
+        };
         let admitted = admitted.then_some(&self.principal);
         let stands = match &self.data {
-            Some(d) => d.copy().answers(&self.ctx, &name, None, seen.is_some(), admitted, row)?,
+            Some(d) => {
+                let mut copy = d.copy();
+                copy.same = several.map(|read| &read.looked);
+                copy.answers(&self.ctx, &name, None, seen.is_some(), admitted, row)?
+            }
             None => true,
         };
         if !stands {
@@ -4842,6 +4888,18 @@ impl HostState {
                 }
             }
         }
+        self.read_copy(name, (!unkept.is_empty()).then_some(&unkept), row)
+    }
+
+    /// What the frame's copy gives for `name`, with the shared value read for it, once the object's policy let the
+    /// caller read. `inherited` stands for the frame's kept holder values where given. `row` is passed on unless
+    /// something was read after it.
+    fn read_copy(
+        &mut self,
+        name: &str,
+        inherited: Option<&BTreeMap<String, (String, serde_json::Value)>>,
+        mut row: Option<std::io::Result<crate::store::Attrs>>,
+    ) -> std::result::Result<CopiedOf, InvokeError> {
         let mut seen: Option<Option<serde_json::Value>> = None;
         let mut read = |this: &Self| {
             let d = this.data.as_ref()?;
@@ -4849,7 +4907,7 @@ impl HostState {
                 &d.object_path,
                 &d.instance_attrs,
                 &d.shared_attrs,
-                if unkept.is_empty() { &d.inherited } else { &unkept },
+                inherited.unwrap_or(&d.inherited),
                 &d.def_path,
                 &this.principal,
                 name,
@@ -4869,6 +4927,73 @@ impl HostState {
             found = read(self);
         }
         Ok(CopiedOf { found, seen, admitted: true, row })
+    }
+
+    /// The object's policy decision and the holder values for `names` of the bound object, asked once for them all
+    /// (ADR-0237 D8) and kept for later gets as `get` keeps them.
+    fn resolve_bound(&mut self, names: &[&str]) -> std::result::Result<BoundRead, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(BoundRead::default()) };
+        let unresolved = |name: &&&str| {
+            let name: &str = name;
+            !d.instance_attrs.contains_key(name) && !d.inherited.contains_key(name) && !d.inherit_checked.contains(name)
+        };
+        let rules: Vec<PropertyRule> = names
+            .iter()
+            .filter(|name| !d.instance_attrs.is_empty() && unresolved(name))
+            .filter_map(|name| self.ctx.registry.resolve_property(&d.object_path, name))
+            .filter(PropertyRule::inherits)
+            .collect();
+        let wanted: Vec<&PropertyRule> = rules.iter().collect();
+        let found = self.ctx.bound_read_inherited(
+            &d.object_path,
+            &d.instance_attrs,
+            &self.principal,
+            d.pending_create,
+            &wanted,
+            d.held(),
+            self.wall.deadline,
+        )?;
+        let Some(found) = found else { return Ok(BoundRead::default()) };
+        let kept = names.iter().filter_map(|name| d.inherited.get(*name).map(|v| (name.to_string(), v.clone())));
+        let mut inherited: BTreeMap<_, _> = kept.collect();
+        // A frame on lent authority remembers none (ADR-0112).
+        if let Some(d) = self.data.as_mut().filter(|_| !self.lent) {
+            for rule in &rules {
+                let value = found.get(rule.name());
+                if value.is_none_or(|v| d.keep_inherited(rule.name().to_string(), v.clone()).is_ok()) {
+                    d.inherit_checked.insert(rule.name().to_string());
+                }
+            }
+        }
+        inherited.extend(found);
+        Ok(BoundRead { admitted: true, inherited, ..BoundRead::default() })
+    }
+
+    /// The names of the bound object that `get` answers, each as it does. Their counted values are bounded as they
+    /// are collected.
+    fn get_many_bound(
+        &mut self,
+        path: &str,
+        names: &[&str],
+        given: &mut BTreeMap<String, data::Given>,
+    ) -> std::result::Result<(), InvokeError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let read = self.resolve_bound(names)?;
+        let mut counted = data::Counted::default();
+        for &name in names {
+            if self.wall.deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                return Err(InvokeError::Timeout);
+            }
+            let Some(value) = self.get_value_in(name.to_string(), Some(&read))? else { continue };
+            let shared = self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+            let stored_here = self.data.as_ref().is_some_and(|d| d.instance_attrs.contains_key(name));
+            let value = data::Given { value, counted: shared || !stored_here };
+            counted.add(&value)?;
+            given.insert(name.to_string(), value);
+        }
+        Ok(())
     }
 
     fn set_value(
@@ -5117,51 +5242,200 @@ impl HostState {
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
         let until = self.wall.deadline;
-        let view = |row: crate::store::Attrs| self.judged_view(path, name, row, own_get);
+        // One name has one view.
+        let view = |row: crate::store::Attrs| {
+            let view = self.judged_views(path, &[name], row, own_get)?.pop();
+            Ok(view.map(|(attrs, creating, _)| (attrs, creating)).unwrap_or_default())
+        };
         let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn, until, view)?;
         Ok((found, seen))
     }
 
-    /// What a value of `path` read from the store is judged by: the stored `row` with this call's own writes of
+    /// What the values of `path` read from the store are judged by: the stored `row` with this call's own writes of
     /// that object on it, where `row` would still accept them, and whether the call is still creating it
-    /// (ADR-0080).
-    fn judged_view(
+    /// (ADR-0080). Each view comes with the `names` it judges.
+    fn judged_views<'n>(
         &self,
         path: &str,
-        name: &str,
+        names: &[&'n str],
         row: crate::store::Attrs,
         own_get: bool,
-    ) -> std::result::Result<(crate::store::Attrs, bool), InvokeError> {
-        let Some(d) = self.data.as_ref() else { return Ok((row, false)) };
+    ) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError> {
+        let all = |view: crate::store::Attrs, creating: bool| Ok(vec![(view, creating, names.to_vec())]);
+        let Some(d) = self.data.as_ref() else { return all(row, false) };
         let own = SharedRecord::of(&d.def_path);
         let (writes, creating, updated, atomic) = if d.object_path == path {
             // A deleted object is judged as the call holds it while the store has what the call copied.
             if d.deleted && Compared::of(&d.stored_instance, &row).all_same() {
-                return Ok((d.instance_attrs.clone(), d.pending_create));
+                return all(d.instance_attrs.clone(), d.pending_create);
             }
             let creating = d.pending_create && row.is_empty();
             // `get-at` of the bound path reads the stored object, once there is one (ADR-0080).
             if d.deleted || !(own_get || creating) {
-                return Ok((row, false));
+                return all(row, false);
             }
             (OwnWrites::bound(d, &own), creating, d.updated.contains(path), self.atomic())
         } else if let Some(buf) = d.foreign.get(path) {
             let writes = OwnWrites { path, wrote: &buf.wrote, values: &buf.attrs, shared: None };
             (writes, buf.pending_create && row.is_empty(), d.updated.contains(path), true)
         } else {
-            return Ok((row, false));
+            return all(row, false);
         };
         if writes.wrote.is_empty() {
-            return Ok((row, creating));
+            return all(row, creating);
         }
-        let rule = self.ctx.registry.resolve_property(path, name);
-        let rules: Vec<&PropertyRule> = rule.iter().collect();
         // Nothing to judge a creator by but what the call wrote.
-        if !creating && !reads_by_written(&rules, &row, writes.wrote) {
-            return Ok((row, false));
+        let (written, mut plain): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(|name| {
+            let rule = self.ctx.registry.resolve_property(path, name);
+            let rules: Vec<&PropertyRule> = rule.iter().collect();
+            creating || reads_by_written(&rules, &row, writes.wrote)
+        });
+        let mut views = Vec::new();
+        if !written.is_empty() {
+            match accepted_view(&self.ctx, &self.principal, &writes, updated, &row, atomic)? {
+                Some(view) => views.push((view, creating, written)),
+                None => plain.extend(written),
+            }
         }
-        let view = accepted_view(&self.ctx, &self.principal, &writes, updated, &row, atomic)?;
-        Ok((view.unwrap_or(row), creating))
+        if !plain.is_empty() {
+            views.push((row, creating, plain));
+        }
+        Ok(views)
+    }
+
+    /// `get-many-at` (ADR-0237): each of `names` that `get-at` of `path` would give a value for, with it, in byte
+    /// order.
+    fn get_many_at_values(
+        &mut self,
+        path: String,
+        names: Vec<String>,
+    ) -> std::result::Result<Vec<(String, serde_json::Value)>, InvokeError> {
+        if !self.effective.data {
+            return Ok(Vec::new());
+        }
+        // Counted as given (ADR-0237 D5).
+        if names.len() > MAX_GET_MANY_NAMES {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: format!("get-many-at takes at most {MAX_GET_MANY_NAMES} names"),
+            });
+        }
+        // Byte order, each name once.
+        let names: BTreeSet<String> = names.into_iter().filter(|name| !is_reserved_property(name)).collect();
+        if names.is_empty() || !is_addressable_object_path(&path) || self.path_closed(&path) {
+            return Ok(Vec::new());
+        }
+        let mut given = BTreeMap::new();
+        let mut stored: Vec<&str> = Vec::new();
+        if self.data.as_ref().is_some_and(|d| d.object_path == path) {
+            let mut absent = None;
+            let mut buffered = Vec::new();
+            for name in &names {
+                match self.bound_get_answers(&path, name, &mut absent)? {
+                    true => buffered.push(name.as_str()),
+                    false => stored.push(name),
+                }
+            }
+            self.get_many_bound(&path, &buffered, &mut given)?;
+        } else {
+            stored = names.iter().map(String::as_str).collect();
+        }
+        if !stored.is_empty() {
+            let registry = self.ctx.registry.clone();
+            let (found, seen) = settle_read(&registry, |turn| self.get_many_seen(&path, &stored, turn))?;
+            for (name, value) in seen {
+                self.note_seen(&name, Some(value));
+            }
+            given.extend(found);
+        }
+        data::check_counted(given.values())?;
+        Ok(given.into_iter().map(|(name, g)| (name, g.value)).collect())
+    }
+
+    /// [`get_at_seen`](Self::get_at_seen) for several names, as one attempt under the caller's `turn`.
+    fn get_many_seen(&self, path: &str, names: &[&str], turn: &Turn<'_>) -> std::result::Result<ManySeen, InvokeError> {
+        let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
+        let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
+        let until = self.wall.deadline;
+        let mut given = Vec::new();
+        let mut stored = names.to_vec();
+        // As in `get_at_seen`: an instance name of a buffered path reads through the buffer.
+        if let Some(buf) = held.foreign.get(path) {
+            let shared = |name: &&str| self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+            let (from_store, buffered): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(shared);
+            stored = from_store;
+            if !buffered.is_empty() {
+                let pending = buf.pending_create;
+                let rules = self.ctx.rules_of(path, &buffered);
+                let found = self.ctx.object_get_many_in(
+                    path,
+                    &buffered,
+                    &rules,
+                    &self.principal,
+                    &buf.attrs,
+                    pending,
+                    held,
+                    data::Shared::Records(&[]),
+                    &mut |_, _, _| (),
+                    until,
+                );
+                buffered.iter().for_each(|name| turn.check_read(path, name));
+                let (mut answering, mut gate, mut absent) = (Vec::new(), None, None);
+                let looked = std::cell::Cell::new(false);
+                for (place, name) in buffered.iter().enumerate() {
+                    // A written name answers from the buffer whatever is stored, so nothing is asked for it.
+                    let mut admitted = !buf.wrote.contains(*name) && buf.compared.get().is_none();
+                    if admitted && !found.as_ref().is_ok_and(|f| f.get(place).is_some_and(Option::is_some)) {
+                        admitted = match gate {
+                            Some(gate) => gate,
+                            None => {
+                                let judged = data::as_created(&buf.attrs, pending.then(|| self.principal.label()));
+                                *gate.insert(self.ctx.object_read_allowed_checked(path, &judged, &self.principal)?)
+                            }
+                        };
+                    }
+                    let admitted = admitted.then_some(&self.principal);
+                    // Judged first, then asked. A held creation with nothing stored there answers all the same.
+                    let mut copy = buf.copy(path);
+                    copy.same = Some(&looked);
+                    let mut answers = copy.answers(&self.ctx, name, None, false, admitted, None)?;
+                    if !answers && pending {
+                        answers = match absent {
+                            Some(absent) => absent,
+                            None => *absent.insert(self.ctx.is_absent(path)?),
+                        };
+                    }
+                    if answers {
+                        answering.push(place);
+                    } else {
+                        stored.push(name);
+                    }
+                }
+                if !answering.is_empty() {
+                    let mut found = found?;
+                    for place in answering {
+                        if let (Some(name), Some(value)) =
+                            (buffered.get(place), found.get_mut(place).and_then(Option::take))
+                        {
+                            given.push((name.to_string(), value));
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen = Vec::new();
+        if !stored.is_empty() {
+            let mut note = |name: &str, home: &str, value: Option<&serde_json::Value>| {
+                if home == own {
+                    seen.push((name.to_string(), value.cloned()));
+                }
+            };
+            let views = |row: crate::store::Attrs| self.judged_views(path, &stored, row, false);
+            let found =
+                self.ctx.object_get_many_noted(path, &stored, &self.principal, held, &mut note, turn, until, views)?;
+            given.extend(found.into_iter().map(|(name, value)| (name.to_string(), value)));
+        }
+        Ok((given, seen))
     }
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
@@ -5175,16 +5449,35 @@ impl HostState {
         path: &str,
         name: String,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        let rule = self.ctx.registry.resolve_property(path, &name);
-        if d.wrote_as_kept(&name, rule.as_ref()) {
-            return self.get_value(name);
+        if self.data.is_none() {
+            return Ok(None);
         }
-        let shared = rule.is_some_and(|r| r.is_shared());
-        if !shared && d.pending_create && self.ctx.is_absent(path)? {
+        if self.bound_get_answers(path, &name, &mut None)? {
             return self.get_value(name);
         }
         self.get_at_noted(path, &name)
+    }
+
+    /// Whether `get-at` of the bound path answers `name` as `get` does, not from a fresh store read. `absent` keeps
+    /// the one look at whether the object is stored.
+    fn bound_get_answers(
+        &self,
+        path: &str,
+        name: &str,
+        absent: &mut Option<bool>,
+    ) -> std::result::Result<bool, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(false) };
+        let rule = self.ctx.registry.resolve_property(path, name);
+        if d.wrote_as_kept(name, rule.as_ref()) {
+            return Ok(true);
+        }
+        if rule.is_some_and(|r| r.is_shared()) || !d.pending_create {
+            return Ok(false);
+        }
+        Ok(match *absent {
+            Some(absent) => absent,
+            None => *absent.insert(self.ctx.is_absent(path)?),
+        })
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
@@ -6272,6 +6565,13 @@ impl rest_act::plugin::object::Host for HostState {
         let path = strip_leading_slash(path);
         let v = self.get_at_value(path, name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(v.map(|v| value_out(&v)))
+    }
+
+    fn get_many_at(&mut self, path: String, names: Vec<String>) -> wasmtime::Result<Vec<(String, PropertyValue)>> {
+        let given = self
+            .get_many_at_values(strip_leading_slash(path), names)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(given.into_iter().map(|(name, value)| (name, value_out(&value))).collect())
     }
 
     fn set_at(
@@ -12126,6 +12426,9 @@ pub(crate) mod http_commit_tests;
 
 #[cfg(test)]
 mod read_your_writes_tests;
+
+#[cfg(test)]
+mod get_many_at_tests;
 
 #[cfg(test)]
 mod http_probe;

@@ -116,6 +116,13 @@ class Obj:
         """Read a property of another object. Returns None if it is absent or not readable."""
         ...
 
+    def get_many_at(self, path: str, names: Union[list[str], tuple[str, ...]]) -> dict[str, PropertyValue]:
+        """Read several properties of one object in one call: a dict with a key for each name `get_at` would give
+        a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the
+        call with `invalid-input`, and values that are too large together end it with `memory-limit`, so ask for
+        the names you need. Needs the `object-get-many` feature."""
+        ...
+
     def get_bytes(self) -> Optional[BinaryValue]:
         """Read the bound object's binary value, or None when it has none. Raises if it is over the script read limit; read it from a compiled verb."""
         ...

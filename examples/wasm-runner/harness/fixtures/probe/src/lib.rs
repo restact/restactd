@@ -112,6 +112,12 @@ impl Guest for Probe {
             "obj-get" => opt(object::get(a), pv),
             "obj-set" => return unit(object::set(a, &PropertyValue::Text(bc))),
             "obj-get-at" => opt(object::get_at(a, b), pv),
+            // `obj-get-many-at <path> <name,name|->`, `-` asks for nothing.
+            "obj-get-many-at" => {
+                let names: Vec<String> = b.split(',').filter(|n| *n != "-").map(String::from).collect();
+                let pairs = object::get_many_at(a, &names);
+                pairs.iter().map(|(n, v)| format!("{n}={}", pv(v))).collect::<Vec<_>>().join(";")
+            }
             "obj-set-at" => return unit(object::set_at(a, b, &PropertyValue::Text(c.into()))),
             // `obj-set-at-if <path> <name> <expected|-> <value>`
             "obj-set-at-if" => {

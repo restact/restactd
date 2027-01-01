@@ -483,6 +483,7 @@ cas_and_self_path_matrix() {
   fi
 
   update_matrix "$p"
+  get_many_matrix "$p"
 }
 
 # ---- Group 2: Atomic-invocation on open host (ADR-0046) -----------------------------------------
@@ -543,6 +544,7 @@ atomic_open_matrix() {
 
   composed_commit_matrix "$p"
   update_atomic_matrix "$p"
+  get_many_matrix "$p"
 }
 
 # ---- Writes that never create (feature object-update): obj.updateAt/updateAtIf, obj.update_at/update_at_if ------
@@ -641,6 +643,76 @@ update_cells() {
     body "[$p] py the keyword call wrote the name" '"k":"kw"' "$B/act/$r"
     upd_is "[$p] py a stale keyword call is precondition-failed" precondition-failed py kw "$r" k ',"value":"x","expected":"nope"'
   fi
+}
+
+# ---- Several properties in one read (feature object-get-many, ADR-0237) ----------------------------------------
+# The verb answers whether the read equals get-at name by name, the names it gave and the value of k. "write" makes
+# three writes first, "repeat" asks for k that many times, and "share" sets the definition's shared value.
+GMA_JS='function invoke(i){ var a=JSON.parse(i), one=[], names=a.names, n;
+  if (a.share) { obj.set("sh",a.share); return "shared"; }
+  if (a.write) { obj.setAt(a.path,"k","new"); obj.setAt(a.path,"added","1"); obj.removeAt(a.path,"gone"); }
+  if (a.repeat) { names=[]; for (n=0;n<a.repeat;n++) names.push("k"); }
+  else names.filter(function(n,i){ return names.indexOf(n)===i; }).sort().forEach(function(n){ var v=obj.getAt(a.path,n); if(v!==null&&v!==undefined) one.push([n,v]); });
+  var many=obj.getManyAt(a.path,names), keys=Object.keys(many);
+  var same=a.repeat?"-":JSON.stringify(one)===JSON.stringify(keys.map(function(n){return [n,many[n]];}))?"same":"differs";
+  return same+" ["+keys.join(",")+"] k="+many.k; }'
+GMA_PY='import json
+def invoke(i):
+    a = json.loads(i)
+    names = a.get("names")
+    if a.get("share"):
+        obj.set("sh", a["share"])
+        return "shared"
+    if a.get("write"):
+        obj.set_at(a["path"], "k", "new")
+        obj.set_at(a["path"], "added", "1")
+        obj.remove_at(a["path"], "gone")
+    one = {}
+    if a.get("repeat"):
+        names = ["k"] * a["repeat"]
+    else:
+        for n in names:
+            v = obj.get_at(a["path"], n)
+            if v is not None:
+                one[n] = v
+    many = obj.get_many_at(a["path"], names)
+    same = "-" if a.get("repeat") else ("same" if many == one else "differs")
+    return same + " [" + ",".join(list(many)) + "] k=" + str(many.get("k", "undefined"))'
+GMA_PROPS='[{"name":"inh","inherit":true,"acl":{"read":["public"],"write":["public"]}},{"name":"sh","scope":"shared","acl":{"read":["public"],"write":["public"]}},{"name":"dflt","inherit":true,"default":"d","acl":{"read":["public"],"write":["public"]}},{"name":"hid","acl":{"read":["sub:nobody"],"write":["public"]}}]'
+GMA_ALL='"names":["sh","inh","k","dflt","hid","gone","$owner","nosuch","added","k"]'
+
+# gma_is DESC WANT LANG PATH MEMBERS [VERB]: the verb's whole answer.
+gma_is() { exact "$1" "$2" -X POST --data "{\"path\":\"$4\",$5}" "$B/act/gma$3:${6:-run}"; }
+
+get_many_cells() {
+  local p="$1" lang="$2" g="gma$2" t=text/javascript src="$GMA_JS" r
+  [ "$lang" = py ] && { t=text/x-python; src="$GMA_PY"; }
+  r="$g/rec"
+  code "[$p] deploy $g:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:run&kind=action&lang=$t&$WALL"
+  code "[$p] $lang: declare the properties" 204 -X PUT -H "$JA" -d "{\"dataProperties\":$GMA_PROPS}" "$B/act/$g:run/props"
+  code "[$p] $lang: seed the holder of the inherited value" 201 -X PUT -H "$JA" --data '{"inh":"up"}' "$B/act/$g"
+  code "[$p] $lang: seed the record" 201 -X PUT -H "$JA" --data '{"k":"old","gone":"g","hid":"h"}' "$B/act/$r"
+  gma_is "[$p] $lang: set the shared value" shared "$lang" "$r" '"share":"s"'
+  gma_is "[$p] $lang the read equals get-at: stored, inherited, shared and default values, each name once" 'same [dflt,gone,inh,k,sh] k=old' "$lang" "$r" "$GMA_ALL"
+  gma_is "[$p] $lang a hidden, a reserved and an unset name are left out" 'same [] k=undefined' "$lang" "$r" '"names":["hid","$owner","nosuch"]'
+  gma_is "[$p] $lang no names, no values" 'same [] k=undefined' "$lang" "$r" '"names":[]'
+  gma_is "[$p] $lang it shows the verb's own writes as get-at does" 'same [added,dflt,inh,k,sh] k=new' "$lang" "$r" "\"write\":true,$GMA_ALL"
+  code "[$p] $lang: seed a hidden object" 201 -X PUT -H "$JA" --data '{"k":"old","$policy":{"read":["sub:nobody"],"write":["sub:nobody"]}}' "$B/act/$g/locked"
+  code "[$p] $lang: control, the hidden object cannot be read" 404 "$B/act/$g/locked"
+  gma_is "[$p] $lang a hidden object answers nothing" 'same [] k=undefined' "$lang" "$g/locked" '"names":["k","nosuch"]'
+  gma_is "[$p] $lang an absent object answers the same" 'same [] k=undefined' "$lang" "$g/absent" '"names":["k","nosuch"]'
+  gma_is "[$p] $lang 2048 names are read" '- [k] k=new' "$lang" "$r" '"repeat":2048'
+  rw_call "[$p] $lang 2049 names end the call" 400 invalid-input -X POST --data "{\"path\":\"$r\",\"repeat\":2049}" "$B/act/$g:run"
+  code "[$p] deploy $g:nogrant (object=deny)" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:nogrant&kind=action&lang=$t&object=deny&$WALL"
+  gma_is "[$p] $lang object=deny reads nothing" 'same [] k=undefined' "$lang" "$r" '"names":["k"]' nogrant
+}
+
+get_many_matrix() {
+  local p="$1"
+  say "[$p] several properties in one read (feature object-get-many)"
+  body "[$p] discovery advertises object-get-many" '"object-get-many"' "$B/.well-known/restact"
+  need_js "[$p] get-many-at from JS" && get_many_cells "$p" js
+  if [ "$HAVE_PY" = 1 ]; then get_many_cells "$p" py; else skip "[$p] get_many_at from Python: runner not built"; fi
 }
 
 # ---- A removal that compares first (feature object-remove-if): a lease is taken, held and released ----------

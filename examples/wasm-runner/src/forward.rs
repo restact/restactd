@@ -104,6 +104,9 @@ impl object::Host for ForwardHost {
     fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<object::PropertyValue>> {
         Ok(o_object::get_at(&path, &name).map(value_in))
     }
+    fn get_many_at(&mut self, path: String, names: Vec<String>) -> wasmtime::Result<Vec<(String, object::PropertyValue)>> {
+        Ok(o_object::get_many_at(&path, &names).into_iter().map(|(n, v)| (n, value_in(v))).collect())
+    }
     fn set_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Reply<()> {
         self.reply(o_object::set_at(&path, &name, &value_out(value)))
     }

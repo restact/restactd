@@ -160,6 +160,8 @@ interface RestactObj {
   get(name: string): RestactValue | undefined;
   /** Read a property of another object. Returns undefined if it is absent or not readable. */
   getAt(path: string, name: string): RestactValue | undefined;
+  /** Read several properties of one object in one call: an object without a prototype, with a property for each name `getAt` would give a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the call with invalid-input, and values that are too large together end it with memory-limit, so ask for the names you need. Needs the object-get-many feature. */
+  getManyAt(path: string, names: string[]): { [name: string]: RestactValue | undefined };
   /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
   getBytes(): RestactBinaryValue | undefined;
   /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */

@@ -31,6 +31,13 @@ macro_rules! trap_interfaces {
             fn get_at(&mut self, _: String, _: String) -> wasmtime::Result<Option<object::PropertyValue>> {
                 $crate::stub_host::never()
             }
+            fn get_many_at(
+                &mut self,
+                _: String,
+                _: Vec<String>,
+            ) -> wasmtime::Result<Vec<(String, object::PropertyValue)>> {
+                $crate::stub_host::never()
+            }
             fn set_at(&mut self, _: String, _: String, _: object::PropertyValue) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }

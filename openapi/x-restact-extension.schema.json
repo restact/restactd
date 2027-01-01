@@ -71,6 +71,7 @@
         "property-defaults",
         "object-data-access",
         "object-data-read",
+        "object-get-many",
         "object-listing",
         "object-query",
         "object-listing-prefix",

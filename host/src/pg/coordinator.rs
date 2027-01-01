@@ -19,6 +19,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::coordinator::{Claim, Coordinator, LockStripes};
 use crate::store::RegistrationRecord;
@@ -221,6 +222,21 @@ impl PgCoordinator {
         shared: &[&str],
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
     ) -> Result<(), InvokeError> {
+        if self.hold_within(exclusive, shared, self.backend.op_timeout(), body)? {
+            return Ok(());
+        }
+        Err(lock_timed_out())
+    }
+
+    /// `body` under the locks of [`hold_advisory_locks`](Self::hold_advisory_locks). `false`: they were not held
+    /// within `wait`, and `body` did not run.
+    fn hold_within(
+        &self,
+        exclusive: &[&str],
+        shared: &[&str],
+        wait: Duration,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
         // Sorted + deduped: the deadlock-free acquisition order. Exclusive (`false`) sorts first, so
         // a key in both lists is taken once, exclusively, and never upgraded.
         let mut sorted: Vec<(String, bool)> = exclusive
@@ -265,18 +281,13 @@ impl PgCoordinator {
             let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
         });
 
-        // Block the calling (blocking-pool) thread until the locks are held, BOUNDED by
-        // op_timeout (review SEC-H2/P-H5): unlike every other PG call this acquire does
-        // not flow through `PgBackend::block`, so without this a contended advisory lock
-        // with `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` (no server-side bound) could pin a
-        // blocking-pool thread forever. On timeout we return + drop `release_tx`, so the
-        // holder task unlocks and returns its connection if/when its acquire completes.
-        match locked_rx.recv_timeout(self.backend.op_timeout()) {
+        // The wait is bounded here, not by `PgBackend::block`, which this acquire does not go through: with no
+        // statement timeout a contended lock could hold a blocking-pool thread for good. Giving up drops
+        // `release_tx`, so the holder unlocks and returns its connection once its acquire ends.
+        match locked_rx.recv_timeout(wait) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}"))),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Err(InvokeError::Trap("advisory lock acquire timed out".into()))
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(InvokeError::Trap("advisory lock holder task died".into()))
             }
@@ -285,8 +296,12 @@ impl PgCoordinator {
         // connections), then signal release.
         let result = body();
         let _ = release_tx.send(());
-        result
+        result.map(|()| true)
     }
+}
+
+fn lock_timed_out() -> InvokeError {
+    InvokeError::Trap("advisory lock acquire timed out".into())
 }
 
 impl Coordinator for PgCoordinator {
@@ -309,6 +324,24 @@ impl Coordinator for PgCoordinator {
 
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.hold_advisory_locks(keys, &[], body)
+    }
+
+    /// Reads under the lock, and waits for it no longer than `until` or the operation bound.
+    fn read_settled(
+        &self,
+        key: &str,
+        until: Option<Instant>,
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<bool, InvokeError> {
+        let bound = self.backend.op_timeout();
+        let wait = until.map_or(bound, |at| bound.min(at.saturating_duration_since(Instant::now())));
+        if self.hold_within(&[key], &[], wait, body)? {
+            return Ok(true);
+        }
+        match until {
+            Some(at) if Instant::now() >= at => Ok(false),
+            _ => Err(lock_timed_out()),
+        }
     }
 
     fn with_locks_shared(

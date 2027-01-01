@@ -40,7 +40,8 @@
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
 //!     back as `cursor=`);
 //!     `obj.query_select(prefix, properties, order_by=None, ...)` → the same page with only the
-//!     named properties of each row.
+//!     named properties of each row;
+//!     `obj.get_many_at(path, names)` → a dict of the properties `get_at` would give a value for.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
@@ -863,11 +864,39 @@ const PROPERTY_NAMES_READ_MAX: usize = 1025;
 /// `query_select`'s `properties`: a list or tuple of str, which may be empty.
 fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
     let bad = || "`properties` must be a list or tuple of str".to_string();
+    str_list(v, PROPERTY_NAMES_READ_MAX).ok_or_else(bad)
+}
+
+/// A list or tuple of str, of which at most `max` are read.
+fn str_list(v: ObjectRef<'_>, max: usize) -> Option<Vec<String>> {
     if !matches!(unstable::node(v), MontyNode::List(_) | MontyNode::Tuple(_)) {
-        return Err(bad());
+        return None;
     }
-    let items = v.items().ok_or_else(bad)?;
-    items.into_iter().take(PROPERTY_NAMES_READ_MAX).map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
+    v.items()?.into_iter().take(max).map(|i| i.as_str().map(str::to_string)).collect()
+}
+
+/// One past the host's limit on `get_many_at`'s names, as `PROPERTY_NAMES_READ_MAX` is for `query_select`.
+const GET_MANY_NAMES_READ_MAX: usize = 2049;
+
+/// `obj.get_many_at(path, names)`: a dict with one key for each pair the host answers, in its order.
+fn get_many_at_call(args: &CallArgs) -> ExtFunctionResult {
+    let read = || -> Result<_, String> {
+        check_names("get_many_at", args, &["path", "names"])?;
+        let path = required_str(args, 0, "path")?;
+        let names = arg_or_kw(args, 1, "names")?.ok_or("`names` is required")?;
+        let names = str_list(names, GET_MANY_NAMES_READ_MAX).ok_or("`names` must be a list or tuple of str")?;
+        Ok((path, names))
+    };
+    match read() {
+        Ok((path, names)) => conv_result(
+            object::get_many_at(&path, &names)
+                .into_iter()
+                .map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o)))
+                .collect::<Result<Vec<_>, _>>()
+                .map(MontyObject::dict),
+        ),
+        Err(m) => invalid_input(m),
+    }
 }
 
 /// `query`'s arguments with `prefix` and `properties` required. A `prefix` of `None` is the whole store, as in `query`.
@@ -1129,6 +1158,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| {
             conv_result(opt_pv_to_obj(object::get_at(&p, &n)))
         }),
+        // obj.get_many_at(...): several properties of one object in one call (feature object-get-many).
+        "get_many_at" if on(OBJ_INSTANCE) => get_many_at_call(args),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p)))
@@ -2063,6 +2094,7 @@ mod tests {
             "get_at",
             "get_bytes",
             "get_bytes_at",
+            "get_many_at",
             "groups",
             "header",
             "invoker",
@@ -2127,6 +2159,7 @@ mod tests {
             ("get_at", "on(OBJ_INSTANCE)"),
             ("get_bytes", "on(OBJ_INSTANCE)"),
             ("get_bytes_at", "on(OBJ_INSTANCE)"),
+            ("get_many_at", "on(OBJ_INSTANCE)"),
             ("groups", "on(CALLER_INSTANCE)"),
             ("header", "on(REQUEST_INSTANCE)"),
             ("invoker", "on(CALLER_INSTANCE)"),
@@ -2185,6 +2218,7 @@ mod tests {
             "def update_at(",
             "def update_at_if",
             "def remove_at_if",
+            "def get_many_at",
             "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
@@ -2781,6 +2815,113 @@ mod tests {
         }
     }
 
+    /// `obj.get_many_at` hands the host the path and every name as given, repeats included.
+    #[test]
+    fn get_many_at_passes_the_path_and_the_names() {
+        let want = |names: &str| vec![call("object::get_many_at", &["p", names])];
+        for (src, names) in [
+            ("obj.get_many_at('p', ['b', 'a', 'b'])", r#"["b", "a", "b"]"#),
+            ("obj.get_many_at('p', ('b', 'a'))", r#"["b", "a"]"#),
+            ("obj.get_many_at(names=['a'], path='p')", r#"["a"]"#),
+            ("obj.get_many_at('p', names=['__proto__'])", r#"["__proto__"]"#),
+        ] {
+            take_calls();
+            let script = format!("def invoke(i):\n    {src}\n    return 'ok'\n");
+            run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            assert_eq!(take_calls(), want(names), "{src}");
+        }
+    }
+
+    /// The answer is a `dict` with one key per pair, in the host's order, whatever the names are.
+    #[test]
+    fn get_many_at_returns_a_dict() {
+        use super::object::PropertyValue::{Json, Text};
+        use super::test_host::set_many;
+        set_many(vec![
+            ("b".into(), Text("2".into())),
+            ("__proto__".into(), Json(r#"{"a":1}"#.into())),
+            ("constructor".into(), Text("c".into())),
+        ]);
+        let out = run(
+            b"def invoke(i):\n    d = obj.get_many_at('p', ['x'])\n    return [type(d) is dict, list(d), d['b'], d['__proto__']['a'], d['constructor']]\n",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"[true,["b","__proto__","constructor"],"2",1,"c"]"#);
+        set_many(Vec::new());
+        let out = run(b"def invoke(i):\n    return obj.get_many_at('p', [])\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "{}");
+    }
+
+    /// A `json` value the runner cannot parse is `invalid-input`, as from `get_at`.
+    #[test]
+    fn get_many_at_refuses_an_unparsable_json_value() {
+        use super::test_host::set_many;
+        set_many(vec![("k".into(), super::object::PropertyValue::Json("not json".into()))]);
+        let e = run(b"def invoke(i):\n    return obj.get_many_at('p', ['k'])\n", b"").expect_err("converted");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        set_many(Vec::new());
+    }
+
+    /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a str.
+    #[test]
+    fn get_many_at_reads_at_most_one_name_past_the_host_limit() {
+        let passed = |names: &str| {
+            take_calls();
+            let src = format!("def invoke(i):\n    obj.get_many_at('p', {names})\n    return 'ok'\n");
+            let result = run(src.as_bytes(), b"").map(|_| ());
+            (result, take_calls())
+        };
+        let want = |names: Vec<String>| vec![call("object::get_many_at", &["p", &format!("{names:?}")])];
+        for (n, read) in [(2048, 2048), (2049, 2049), (5000, 2049)] {
+            let (result, calls) = passed(&format!("['p' + str(j) for j in range({n})]"));
+            result.unwrap_or_else(|e| panic!("{n} names: {e:?}"));
+            assert_eq!(calls, want((0..read).map(|j| format!("p{j}")).collect()), "{n} names");
+        }
+        let (result, calls) = passed("['x'] * 2048 + [1]");
+        assert_eq!(result.expect_err("the 2049th name is checked").code, "invalid-input");
+        assert_eq!(calls, vec![]);
+        let (result, calls) = passed("['x'] * 2049 + [1]");
+        result.unwrap_or_else(|e| panic!("a name past the bound is not read: {e:?}"));
+        assert_eq!(calls, want(vec!["x".to_string(); 2049]));
+    }
+
+    /// A bad argument is a catchable `invalid-input` raised before any import.
+    #[test]
+    fn get_many_at_refuses_bad_arguments() {
+        let cases: &[&str] = &[
+            "obj.get_many_at()",
+            "obj.get_many_at('p')",
+            "obj.get_many_at(names=['a'])",
+            "obj.get_many_at(None, ['a'])",
+            "obj.get_many_at(1, ['a'])",
+            "obj.get_many_at('p', None)",
+            "obj.get_many_at('p', 'abc')",
+            "obj.get_many_at('p', 5)",
+            "obj.get_many_at('p', {'a': 1})",
+            "obj.get_many_at('p', {'a'})",
+            "obj.get_many_at('p', ['a', 1])",
+            "obj.get_many_at('p', [None])",
+            "obj.get_many_at('p', (b'a',))",
+            "obj.get_many_at('p', ['a'], 'x')",
+            "obj.get_many_at('p', ['a'], bogus=1)",
+            "obj.get_many_at('p', ['a'], path='q')",
+        ];
+        for src in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
+            let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(src);
+            assert_eq!(e.code, "invalid-input", "{src}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{src}: an import was reached");
+        }
+    }
+
     /// `obj.query_select` returns the page shape of `obj.query`.
     #[test]
     fn query_select_returns_the_page_shape_of_query() {
@@ -2923,6 +3064,8 @@ mod tests {
             ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
             ("caller_remove_at_if", "caller.remove_at_if('p', 'n', 'v')"),
             ("llm_query_select", "llm.query_select('p', [])"),
+            ("caller_get_many_at", "caller.get_many_at('p', [])"),
+            ("llm_get_many_at", "llm.get_many_at('p', [])"),
             ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),
             ("caller_shape", "caller.shape()"),

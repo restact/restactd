@@ -16,7 +16,7 @@ const MAX_INHERITED_PARSED_BYTES: usize = 32 << 20;
 
 const TOO_LARGE_DETAIL: &str = "the values this object inherits are too large to return together";
 
-fn value_bound() -> usize {
+pub(super) fn value_bound() -> usize {
     #[cfg(test)]
     if let Some(bytes) = inherit_test_hooks::limit_override() {
         return bytes;
@@ -121,7 +121,7 @@ impl Projection<'_> {
 }
 
 /// Inherited values by name, each with the path of its holder.
-type ByName = BTreeMap<String, (String, Value)>;
+pub(super) type ByName = BTreeMap<String, (String, Value)>;
 
 /// One read's question to the pass.
 #[derive(Clone, Copy)]
@@ -136,6 +136,8 @@ pub(super) struct Ask<'a> {
     /// The object's attributes, or what of them names the caller, and the owner its rules see, when a property
     /// no holder supplies takes its default.
     pub(super) defaults: Option<(&'a crate::store::Attrs, &'a str)>,
+    /// The walk ends in `timeout` before an ancestor read that would start after this.
+    pub(super) until: Option<std::time::Instant>,
 }
 
 pub(super) enum Pass {
@@ -369,7 +371,8 @@ impl ExecCtx {
     /// `memory-limit`; only what it returns counts.
     pub(super) fn inherit_pass(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Pass, PassError> {
         // An attempt ends early when a held buffer is first found to differ, which each is at most once. Only a
-        // verb's own `get` and `get-at` see held buffers, and no ancestor memo is open there.
+        // verb's own reads of an object (`get`, `get-at`, `get-many-at`) see held buffers, and no ancestor memo is
+        // open there.
         loop {
             if let Some(pass) = self.inherit_once(ask, wanted)? {
                 return Ok(pass);
@@ -379,7 +382,7 @@ impl ExecCtx {
 
     /// One attempt of [`inherit_pass`](Self::inherit_pass); `None`: what it read is to be read again.
     fn inherit_once(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Option<Pass>, PassError> {
-        let Ask { path, principal, held, keep, project, mut gate, defaults } = ask;
+        let Ask { path, principal, held, keep, project, mut gate, defaults, until } = ask;
         let mut listed: Option<bool> = None;
         // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| a.contains_key("$policy") || self.owner_needs_no_walk(a, principal)) {
@@ -409,6 +412,9 @@ impl ExecCtx {
             let waiting = gate.is_some() || slots.iter().any(|s| s.pending(possible));
             if !waiting && slots.iter().all(|s| s.covered() == possible) {
                 break;
+            }
+            if until.is_some_and(|at| std::time::Instant::now() >= at) {
+                return Err(PassError::Failed(InvokeError::Timeout));
             }
             // The stored record is read even where the frame holds a buffer or a deletion: it still governs
             // (ADR-0208 D6), and a fault on it fails the read.
@@ -547,6 +553,8 @@ impl ExecCtx {
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
             let mut copy = buffered.map(|b| Holding::new(&b.attrs, creator));
             let (mut stored, mut written) = (None, None);
+            // For a buffered ancestor, asked once whatever the names: its own gate, and the stored row.
+            let (mut holder_gate, looked) = (None, std::cell::Cell::new(false));
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 if slot.covered() == possible {
                     continue;
@@ -615,14 +623,18 @@ impl ExecCtx {
                         let differed = buf.found_different();
                         // Only a read the holder itself admits settles that nothing changed, whatever the rule says.
                         let admitted = buf.compared.get().is_none()
-                            && self.object_read_allowed_checked(
-                                &ancestor,
-                                &as_created(&buf.attrs, creator),
-                                principal,
-                            )?;
+                            && match holder_gate {
+                                Some(gate) => gate,
+                                None => *holder_gate.insert(self.object_read_allowed_checked(
+                                    &ancestor,
+                                    &as_created(&buf.attrs, creator),
+                                    principal,
+                                )?),
+                            };
                         let admitted = admitted.then_some(principal);
-                        let answers =
-                            buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted, None)?;
+                        let mut of_buffer = buf.copy(&ancestor);
+                        of_buffer.same = Some(&looked);
+                        let answers = of_buffer.answers(self, rule.name(), Some(rule), false, admitted, None)?;
                         // What this pass read before a first difference was found is not answered from.
                         if !differed && buf.found_different() {
                             return Ok(None);
@@ -827,6 +839,7 @@ impl ExecCtx {
             project: Projection::Names,
             gate: None,
             defaults: None,
+            until: None,
         };
         Ok(matches!(self.inherit_pass(ask, &[rule])?, Pass::Admitted { members, .. } if !members.is_empty()))
     }
@@ -840,7 +853,8 @@ impl ExecCtx {
         held: Held<'_>,
         keep: Keep,
     ) -> std::result::Result<ByName, PassError> {
-        let ask = Ask { path, principal, held, keep, project: Projection::All, gate: None, defaults: None };
+        let ask =
+            Ask { path, principal, held, keep, project: Projection::All, gate: None, defaults: None, until: None };
         Ok(match self.inherit_pass(ask, wanted)? {
             Pass::Admitted { members, .. } => {
                 members.into_iter().filter_map(|m| m.holder.map(|h| (m.name, (h, m.value)))).collect()

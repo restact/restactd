@@ -124,6 +124,40 @@ pub(crate) fn loaded_and_peak() -> (usize, usize) {
     (LOADED.get(), PEAK.get())
 }
 
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
+    static HELD_PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The parsed size of one record, or of the values kept of one, that `get-many-at` holds decoded. It is counted
+/// from its making to its drop, so it lives exactly as long as what it measures: the object's row, each `shared`
+/// record, and whatever is kept of either.
+pub(crate) struct HeldRecord(usize);
+
+impl HeldRecord {
+    pub(crate) fn of(attrs: &crate::store::Attrs) -> Self {
+        let bytes = attrs.iter().map(|(k, v)| k.len() + crate::strict_json::parsed_size(v)).sum();
+        HELD.set(HELD.get() + bytes);
+        HELD_PEAK.set(HELD_PEAK.get().max(HELD.get()));
+        HeldRecord(bytes)
+    }
+}
+
+impl Drop for HeldRecord {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - self.0);
+    }
+}
+
+/// The most held at once on this thread since the last `reset_held`.
+pub(crate) fn held_peak() -> usize {
+    HELD_PEAK.get()
+}
+
+pub(crate) fn reset_held() {
+    HELD_PEAK.set(HELD.get());
+}
+
 /// The parsed size of the inherited values the pass holds now.
 pub(crate) fn note_kept(bytes: usize) {
     KEPT.set(KEPT.get().max(bytes));
