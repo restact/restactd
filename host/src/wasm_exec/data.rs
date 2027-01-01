@@ -2600,7 +2600,8 @@ impl ExecCtx {
         } else {
             if !ahead.contains_key(path) {
                 let asked = std::iter::once_with(|| path.to_string());
-                *ahead = RowBeside::ask(&*self.store, &mut asked.chain(std::iter::once_with(rest).flatten()))?;
+                let rest = std::iter::once_with(rest).flatten().take_while(|_| ancestor_memo_asks_ahead());
+                *ahead = RowBeside::ask(&*self.store, &mut asked.chain(rest))?;
             }
             ahead.remove(path).unwrap_or_else(|| {
                 RowBeside::forget();
@@ -7168,6 +7169,9 @@ const MAX_QUERY_SCAN: usize = 10_000;
 /// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
 const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 
+/// Most access rules one page asks for ahead of its walks. Past this each is asked for when a walk gets there.
+const MAX_RULES_AHEAD: usize = 4_096;
+
 /// Most parsed bytes of ancestor records the memo holds.
 const ANCESTOR_MEMO_BYTES: usize = 8 << 20;
 /// Most parsed bytes one load of a page reads, in path order and in property order.
@@ -7687,6 +7691,8 @@ struct AncestorMemo {
     next: u64,
     next_counted: u64,
     misses: usize,
+    /// What [`MAX_RULES_AHEAD`] bounds, over all batches of a page.
+    asked_ahead: usize,
     /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none. `naming` holds at most
     /// as much again: each map is a part of one held record, and is forgotten with it.
     bound: Option<usize>,
@@ -7938,6 +7944,20 @@ fn ancestor_memo_floor(path: &str) -> Floor {
         let Some(m) = m.as_ref() else { return Floor::default() };
         let held = m.entries.get(path).map(|(stamp, _)| *stamp).or_else(|| m.notes.get(path).map(|n| n.stamp));
         Floor { held: held.unwrap_or(0), counted: m.counted.get(path).map_or(0, |(stamp, _)| *stamp) }
+    })
+}
+
+/// Counts one more rule asked for ahead, unless the open memo has had its share.
+fn ancestor_memo_asks_ahead() -> bool {
+    let most = MAX_RULES_AHEAD;
+    #[cfg(test)]
+    let most = inherit_test_hooks::rules_ahead_override().unwrap_or(most);
+    ANCESTOR_MEMO.with(|m| {
+        m.borrow_mut().as_mut().is_none_or(|m| {
+            let more = m.asked_ahead < most;
+            m.asked_ahead += usize::from(more);
+            more
+        })
     })
 }
 

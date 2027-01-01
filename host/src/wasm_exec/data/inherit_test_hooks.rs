@@ -52,6 +52,28 @@ thread_local! {
     static LOADED: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
     static KEPT: Cell<usize> = const { Cell::new(0) };
+    static RULES_AHEAD: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// The bound on rules asked for ahead set for this thread, read by a page in place of its constant.
+pub(crate) fn rules_ahead_override() -> Option<usize> {
+    RULES_AHEAD.get()
+}
+
+/// Sets the bound on rules asked for ahead until dropped.
+pub(crate) struct RulesAheadOverride(());
+
+impl RulesAheadOverride {
+    pub(crate) fn set(rules: usize) -> Self {
+        RULES_AHEAD.set(Some(rules));
+        RulesAheadOverride(())
+    }
+}
+
+impl Drop for RulesAheadOverride {
+    fn drop(&mut self) {
+        RULES_AHEAD.set(None);
+    }
 }
 
 /// The inherited-values bound set for this thread, read by the pass in place of its constant.

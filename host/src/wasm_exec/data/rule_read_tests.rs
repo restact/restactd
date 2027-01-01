@@ -227,8 +227,8 @@ fn postgres_reads_all_the_folders_above_in_one_request() {
     }
 }
 
-/// The read of a whole object asks for the nearest folder, then for the rest together. A listing asks for no folder
-/// before the walk is there: what its rows ask for is counted against the page.
+/// The read of a whole object asks for the nearest folder, then for the rest together. A listing's pass over inherited
+/// values asks for no folder before it is there.
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_a_whole_read_asks_for_the_folders_above_the_nearest_in_one_request() {
@@ -269,6 +269,66 @@ fn postgres_a_whole_read_asks_for_the_folders_above_the_nearest_in_one_request()
                 assert_eq!(page.expect("page").0.len(), 5);
             });
             assert_eq!(listed, 15, "one for each folder above a row, inheritance {inheritance}");
+        }
+    }
+}
+
+/// The share of a page lasts over all its loads and windows.
+#[test]
+fn a_page_has_one_share_of_rules_asked_for_ahead() {
+    let _memo = AncestorMemoScope::open();
+    assert_eq!((0..=MAX_RULES_AHEAD).filter(|_| ancestor_memo_asks_ahead()).count(), MAX_RULES_AHEAD);
+    ancestor_memo_clear();
+    ancestor_memo_new_window();
+    ancestor_memo_drop_held();
+    assert!(!ancestor_memo_asks_ahead());
+}
+
+/// Every store gives the same page and the same count, whatever the bound. PostgreSQL asks for at most the bound beyond
+/// the count.
+#[test]
+fn a_page_asks_for_a_bounded_number_of_rules_it_does_not_count() {
+    for inheritance in [false, true] {
+        let mut pages = Vec::new();
+        for b in backends() {
+            let exec = executor(b.store.clone(), inheritance);
+            let top = uniq("rule");
+            let base = format!("{top}/a/b/c");
+            for (folder, decides) in [("", false), ("/a", false), ("/a/b", true), ("/a/b/c", false)] {
+                let rule = decides.then(|| hands_down("sub:bob"));
+                exec.ctx.store.put_attrs(&format!("{top}{folder}"), &ruled(rule)).unwrap();
+            }
+            for i in 0..5 {
+                object(&exec, &format!("{base}/t{i}/o"));
+                exec.ctx.store.put_attrs(&format!("{base}/t{i}"), &ruled(Some(hands_down("inherited")))).unwrap();
+            }
+            for (plane, bound) in [TokenPlane::Listing, TokenPlane::Query].into_iter().flat_map(|p| [(p, 4), (p, 400)])
+            {
+                let _bound = inherit_test_hooks::RulesAheadOverride::set(bound);
+                let _memo = AncestorMemoScope::open();
+                #[cfg(feature = "postgres")]
+                let before = crate::pg::rules_asked();
+                let prefix = format!("{base}/");
+                let page = exec.ctx.query_objects(plane, &prefix, None, false, None, 200, None, &bob()).expect("page");
+                let paths: Vec<String> = page.0.iter().map(|o| o.path[base.len()..].to_string()).collect();
+                let counted = ancestor_memo_misses();
+                let what = format!("{} {plane:?}, inheritance {inheritance}, bound {bound}", b.name);
+                assert_eq!(paths.len(), 5, "{what}");
+                #[cfg(feature = "postgres")]
+                if b.name == "postgres" {
+                    let asked = crate::pg::rules_asked() - before;
+                    assert!(asked <= counted + bound, "{what}: {asked} asked, {counted} counted");
+                    // With folder rules on, a page uses all it asks for.
+                    assert!(
+                        inheritance || bound == 4 || asked > counted + 4,
+                        "{what}: {asked} asked, {counted} counted"
+                    );
+                }
+                pages.push((what, paths, counted));
+            }
+        }
+        for (what, paths, counted) in &pages[1..] {
+            assert_eq!((paths, counted), (&pages[0].1, &pages[0].2), "{what} and {}", pages[0].0);
         }
     }
 }
