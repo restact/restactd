@@ -29,7 +29,7 @@ parent-dumpable-test.sh 91 4
 postgres-test.sh 802 9
 publish-policy-test.sh 351 2
 py-parity-test.sh 348 2
-query-test.sh 360 5
+query-test.sh 364 5
 quota-deploy-test.sh 63 0
 quota-test.sh 411 15
 read-limit-test.sh 71 0
