@@ -7,6 +7,10 @@ All notable changes to this project are recorded here. The format follows
 
 Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change. The sections below cover the whole release, including what the earlier candidates already had.
 
+### Changed since v0.1.0-rc.5
+
+- A verb called at the service root (`/act/:name`) has no object, so a write of one is refused `403` `forbidden`: `set`, `set-subject` and `remove`, and `set-at`, `set-subject-at`, `update-at` and `remove-at` with an empty path. `set` used to answer success and stored the value under an empty path that no request can address; `remove` and `update-at` answered `not-found` while nothing was stored there. A `shared` property of such a verb is still written, and so is the object of a root verb called on one (`/act/docs/42:name`).
+
 ### Changed since v0.1.0-rc.4
 
 This is what changed for users, operators and embedding programs since that candidate.
