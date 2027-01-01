@@ -198,6 +198,8 @@ The `object` module also supports these operations.
 - Read and update other objects with `get_at`, `set_at` and `set_at_if`.
 - Write only to an object that exists with `update_at` and `update_at_if`
   (host feature `object-update`).
+- Remove a property only while another value is unchanged with `remove_at_if`
+  (host feature `object-remove-if`).
 - Remove properties with `remove` or `remove_at`, or delete objects with
   `delete` or `delete_at` (host feature `object-delete`).
 - Inspect objects with `shape`, `shape_at`, `query` and `path`. `query_select`

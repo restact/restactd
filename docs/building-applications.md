@@ -305,6 +305,7 @@ The deadline in `limits.wall_clock_ms` defaults to 2 seconds. When the native
 verb starts a call chain, its deadline also limits the verbs it calls.
 
 - After the deadline, `set_at`, `set_value_at`, `update_at`, `update_at_if` (and their `update_value_*` forms), `set_subject_at`, `remove_at`,
+  `remove_at_if`, `remove_value_at_if`,
   `delete_at`, `remove_bytes_at`, `publish`, `compose`, `compose_limited` and `block_on` fail with
   `timeout` and take no effect.
 - On the bound object, `set`, `set_value`, `set_subject` and `remove` can still
@@ -355,6 +356,7 @@ identical capability cores so native and wasm behavior match:
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `update_at` / `update_at_if`, `update_value_at` / `update_value_at_if` | write only to an object that exists, and compare a property first (feature `object-update`), with string or JSON values; see [Write only to an object that exists](guides/object-data.md#write-only-to-an-object-that-exists) |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
+| `remove_at_if`, `remove_value_at_if` | remove a property only if a property matches (feature `object-remove-if`), with a string or JSON `expected`; see [Remove a property](guides/object-data.md#remove-a-property) |
 | `delete()` / `delete_at(path)` | delete an object (feature `object-delete`), under the authority of a data-plane `DELETE`; never removes a verb under strict binding |
 | `remove_bytes()` / `remove_bytes_at(path)` | remove a binary value only, authorized as `set_bytes` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
@@ -606,7 +608,7 @@ A check that refuses, fails or is late on an action's answer drops the writes he
 
 | Consistency level | What stays, for an action that is not an HTTP verb |
 |---|---|
-| `conditional` | Writes to other objects and a `set-at-if` or `update-at-if` on any object, with the lifecycle hooks they fired |
+| `conditional` | Writes to other objects and a `set-at-if`, `update-at-if` or `remove-at-if` on any object, with the lifecycle hooks they fired |
 | Every level | What a finished child action wrote, a published event, an outbound call, and anything a native handler changed in the host |
 
 `Skip::Actions`, `Skip::Responses`, `Skip::Errors`, `Skip::Objects`, `Skip::Listings` and `Skip::Events` in `Hook::skip` leave
