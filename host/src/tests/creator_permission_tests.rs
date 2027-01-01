@@ -237,7 +237,7 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
         for site in [Site::Put, Site::SetAt, Site::BoundSet] {
             let before = w.stored(&path);
             let r = w.write("", site, &path).await;
-            if r.status.is_success() && w.stored(&path) != before || w.stored(&path) != before {
+            if w.stored(&path) != before {
                 wrong.push(format!("[{}] anonymous {site:?}: {}", w.name, r.brief()));
             }
         }
@@ -345,6 +345,250 @@ async fn without_authentication_creator_admits_no_anonymous_caller() {
         }
     }
     verdict(wrong);
+}
+
+/// A stored `creator` that no folder's rule hands down admits nobody, the object's owner included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_creator_where_it_is_not_taken_admits_nobody() {
+    let Some(mut all) = local(STORES) else { return };
+    all.extend(isolated(PLAIN));
+    let Some(all) = with_probe(all).await else { return };
+    let mut wrong = Vec::new();
+    let acts = [
+        Change::Write(Site::Put),
+        Change::Write(Site::SetAt),
+        Change::Write(Site::BoundSet),
+        Change::Write(Site::PutBinary),
+        Change::Delete,
+    ];
+    let policy = |inherit: Option<Value>, list: &str| {
+        let mut p = json!({ "read": ["public"], "write": [list], "delete": [list] });
+        if let Some(inherit) = inherit {
+            p["inherit"] = inherit;
+        }
+        p
+    };
+    for w in &all {
+        // Each row is the object's own `$policy`, with nothing stored at `board`. The last is the control.
+        let rows = [
+            ("no inherit", policy(None, "creator"), false),
+            ("inherit false", policy(Some(json!(false)), "creator"), false),
+            ("inherit read", policy(Some(json!(["read"])), "creator"), false),
+            ("the owner", policy(None, "owner"), true),
+        ];
+        for (n, (label, policy, admitted)) in rows.into_iter().enumerate() {
+            for (i, change) in acts.into_iter().enumerate() {
+                let path = w.path(&format!("board/{n}-{i}"));
+                w.plant(&path, Some("mia"), Some(policy.clone()), &[("k", "old")]);
+                let r = w.send("mia", "GET", format!("/act/{path}?meta=access"), "", Vec::new()).await;
+                let body: Value = serde_json::from_str(&r.text).unwrap_or_default();
+                if body["write"] != json!(admitted) || body["delete"] != json!(admitted) {
+                    wrong.push(format!("[{}] {label}: ?meta=access: {}", w.name, r.brief()));
+                }
+                Act::Probe(change).expect(w, "mia", &path, admitted, &mut wrong).await;
+            }
+        }
+        // In `read` and `create` of a folder.
+        let folder = w.path("board");
+        let rules = json!({
+            "inherit": true,
+            "read": ["role:moderator", "creator"],
+            "write": ["role:moderator"],
+            "create": ["creator"],
+        });
+        w.plant(&folder, Some("ops"), Some(rules), &[]);
+        let post = format!("{folder}/post");
+        w.plant(&post, Some("mia"), None, &[("k", "old")]);
+        let r = w.send("mia", "GET", format!("/act/{post}"), "", Vec::new()).await;
+        if r.status != StatusCode::NOT_FOUND {
+            wrong.push(format!("[{}] creator in read: {}", w.name, r.brief()));
+        }
+        for site in [Site::Put, Site::SetAt, Site::BoundSet] {
+            let path = format!("{folder}/{}", uniq("n"));
+            let r = w.write("mia", site, &path).await;
+            if r.status.is_success() || !w.stored(&path).is_empty() {
+                wrong.push(format!("[{}] creator in create, {site:?}: {}", w.name, r.brief()));
+            }
+        }
+        Act::Probe(Change::Write(Site::Put)).expect(w, "mo", &post, true, &mut wrong).await;
+    }
+    verdict(wrong);
+}
+
+/// On a server without folder rules a stored folder hands nothing down: `creator` is the folder's owner on the folder
+/// alone, and an object below it is its owner's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_folder_rules_a_folders_creator_gives_nothing_below_it() {
+    let cfg = Cfg { inherit: false, ..STORES };
+    let Some(mut all) = local(cfg) else { return };
+    all.extend(isolated(cfg));
+    let Some(all) = with_probe(all).await else { return };
+    let mut wrong = Vec::new();
+    let rules = json!({ "inherit": true, "read": ["public"], "write": ["creator"], "delete": ["creator"] });
+    for w in &all {
+        let folder = w.path("board");
+        let acts = [Site::Put, Site::SetAt, Site::BoundSet, Site::PutBinary].map(Change::Write);
+        for (i, change) in acts.into_iter().chain([Change::Delete]).enumerate() {
+            w.plant(&folder, Some("ops"), Some(rules.clone()), &[("k", "old")]);
+            let post = format!("{folder}/post{i}");
+            w.plant(&post, Some("mia"), None, &[("k", "old")]);
+            // The post is its owner's alone, and hidden from the rest.
+            for who in ["max", "mo", "ops"] {
+                let before = w.stored(&post);
+                let r = w.change(who, change, &post).await;
+                if r.status != StatusCode::NOT_FOUND || w.stored(&post) != before {
+                    wrong.push(format!("[{}] {who} {change:?} at the post: {}", w.name, r.brief()));
+                }
+            }
+            Act::Probe(change).expect(w, "mia", &post, true, &mut wrong).await;
+            // No probe verb is bound at the folder itself.
+            if change != Change::Write(Site::BoundSet) {
+                for (who, admitted) in [("mia", false), ("ops", true)] {
+                    Act::Probe(change).expect(w, who, &folder, admitted, &mut wrong).await;
+                }
+            }
+        }
+    }
+    verdict(wrong);
+}
+
+/// `creator` with blanks around it, twice, or alone in its list is the same word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_forms_of_creator_a_folder_takes() {
+    let Some(mut all) = local(STORES) else { return };
+    all.extend(isolated(PLAIN));
+    let Some(all) = with_probe(all).await else { return };
+    let mut wrong = Vec::new();
+    for w in &all {
+        let forms = [json!([" creator "]), json!(["creator", "creator"]), json!(["creator"])];
+        for (n, list) in forms.into_iter().enumerate() {
+            let folder = w.path(&format!("f{n}"));
+            let rules = json!({ "inherit": true, "read": ["public"], "write": list, "delete": list });
+            let r = w.put("ops", &folder, &json!({ "$policy": rules })).await;
+            if !r.status.is_success() {
+                wrong.push(format!("[{}] {list} is accepted: {}", w.name, r.brief()));
+                continue;
+            }
+            let acts = [Site::Put, Site::SetAt, Site::PutBinary].map(Change::Write);
+            for (i, change) in acts.into_iter().chain([Change::Delete]).enumerate() {
+                let post = format!("{folder}/p{i}");
+                w.plant(&post, Some("mia"), None, &[("k", "old")]);
+                for (who, admitted) in [("max", false), ("mia", true)] {
+                    Act::Probe(change).expect(w, who, &post, admitted, &mut wrong).await;
+                }
+            }
+        }
+    }
+    verdict(wrong);
+}
+
+/// `creator` is no right to read the policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creator_reads_no_policy() {
+    let Some(all) = local(STORES) else { return };
+    let mut wrong = Vec::new();
+    for w in &all {
+        let folder = w.folder("board", board(), &mut wrong).await;
+        let post = format!("{folder}/post");
+        w.plant(&post, Some("mia"), None, &[("k", "old")]);
+        for path in [&post, &folder] {
+            for (who, status) in [
+                ("mia", StatusCode::NOT_FOUND),
+                ("max", StatusCode::NOT_FOUND),
+                ("mo", StatusCode::NOT_FOUND),
+                ("", StatusCode::NOT_FOUND),
+                ("ops", StatusCode::OK),
+            ] {
+                let r = w.send(who, "GET", format!("/act/{path}?meta=policy"), "", Vec::new()).await;
+                if r.status != status {
+                    wrong.push(format!("[{}] {who:?} ?meta=policy of {path}: {}", w.name, r.brief()));
+                }
+            }
+        }
+    }
+    verdict(wrong);
+}
+
+/// Makes the one write its input names, then waits for `go` on the flag: `flag|command|path`.
+const HELD_CHANGE: &str = r#"
+function invoke(i) {
+  var a = i.split("|");
+  if (a[1] === "set") obj.set("k", "v");
+  else if (a[1] === "remove") obj.remove("k");
+  else if (a[1] === "delete") obj.delete();
+  else if (a[1] === "setat") obj.setAt(a[2], "k", "v");
+  else if (a[1] === "updateat") obj.updateAt(a[2], "k", "v");
+  else if (a[1] === "removeat") obj.removeAt(a[2], "k");
+  else if (a[1] === "deleteat") obj.deleteAt(a[2]);
+  else throw new Error("no such command");
+  log("paused at " + a[0]);
+  while (String(obj.getAt(a[0], "go") || "") !== "1") {}
+  return "met";
+}
+"#;
+
+/// Holds an author's write to her own object, and passes the object to another member before the call commits where
+/// `passes` says so. A command that ends in `at` runs on another object.
+async fn held_change(w: &World, command: &str, passes: bool, wrong: &mut Vec<String>) {
+    let target = format!("{}/{}", w.path("board"), uniq("r"));
+    let flag = w.path(&uniq("flag"));
+    w.plant(&target, Some("mia"), None, &[("k", "old")]);
+    let on = if command.ends_with("at") { w.path("tool/x") } else { target.clone() };
+    let what = format!("[{}] {command}, passes={passes}", w.name);
+    let input = format!("{flag}|{command}|{target}");
+    let Some(call) = w.hold(&on, &flag, input, &what, wrong).await else { return };
+    if passes {
+        w.plant(&target, Some("max"), None, &[("k", "theirs")]);
+    }
+    let theirs = w.stored(&target);
+    let r = w.release(&flag, call, &what).await;
+    let stored = w.stored(&target);
+    let right = if passes {
+        // A refused delete says so. A set of puts alone that the commit refuses may be discarded silently (ADR-0046).
+        let silent = !command.starts_with("delete") && r.status.is_success();
+        stored == theirs && (silent || r.status == StatusCode::FORBIDDEN)
+    } else {
+        let done = match command {
+            "delete" | "deleteat" => stored.is_empty(),
+            "remove" | "removeat" => !stored.is_empty() && !stored.contains_key("k"),
+            _ => stored.get("k") == Some(&json!("v")),
+        };
+        r.status.is_success() && done
+    };
+    if !right {
+        wrong.push(format!("{what}: {} and {stored:?}", r.brief()));
+    }
+}
+
+async fn held_changes(cfg: Cfg, commands: &[&str]) {
+    let cfg = Cfg { js: true, ..cfg };
+    let Some(mut all) = local(cfg) else { return };
+    all.extend(isolated(cfg));
+    let Some(all) = with_probe(all).await else { return };
+    let mut wrong = Vec::new();
+    for w in &all {
+        for route in ["tool/%7Bid%7D:slow", "board/%7Bid%7D:slow"] {
+            script(w, "ops", &format!("{}/{route}", w.tag), "", HELD_CHANGE).await;
+        }
+        w.folder("board", board(), &mut wrong).await;
+        for command in commands {
+            held_change(w, command, false, &mut wrong).await;
+            held_change(w, command, true, &mut wrong).await;
+        }
+    }
+    verdict(wrong);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authors_held_write_is_refused_once_the_object_is_anothers() {
+    held_changes(STORES, &["set", "remove", "delete"]).await;
+}
+
+/// The writes to another object wait for the commit under `atomic-invocation` alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authors_held_write_is_refused_once_the_object_is_anothers_atomic() {
+    let cfg = Cfg { all_stores: true, ..ATOMIC };
+    held_changes(cfg, &["set", "remove", "delete", "setat", "updateat", "removeat", "deleteat"]).await;
 }
 
 /// Under `strict`, `creator` is a right over the object's data: none to bind, change or remove a verb on it.

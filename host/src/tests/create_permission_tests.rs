@@ -699,6 +699,55 @@ enum Between {
     AnotherCreatesIt,
 }
 
+/// A call that waits until [`World::release`].
+pub(super) type Call = tokio::task::JoinHandle<Out>;
+
+impl World {
+    /// Starts mia's call of `{on}:slow` and returns once it waits on `flag`, which its script names in a log line
+    /// after its writes. Notes a call that never got there.
+    pub(super) async fn hold(
+        &self,
+        on: &str,
+        flag: &str,
+        input: String,
+        what: &str,
+        wrong: &mut Vec<String>,
+    ) -> Option<Call> {
+        self.plant(flag, Some("ops"), Some(json!({ "read": ["public"] })), &[]);
+        let seen = Arc::new(AtomicBool::new(false));
+        if let Some(fault) = &self.fault {
+            let seen = seen.clone();
+            fault.after_next_get_attrs(flag, Box::new(move || seen.store(true, Ordering::SeqCst)));
+        }
+        let uri = format!("/act/{on}:slow");
+        let call = tokio::spawn(send(self.st.clone(), "POST", uri, "mia".into(), "text/plain", input.into_bytes()));
+        let paused = || {
+            seen.load(Ordering::SeqCst)
+                || self.log.as_ref().is_some_and(|p| {
+                    std::fs::read_to_string(p).unwrap_or_default().contains(&format!("paused at {flag}"))
+                })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !paused() && !call.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !paused() {
+            let r = call.await.expect("call");
+            wrong.push(format!("{what}: mia never reached the meeting: {}", r.brief()));
+            return None;
+        }
+        Some(call)
+    }
+
+    /// Lets the held call go on and returns its answer.
+    pub(super) async fn release(&self, flag: &str, call: Call, what: &str) -> Out {
+        let in_flight = !call.is_finished();
+        self.plant(flag, Some("ops"), Some(json!({ "read": ["public"] })), &[("go", "1")]);
+        assert!(in_flight, "{what}: control: the call still runs after the change");
+        call.await.expect("call")
+    }
+}
+
 /// Writes through its bound object, waits for `go` on the flag its input names, and answers.
 const HELD: &str = r#"
 function invoke(i) {
@@ -723,35 +772,13 @@ impl World {
         let n = uniq("r");
         let target = format!("{folder}/{n}");
         let flag = self.path(&uniq("flag"));
-        self.plant(&flag, Some("ops"), Some(json!({ "read": ["public"] })), &[]);
         self.folder("board", admitting("role:member"), wrong).await;
         let (on, input) = match foreign {
             true => (self.path("tool/x"), format!("{flag}|{target}")),
             false => (target.clone(), flag.clone()),
         };
-        let seen = Arc::new(AtomicBool::new(false));
-        if let Some(fault) = &self.fault {
-            let seen = seen.clone();
-            fault.after_next_get_attrs(&flag, Box::new(move || seen.store(true, Ordering::SeqCst)));
-        }
-        let uri = format!("/act/{on}:slow");
-        let call = tokio::spawn(send(self.st.clone(), "POST", uri, "mia".into(), "text/plain", input.into_bytes()));
-        let paused = || {
-            seen.load(Ordering::SeqCst)
-                || self.log.as_ref().is_some_and(|p| {
-                    std::fs::read_to_string(p).unwrap_or_default().contains(&format!("paused at {flag}"))
-                })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        while !paused() && !call.is_finished() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         let what = format!("[{}] {list}: {between:?}, foreign={foreign}", self.name);
-        if !paused() {
-            let r = call.await.expect("call");
-            wrong.push(format!("{what}: mia never reached the meeting: {}", r.brief()));
-            return;
-        }
+        let Some(call) = self.hold(&on, &flag, input, &what, wrong).await else { return };
         match between {
             Between::Nothing => {}
             Between::FolderLosesTheEntry => {
@@ -762,10 +789,7 @@ impl World {
                 assert!(r.status.is_success(), "{what}: control: max creates: {}", r.brief());
             }
         }
-        let in_flight = !call.is_finished();
-        self.plant(&flag, Some("ops"), Some(json!({ "read": ["public"] })), &[("go", "1")]);
-        assert!(in_flight, "{what}: control: the call still runs after the change");
-        let r = call.await.expect("call");
+        let r = self.release(&flag, call, &what).await;
         let stored = self.stored(&target).get("k").cloned();
         let want = match between {
             Between::Nothing => Some(json!("v")),
@@ -866,6 +890,9 @@ async fn the_forms_create_refuses() {
             ("list", json!({ "read": ["owner"], "list": ["creator"] })),
             ("publish", json!({ "read": ["owner"], "publish": ["creator"] })),
             ("write", json!({ "read": ["owner"], "write": ["creator"] })),
+            ("delete", json!({ "read": ["owner"], "delete": ["creator"] })),
+            ("write", json!({ "inherit": ["read"], "read": ["owner"], "write": ["creator"] })),
+            ("delete", json!({ "inherit": ["read"], "read": ["owner"], "delete": ["creator"] })),
             ("read", json!({ "inherit": true, "read": ["creator"] })),
         ];
         let rows = create_rows

@@ -684,8 +684,8 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
 /// object must exist (`strict`: refuse), and when it already exists the caller must OWN it AND be allowed to
-/// write it (the object's effective `$policy.write`, never a path-confined
-/// credential), as a data-plane write would decide. This keeps every verb on an
+/// write it (the object's effective `$policy.write` without `creator`, never a path-confined
+/// credential). This keeps every verb on an
 /// object within the authority of an owner who may still write it, so it cannot be
 /// bypassed through a verb-property update.
 ///
