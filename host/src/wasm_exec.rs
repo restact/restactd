@@ -4784,7 +4784,7 @@ impl HostState {
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
         }
-        if let Swap::Update { compare: Some(c) } | Swap::Remove { compare: Some(c) } = &swap {
+        if let Swap::Update { compare: Some(c), .. } | Swap::Remove { compare: Some(c) } = &swap {
             refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
