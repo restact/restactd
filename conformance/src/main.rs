@@ -10741,6 +10741,7 @@ fn create_right_checks(r: &mut Runner, ah: &str, bh: &str) {
     let list_policy = r.features.contains("object-list-policy");
     let publish_policy = r.features.contains("event-publish-policy");
     let code_mgmt = r.features.contains("code-management");
+    let prop_matchers = r.features.contains("prop-matchers");
     let aj = [("authorization", ah), ("content-type", "application/json")];
     let bj = [("authorization", bh), ("content-type", "application/json")];
     let (a_only, b_only) = ([("authorization", ah)], [("authorization", bh)]);
@@ -10819,7 +10820,17 @@ fn create_right_checks(r: &mut Runner, ah: &str, bh: &str) {
         stored(&c.send("PUT", &format!("{folder}/a"), &aj, Some(br#"{"k":"v"}"#))?)
             .map_err(|e| format!("control: the owner once on create: {e}"))?;
         stored(&c.send("PUT", &format!("{folder}/b"), &bj, Some(br#"{"k":"v"}"#))?)
-            .map_err(|e| format!("control: the writer once on create: {e}"))
+            .map_err(|e| format!("control: the writer once on create: {e}"))?;
+        if !prop_matchers {
+            return Ok(());
+        }
+        let listed = format!("{folder}l");
+        let by_property = br#"{"members":["bob"],"$policy":{"inherit":true,"read":["owner","sub:bob"],"create":["prop:members"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &listed, &aj, Some(by_property))?)?;
+        stored(&c.send("PUT", &format!("{listed}/m"), &bj, Some(br#"{"k":"v"}"#))?)
+            .map_err(|e| format!("a subject the folder's property names creates: {e}"))?;
+        status(&c.send("PUT", &format!("{listed}/o"), &aj, Some(br#"{"k":"v"}"#))?, 403)
+            .map_err(|e| format!("one it does not name creates: {e}"))
     });
 
     r.run("AUTHZ/CREATE-REFUSED-FORMS", Level::Optional(CREATE), |c| {
@@ -10999,9 +11010,7 @@ fn create_right_checks(r: &mut Runner, ah: &str, bh: &str) {
             status(&c.send("PUT", &post, &bj, Some(shut))?, 403)
                 .map_err(|e| format!("the creator sets a `$policy`: {e}"))?;
             let del = c.send("DELETE", &post, &b_only, None)?;
-            if ![403, 409].contains(&del.status) {
-                return Err(format!("a delete that would remove a verb with the object: {}", del.status));
-            }
+            status(&del, 403).map_err(|e| format!("a delete that would remove a verb with the object: {e}"))?;
             holds(c, &post, "w")?;
             status(&c.send("GET", &format!("{post}:a/meta"), &b_only, None)?, 200)
                 .map_err(|e| format!("the verb after the refused delete: {e}"))?;

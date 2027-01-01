@@ -103,8 +103,8 @@ forum() {
   done
   # A moderator who cannot read gets the answer of somebody who sees no object there.
   as "a moderator who is no member sets none on the post" 404 "$MO" PUT board/p1 "$open"
-  n=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $MO" -H 'Content-Type: application/json' --data "$open" "$RESTACT_URL/act/board")
-  case "$n" in 4*) ok "[$LABEL] a moderator who is no member sets none on the board ($n)" ;; *) bad "[$LABEL] a moderator who is no member set a policy on the board: $n" ;; esac
+  n=$(curl -s -w ' %{http_code}' -X PUT -H "Authorization: Bearer $MO" -H 'Content-Type: application/json' --data "$open" "$RESTACT_URL/act/board")
+  case "$n" in *'"restact_code":"ancestor-claim"'*' 409') ok "[$LABEL] a moderator who is no member sets none on the board" ;; *) bad "[$LABEL] a moderator who is no member, setting a policy on the board: $n" ;; esac
   [ -n "$before" ] && [ "$before" = "$(curl -s -H "Authorization: Bearer $OWNM" "$RESTACT_URL/act/board?meta=policy")" ] \
     && ok "[$LABEL] the refused writes left the board's policy" || bad "[$LABEL] the board's policy changed"
   as "the owner sets a policy on the post" 204 "$OWN" PUT board/p1 "$policy"

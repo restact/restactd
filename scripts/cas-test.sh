@@ -2435,7 +2435,9 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
     nbody "[flag-off] ... object-create-policy absent" "object-create-policy" "$B/.well-known/restact"
     nbody "[flag-off] ... creator-matcher absent" "creator-matcher" "$B/.well-known/restact"
-    code "[flag-off] create is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"create":["sub:bob"],"write":["owner"],"delete":["owner"]}}' "$B/act/cr-off"
+    local cr_off='{"$policy":{"inherit":true,"read":["owner"],"create":["sub:bob"],"write":["owner"],"delete":["owner"]}}'
+    code "[flag-off] create is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$cr_off" "$B/act/cr-off"
+    body "[flag-off] ... naming the switch" 'RESTACT_POLICY_INHERITANCE' -X PUT "${ALICE_H[@]}" -H "$JA" -d "$cr_off" "$B/act/cr-off"
     code "[flag-off] ... and stores nothing" 404 "${ALICE_H[@]}" "$B/act/cr-off"
     code "[flag-off] a folder mark is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
     code "[flag-off] ... and stores nothing" 404 "${ALICE_H[@]}" "$B/act/piws"

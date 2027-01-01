@@ -442,6 +442,14 @@ async fn creation_table(w: &World, folder: &str, may_create: &[&str], wrong: &mu
             let path = format!("{folder}/{who}{i}");
             let refused = (!may_create.contains(&who)).then(|| refusal(who, site));
             w.expect(who, site, &path, refused, wrong).await;
+            let stored = w.stored(&path);
+            if refused.is_none() && !stored.is_empty() && stored.get("$owner") != Some(&json!(who)) {
+                wrong.push(format!(
+                    "[{}] {who:?} {site:?}: the creation's $owner is {:?}",
+                    w.name,
+                    stored.get("$owner")
+                ));
+            }
         }
     }
 }
@@ -462,6 +470,13 @@ async fn with_create(cfg: Cfg) {
     for w in &all {
         let folder = w.folder("board", folder_policy(MEMBERS), &mut wrong).await;
         creation_table(w, &folder, &["mia"], &mut wrong).await;
+        // The refusal names the folder and no list.
+        let r = w.put("mo", &format!("{folder}/told"), &json!({ "k": "v" })).await;
+        let detail = serde_json::from_str::<Value>(&r.text).unwrap_or(Value::Null)["detail"].clone();
+        let want = format!("may not create objects under governed prefix '{folder}'");
+        if r.status != StatusCode::FORBIDDEN || detail != json!(want) {
+            wrong.push(format!("[{}] the refusal's text: {}", w.name, r.brief()));
+        }
     }
     verdict(wrong);
 }
@@ -582,6 +597,23 @@ async fn the_owner_and_a_moderator_left_out_of_create_create_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_admits_by_a_property_of_the_folder() {
+    let Some(all) = worlds(STORES).await else { return };
+    let mut wrong = Vec::new();
+    for w in &all {
+        let folder = w.path("board");
+        let body = json!({ "members": ["mia"], "$policy": folder_policy(Some(&["prop:members"])) });
+        let r = w.put("ops+", &folder, &body).await;
+        assert!(r.status.is_success(), "[{}] control: the folder: {}", w.name, r.brief());
+        for (i, site) in [Site::Put, Site::SetAt].into_iter().enumerate() {
+            w.expect("max", site, &format!("{folder}/max{i}"), Some(StatusCode::FORBIDDEN), &mut wrong).await;
+            w.expect("mia", site, &format!("{folder}/mia{i}"), None, &mut wrong).await;
+        }
+    }
+    verdict(wrong);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_admits_no_change() {
     let Some(all) = worlds(PLAIN).await else { return };
     let mut wrong = Vec::new();
@@ -628,6 +660,13 @@ async fn twice_in_one_call(cfg: Cfg) {
         };
         if !right {
             wrong.push(format!("[{}] {} stored {stored:?}", w.name, r.brief()));
+        }
+        // Bound writes commit together at either level.
+        let path = format!("{folder}/bound");
+        let r = w.probe("mia", &path, "multi\nset k v1\nset k v2".to_string()).await;
+        let stored = w.stored(&path).get("k").cloned();
+        if r.text.lines().collect::<Vec<_>>() != ["ok", "ok"] || stored != Some(json!("v2")) {
+            wrong.push(format!("[{}] bound writes: {} stored {stored:?}", w.name, r.brief()));
         }
     }
     verdict(wrong);
@@ -796,9 +835,8 @@ impl World {
             Between::FolderLosesTheEntry => None,
             Between::AnotherCreatesIt => Some(json!("theirs")),
         };
-        // A write the commit no longer admits is dropped, or refuses the call; either way it is not stored.
-        let answered = r.status.is_success() || (between != Between::Nothing && r.status == StatusCode::FORBIDDEN);
-        if !answered || stored != want {
+        // A write the commit no longer admits is discarded silently (ADR-0046).
+        if !r.status.is_success() || stored != want {
             wrong.push(format!("{what}: want {want:?}, got {} and {stored:?}", r.brief()));
         }
     }
@@ -806,7 +844,7 @@ impl World {
 
 /// Where `write` admits the caller it admits a change too, so only the folder's change refuses there.
 async fn races(cfg: Cfg, list: &str, between: &[Between]) {
-    let Some(all) = worlds(Cfg { js: true, ..cfg }).await else { return };
+    let Some(all) = worlds(Cfg { js: true, all_stores: true, ..cfg }).await else { return };
     let mut wrong = Vec::new();
     for w in &all {
         for route in ["tool/%7Bid%7D:slow", "board/%7Bid%7D:slow"] {
@@ -934,6 +972,9 @@ async fn the_forms_create_refuses() {
         let body = json!({ "value": "x", "$policy": { "read": ["owner"], "write": ["creator"], "delete": ["owner"] } });
         let r = w.put_secret("ops", &secret, &body).await;
         refused_form(w, "a secret's policy", &r, "write", true, &mut wrong);
+        let body = json!({ "value": "x", "$policy": { "read": ["owner"], "write": ["owner"], "create": ["owner"] } });
+        let r = w.put_secret("ops", &secret, &body).await;
+        refused_form(w, "a secret's policy", &r, "create", false, &mut wrong);
     }
     verdict(wrong);
 }
@@ -957,7 +998,7 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_policy_without_the_new_words_is_stored_as_it_was() {
+async fn a_policy_with_neither_create_nor_creator_is_stored_in_canonical_form() {
     let Some(all) = local(STORES) else { return };
     for w in &all {
         for (rel, sent, kept) in [
@@ -990,21 +1031,21 @@ async fn without_create_write_and_delete_decide_a_secret() {
         let secret = |n: &str| w.path(&format!("board/{n}"));
         let held = secret("held");
         w.store.put_attrs(&record_key(&held), &planted("ops", &[])).expect("plant");
-        for (who, method, name, done) in [
-            ("ops", "PUT", secret("new"), true),
-            ("mia", "PUT", secret("other"), false),
-            ("mia", "PUT", held.clone(), false),
-            ("mia", "DELETE", held.clone(), false),
-            ("ops", "PUT", held.clone(), true),
-            ("ops", "DELETE", held.clone(), true),
+        // A held secret's own policy hides it from everybody it does not let read.
+        for (who, method, name, refused) in [
+            ("ops", "PUT", secret("new"), None),
+            ("mia", "PUT", secret("other"), Some(StatusCode::FORBIDDEN)),
+            ("mia", "PUT", held.clone(), Some(StatusCode::NOT_FOUND)),
+            ("mia", "DELETE", held.clone(), Some(StatusCode::NOT_FOUND)),
+            ("ops", "PUT", held.clone(), None),
+            ("ops", "DELETE", held.clone(), None),
         ] {
             let r = match method {
                 "PUT" => w.put_secret(who, &name, &json!({ "value": "x" })).await,
                 _ => w.send(who, "DELETE", format!("/secrets/{name}"), "", Vec::new()).await,
             };
-            let right = if done { r.status.is_success() } else { !r.status.is_success() && r.status.as_u16() < 500 };
-            if !right {
-                wrong.push(format!("[{}] {who} {method} {name}: done={done}, got {}", w.name, r.brief()));
+            if !refused.map_or(r.status.is_success(), |s| r.status == s) {
+                wrong.push(format!("[{}] {who} {method} {name}: refused={refused:?}, got {}", w.name, r.brief()));
             }
         }
     }
@@ -1142,6 +1183,8 @@ async fn without_folder_rules_the_policy_in_force_shows_no_create() {
     for w in local(Cfg { inherit: false, ..PLAIN }).expect("no artifact is needed") {
         let folder = w.path("board");
         w.plant(&folder, Some("ops"), Some(folder_policy(MEMBERS)), &[("k", "old")]);
+        // The stored `create` decides nothing below: a caller with no role creates there.
+        w.expect("sam", Site::Put, &format!("{folder}/new"), None, &mut wrong).await;
         for (uri, want) in [
             (format!("/act/{folder}?meta=policy"), Value::Null),
             (format!("/act/{folder}?meta=policy&raw=1"), json!(["role:member"])),

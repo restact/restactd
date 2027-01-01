@@ -138,7 +138,7 @@ impl Act {
         let before = w.stored(path);
         let r = self.run(w, who, path).await;
         let changed = w.stored(path) != before;
-        let refused = !r.status.is_success() && (r.status == StatusCode::FORBIDDEN || r.text.contains("forbidden"));
+        let refused = r.status == StatusCode::FORBIDDEN;
         let right = if admitted { r.status.is_success() && changed } else { refused && !changed };
         if !right {
             let want = if admitted { "done" } else { "forbidden and unchanged" };
@@ -198,7 +198,9 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
     for w in &all {
         let folder = w.path("board");
         w.plant(&folder, Some("ops"), Some(board_without_create()), &[("k", "old")]);
-        let owners: [(&str, Option<Value>); 6] = [
+        // The first row is the control: the caller's own object.
+        let owners: [(&str, Option<Value>); 7] = [
+            ("her own", Some(json!("mia"))),
             ("another", Some(json!("max"))),
             ("anonymous", Some(json!("anonymous"))),
             ("none", None),
@@ -212,8 +214,9 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
             let acts =
                 [Change::Write(Site::Put), Change::Write(Site::SetAt), Change::Write(Site::BoundSet), Change::Delete];
             for (i, change) in acts.into_iter().enumerate() {
-                for (who, admitted) in [("mia", false), ("mo", true)] {
-                    let path = format!("{folder}/{kind}{i}-{who}");
+                for who in ["mia", "mo"] {
+                    let admitted = who == "mo" || owner == Some(json!("mia"));
+                    let path = format!("{folder}/{}{i}-{who}", kind.replace(' ', "-"));
                     let mut attrs = crate::store::Attrs::from([("k".to_string(), json!("old"))]);
                     if let Some(owner) = &owner {
                         attrs.insert("$owner".to_string(), owner.clone());
@@ -222,7 +225,9 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
                     if malformed {
                         let before = w.stored(&path);
                         let r = w.change(who, change, &path).await;
-                        if r.status.is_success() || w.stored(&path) != before {
+                        // A write over a stored record with no resolvable policy answers `503` (ADR-0136 D6).
+                        let unresolved = r.status == StatusCode::SERVICE_UNAVAILABLE && r.text.contains("unavailable");
+                        if !(r.status.is_client_error() || unresolved) || w.stored(&path) != before {
                             wrong.push(format!("[{}] {who} {change:?}, owner {kind}: {}", w.name, r.brief()));
                         }
                     } else {
@@ -234,12 +239,12 @@ async fn creator_admits_to_no_object_but_the_callers_own() {
         // Nor does the word reach an anonymous caller at an object `anonymous` owns.
         let path = format!("{folder}/by-nobody");
         w.plant(&path, Some("anonymous"), None, &[("k", "old")]);
-        for site in [Site::Put, Site::SetAt, Site::BoundSet] {
-            let before = w.stored(&path);
-            let r = w.write("", site, &path).await;
-            if w.stored(&path) != before {
-                wrong.push(format!("[{}] anonymous {site:?}: {}", w.name, r.brief()));
-            }
+        for (site, status) in [
+            (Site::Put, StatusCode::UNAUTHORIZED),
+            (Site::SetAt, StatusCode::NOT_FOUND),
+            (Site::BoundSet, StatusCode::NOT_FOUND),
+        ] {
+            w.expect("", site, &path, Some(status), &mut wrong).await;
         }
         // The folder itself is its owner's.
         for change in [Change::Write(Site::Put), Change::Write(Site::SetAt), Change::Delete] {
@@ -268,6 +273,13 @@ async fn reown(cfg: Cfg, place: Place) {
         for change in [Change::Write(Site::Put), Change::Write(Site::SetAt), Change::Delete] {
             let path = format!("{folder}/{}", uniq("p"));
             w.plant(&path, Some("max"), None, &[("k", "old")]);
+            Act::Probe(change).expect(w, "max", &path, true, &mut wrong).await;
+        }
+        // The reowned object itself: its new owner writes it, then deletes it.
+        for change in [Change::Write(Site::Put), Change::Write(Site::SetAt)] {
+            let mut attrs = w.stored(&path);
+            attrs.insert("k".to_string(), json!("old"));
+            w.store.put_attrs(&path, &attrs).expect("plant");
             Act::Probe(change).expect(w, "max", &path, true, &mut wrong).await;
         }
         Act::Probe(Change::Delete).expect(w, "max", &path, true, &mut wrong).await;
@@ -307,6 +319,20 @@ async fn creator_in_one_list_gives_no_right_of_the_other() {
                 let path = format!("{folder}/o{i}");
                 w.object(&path, "mia", act.needs_bytes()).await;
                 act.expect(w, "mia", &path, admitted, &mut wrong).await;
+            }
+            for site in [Site::Put, Site::SetAt] {
+                let path = format!("{folder}/{}", uniq("n"));
+                w.expect("mia", site, &path, Some(StatusCode::FORBIDDEN), &mut wrong).await;
+            }
+        }
+        // Alone in `write`, in a folder without `create`, `creator` admits nobody to a creation.
+        let mut p = folder_policy(None);
+        p["write"] = json!(["creator"]);
+        let alone = w.folder("board/alone", p, &mut wrong).await;
+        for who in ["mia", "ops"] {
+            for site in [Site::Put, Site::SetAt] {
+                let path = format!("{alone}/{}", uniq("n"));
+                w.expect(who, site, &path, Some(StatusCode::FORBIDDEN), &mut wrong).await;
             }
         }
     }
@@ -411,6 +437,18 @@ async fn a_stored_creator_where_it_is_not_taken_admits_nobody() {
             }
         }
         Act::Probe(Change::Write(Site::Put)).expect(w, "mo", &post, true, &mut wrong).await;
+        // The control: the same caller creates there once `create` names her role.
+        let rules = json!({
+            "inherit": true,
+            "read": ["role:moderator", "creator"],
+            "write": ["role:moderator"],
+            "create": ["role:member"],
+        });
+        w.plant(&folder, Some("ops"), Some(rules), &[]);
+        for site in [Site::Put, Site::SetAt, Site::BoundSet] {
+            let path = format!("{folder}/{}", uniq("n"));
+            w.expect("mia", site, &path, None, &mut wrong).await;
+        }
     }
     verdict(wrong);
 }
@@ -544,9 +582,12 @@ async fn held_change(w: &World, command: &str, passes: bool, wrong: &mut Vec<Str
     let r = w.release(&flag, call, &what).await;
     let stored = w.stored(&target);
     let right = if passes {
-        // A refused delete says so. A set of puts alone that the commit refuses may be discarded silently (ADR-0046).
-        let silent = !command.starts_with("delete") && r.status.is_success();
-        stored == theirs && (silent || r.status == StatusCode::FORBIDDEN)
+        // A delete refused at the commit says so. A refused set of puts alone is discarded silently (ADR-0046).
+        let answered = match command.starts_with("delete") {
+            true => r.status == StatusCode::FORBIDDEN,
+            false => r.status.is_success(),
+        };
+        stored == theirs && answered
     } else {
         let done = match command {
             "delete" | "deleteat" => stored.is_empty(),

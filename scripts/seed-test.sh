@@ -214,7 +214,7 @@ cells() {
   if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] a repository bundle failed under RESTACT_DEMO_NATIVE=1: $(grep '^seed: ' "$LOG" | tr '\n' '|')"; else ok "[$p] the repository bundles seed with no failure beside the demo natives"; fi
 }
 
-# A folder that names `create` (ADR-0232): the server's own write asks `write`, so its seeds are stored as before.
+# A folder that names `create` (ADR-0232): the server's own write asks `write`, so `create` refuses no seed.
 # create_right_seeds LABEL PREFIX [KEY=VAL...]
 create_right_seeds() {
   local p="$1" x="$2" d="$W/$1-create" opts; shift 2
