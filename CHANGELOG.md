@@ -11,7 +11,7 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 This is what changed for users, operators and embedding programs since that candidate.
 
-- **Breaking:** creating an object is refused `400` `invalid-input` when its path holds a control, format or blank character (a line break, U+200B, a no-break space) or a segment that starts or ends with a space, whether by a `PUT`, a verb or a seed. A deploy and a `PUT …/code` refuse such a route, and a deploy such a `calls` entry. U+200C, U+200D and variation selectors are accepted directly after a visible non-ASCII character. An object already stored at such a path stays readable, listable, writable and deletable.
+- **Breaking:** creating an object is refused `invalid-input` (`400` for a `PUT`; a verb gets the error and, uncaught, answers `422`; a seed stops the server from starting) when its path holds a control, format or blank character (a line break, U+200B, a no-break space) or a segment that starts or ends with a space. A deploy and a `PUT …/code` refuse such a route, and a deploy such a `calls` entry. U+200C, U+200D and variation selectors are accepted directly after a visible non-ASCII character. An object already stored at such a path stays readable, listable, writable and deletable.
 
 ### Changed since v0.1.0-rc.4
 

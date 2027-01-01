@@ -394,8 +394,9 @@ Boundaries:
   already stored deeper stays readable, writable and deletable. A `shared` property's value is not an
   object and has no such limit.
 - **A new object's path holds no hidden character.** A `PUT`, a verb's write or a seed that would
-  create an object is refused `400 invalid-input` (a seed refuses startup) when the path holds a
-  control, format or blank character, or when a segment starts or ends with a space. Such characters
+  create an object is refused `invalid-input` (`400` for a `PUT`; a verb gets the error and, uncaught,
+  answers `422`; a seed refuses startup) when the path holds a control, format or blank character, or
+  when a segment starts or ends with a space. Such characters
   are a line break, U+200B, U+202E, U+3164, U+2800, a no-break space and the full-width space U+3000.
   U+200C, U+200D and variation selectors are accepted directly after a visible non-ASCII character,
   so Persian words and joined emoji work. The detail states the rule, never the path or the
