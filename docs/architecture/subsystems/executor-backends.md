@@ -72,8 +72,8 @@ implementations must give clients the same observable behavior.
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
-  ordered against the delete (ADR-0156).
-  It likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
+  ordered against the delete (ADR-0156). The parent also drops, with a warning, an event of any kind on a topic that is not an object path.
+  The parent likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
   or cannot be read, where `S0` is a sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
   reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
   run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its other events
@@ -316,7 +316,9 @@ record in the map and never edits one. The size estimate is kept with the record
 **Access rules above an object.** `Store::get_rule` answers the part of a record that what is below it is judged by.
 `MemStore` takes it from the record without a copy of the rest. `Store::get_rules` answers all the ancestors of one walk
 in one PostgreSQL query, as of one moment. It leaves out a farther record whose rule is over 16 KiB or takes the whole
-record, and the walk asks for that one when it gets there. `FsStore` keeps the last few rules with their state files open
+record, and the walk asks for that one when it gets there. One page asks for at most 4,096 rules ahead this way, and for
+each further one when its walk gets there. `Store::get_rules_beside` adds the whole record of one more path
+to that query, and a store that cannot answers without it. `FsStore` keeps the last few rules with their state files open
 (`host/src/store/rule_files.rs`) and uses one again only while the path still names that file, unchanged. This holds
 across processes, an isolation worker's included, because every write puts a new file in the place of the old one. A
 file it has not kept is parsed whole, so a damaged record fails the read here as it does in `get_attrs`.

@@ -117,6 +117,14 @@ could not read somebody else's object at its pattern with no `$policy`: it is sk
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
 clamp?"). Every reader gets the same body. Every property that serves `GET` also serves `HEAD`.
 
+## `…/access` — what runs here, and may I run it?
+
+`GET …/access` (feature `verb-access-read`) → `{"route","kind","runsAs","invoker","read","execute"}`: the definition an
+invocation at this path runs (`route` is its pattern) and the caller's own `read` and `execute`. A caller who may only run
+the verb gets it too; one who may do neither gets what `…/meta` answers them. `execute: true` is no promise: a quota can
+still refuse the call, the verb may not be able to run as its owner now, and a webhook-signed verb needs a valid
+signature. No `ETag`; never cache it.
+
 ## `…/props` — declared data properties
 
 `GET …/props` reads the verb's data-property profile, a JSON object whose only member is

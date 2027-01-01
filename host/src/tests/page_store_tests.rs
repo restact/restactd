@@ -43,12 +43,14 @@ fn after(order: Option<&str>, row: &QueryRow) -> Cursor {
 }
 
 type Repair = Box<dyn FnOnce()>;
+/// Makes the record at a path unreadable.
+pub(crate) type Spoil = Arc<dyn Fn(&str) -> Repair + Send + Sync>;
 
 /// A store with a way to make one record unreadable.
 pub(crate) struct Breakable {
     pub(crate) name: &'static str,
     pub(crate) store: Arc<dyn Store>,
-    spoil: Box<dyn Fn(&str) -> Repair>,
+    pub(crate) spoil: Spoil,
     /// Dropped last, in this order: the rows under the tag, then the database they are in.
     _held: Option<(Scratch, Backend)>,
 }
@@ -67,7 +69,7 @@ pub(crate) fn breakable(tag: &str) -> Vec<Breakable> {
     let mem = Breakable {
         name: "mem",
         store: fault,
-        spoil: Box::new(move |path| {
+        spoil: Arc::new(move |path| {
             injected.fail_get_attrs(path);
             let injected = injected.clone();
             Box::new(move || injected.heal())
@@ -79,7 +81,7 @@ pub(crate) fn breakable(tag: &str) -> Vec<Breakable> {
     let fs = Breakable {
         name: "fs",
         store,
-        spoil: Box::new(move |path| {
+        spoil: Arc::new(move |path| {
             let file = dir.path().join("state").join(format!("{}.json", sha256_hex(path.as_bytes())));
             let was = std::fs::read(&file).expect("the record's file");
             std::fs::write(&file, b"{").expect("damage");
@@ -118,7 +120,7 @@ fn breakable_pg(tag: &str) -> Option<Breakable> {
     Some(Breakable {
         name: "postgres",
         store: backend.store.clone(),
-        spoil: Box::new(move |path| {
+        spoil: Arc::new(move |path| {
             let was = set(&node, path.to_string(), "\"not an object\"".to_string());
             let (node, path) = (node.clone(), path.to_string());
             Box::new(move || {

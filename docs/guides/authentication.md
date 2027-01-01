@@ -223,9 +223,25 @@ For production, have restactd verify RS256 or ES256 tokens against your provider
 | `RESTACT_OIDC_JWKS_URL` | The provider's JWKS URL. It must be `https://`, except for a loopback address in development. Redirects are not followed. |
 | `RESTACT_OIDC_AUDIENCE` | The expected `aud` claim. Audience checking cannot be turned off. |
 
-Optional settings: `RESTACT_OIDC_JWT_HEADER` (the header carrying the token, `Authorization` by default), `RESTACT_OIDC_SUBJECT_CLAIM` (default `sub`) and `RESTACT_OIDC_JWKS_TTL_SECS` (key cache lifetime, default 3600).
+Optional settings: `RESTACT_OIDC_JWT_HEADER` (the header carrying the token, `Authorization` by default), `RESTACT_OIDC_SUBJECT_CLAIM` (default `sub`), `RESTACT_OIDC_ROLES_CLAIM` and `RESTACT_OIDC_GROUPS_CLAIM` (next section) and `RESTACT_OIDC_JWKS_TTL_SECS` (key cache lifetime, default 3600).
 
 The signing algorithm is taken from the key (RSA means RS256, EC P-256 means ES256), never from the token header, so `alg: none` and algorithm-swap tokens are rejected. `exp`, `nbf`, `iat`, `iss` and `aud` are all checked. The host fetches the key set over HTTPS, so allow outbound access to your provider on port 443.
+
+### Name the claims for roles and groups
+
+The host reads roles from the top-level claim `roles` and groups from `groups`. If your provider puts them elsewhere, name the claim:
+
+| Provider sends | Setting |
+|---|---|
+| `{"realm_access": {"roles": ["editor"]}}` (Keycloak) | `RESTACT_OIDC_ROLES_CLAIM=/realm_access/roles` |
+| `{"https://example.com/roles": ["editor"]}` | `RESTACT_OIDC_ROLES_CLAIM=https://example.com/roles` |
+| `{"teams": ["eng"]}` | `RESTACT_OIDC_GROUPS_CLAIM=teams` |
+
+A value that starts with `/` is a JSON Pointer. Any other value is the whole name of one top-level claim, so `realm_access.roles` looks for a claim with a dot in its name. The named claim replaces the default.
+
+The claim must be a list of strings. With a single string, or a list that holds anything else, the caller is signed in with no roles (or groups) and the host logs a warning that names the variable and the JSON type. If no token has carried a claim you named, the log says so as well. The startup line shows both names.
+
+Name only a claim that your provider fills and users cannot edit: whoever can write the claim chooses their own roles. Every verb a user calls can read both lists, so do not name a claim that holds an address or an id. A delegation grant keeps the roles and groups it recorded, so revoke grants made while the setting was wrong.
 
 ### Try it without a provider
 

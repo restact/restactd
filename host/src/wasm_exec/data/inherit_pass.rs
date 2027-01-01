@@ -1,5 +1,5 @@
 //! The one walk over an object's ancestors that resolves what a read inherits (ADR-0031, ADR-0112 A1) under the
-//! policy inherited from them (ADR-0062): nearest first, each ancestor read and parsed once, one record held.
+//! policy inherited from them (ADR-0062): nearest first, each ancestor read and parsed once, one whole record held.
 //!
 //! A holder with no `$policy` of its own is judged by what is above it, which the walk reaches later: the nearest
 //! marked anchor, or with none what the nearest ancestor that stores a `$policy` hands down (ADR-0226), like the
@@ -401,7 +401,11 @@ impl ExecCtx {
         // The object's verdict if no anchor is found; `None` until the walk meets the `$policy` above it.
         let mut gate_unanchored: Option<Verdict> = None;
         let mut floor = ancestor_memo_floor(path);
-        for ancestor in ancestor_paths(path) {
+        // The rules above, once no value is looked for: a record that may hold one is read whole, and drops them.
+        let mut ahead = Ahead::default();
+        // A page counts the ancestors its rows ask for, so none is asked for that a row may not need.
+        let alone = ancestor_memo_open();
+        for (passed, ancestor) in ancestor_paths(path).into_iter().enumerate() {
             let waiting = gate.is_some() || slots.iter().any(|s| s.pending(possible));
             if !waiting && slots.iter().all(|s| s.covered() == possible) {
                 break;
@@ -413,13 +417,18 @@ impl ExecCtx {
             if (gate.is_some() && gate_unanchored.is_none()) || slots.iter().any(Slot::awaits_policy) {
                 names.push("$policy");
             }
-            let found = self.ancestor(&ancestor, &mut floor, Need::Holder(&names)).map_err(|e| {
-                if !waiting {
-                    return store_fault(&ancestor, "read", &e);
-                }
-                verdict_span(false);
-                self.anchor_walk_refusal(path, &AnchorWalkError::Store(e.to_string()))
-            })?;
+            #[cfg(test)]
+            inherit_test_hooks::reached(inherit_test_hooks::Point::AskAncestor, &ancestor, "");
+            // The nearest one often decides, so it is asked for on its own.
+            let rest = || if alone || passed == 0 { Vec::new() } else { ancestor_paths(&ancestor) };
+            let found =
+                self.ancestor_of(&ancestor, &mut floor, Need::Holder(&names), &mut ahead, &rest).map_err(|e| {
+                    if !waiting {
+                        return store_fault(&ancestor, "read", &e);
+                    }
+                    verdict_span(false);
+                    self.anchor_walk_refusal(path, &AnchorWalkError::Store(e.to_string()))
+                })?;
             #[cfg(test)]
             let _live = inherit_test_hooks::LiveRecord::new();
 
@@ -428,6 +437,8 @@ impl ExecCtx {
                 let verdict = match &found.governance {
                     Governance::GovernsNothing => None,
                     Governance::Anchor(anchor) => {
+                        // Its list may be judged by newer records.
+                        ahead.clear();
                         let policy = found.policy.clone().or_else(|| parse_policy(anchor));
                         let owner = anchor.str_of("$owner").unwrap_or("anonymous");
                         let gated = gate.is_some();
@@ -478,6 +489,10 @@ impl ExecCtx {
                 // down.
                 let (mut more_read, mut more_list) = (false, false);
                 if let Ok(Some(h)) = &handed {
+                    if h.takes_in().is_some() {
+                        // The lists above are read now, and what is left of the walk may not be older.
+                        ahead.clear();
+                    }
                     match self.taken_in_or_malformed(path, &h.path, h.takes_in().unwrap_or_default(), principal)? {
                         Some(found) => {
                             let holds = |list: &Option<Vec<Subject>>| {
@@ -606,7 +621,8 @@ impl ExecCtx {
                                 principal,
                             )?;
                         let admitted = admitted.then_some(principal);
-                        let answers = buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted)?;
+                        let answers =
+                            buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted, None)?;
                         // What this pass read before a first difference was found is not answered from.
                         if !differed && buf.found_different() {
                             return Ok(None);

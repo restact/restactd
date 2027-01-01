@@ -2552,7 +2552,7 @@ pub(crate) fn may_replace_code_in(
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
-/// policy (GET/PUT), meta (GET); `HEAD` rides each `GET`. Each access is governed by the verb's policy.
+/// policy (GET/PUT), meta and access (GET); `HEAD` rides each `GET`. Each access is governed by the verb's policy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn property_op(
     state: &Arc<AppState>,
@@ -3520,6 +3520,10 @@ fn property_op_locked(
                 None => absent("verb not found"),
             }
         }
+        ("access", &Method::GET) => match state.exec.verb_info(route) {
+            Some(info) => verb_access(state, &info, principal, deleg, route),
+            None => absent("verb not found"),
+        },
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
         // replaces them with a { "dataProperties": [...] } object (a bare array is refused).
         ("props", &Method::GET) => {
@@ -3670,7 +3674,7 @@ fn property_op_locked(
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
-        ("code" | "policy" | "meta" | "props" | "history" | "rollback", _) => problem(
+        ("code" | "policy" | "meta" | "access" | "props" | "history" | "rollback", _) => problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed",
             format!("method not allowed on property '{prop}'"),
@@ -3679,7 +3683,7 @@ fn property_op_locked(
         _ => problem(
             StatusCode::NOT_FOUND,
             "not-found",
-            format!("no such verb property '{prop}' (try code, policy, meta, props)"),
+            format!("no such verb property '{prop}' (try code, policy, meta, access, props)"),
             &read_verb,
         ),
     }
@@ -3717,7 +3721,12 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, retry: Retry, rou
 #[allow(clippy::result_large_err)]
 fn deny(state: &AppState, policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
-    match policy.allows(action, p, &readers_resolver) {
+    refusal_of(policy.allows(action, p, &readers_resolver), p, route)
+}
+
+/// The answer to a caller `decision` does not admit; `None` when it does.
+fn refusal_of(decision: policy::Decision, p: &Principal, route: &str) -> Option<Response> {
+    match decision {
         policy::Decision::Admits => None,
         policy::Decision::Unknown => {
             Some(unavailable_problem(crate::wasm_exec::UNDECIDED_DETAIL.into(), Retry::Invited, route))
@@ -3791,6 +3800,7 @@ fn verb_property_methods(property: &str) -> Option<Vec<&'static str>> {
         "code" => vec!["GET", "HEAD", "PUT", "DELETE", "OPTIONS"],
         "policy" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
         "meta" => vec!["GET", "HEAD", "OPTIONS"],
+        "access" => vec!["GET", "HEAD", "OPTIONS"],
         // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
         // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
         "props" => vec!["GET", "HEAD", "PUT", "OPTIONS"],
@@ -4214,6 +4224,69 @@ fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route
     crate::sub_tokens::deny_unscoped(principal, route)
         .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
         .is_none()
+}
+
+/// `GET :verb/access` (ADR-0201 D8): what an invocation at `route` runs and what this caller may do with it. It
+/// answers whoever may read `meta` or is listed the verb; anyone else gets `meta`'s refusal. The decisions record
+/// no outcome (D6).
+fn verb_access(
+    state: &AppState,
+    vi: &VerbInfo,
+    principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
+    route: &str,
+) -> Response {
+    let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
+    let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
+    let trusted = state.exec.trusted_authors();
+    let author = vi.author_facts();
+    let read = vi.policy.allows(policy::Action::Read, principal, &readers_resolver);
+    let admitted = match read {
+        policy::Decision::Refuses => {
+            let advertised = state.exec.advertised_features();
+            let advertised = advertised.as_deref();
+            crate::discovery::listing(
+                &vi.requires,
+                &vi.policy,
+                advertised,
+                principal,
+                &readers_resolver,
+                trusted,
+                &author,
+            )
+        }
+        decided => decided,
+    };
+    if let Some(r) = refusal_of(admitted, principal, route) {
+        return r;
+    }
+    // The checks an invocation of the root makes: the execute policy, the trusted authors (a signed delivery never
+    // meets them) and, for an action, the read-only grant.
+    let execute = match vi.policy.allows(policy::Action::Execute, principal, &readers_resolver) {
+        policy::Decision::Unknown => {
+            return unavailable_problem(crate::wasm_exec::UNDECIDED_DETAIL.into(), Retry::Invited, route)
+        }
+        decided => {
+            decided.admits()
+                && (author.verifies || crate::policy::trusted_author_admits(trusted, principal, &author))
+                && !(vi.kind == VerbKind::Action
+                    && crate::delegation::deny_change(deleg, &Method::POST, route).is_some())
+        }
+    };
+    let mut resp = json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "route": vi.route,
+            "kind": vi.kind.as_str(),
+            "runsAs": if vi.runs_as_owner { "owner" } else { "caller" },
+            "invoker": vi.invoker_grant,
+            "read": read.admits(),
+            "execute": execute,
+        }),
+    );
+    // The answer depends on the credential and its grant, which no entity tag covers.
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// The most entries `propertyOverlaps` holds.

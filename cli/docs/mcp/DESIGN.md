@@ -1483,7 +1483,7 @@ default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |
 |---|---|
-| `get_verb`, `verb_history`, `get_policy`, `get_provenance`, `get_access`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
+| `get_verb`, `verb_history`, `get_policy`, `get_provenance`, `get_access`, `get_verb_access`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
@@ -1693,6 +1693,7 @@ bridge-side, so one rule holds on every path-shaped argument.
 |---|---|---|
 | `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, `GET :props` (only with `data-properties`), with `source: true` `GET :code` | read |
 | `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
+| `get_verb_access {object, verb}` | `GET :access` | read, needs `verb-access-read` |
 | `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
 | `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
 | `set_verb_props {object, verb, dataProperties[]}` | `PUT :props` | `ALLOW_VERB_ADMIN` |
@@ -1852,6 +1853,12 @@ verbatim (unknown members pass through). It is a READ tool with no flag, listed 
 sends nothing. The path, the refusals and the 404/403/503 mapping are `get_provenance`'s, in the same
 `verb_admin.rs` arm shape. The answer is advisory: a declared member's ACL, a precondition, a quota or an accessor
 verb can still refuse the call it allows. A GET, so the foreign-actions rule (D34) does not apply.
+
+`get_verb_access {object, verb}` (ADR-0201) issues `GET /act/<object>:<verb>/access` and returns the host's `{route, kind,
+runsAs, invoker, read, execute}` body verbatim. It is a READ tool with no flag, listed when some host advertises
+`verb-access-read` and re-checked at call time like `get_access`. The route goes through `route::verb_route` and is sent
+as written, without a lookup in discovery: a concrete path under a listed template must reach the host, whose answer
+names the template. `execute: true` is advisory, and a webhook-signed verb also needs a valid signature.
 
 `get_verb` and `verb_history` pass the host's `boundVia` (a top-level member of `meta`) and `deployedVia` (per history
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions

@@ -419,9 +419,15 @@ pub(crate) struct RefusalLog {
 impl RefusalLog {
     /// Records a refusal at `now` seconds; returns the count to log when a line is due.
     pub(crate) fn note(&self, now: u64) -> Option<u64> {
+        self.note_within(now, REFUSAL_LOG_SECS)
+    }
+
+    /// [`Self::note`] with a window of `window` seconds. `now` may be wall-clock time: a clock set back by
+    /// the window or more makes a line due, so it cannot silence the log.
+    pub(crate) fn note_within(&self, now: u64, window: u64) -> Option<u64> {
         self.pending.fetch_add(1, Ordering::AcqRel);
         let last = self.last.load(Ordering::Acquire);
-        if last != 0 && now < (last - 1).saturating_add(REFUSAL_LOG_SECS) {
+        if last != 0 && now.abs_diff(last - 1) < window {
             return None;
         }
         // Losing the exchange means another refusal took the line.
