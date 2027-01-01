@@ -35,7 +35,7 @@ fn plain() -> Doubles {
 }
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 19] = [
+const FALLIBLE: [(&str, &str); 20] = [
     ("compose other:verb x", "compose.invoke("),
     ("compose-limited other:verb 5,7 x", "compose.invoke-limited("),
     ("obj-update-at /p k v", "object.update-at("),
@@ -46,6 +46,7 @@ const FALLIBLE: [(&str, &str); 19] = [
     ("obj-set-at-if /p k - v", "object.set-at-if("),
     ("obj-remove k", "object.remove("),
     ("obj-remove-at /p k", "object.remove-at("),
+    ("obj-remove-at-if /p k - -", "object.remove-at-if("),
     ("obj-delete", "object.delete("),
     ("obj-delete-at /p", "object.delete-at("),
     ("obj-remove-bytes", "object.remove-bytes("),
@@ -224,6 +225,26 @@ fn forwarded_update_at_and_update_at_if() {
     let r = same("obj-update-at-if /p n stale - new", "object.update-at-if(", seeded);
     assert_eq!(r.err().code, "precondition-failed");
     let r = same("obj-update-at-if /gone n - - new", "object.update-at-if(", seeded);
+    assert_eq!(r.err().code, "not-found");
+}
+
+#[test]
+fn forwarded_remove_at_if() {
+    let seeded = || {
+        let mut d = plain();
+        d.objects.insert("/p#n".into(), PropertyValue::Text("old".into()));
+        d.objects.insert("/p#rev".into(), PropertyValue::Json("3".into()));
+        d
+    };
+    let r = same("obj-remove-at-if /p n json:3 rev", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "n", Some("json:3"), Some("rev"))"#]);
+    let r = same("obj-remove-at-if /p n old -", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "n", Some("text:old"), None)"#]);
+    let r = same("obj-remove-at-if /p fresh - -", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "fresh", None, None)"#]);
+    let r = same("obj-remove-at-if /p n stale -", "object.remove-at-if(", seeded);
+    assert_eq!(r.err().code, "precondition-failed");
+    let r = same("obj-remove-at-if /gone n - -", "object.remove-at-if(", seeded);
     assert_eq!(r.err().code, "not-found");
 }
 

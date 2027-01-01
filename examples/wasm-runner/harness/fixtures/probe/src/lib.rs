@@ -130,6 +130,13 @@ impl Guest for Probe {
             }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
+            // `obj-remove-at-if <path> <name> <expected|-> <compare|->`
+            "obj-remove-at-if" => {
+                let (exp, cmp) = c.split_once(' ').unwrap_or((c, "-"));
+                let expected = (!exp.is_empty() && exp != "-").then(|| value(exp));
+                let compare = (cmp != "-").then_some(cmp);
+                return unit(object::remove_at_if(a, b, expected.as_ref(), compare));
+            }
             "obj-delete" => return unit(object::delete()),
             "obj-delete-at" => return unit(object::delete_at(a)),
             "obj-remove-bytes" => return unit(object::remove_bytes()),

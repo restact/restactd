@@ -222,6 +222,7 @@ fn direct_denying_double_and_clock_wait_clamping() {
         ("obj-set-at-if /p k - v", "object.set-at-if("),
         ("obj-remove k", "object.remove("),
         ("obj-remove-at /p k", "object.remove-at("),
+        ("obj-remove-at-if /p k - -", "object.remove-at-if("),
         ("obj-delete", "object.delete("),
         ("obj-delete-at /p", "object.delete-at("),
         ("obj-remove-bytes", "object.remove-bytes("),

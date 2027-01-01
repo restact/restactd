@@ -2050,6 +2050,7 @@ mod tests {
             "query_select",
             "remove",
             "remove_at",
+            "remove_at_if",
             "remove_bytes",
             "remove_bytes_at",
             "roles",
@@ -2115,6 +2116,7 @@ mod tests {
             ("query_select", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_at_if", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),
             ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
@@ -2157,6 +2159,7 @@ mod tests {
             "def compose_limited",
             "def update_at(",
             "def update_at_if",
+            "def remove_at_if",
             "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
@@ -2491,6 +2494,21 @@ mod tests {
             ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
             ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
             ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            (
+                "remove_at_if_defaults",
+                "obj.remove_at_if('p', 'n')",
+                call("object::remove_at_if", &["p", "n", "<none>", "<none>"]),
+            ),
+            (
+                "remove_at_if_positional",
+                "obj.remove_at_if('p', 'n', 'old', 'k')",
+                call("object::remove_at_if", &["p", "n", "old", "k"]),
+            ),
+            (
+                "remove_at_if_kwargs",
+                "obj.remove_at_if(compare='k', expected=5, name='n', path='p')",
+                call("object::remove_at_if", &["p", "n", "json:5", "k"]),
+            ),
             ("delete", "obj.delete()", call("object::delete", &[])),
             ("delete_at", "obj.delete_at('p')", call("object::delete_at", &["p"])),
             ("delete_at_kwarg", "obj.delete_at(path='p')", call("object::delete_at", &["p"])),
@@ -2663,6 +2681,11 @@ mod tests {
             ("update_four", "obj.update_at('p', 'n', 'v', 'x')"),
             ("update_unknown_kwarg", "obj.update_at('p', 'n', 'v', expected='x')"),
             ("update_twice", "obj.update_at('p', 'n', 'v', path='q')"),
+            ("remove_if_no_name", "obj.remove_at_if('p')"),
+            ("remove_if_expected_tuple", "obj.remove_at_if('p', 'n', (1,))"),
+            ("remove_if_compare_int", "obj.remove_at_if('p', 'n', 'e', 1)"),
+            ("remove_if_five", "obj.remove_at_if('p', 'n', 'e', 'k', 'x')"),
+            ("remove_if_unknown_kwarg", "obj.remove_at_if('p', 'n', value='v')"),
             ("if_no_value", "obj.update_at_if('p', 'n')"),
             ("if_value_none", "obj.update_at_if('p', 'n', None)"),
             ("if_value_none_kwarg", "obj.update_at_if('p', 'n', value=None, expected='e')"),
@@ -2713,6 +2736,7 @@ mod tests {
             ("compose::invoke_limited", "compose_limited('v', fuel=1)"),
             ("object::update_at", "obj.update_at('p', 'n', 'v')"),
             ("object::update_at_if", "obj.update_at_if('p', 'n', 'v', 'e')"),
+            ("object::remove_at_if", "obj.remove_at_if('p', 'n', 'e')"),
         ];
         for code in ["not-found", "precondition-failed", "call-limit", "unsupported-feature"] {
             set_error(code, "double says no");
@@ -2861,6 +2885,7 @@ mod tests {
             ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
             ("caller_update_at", "caller.update_at('p', 'n', 'v')"),
             ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
+            ("caller_remove_at_if", "caller.remove_at_if('p', 'n', 'v')"),
             ("llm_query_select", "llm.query_select('p', [])"),
             ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),

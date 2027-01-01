@@ -2501,11 +2501,11 @@ mod tests {
     #[test]
     fn limited_compose_update_and_select_are_script_functions() {
         let out = run(
-            b"function invoke(){ return [typeof globalThis.composeLimited, typeof obj.updateAt, typeof obj.updateAtIf, typeof obj.querySelect].join(); }",
+            b"function invoke(){ return [typeof globalThis.composeLimited, typeof obj.updateAt, typeof obj.updateAtIf, typeof obj.querySelect, typeof obj.removeAtIf].join(); }",
             b"",
         )
         .expect("the probe script runs");
-        assert_eq!(String::from_utf8(out).unwrap(), "function,function,function,function");
+        assert_eq!(String::from_utf8(out).unwrap(), "function,function,function,function,function");
     }
 
     /// Each row is refused `invalid-input` before any host call: the imports are wasm-only, so a row
@@ -2530,6 +2530,7 @@ mod tests {
             "obj.updateAt('p', 'n', undefined)",
             "obj.updateAtIf('p', 'n', null, 'e')",
             "obj.updateAtIf('p', 'n', undefined)",
+            "obj.removeAtIf('p', 'n', 'e', 1)",
             "obj.querySelect()",
             "obj.querySelect({})",
             "obj.querySelect({prefix: 'a/'})",
