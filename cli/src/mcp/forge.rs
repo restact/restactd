@@ -914,7 +914,14 @@ fn refusal(message: String) -> CallToolResult {
     result
 }
 
-/// `GET <route>/meta` -> the verb descriptor and the deployment tag, if any. Unreadable is a refusal,
+/// The `deploymentTag` of a `meta` body when the verb is defined at `route` itself. `meta` also answers for an
+/// inherited verb, whose tag the host never matches on this route.
+pub(crate) fn own_deployment_tag<'a>(meta: &'a JsonObject, route: &str) -> Option<&'a str> {
+    let at = meta.get("route").and_then(Value::as_str)?;
+    (canonical_route(at) == canonical_route(route)).then(|| meta.get("deploymentTag")?.as_str()).flatten()
+}
+
+/// `GET <route>/meta` -> the verb descriptor and its own deployment tag, if any. Unreadable is a refusal,
 /// never a lossy redeploy: a replacement that could not carry the verb's declarations would drop them.
 async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<(Value, Option<String>), CallToolResult> {
     let reply = host.verb_get(route, "meta").await;
@@ -924,7 +931,7 @@ async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<(Value, Opt
         Ok(Invocation::Ok { body, .. }) => match unreadable {
             Some(why) => why,
             None => {
-                let tag = body.get("deploymentTag").and_then(Value::as_str).map(str::to_string);
+                let tag = body.as_object().and_then(|m| own_deployment_tag(m, route)).map(str::to_string);
                 return Ok((body.get("verb").cloned().unwrap_or(body), tag));
             }
         },
@@ -1744,6 +1751,8 @@ mod m9_deploy_tests {
         features: Vec<&'static str>,
         /// The `deploymentTag` that `meta` carries beside `verb`.
         deployment_tag: Option<&'static str>,
+        /// The `route` of `meta`: another one for a verb that `ROUTE` only inherits.
+        meta_route: &'static str,
     }
 
     impl World {
@@ -1759,6 +1768,7 @@ mod m9_deploy_tests {
                 put_code_reply: None,
                 features: vec!["conditional-requests"],
                 deployment_tag: None,
+                meta_route: ROUTE,
             }
         }
         fn born_private(mut self) -> World {
@@ -1805,7 +1815,7 @@ mod m9_deploy_tests {
                 }
                 ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
                     (Some(d), 200) => {
-                        let mut meta = json!({"route": ROUTE, "verb": d});
+                        let mut meta = json!({"route": world.meta_route, "verb": d});
                         if let Some(tag) = world.deployment_tag {
                             meta["deploymentTag"] = json!(tag);
                         }
@@ -2583,6 +2593,30 @@ mod m9_deploy_tests {
         let h = host_for(no_tag).await;
         deploy(&h, json!({"wall_ms": 3000})).await;
         assert_eq!(one_post(&h).header("if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn an_options_deploy_over_an_inherited_verb_sends_no_tag_of_the_ancestor() {
+        let mut w = tagged_world(full_descriptor());
+        w.meta_route = "other:verb";
+        let h = host_for(w).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_ne!(res.is_error, Some(true), "{}", all_text(&res));
+        assert_eq!(one_post(&h).header("if-match"), None, "the host compares at the exact route only");
+    }
+
+    #[tokio::test]
+    async fn a_source_redeploy_with_if_match_needs_a_token_for_the_code_tag() {
+        let mut w = tagged_world(plain_descriptor());
+        w.features = vec![DEPLOY_TOKEN];
+        let h = host_for(w).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        let said = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed, "{said}");
+        for token in ["`conditional-requests`", "`verb-conditional-requests`"] {
+            assert!(said.contains(token), "{token}: {said}");
+        }
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
     }
 
     #[tokio::test]

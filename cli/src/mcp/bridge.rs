@@ -7992,8 +7992,8 @@ mod verb_conditional_tests {
     const DEPLOY_TOKEN: &str = "verb-conditional-deployment";
     const DEPLOY_TAG: &str = "\"dep-1\"";
 
-    /// A host whose verb holds [`DEPLOY_TAG`] (`tag_in_meta`) and answers 412 to any other `If-Match`.
-    async fn tag_host(features: &'static [&'static str], tag_in_meta: bool) -> MockHost {
+    /// A host whose verb holds [`DEPLOY_TAG`] at the route `tag_at` and answers 412 to any other `If-Match`.
+    async fn tag_host(features: &'static [&'static str], tag_at: Option<&'static str>) -> MockHost {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("").to_string();
             let verb = json!({"name": "shout", "kind": "function", "binding": "none",
@@ -8004,8 +8004,8 @@ mod verb_conditional_tests {
                     &json!({"service": {"features": features}, "verbs": [{"route": ROUTE, "verb": verb}]}),
                 ),
                 ("GET", "/act/demo:shout/meta") => {
-                    let mut meta = json!({"route": ROUTE, "verb": verb});
-                    if tag_in_meta {
+                    let mut meta = json!({"route": tag_at.unwrap_or(ROUTE), "verb": verb});
+                    if tag_at.is_some() {
                         meta["deploymentTag"] = json!(DEPLOY_TAG);
                     }
                     json_reply(200, &meta)
@@ -8023,21 +8023,26 @@ mod verb_conditional_tests {
 
     async fn get_verb_returns_the_deployment_tag_only_under_its_token_and_when_meta_has_one() {
         for features in [&[DEPLOY_TOKEN][..], &[TOKEN, DEPLOY_TOKEN][..]] {
-            let host = tag_host(features, true).await;
+            let host = tag_host(features, Some(ROUTE)).await;
             let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
             assert_eq!(sc["etags"]["deployment"], json!(DEPLOY_TAG), "{features:?}: {sc}");
         }
-        for (features, tag_in_meta) in [(&[TOKEN][..], true), (&[TOKEN, DEPLOY_TOKEN][..], false)] {
-            let host = tag_host(features, tag_in_meta).await;
+        // The last one is inherited: an ancestor's tag matches nothing on this route.
+        for (features, tag_at) in [
+            (&[TOKEN][..], Some(ROUTE)),
+            (&[TOKEN, DEPLOY_TOKEN][..], None),
+            (&[TOKEN, DEPLOY_TOKEN][..], Some("other:shout")),
+        ] {
+            let host = tag_host(features, tag_at).await;
             let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
-            assert!(sc["etags"].get("deployment").is_none(), "{features:?} {tag_in_meta}: {sc}");
+            assert!(sc["etags"].get("deployment").is_none(), "{features:?} {tag_at:?}: {sc}");
         }
     }
 
     /// What `get_verb` returned goes back as `if_match` on a redeploy that names an option.
     async fn the_deployment_tag_of_get_verb_is_accepted_by_an_options_redeploy() {
         const FEATURES: &[&str] = &["verb-private-default", TOKEN, DEPLOY_TOKEN];
-        let host = tag_host(FEATURES, true).await;
+        let host = tag_host(FEATURES, Some(ROUTE)).await;
         let srv = server(&host.url);
         let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         let tag = sc["etags"]["deployment"].clone();

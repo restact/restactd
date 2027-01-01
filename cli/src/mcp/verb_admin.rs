@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::mcp::bridge::BridgeServer;
-use crate::mcp::forge::{canonical_route, deserialize_args};
+use crate::mcp::forge::{canonical_route, deserialize_args, own_deployment_tag};
 use crate::mcp::problem::ProblemExt;
 use crate::mcp::tools::{self, json_success_result};
 
@@ -505,7 +505,7 @@ async fn get_verb(
     // them; a facet whose read returned no ETag is simply absent.
     let mut etags = serde_json::Map::new();
     // Not a facet ETag, but it goes back as `if_match` too (ADR-0108 D15).
-    let deployment = out.get("deploymentTag").and_then(Value::as_str).filter(|_| offered.deployment_tag);
+    let deployment = own_deployment_tag(&out, route).filter(|_| offered.deployment_tag);
     if let Some(tag) = deployment {
         etags.insert("deployment".to_string(), json!(tag));
     }

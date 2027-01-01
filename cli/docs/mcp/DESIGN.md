@@ -1515,7 +1515,7 @@ discovery lists, so the host's 412 is the authority; combining it with `if_match
 takes `if_none_match: "*"` too, under `conditional-requests` (the token that covers create-only on the data
 plane), with the same refusal beside `if_match`; `delete_object` does not take it. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
-The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned under `verb-conditional-requests`; a facet whose read carried no ETag is absent) or `etags.deployment`, the `deploymentTag` of `meta` (only under `verb-conditional-deployment`). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
+The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned under `verb-conditional-requests`; a facet whose read carried no ETag is absent) or `etags.deployment`, the `deploymentTag` of `meta` (only under `verb-conditional-deployment`, and only for a verb defined at that route: the host never matches an inherited verb's tag there). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
 (sent as `Idempotency-Key`) is on `call_action`, `put_object` and `delete_object`; the host honours it for an
 object write only when an accessor action (`:update` for a `PUT`, `:delete` for a `DELETE`) serves it and the
 caller is authenticated, and ignores it on a plain write. The verb management tools do not take it. `filter`/`read_mask` are on
@@ -1590,7 +1590,7 @@ descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and re
 policy, so there is no policy window and no restore to fail. Under `verb-conditional-deployment` the POST carries
 `If-Match`: the caller's `if_match`, else the `deploymentTag` of the `meta` just read, so a deploy that landed in
 between is never undone. A `412` says the verb changed and that `get_verb` should be read again; the bridge does
-not retry. No tag is sent with `exec`, and without the token or the tag the POST replaces whatever is there. Every other declaration is re-declared from the upload
+not retry. No tag is sent with `exec` or over an inherited verb (`meta` answers with the ancestor's `route`), and without the token or the tag the POST replaces whatever is there. Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
 limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb whose new code is a script too. It is the type

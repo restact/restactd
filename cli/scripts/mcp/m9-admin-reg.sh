@@ -773,10 +773,18 @@ run_override_round() {
     else
       bad "expected one withheld-event warning: $BODY"
     fi
+    call deploy_verb '{"object":"demo/y","verb":"held","kind":"action","source":"function invoke(i){ return 3; }","wall_ms":1500,"requires":[]}'
+    if printf '%s' "$BODY" | jq -e '.result | type == "object" and .isError != true' >/dev/null 2>&1 \
+       && [ "$(curl -gs "$BASE/act/demo/y:held/meta" | jq -r .route)" = "demo/y:held" ]; then
+      ok "a deploy with options over an inherited verb creates the definition"
+    else
+      bad "expected demo/y:held to be created: $BODY"
+    fi
     mcp_stop
   else
     bad "setup: demo:held should be unlisted and demo/x:held/code readable"
     bad "setup failed: withheld warning not checked"
+    bad "setup failed: options deploy not checked"
   fi
   stop_host
   rm -rf "$store"
@@ -1568,5 +1576,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=185
+MCP_EXPECT_ROWS=186
 summary

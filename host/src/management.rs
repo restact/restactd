@@ -3571,10 +3571,8 @@ fn property_op_locked(
             }
             match state.exec.verb_info(route) {
                 // One body for every reader allowed to read it (ADR-0206).
-                Some(info) => match stored_deployment_tag(&*state.exec, route, &info) {
-                    Ok(tag) => json_response(StatusCode::OK, verb_meta_json(&info, tag)),
-                    Err(e) => read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
-                },
+                // The tag needs no code read: a deploy that sends it over lost code is refused by the comparison.
+                Some(info) => json_response(StatusCode::OK, verb_meta_json(&info, deployment_tag(&info))),
                 None => absent("verb not found"),
             }
         }

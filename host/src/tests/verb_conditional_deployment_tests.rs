@@ -702,6 +702,7 @@ async fn over_lost_code_only_a_star_admits_the_deploy() {
         let made = host.deploy(verb, "kind=action", &plain()).await;
         let tag = made.tag();
         lose_code(dir.path(), made.json["sha256"].as_str().expect("sha256"));
+        assert_eq!(host.meta(verb).await.tag(), tag, "[{n}] meta shows the tag without reading the code");
         let record = host.record(verb);
         for (what, sent) in [("the old tag", tag.as_str()), ("a stale list", "\"old\","), ("empty", "")] {
             host.replace(verb, "kind=action", sent, &other()).await.assert_412(&format!("[{n}] {what}"));
