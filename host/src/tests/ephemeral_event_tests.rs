@@ -33,9 +33,9 @@ use crate::write_scope::{with_invoke_write_scope, WriteScope};
 
 const ARRIVES: Duration = Duration::from_secs(15);
 /// The name of every ephemeral event here.
-const TYPING: &str = "typing";
+pub(crate) const TYPING: &str = "typing";
 const PUBLISH: &str = "publish";
-const EPHEMERAL: &str = "publish-ephemeral";
+pub(crate) const EPHEMERAL: &str = "publish-ephemeral";
 const SAY: &str = "eph/1:say";
 const SMALL_CAP_CHILD: &str = "RESTACT_TEST_EPHEMERAL_SMALL_CAP_CHILD";
 
@@ -97,7 +97,7 @@ fn spec(kind: VerbKind, event: bool) -> NativeVerbSpec {
     s
 }
 
-struct Rig {
+pub(crate) struct Rig {
     fx: Fx,
     exec: Arc<WasmtimeExecutor>,
 }
@@ -126,19 +126,21 @@ impl Rig {
 
     /// A rig whose stream gates share one read permit, so a test can tell when a gate is done and can hold one.
     fn one_permit() -> Rig {
-        Rig::over(
-            Arc::new(MemStore::new()),
-            |_| {},
-            |st| st.read_limiter = Arc::new(ReadLimiter::new(Some(1), None, Duration::from_millis(50))),
-        )
+        Rig::one_permit_over(Arc::new(MemStore::new()), |_| {})
     }
 
-    fn bus(&self) -> Arc<EventBus> {
+    pub(crate) fn one_permit_over(store: Arc<dyn Store>, set: impl FnOnce(&mut WasmtimeExecutor)) -> Rig {
+        Rig::over(store, set, |st| {
+            st.read_limiter = Arc::new(ReadLimiter::new(Some(1), None, Duration::from_millis(50)))
+        })
+    }
+
+    pub(crate) fn bus(&self) -> Arc<EventBus> {
         self.exec.event_bus()
     }
 
     /// An object of alice's that bob may read.
-    async fn topic(&self, name: &str) -> String {
+    pub(crate) async fn topic(&self, name: &str) -> String {
         let t = self.fx.p(name);
         self.fx.must_put(&self.fx.alice, &t, &obj(&["owner", "sub:bob"])).await;
         t
@@ -152,13 +154,13 @@ impl Rig {
         String::from_utf8(out).unwrap()
     }
 
-    fn say(&self, f: &str, topic: &str, name: &str, data: &str) -> String {
+    pub(crate) fn say(&self, f: &str, topic: &str, name: &str, data: &str) -> String {
         self.run(SAY, "alice", &json!({"f": f, "t": topic, "n": name, "d": data}))
     }
 
     /// Publish an ephemeral event that carries the mark `m`; the host accepts it.
     #[track_caller]
-    fn ephemeral(&self, topic: &str, m: &str) {
+    pub(crate) fn ephemeral(&self, topic: &str, m: &str) {
         assert_eq!(self.say(EPHEMERAL, topic, TYPING, &marked(m)), "", "the host accepts {m}");
     }
 
@@ -173,16 +175,16 @@ impl Rig {
         v["features"].as_array().expect("features").iter().map(|f| f.as_str().unwrap().to_string()).collect()
     }
 
-    async fn open(&self, uri: &str) -> Sub {
+    pub(crate) async fn open(&self, uri: &str) -> Sub {
         Sub::open(&self.fx, uri, None).await
     }
 }
 
 /// bob's open event stream. Nothing is taken from it but by the calls below.
-struct Sub {
+pub(crate) struct Sub {
     body: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, axum::Error>> + Send>>,
     unread: String,
-    frames: Vec<Frame>,
+    pub(crate) frames: Vec<Frame>,
 }
 
 impl Sub {
@@ -216,12 +218,12 @@ impl Sub {
         }
     }
 
-    fn has(&self, m: &str) -> bool {
+    pub(crate) fn has(&self, m: &str) -> bool {
         self.frames.iter().any(|f| mark_of(f) == m)
     }
 
     /// Read until the events with every one of `marks` have arrived.
-    async fn until(&mut self, marks: &[&str]) {
+    pub(crate) async fn until(&mut self, marks: &[&str]) {
         let deadline = tokio::time::Instant::now() + ARRIVES;
         while !marks.iter().all(|m| self.has(m)) {
             match tokio::time::timeout_at(deadline, self.body.next()).await {
@@ -250,12 +252,12 @@ impl Sub {
     }
 
     /// [`Self::taken`], and the read gate of the last one is done ([`Rig::one_permit`]).
-    async fn judged(&mut self, rig: &Rig, topic: &str) {
+    pub(crate) async fn judged(&mut self, rig: &Rig, topic: &str) {
         self.taken(rig, topic).await;
         self.read_while_not("the gate returns its permit", || rig.fx.st.read_limiter.available().0 == 1).await;
     }
 
-    fn marks(&self, event: &str) -> Vec<String> {
+    pub(crate) fn marks(&self, event: &str) -> Vec<String> {
         self.frames.iter().filter(|f| f.event == event).map(mark_of).collect()
     }
 
@@ -702,7 +704,7 @@ async fn one_invocation_may_publish_no_more_than_with_publish() {
 
 /// What happens to the topic while an event waits for a stream.
 #[derive(Clone, Copy, Debug)]
-enum Step {
+pub(crate) enum Step {
     Delete,
     Create,
     /// bob may no longer read it.
@@ -714,7 +716,7 @@ enum Step {
 }
 
 impl Rig {
-    async fn step(&self, topic: &str, step: Step) {
+    pub(crate) async fn step(&self, topic: &str, step: Step) {
         let read: &[&str] = match step {
             Step::Delete => {
                 let r = self.fx.call("DELETE", &format!("/act/{topic}"), &self.fx.alice, None, b"").await;

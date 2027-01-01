@@ -695,7 +695,7 @@ fn trimmed_past(after: u64, mark: Option<(u64, u64)>, floor: u64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn connect() -> Option<crate::pg::PgBackends> {
@@ -813,7 +813,7 @@ mod tests {
 
     /// [`scratch`] for a test that runs `nodes` nodes: their connections and the admin and probe
     /// connections are reserved together before any opens.
-    async fn scratch_nodes<F, Fut>(nodes: u32, body: F)
+    pub(in crate::pg) async fn scratch_nodes<F, Fut>(nodes: u32, body: F)
     where
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
@@ -842,7 +842,7 @@ mod tests {
     }
 
     /// One node on `url` with the given bounds. Several calls on one URL are several nodes of one cluster.
-    fn node(url: &str, b: EventLogBounds) -> crate::pg::PgBackends {
+    pub(in crate::pg) fn node(url: &str, b: EventLogBounds) -> crate::pg::PgBackends {
         crate::pg::test_support::connect_with_bounds(url, b).expect("connect scratch database")
     }
 
@@ -871,7 +871,7 @@ mod tests {
         .await;
     }
 
-    async fn conn(url: &str) -> sqlx::PgConnection {
+    pub(in crate::pg) async fn conn(url: &str) -> sqlx::PgConnection {
         crate::pg::test_support::raw_connect(url).await.expect("connect")
     }
 
@@ -916,7 +916,7 @@ mod tests {
     }
 
     /// What `drain` reads from: the bus's live receiver or the global tap.
-    trait Recv {
+    pub(in crate::pg) trait Recv {
         async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError>;
         fn try_recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::TryRecvError>;
     }
@@ -940,7 +940,7 @@ mod tests {
     /// What a live receiver gets until `last` arrives, for 60 s in all, and what is queued behind it: whether it
     /// was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw. The queue is complete only if
     /// the sender is done.
-    async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
+    pub(in crate::pg) async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::{RecvError, TryRecvError};
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
         let end = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -1828,7 +1828,7 @@ mod tests {
         r.is_some()
     }
 
-    fn big_bounds() -> EventLogBounds {
+    pub(in crate::pg) fn big_bounds() -> EventLogBounds {
         bounds(1 << 30, 100_000)
     }
 

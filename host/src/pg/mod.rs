@@ -974,6 +974,8 @@ mod idem_age_tests;
 mod webhook_account_tests;
 
 #[cfg(test)]
+mod ephemeral_event_tests;
+#[cfg(test)]
 mod fenced_record_tests;
 
 #[cfg(test)]
