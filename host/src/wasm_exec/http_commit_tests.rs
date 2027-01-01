@@ -4,7 +4,8 @@
 //!
 //! The guest is `examples/http-probe-gated`. Besides the ops `http_response_tests` lists, these cells use:
 //!
-//! * `{"op":"publish","topic":..,"name":..,"data":<string, default "">}` calls `event.publish`.
+//! * `{"op":"publish","topic":..,"name":..,"data":<string, default "">}` calls `event.publish`,
+//!   and `{"op":"publish-ephemeral",..}`, with the same members, `event.publish-ephemeral`.
 //! * `{"op":"set-at-if","path":..,"value":<string>,"expected":<string, absent = none>}` calls
 //!   `object.set-at-if(path, "value", text(value), expected)`.
 //! * `{"op":"remove","name":..}` and `{"op":"remove-at","path":..,"name":..}` call `object.remove` and
@@ -340,6 +341,9 @@ fn set_at(path: &str, v: &str) -> Value {
 }
 fn publish(topic: &str, name: &str) -> Value {
     json!({"op": "publish", "topic": topic, "name": name})
+}
+fn publish_ephemeral(topic: &str, name: &str) -> Value {
+    json!({"op": "publish-ephemeral", "topic": topic, "name": name})
 }
 fn set_at_if(path: &str, v: &str, expected: Option<&str>) -> Value {
     match expected {
@@ -1251,6 +1255,93 @@ fn a_change_before_the_frame_started_does_not_drop_its_events() {
         assert_eq!(o.status, 201, "[{level}]");
         let got: Vec<String> = live(&mut rx).into_iter().map(|f| f.1).filter(|n| n == "note" || n == "gap").collect();
         assert_eq!(got, ["note"], "[{level}] delivered, and no gap: {got:?}");
+    }
+}
+
+// ---- events for open streams only (ADR-0233) ---------------------------------------------------------
+//
+// At the per-key level: what an HTTP verb's tree holds back does not depend on the level.
+
+/// The names of the ephemeral events `rx` has not read yet.
+fn ephemeral(rx: &mut crate::events::EphemeralReceiver) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv()).map(|ev| ev.name.clone()).collect()
+}
+
+/// An HTTP verb's ephemeral event waits for the commit: nobody has it while the frame is parked with its writes
+/// unmade, and the topic's receivers have it once the frame answered 201. It is kept nowhere.
+#[test]
+fn an_http_frames_ephemeral_event_goes_out_after_the_commit() {
+    let e = rig(false);
+    let w = world_with(&e, true, &["gate/x:wait"]);
+    let g = gate(&e, "gate/x:wait");
+    let mut rx = e.event_bus().subscribe_ephemeral(&w.topic);
+    let ops = vec![
+        set_at(&w.foreign, "v2"),
+        publish_ephemeral(&w.topic, "typing"),
+        compose("gate/x:wait", ""),
+        status(201),
+        body("done"),
+    ];
+    let route = w.route.clone();
+    let during = || (ephemeral(&mut rx), value_of(&e, &w.foreign));
+    let ((sent, foreign), out) = parked_read(&e, &g, move |e| run_http(e, &route, &ops), during);
+    assert_eq!((sent, foreign.as_deref()), (Vec::new(), Some("v0")), "nothing before the commit");
+    let o = ok(out);
+    assert_eq!((o.status, !text(&o).contains("ERR:")), (201, true), "every op was accepted: {}", text(&o));
+    assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v2"), "the write is committed");
+    assert_eq!(ephemeral(&mut rx), ["typing"], "once, after the commit");
+    assert!(!names(&e, &w.topic).contains(&"typing".to_string()), "not kept: {:?}", names(&e, &w.topic));
+}
+
+/// Where the frame's writes are dropped, by its status, a trap or an error return, its ephemeral event is too.
+#[test]
+fn an_ephemeral_event_is_dropped_with_the_http_frames_writes() {
+    let e = rig(false);
+    for (what, tail) in [
+        ("400", status(400)),
+        ("409", status(409)),
+        ("trap", json!({"op": "trap"})),
+        ("error", json!({"op": "fail", "code": "invalid-input", "message": "no"})),
+    ] {
+        let w = world(&e);
+        let mut rx = e.event_bus().subscribe_ephemeral(&w.topic);
+        let dropped = [set_at(&w.foreign, "v2"), publish_ephemeral(&w.topic, "dropped"), tail];
+        if let Ok(o) = run_http(&e, &w.route, &dropped) {
+            assert!(!text(&o).contains("ERR:"), "{what}: every op was accepted: {}", text(&o));
+        }
+        assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v0"), "{what}: the write is dropped");
+        ok(run_http(&e, &w.route, &[publish_ephemeral(&w.topic, "sent"), status(201)]));
+        assert_eq!(ephemeral(&mut rx), ["sent"], "{what}: only the event of the frame that committed");
+    }
+}
+
+/// An ephemeral event that waited for the commit while the topic's policy or owner changed is dropped, and the
+/// receivers of the topic get no gap; a topic that did not change keeps its event.
+#[test]
+fn an_ephemeral_event_that_waited_through_a_policy_or_owner_change_is_dropped() {
+    for (what, change) in [("$policy", policy_change as fn(&WasmtimeExecutor, &str)), ("$owner", owner_change)] {
+        let e = rig(false);
+        let w = world_with(&e, true, &["gate/x:wait"]);
+        let other = format!("{}-o", w.topic);
+        seed(&e, &other, None);
+        let g = gate(&e, "gate/x:wait");
+        let bus = e.event_bus();
+        let (mut changed, mut untouched) = (bus.subscribe_ephemeral(&w.topic), bus.subscribe_ephemeral(&other));
+        let (_, mut kept) = bus.subscribe(&w.topic, 0);
+        let ops = vec![
+            publish_ephemeral(&w.topic, "typing"),
+            publish_ephemeral(&other, "typing"),
+            compose("gate/x:wait", ""),
+            status(201),
+            body("done"),
+        ];
+        let route = w.route.clone();
+        let ((), out) = parked_read(&e, &g, move |e| run_http(e, &route, &ops), || change(&e, &w.topic));
+        assert_eq!(ok(out).status, 201, "{what}");
+        assert!(ephemeral(&mut changed).is_empty(), "{what}: built under the old authority");
+        assert_eq!(ephemeral(&mut untouched), ["typing"], "{what}: control");
+        let kept = live(&mut kept);
+        assert!(!kept.iter().any(|(_, n)| n == "gap" || n == "typing"), "{what}: no gap says so: {kept:?}");
     }
 }
 
