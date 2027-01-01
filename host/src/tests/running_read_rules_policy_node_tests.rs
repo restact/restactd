@@ -10,7 +10,9 @@ use crate::store::Attrs;
 use crate::tests::grants_tests::backends;
 use crate::tests::running_read_rules_case_tests::declare;
 use crate::tests::running_read_rules_change_tests::window_log;
-use crate::tests::running_read_rules_policy_tests::{above, put, Rule, WAYS};
+#[cfg(feature = "postgres")]
+use crate::tests::running_read_rules_policy_tests::WAYS;
+use crate::tests::running_read_rules_policy_tests::{above, put, Rule};
 use crate::tests::running_read_rules_tests::{register_recording, Cfg, Fx, MEMBER, NONE, VALUE};
 use crate::tests::set_subject_tests as guest;
 
