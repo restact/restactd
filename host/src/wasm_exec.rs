@@ -3123,7 +3123,8 @@ fn refused_at_commit(refusal: InvokeError) -> InvokeError {
 }
 
 /// Whether `refusal` is for a stored object, `row`, that the caller may not read: [`unseen_answer`] then answers in
-/// its place. `creates`: the held writes would create the object, so they meet the depth limit first.
+/// its place. `creates`: the held writes would create the object, so they meet the depth limit first. A removal or an
+/// update has one answer with nothing stored.
 fn refused_unseen(
     ctx: &ExecCtx,
     path: &str,
@@ -3134,7 +3135,7 @@ fn refused_unseen(
 ) -> bool {
     let asked_again = match refusal {
         InvokeError::Forbidden(_) => true,
-        InvokeError::NotFound => creates && data::depth_answers_first(path, row, principal, false),
+        InvokeError::NotFound => !creates || data::depth_answers_first(path, row, principal, false),
         InvokeError::Unavailable(_) => creates && data::depth_answers_first(path, row, principal, true),
         _ => false,
     };
