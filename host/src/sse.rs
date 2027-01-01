@@ -618,10 +618,16 @@ pub(crate) async fn sse_subscribe(
     } else {
         Box::pin(futures_util::stream::empty())
     };
+    // The topic's own stream ends the response: a reset closes its channel, but not one subscribed after the clear.
+    let merged = futures_util::stream::select(
+        topic_stream.map(Some).chain(tokio_stream::once(None)),
+        futures_util::stream::select(subtree_live, ephemeral_live).map(Some),
+    )
+    .map_while(|item| item);
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not shadow the in-scope
     // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
-        futures_util::stream::select(futures_util::stream::select(topic_stream, subtree_live), ephemeral_live),
+        merged,
         Box::pin(futures_util::future::select(
             Box::pin(tokio::time::sleep(max)),
             Box::pin(futures_util::future::select(
