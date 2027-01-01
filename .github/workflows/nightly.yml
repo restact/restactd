@@ -9,6 +9,8 @@
 #
 # quickjs-asan: the vendored QuickJS memory-limit cells under ASan and UBSan, every night whatever changed (ci.yml runs them on a change under
 # examples/js-runner/quickjs).
+#
+# quickjs-upstream: quickjs-ng's own tests on the pinned commit plus the patch series, under ASan and UBSan.
 name: nightly
 
 on:
@@ -90,3 +92,16 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev
       - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
         run: make quickjs-memlimit-asan
+
+  quickjs-upstream:
+    name: quickjs-ng's own tests on the patched QuickJS
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: quickjs-ng's tests under ASan and UBSan (ADR-0182)
+        run: make quickjs-upstream-test

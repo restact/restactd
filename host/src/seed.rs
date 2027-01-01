@@ -1425,7 +1425,8 @@ mod tests {
 
     #[test]
     fn entry_fields_are_strict() {
-        for (what, e) in [
+        let mut accepted = Vec::new();
+        [
             ("unknown field", json!({ "verb": "p:a", "module": "ok.js", "bogus": 1 })),
             ("runs_as", json!({ "verb": "p:a", "module": "ok.js", "runs_as": "owner" })),
             ("owner", json!({ "verb": "p:a", "module": "ok.js", "owner": "alice" })),
@@ -1446,6 +1447,9 @@ mod tests {
             ("wildcard root scope", json!({ "verb": "{id}:x", "module": "ok.js" })),
             ("leading wildcard", json!({ "verb": "{id}/a:go", "module": "ok.js" })),
             ("colon in the anchor", json!({ "verb": "a:b:c", "module": "ok.js" })),
+            ("colon under an {id} anchor", json!({ "verb": "x/a:b/{id}:c", "module": "ok.js" })),
+            ("second colon in calls", json!({ "verb": "p:a", "module": "ok.js", "calls": ["p:q:x"] })),
+            ("two routes in one calls entry", json!({ "verb": "p:a", "module": "ok.js", "calls": ["p:one,p:two"] })),
             ("prop exec", json!({ "verb": "p:a", "module": "ok.js", "exec": "prop:owner" })),
             ("no verb name", json!({ "verb": "a/b", "module": "ok.js" })),
             ("non-canonical route", json!({ "verb": "a//b:go", "module": "ok.js" })),
@@ -1466,9 +1470,12 @@ mod tests {
             ("absolute module", json!({ "verb": "p:a", "module": "/etc/hostname" })),
             ("dotdot module", json!({ "verb": "p:a", "module": "../ok.js" })),
             ("directory module", json!({ "verb": "p:a", "module": "." })),
-        ] {
-            assert!(!entry_plans(e), "{what} must be refused");
-        }
+        ]
+        .into_iter()
+        .filter(|(_, e)| entry_plans(e.clone()))
+        .map(|(what, _)| what)
+        .for_each(|what| accepted.push(what));
+        assert!(accepted.is_empty(), "must be refused: {accepted:?}");
     }
 
     /// `exec` holds what a verb policy write over HTTP accepts (`PUT :policy`), which refuses `prop:`: a verb policy has

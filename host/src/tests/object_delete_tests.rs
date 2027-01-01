@@ -3066,8 +3066,8 @@ async fn orb_native_removal_of_committed_blob_stays_pinned() {
     );
 }
 
-/// A bound delete or remove-bytes that committed keeps the blob charged to the tree even when the same frame's
-/// shared merge then fails (conditional commits are not one write set), whichever kind of verb the child is.
+/// A bound delete that committed, or a remove-bytes that did not, keeps the blob charged to the tree when the same
+/// frame's shared merge fails, whichever kind of verb the child is.
 async fn orb_bound_removal_then_failed_shared_merge_stays_pinned(kind: &str, child: &str, op: &str) {
     let Some(wasm) = have_probe() else { return };
     for b in crate::tests::storage_quota_tests::backends(100) {
@@ -3097,9 +3097,10 @@ async fn orb_bound_removal_then_failed_shared_merge_stays_pinned(kind: &str, chi
         assert_eq!(fx.fault.injected(), before + 1, "[{n}] the shared put failed exactly once: {out:?}");
         assert_eq!(out[0], "ok", "[{n}] control: {out:?}");
         assert_eq!(code(&out[1]), "unavailable", "[{n}] the child fails on its shared merge: {out:?}");
-        assert!(!fx.has_blob_keys(&p), "[{n}] control: the removal had committed");
+        // A delete is handed over before the shared row; a remove-bytes is stored with it or not at all.
+        assert_eq!(fx.has_blob_keys(&p), op == "rmb", "[{n}] only the delete took effect");
         assert_eq!(fx.exists(&p), op == "rmb", "[{n}] control: only a delete removes the object");
-        assert_eq!(code(&out[2]), "quota", "[{n}] the committed bytes stay pinned: 70 + 70 > 100: {out:?}");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the first bytes stay pinned: 70 + 70 > 100: {out:?}");
         fx.fault.heal();
     }
 }

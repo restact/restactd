@@ -124,6 +124,7 @@ impl Projection<'_> {
 type ByName = BTreeMap<String, (String, Value)>;
 
 /// One read's question to the pass.
+#[derive(Clone, Copy)]
 pub(super) struct Ask<'a> {
     pub(super) path: &'a str,
     pub(super) principal: &'a Principal,
@@ -367,6 +368,17 @@ impl ExecCtx {
     /// be the wrong answer. Past the bound it is [`PassError::TooLarge`], which as a read's error is
     /// `memory-limit`; only what it returns counts.
     pub(super) fn inherit_pass(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Pass, PassError> {
+        // An attempt ends early when a held buffer is first found to differ, which each is at most once. Only a
+        // verb's own `get` and `get-at` see held buffers, and no ancestor memo is open there.
+        loop {
+            if let Some(pass) = self.inherit_once(ask, wanted)? {
+                return Ok(pass);
+            }
+        }
+    }
+
+    /// One attempt of [`inherit_pass`](Self::inherit_pass); `None`: what it read is to be read again.
+    fn inherit_once(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Option<Pass>, PassError> {
         let Ask { path, principal, held, keep, project, mut gate, defaults } = ask;
         let mut listed: Option<bool> = None;
         // An object's own `$policy`, or its owner where nothing above can matter, decides it without a walk.
@@ -375,7 +387,7 @@ impl ExecCtx {
             listed = effective.lists(principal);
             if !allowed {
                 let unresolvable = matches!(effective.source, PolicySource::Unresolvable);
-                return Ok(Pass::Denied { unresolvable, listed: listed == Some(true) });
+                return Ok(Some(Pass::Denied { unresolvable, listed: listed == Some(true) }));
             }
             gate = None;
         }
@@ -444,7 +456,7 @@ impl ExecCtx {
                         listed = verdict.listed;
                     }
                     if let Some(denied) = object_verdict(gate.take(), verdict) {
-                        return Ok(denied);
+                        return Ok(Some(denied));
                     }
                     let way = if verdict.allowed { ANCHOR_ADMITS } else { ANCHOR_REFUSES };
                     narrow(&mut slots, &mut totals, possible, |_| way);
@@ -501,7 +513,7 @@ impl ExecCtx {
                     if let Some(attrs) = gate.take() {
                         listed = verdict.listed;
                         if let Some(denied) = object_verdict(Some(attrs), verdict) {
-                            return Ok(denied);
+                            return Ok(Some(denied));
                         }
                     }
                 }
@@ -512,23 +524,31 @@ impl ExecCtx {
                 continue;
             }
             let buffered = held.foreign.get(&ancestor);
-            if buffered.is_none() && found.record.is_none() {
+            if buffered.is_some_and(|b| b.deleted) || (buffered.is_none() && found.record.is_none()) {
                 continue;
             }
+            // The stored record with the frame's writes of it that it accepts, asked at most once (ADR-0080).
+            let view = std::cell::OnceCell::new();
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
             let mut copy = buffered.map(|b| Holding::new(&b.attrs, creator));
-            let mut stored = None;
+            let (mut stored, mut written) = (None, None);
             for (rule, slot) in wanted.iter().zip(&mut slots) {
                 if slot.covered() == possible {
                     continue;
                 }
                 let mut from_buffer = buffered.is_some();
+                // Whether the stored record is judged with the frame's writes on it.
+                let mut with_writes = false;
                 // `None`: the record holds no value of the name.
                 let judged = loop {
                     if !from_buffer && stored.is_none() {
                         stored = found.record.as_deref().map(|record| Holding::new(record, None));
                     }
-                    let source = if from_buffer { copy.as_mut() } else { stored.as_mut() };
+                    let source = match (from_buffer, with_writes) {
+                        (true, _) => copy.as_mut(),
+                        (false, false) => stored.as_mut(),
+                        (false, true) => written.as_mut(),
+                    };
                     let holding = source.filter(|h| h.attrs.contains_key(rule.name()));
                     let judged = match holding {
                         None => None,
@@ -536,7 +556,7 @@ impl ExecCtx {
                             let attrs: &crate::store::Attrs = attrs;
                             // What names the caller here, for every rule asked below.
                             let name_all = || {
-                                let kept = found.record.as_ref().filter(|_| !from_buffer);
+                                let kept = found.record.as_ref().filter(|_| !from_buffer && !with_writes);
                                 kept.and_then(|record| super::memoised_naming(record, principal))
                                     .unwrap_or_else(|| Rc::new(crate::policy::naming(principal, attrs.iter())))
                             };
@@ -575,13 +595,45 @@ impl ExecCtx {
                             }
                         }
                     };
-                    // Judged first, then the marks: a buffer older than a change of this declaration answers only
-                    // for what the frame wrote, and the stored record is judged in its place.
-                    if from_buffer
-                        && buffered.is_some_and(|b| b.outdated(&self.registry, &ancestor, rule.name(), Some(rule)))
-                    {
-                        from_buffer = false;
-                        continue;
+                    // Judged first, then asked: where the buffer no longer answers, the stored record is judged.
+                    if let Some(buf) = buffered.filter(|_| from_buffer) {
+                        let differed = buf.found_different();
+                        // Only a read the holder itself admits settles that nothing changed, whatever the rule says.
+                        let admitted = buf.compared.get().is_none()
+                            && self.object_read_allowed_checked(
+                                &ancestor,
+                                &as_created(&buf.attrs, creator),
+                                principal,
+                            )?;
+                        let admitted = admitted.then_some(principal);
+                        let answers = buf.copy(&ancestor).answers(self, rule.name(), Some(rule), false, admitted)?;
+                        // What this pass read before a first difference was found is not answered from.
+                        if !differed && buf.found_different() {
+                            return Ok(None);
+                        }
+                        if !answers {
+                            from_buffer = false;
+                            let record = found.record.as_deref();
+                            let asked = record.filter(|r| crate::wasm_exec::reads_by_written(&[*rule], r, &buf.wrote));
+                            if let Some(record) = asked {
+                                if view.get().is_none() {
+                                    let writes = crate::wasm_exec::OwnWrites {
+                                        path: &ancestor,
+                                        wrote: &buf.wrote,
+                                        values: &buf.attrs,
+                                        shared: None,
+                                    };
+                                    let accepted =
+                                        crate::wasm_exec::accepted_view(self, principal, &writes, false, record, true)?;
+                                    let _ = view.set(accepted);
+                                }
+                                if let Some(accepted) = view.get().and_then(Option::as_ref) {
+                                    written.get_or_insert_with(|| Holding::new(accepted, None));
+                                    with_writes = true;
+                                }
+                            }
+                            continue;
+                        }
                     }
                     break judged;
                 };
@@ -594,6 +646,7 @@ impl ExecCtx {
                 if wins == 0 {
                     continue;
                 }
+                // A name the frame wrote answers from the buffer, so the view holds the stored value of this one.
                 let source = if from_buffer { &copy } else { &stored };
                 let Some(value) = source.as_ref().and_then(|h| h.attrs.get(rule.name())) else { continue };
                 let size = size_of(value);
@@ -630,7 +683,7 @@ impl ExecCtx {
                 listed: None,
             });
             if let Some(denied) = object_verdict(gate, verdict) {
-                return Ok(denied);
+                return Ok(Some(denied));
             }
         }
         // With nothing left to tell, every total is the same.
@@ -661,7 +714,7 @@ impl ExecCtx {
         if total.over {
             return Err(PassError::TooLarge);
         }
-        Ok(Pass::Admitted { members, hidden, listed })
+        Ok(Some(Pass::Admitted { members, hidden, listed }))
     }
 
     /// Condition 1 for the holder at `holder` its own record judges; `None` for one with no `$policy`, which what is

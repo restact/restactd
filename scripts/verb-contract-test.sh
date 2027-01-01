@@ -1550,13 +1550,40 @@ cp_cells() { # <label> [the host's boot variables, for the restart]
   rm -f "$big" "$bigjs"
 }
 
+# ---- a second colon in a route or a calls entry ------------------------------------------------------
+# refused_param DESC PARAM CURL-ARGS...: 400 invalid-input naming the deploy parameter at fault.
+refused_param() {
+  local d="$1" w="$2"; shift 2; local out c g
+  out="$(curl -gs -w '\n%{http_code}' "$@")"; c="${out##*$'\n'}"; g="${out%$'\n'*}"
+  if [ "$c" = 400 ] && case "$g" in *invalid-input*) true;; *) false;; esac \
+    && case "$g" in *"\"parameter\":\"$w\""*) true;; *) false;; esac; then
+    ok "$d (400 invalid-input, parameter $w)"
+  else bad "$d - wanted 400 invalid-input with parameter $w, got $c: ${g:0:200}"; fi
+}
+colon_cells() {
+  local p="$1" t q
+  t="cl$p$$"
+  local m=(-X POST -H 'Content-Type: application/wasm' --data-binary "@$PC_PROBE")
+  q="kind=action&exec=public&$WALL"
+
+  say "[$p] a route with a second colon, and a calls entry with one, are refused"
+  code "[$p] control: deploy $t:one" 201 "${m[@]}" "$B/act/modules?verb=$t:one&$q"
+  code "[$p] control: deploy $t:two" 201 "${m[@]}" "$B/act/modules?verb=$t:two&$q"
+  refused_param "[$p] deploy of $t:b:c" verb "${m[@]}" "$B/act/modules?verb=$t:b:c&$q"
+  refused_param "[$p] deploy with the calls list encoded as a whole" calls "${m[@]}" "$B/act/modules?verb=$t:enc&$q&calls=$t:one%2C$t:two"
+  code "[$p] control: calls separated by a plain comma deploys" 201 "${m[@]}" "$B/act/modules?verb=$t:both&$q&calls=$t:one,$t:two"
+  body "[$p] control: discovery lists $t:both" "\"$t:both\"" "$B/.well-known/restact"
+  nbody "[$p] the refused route is not listed" "\"$t:b:c\"" "$B/.well-known/restact"
+  nbody "[$p] the refused calls deploy is not listed" "\"$t:enc\"" "$B/.well-known/restact"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
 js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; colon_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
   if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }

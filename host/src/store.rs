@@ -2970,6 +2970,16 @@ pub trait Store: Send + Sync {
     /// core (`restact`-ABI) verb reads and mutates; keyed by the concrete path,
     /// so two entities under one `{id}` definition keep independent state.
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs>;
+    /// Whether [`get_attrs_pair`](Self::get_attrs_pair) reads its two records as of one moment.
+    fn reads_pairs_whole(&self) -> bool {
+        false
+    }
+    /// [`get_attrs`](Self::get_attrs) of two records, in one round trip where
+    /// [`reads_pairs_whole`](Self::reads_pairs_whole). A caller of any other store holds the first one's write
+    /// lock and reads them one at a time.
+    fn get_attrs_pair(&self, first: &str, second: &str) -> io::Result<(Attrs, Attrs)> {
+        Ok((self.get_attrs(first)?, self.get_attrs(second)?))
+    }
     /// [`rule_of`] the record [`get_attrs`](Self::get_attrs) would answer, without the cost of the whole one. It is as
     /// current, and fails where that does.
     fn get_rule(&self, object_path: &str) -> io::Result<Attrs> {
@@ -3006,10 +3016,10 @@ pub trait Store: Send + Sync {
     /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
     /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
     /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
-    /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046),
-    /// whose caller holds all the keys' write locks across this call. `MemStore` and `FsStore`
-    /// check the owners' caps over the whole set before any row is written; `FsStore` rolls its
-    /// rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
+    /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046) and for
+    /// a default save of an object with its shared record, each holding all the keys' write locks across
+    /// this call. `MemStore` and `FsStore` check the owners' caps over the whole set before any row is
+    /// written; `FsStore` rolls its rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
     /// exception: it writes each key in turn, best-effort, so a store that keeps it can leave part
     /// of the set written when a key fails.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {

@@ -209,14 +209,27 @@ async fn the_values_are_gone_once_the_step_landed() {
         assert!(fx.stored(&held.reader), "[{n}] premise: the verb is still there");
         assert!(!fx.exists(&held.path), "[{n}] the object is gone");
         assert_eq!(value_at(&fx, &held.shared), None, "[{n}] and so is its value");
-        // The verbs at the object wait for the delete. `peek` does too only where its object shares a lock stripe.
+        // The verbs at the object wait for the delete. `peek` does too where its object shares a lock stripe, and
+        // where the store reads a value and its object under the object's lock.
         let stripe = |k: &str| fx.st.coordinator.stripe_of(k);
         let peek_at = stripe(&format!("{}/peek", fx.root));
-        if peek_at != stripe(&held.path) && peek_at != stripe(&held.shared) {
-            let r = call(&fx.st, &fx.who.alice, &held.peek, json!({})).await;
-            assert!(r.status == StatusCode::OK && r.text.contains("none"), "[{n}] {} {}", r.status, r.text);
-        }
+        let free = fx.st.store.reads_pairs_whole() && ![stripe(&held.path), stripe(&held.shared)].contains(&peek_at);
+        let (st, tok, route) = (fx.st.clone(), fx.who.alice.clone(), held.peek.clone());
+        let mut peek = tokio::spawn(async move { call(&st, &tok, &route, json!({})).await });
+        let early = if free {
+            Some((&mut peek).await)
+        } else {
+            let waits = tokio::time::timeout(Duration::from_millis(300), &mut peek).await.is_err();
+            assert!(waits, "[{n}] the read waits while the delete runs");
+            None
+        };
         park.release();
+        let r = match early {
+            Some(r) => r,
+            None => peek.await,
+        }
+        .expect("the read returns");
+        assert!(r.status == StatusCode::OK && r.text.contains("none"), "[{n}] {} {}", r.status, r.text);
         let r = finished(delete).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
     }
