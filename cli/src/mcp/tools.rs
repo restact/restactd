@@ -4019,13 +4019,13 @@ mod tests {
         assert!(!props_of(&without, "deploy_verb").contains_key("if_none_match"));
 
         let dim = dep_p["if_match"]["description"].as_str().unwrap();
+        // Which tag goes where: the code tag for a source-only redeploy, the deployment tag with options.
         assert!(
-            dim.contains("PUT")
-                && dim.contains(VERB_COND)
-                && dim.contains("refuses If-Match")
+            !dim.contains("refuses If-Match")
                 && !dim.contains("ignores")
                 && dim.contains("get_verb")
-                && dim.contains("etags.code"),
+                && dim.contains("etags.code")
+                && dim.contains("etags.deployment"),
             "{dim}"
         );
 

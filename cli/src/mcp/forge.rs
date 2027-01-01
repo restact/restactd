@@ -1704,6 +1704,8 @@ mod m9_deploy_tests {
         /// `OPTIONS`, as a verb missing from the caller's listing does.
         put_code_reply: Option<(u16, Value)>,
         features: Vec<&'static str>,
+        /// The `deploymentTag` that `meta` carries beside `verb`.
+        deployment_tag: Option<&'static str>,
     }
 
     impl World {
@@ -1718,6 +1720,7 @@ mod m9_deploy_tests {
                 post_ok: None,
                 put_code_reply: None,
                 features: vec!["conditional-requests"],
+                deployment_tag: None,
             }
         }
         fn born_private(mut self) -> World {
@@ -1763,7 +1766,13 @@ mod m9_deploy_tests {
                     json_reply(200, &json!({"service": {"features": world.features}, "verbs": verbs}))
                 }
                 ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
-                    (Some(d), 200) => json_reply(200, &json!({"route": ROUTE, "verb": d})),
+                    (Some(d), 200) => {
+                        let mut meta = json!({"route": ROUTE, "verb": d});
+                        if let Some(tag) = world.deployment_tag {
+                            meta["deploymentTag"] = json!(tag);
+                        }
+                        json_reply(200, &meta)
+                    }
                     (_, status) => problem_reply(if status == 200 { 404 } else { status }, "meta"),
                 },
                 ("GET", p) if p == policy => json_reply(200, &world.policy),
@@ -2123,7 +2132,7 @@ mod m9_deploy_tests {
             json!({"wall_ms": 20000}),
         )
         .await;
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("does not enforce"));
+        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains(DEPLOY_TOKEN));
         assert!(host.requests().iter().all(|r| r.method == "GET"));
     }
 
@@ -2439,6 +2448,124 @@ mod m9_deploy_tests {
                 && query(&one_post(&h)).get("exec").map(String::as_str) == Some("public")
                 && all_text(&res).contains("exec is owner-only")
         );
+    }
+
+    const DEPLOY_TOKEN: &str = "verb-conditional-deployment";
+    const META_TAG: &str = "\"tag-of-meta\"";
+    const CALLER_TAG: &str = "\"tag-of-caller\"";
+
+    /// A born-private host with the deployment token whose `meta` carries [`META_TAG`].
+    fn tagged_world(descriptor: Value) -> World {
+        let mut w = World::with(descriptor).born_private();
+        w.features.push(DEPLOY_TOKEN);
+        w.deployment_tag = Some(META_TAG);
+        w
+    }
+
+    fn if_match(tag: &str) -> restact::host::RequestOptions {
+        restact::host::RequestOptions { if_match: Some(tag.into()), ..Default::default() }
+    }
+
+    fn precondition_failed(mut w: World) -> World {
+        w.post_reply = Some((
+            412,
+            r#"{"type":"about:blank","title":"precondition failed","status":412,"restact_code":"precondition-failed"}"#
+                .into(),
+        ));
+        w
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_sends_the_callers_if_match_over_the_tag_of_meta() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"wall_ms": 3000})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        assert_eq!(one_post(&h).header("if-match"), Some(CALLER_TAG));
+        assert!(h.requests().iter().all(|r| r.method != "PUT"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_with_if_match_and_no_token_is_refused_naming_it() {
+        // The tag in `meta` does not stand in for the token.
+        let mut w = tagged_world(full_descriptor());
+        w.features.retain(|f| *f != DEPLOY_TOKEN);
+        let h = host_for(w).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"wall_ms": 3000})).await;
+        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains(DEPLOY_TOKEN), "{}", all_text(&res));
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn if_match_with_exec_is_refused_and_says_to_set_exec_in_a_second_call() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({"exec": "public"})).await;
+        let said = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed, "{said}");
+        assert!(said.contains("exec") && said.contains("second call"), "{said}");
+        assert!(h.requests().iter().all(|r| r.method == "GET"), "{:?}", h.requests());
+    }
+
+    #[tokio::test]
+    async fn if_match_on_a_new_route_stays_refused_and_a_source_redeploy_still_puts_it() {
+        let mut absent = World::absent().born_private();
+        absent.features.push(DEPLOY_TOKEN);
+        let h = host_for(absent).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        assert!(res.is_error == Some(true) && !changed, "{}", all_text(&res));
+        assert!(module_posts(&h).is_empty(), "{:?}", h.requests());
+
+        let h = host_for(tagged_world(plain_descriptor())).await;
+        let (res, changed) = deploy_with(&h, if_match(CALLER_TAG), json!({})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        let sent: Vec<_> = h.requests().into_iter().filter(|r| r.method != "GET").collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].method == "PUT" && sent[0].path.ends_with("/code"), "{sent:?}");
+        assert_eq!(sent[0].header("if-match"), Some(CALLER_TAG));
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_sends_the_tag_it_read_unless_exec_token_or_tag_is_missing() {
+        let h = host_for(tagged_world(full_descriptor())).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_ne!(res.is_error, Some(true), "{}", all_text(&res));
+        assert_eq!(one_post(&h).header("if-match"), Some(META_TAG));
+
+        let h = host_for(tagged_world(full_descriptor())).await;
+        deploy(&h, json!({"exec": "public"})).await;
+        assert_eq!(one_post(&h).header("if-match"), None, "the tag does not cover the policy that exec sets");
+
+        let mut no_token = tagged_world(full_descriptor());
+        no_token.features.retain(|f| *f != DEPLOY_TOKEN);
+        let h = host_for(no_token).await;
+        deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-match"), None);
+
+        let mut no_tag = tagged_world(full_descriptor());
+        no_tag.deployment_tag = None;
+        let h = host_for(no_tag).await;
+        deploy(&h, json!({"wall_ms": 3000})).await;
+        assert_eq!(one_post(&h).header("if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn a_412_to_an_options_redeploy_says_the_verb_changed_and_is_not_retried() {
+        for options in [restact::host::RequestOptions::default(), if_match(CALLER_TAG)] {
+            let h = host_for(precondition_failed(tagged_world(full_descriptor()))).await;
+            let (res, changed) = deploy_with(&h, options, json!({"wall_ms": 3000})).await;
+            let said = all_text(&res).to_lowercase();
+            assert!(res.is_error == Some(true) && !changed, "{said}");
+            for part in ["changed since it was read", "nothing was replaced", "get_verb"] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            assert_eq!(module_posts(&h).len(), 1, "{:?}", h.requests());
+        }
+
+        // Any other refusal says nothing of the kind.
+        let mut w400 = tagged_world(full_descriptor());
+        w400.post_reply = Some((400, r#"{"type":"about:blank","title":"invalid","status":400}"#.into()));
+        let h = host_for(w400).await;
+        let (res, _) = deploy(&h, json!({"wall_ms": 3000})).await;
+        assert!(res.is_error == Some(true) && !all_text(&res).contains("since it was read"), "{}", all_text(&res));
     }
 
     #[tokio::test]

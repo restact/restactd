@@ -7890,8 +7890,7 @@ mod verb_conditional_tests {
         assert!(writes(&host).is_empty(), "{:?}", writes(&host));
     }
 
-    /// The PR A refusal stays: `if_match` on a NEW route or an options redeploy (both ride
-    /// `POST /act/modules`, which answers 400 on If-Match under the token, D10).
+    /// `if_match` on a NEW route is refused: the bridge creates with `If-None-Match: *`.
     async fn if_match_on_a_create_is_still_refused_even_with_the_token() {
         let host = host_with(&["conditional-requests", TOKEN]).await;
         let srv = server(&host.url);
@@ -7988,6 +7987,79 @@ mod verb_conditional_tests {
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(sc["etags"]["code"], json!("\"code-1\""), "{sc}");
         assert_eq!(sc["source"], json!("function invoke(i){return 1}"), "{sc}");
+    }
+
+    const DEPLOY_TOKEN: &str = "verb-conditional-deployment";
+    const DEPLOY_TAG: &str = "\"dep-1\"";
+
+    /// A host whose verb holds [`DEPLOY_TAG`] (`tag_in_meta`) and answers 412 to any other `If-Match`.
+    async fn tag_host(features: &'static [&'static str], tag_in_meta: bool) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            let verb = json!({"name": "shout", "kind": "function", "binding": "none",
+                              "sourceMediaType": "text/javascript", "callGraph": []});
+            match (req.method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/restact") => json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": [{"route": ROUTE, "verb": verb}]}),
+                ),
+                ("GET", "/act/demo:shout/meta") => {
+                    let mut meta = json!({"route": ROUTE, "verb": verb});
+                    if tag_in_meta {
+                        meta["deploymentTag"] = json!(DEPLOY_TAG);
+                    }
+                    json_reply(200, &meta)
+                }
+                ("GET", "/act/demo:shout/policy") => json_reply(200, &json!({"owner": "o"})),
+                ("POST", "/act/modules") => match req.header("if-match") {
+                    Some(tag) if tag != DEPLOY_TAG => problem_reply(412, "precondition failed"),
+                    _ => json_reply(201, &json!({})),
+                },
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await
+    }
+
+    async fn get_verb_returns_the_deployment_tag_only_under_its_token_and_when_meta_has_one() {
+        for features in [&[DEPLOY_TOKEN][..], &[TOKEN, DEPLOY_TOKEN][..]] {
+            let host = tag_host(features, true).await;
+            let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+            assert_eq!(sc["etags"]["deployment"], json!(DEPLOY_TAG), "{features:?}: {sc}");
+        }
+        for (features, tag_in_meta) in [(&[TOKEN][..], true), (&[TOKEN, DEPLOY_TOKEN][..], false)] {
+            let host = tag_host(features, tag_in_meta).await;
+            let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+            assert!(sc["etags"].get("deployment").is_none(), "{features:?} {tag_in_meta}: {sc}");
+        }
+    }
+
+    /// What `get_verb` returned goes back as `if_match` on a redeploy that names an option.
+    async fn the_deployment_tag_of_get_verb_is_accepted_by_an_options_redeploy() {
+        const FEATURES: &[&str] = &["verb-private-default", TOKEN, DEPLOY_TOKEN];
+        let host = tag_host(FEATURES, true).await;
+        let srv = server(&host.url);
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
+        let tag = sc["etags"]["deployment"].clone();
+        assert_eq!(tag, json!(DEPLOY_TAG), "{sc}");
+        for (if_match, accepted) in [(tag, true), (json!("\"stale\""), false)] {
+            let before = writes(&host).len();
+            let a = json!({"object": "demo", "verb": "shout", "kind": "function", "source": "return 2;",
+                           "wall_ms": 1500, "if_match": if_match});
+            let (result, changed) =
+                bounded(srv.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, args(a), None)).await.unwrap();
+            assert_eq!(changed, accepted, "{}", text(&result));
+            assert_eq!(result.is_error == Some(true), !accepted, "{}", text(&result));
+            let w = writes(&host);
+            assert_eq!(w.len(), before + 1, "{w:?}");
+            assert_eq!(w[before].header("if-match"), if_match.as_str(), "{w:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_verb_and_deploy_verb_carry_the_deployment_tag() {
+        get_verb_returns_the_deployment_tag_only_under_its_token_and_when_meta_has_one().await;
+        the_deployment_tag_of_get_verb_is_accepted_by_an_options_redeploy().await;
     }
 
     #[tokio::test]

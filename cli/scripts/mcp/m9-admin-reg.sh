@@ -322,6 +322,30 @@ run_ifmatch_scope_round() {
     bad "create-only on an existing route should be refused with nothing replaced: $BODY"
   fi
 
+  # An options redeploy under the deployment tag (ADR-0108 D15), on the same verb.
+  mcp_req tools/call '{"name":"get_verb","arguments":{"object":"demo","verb":"once"}}'
+  local DTAG
+  DTAG=$(printf '%s' "$BODY" | jq -r '.result.structuredContent.etags.deployment // empty')
+  if [ -n "$DTAG" ] && [ "$DTAG" = "$(curl -gs "$BASE/act/demo:once/meta" | jq -r '.deploymentTag // empty')" ]; then
+    ok "get_verb returns etags.deployment, the deploymentTag of meta"
+  else
+    bad "get_verb should return etags.deployment: $BODY"
+  fi
+  mcp_req tools/call "$(jq -nc --arg e "$DTAG" '{name:"deploy_verb",arguments:{object:"demo",verb:"once",kind:"function",source:"function invoke(i){return {v:3}}",wall_ms:1500,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && [ "$(curl -gs "$BASE/act/demo:once/code")" = 'function invoke(i){return {v:3}}' ]; then
+    ok "an options redeploy with the tag from get_verb replaces the verb"
+  else
+    bad "an options redeploy with the current tag should replace: $BODY"
+  fi
+  mcp_req tools/call "$(jq -nc --arg e "$DTAG" '{name:"deploy_verb",arguments:{object:"demo",verb:"once",kind:"function",source:"function invoke(i){return {v:4}}",wall_ms:1700,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 412' >/dev/null 2>&1 \
+     && [ "$(curl -gs "$BASE/act/demo:once/code")" = 'function invoke(i){return {v:3}}' ]; then
+    ok "an options redeploy with a stale tag is a tool error carrying the host's 412, and the verb survives"
+  else
+    bad "a stale deployment tag should be a 412 that replaces nothing: $BODY"
+  fi
+
   mcp_stop
   stop_host
   section_done run_ifmatch_scope_round
@@ -1544,5 +1568,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=182
+MCP_EXPECT_ROWS=185
 summary
