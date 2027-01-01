@@ -64,7 +64,7 @@ world plugin-object-compose-event-http-handler {
     import response;
 }
 
-/// The superset: the world the host binds and the script runners import.
+/// `plugin-object-compose-event-llm`, the request and the HTTP response.
 world plugin-object-compose-event-llm-http-handler {
     include plugin-object-compose-event-llm;
     import request;

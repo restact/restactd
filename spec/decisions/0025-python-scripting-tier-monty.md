@@ -97,7 +97,7 @@ accepted, with the mitigations in that sub-decision.
    verbatim (`52 41` `RA` magic, mode byte, u32-LE source length, source bytes, request input), so the
    frozen `rest-act:plugin@0.1.0` package is untouched — *how the host assembles the guest's bytes* is
    a host-layer concern ([ADR-0021](0021-query-string-function-input.md)). The runner targets the
-   superset world (`plugin-object-compose-event-llm`) like the JS runner. Its only host-interface footprint beyond
+   superset world that the host binds, like the JS runner. Its only host-interface footprint beyond
    that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing and an unseeded `random`) — which
    the host **already** satisfies via `wasmtime_wasi::p2::add_to_linker_sync` with an authority-free
    empty `WasiCtx` and **already** allow-lists (`wasm_exec.rs`'s `ALLOWED_IMPORT_PREFIXES` includes

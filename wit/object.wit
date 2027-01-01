@@ -468,8 +468,7 @@ world plugin-object {
 }
 
 /// Object-data access plus the gated `compose` capability — a verb that both
-/// acts on data and invokes other verbs. Also carries ambient `identity`;
-/// this is the superset world the reference host binds.
+/// acts on data and invokes other verbs. Also carries ambient `identity`.
 world plugin-object-compose {
     include plugin-compose;
     import object;
