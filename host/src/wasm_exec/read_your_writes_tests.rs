@@ -445,6 +445,82 @@ fn a_swap_supersedes_an_earlier_buffered_write_of_the_same_name() {
     f.done();
 }
 
+/// A held write of `name` and the value `get-at` shows after it.
+fn held_writes(name: &str) -> [(&'static str, Value, Option<&'static str>); 2] {
+    [
+        ("set", json!({"op": "set", "name": name, "value": "x"}), Some("x")),
+        ("remove", json!({"op": "remove", "name": name}), None),
+    ]
+}
+
+/// The conditional write `op` of `value` on the bound object; an `expected` of none is left out.
+fn conditional(op: &str, expected: Option<&str>, compare: Option<&str>) -> Value {
+    let mut o = json!({"op": op, "name": "value"});
+    if op != "remove-at-if" {
+        o["value"] = json!("v2");
+    }
+    for (key, v) in [("expected", expected), ("compare", compare)] {
+        if let Some(v) = v {
+            o[key] = json!(v);
+        }
+    }
+    o
+}
+
+/// A conditional write compares committed data: what `get-at` shows of a held write does not match, and the held
+/// write is still stored at the end (#2950).
+#[test]
+fn a_conditional_write_does_not_compare_a_held_write_of_the_same_name() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for op in ["set-at-if", "update-at-if", "remove-at-if"] {
+            for (label, held, seen) in held_writes("value") {
+                let at = format!("{leg:?}/{op} after {label}");
+                let r = bound_world(leg, level);
+                let out = r.run("t/o:run", &[held, get_own(), conditional(op, seen, None), get_own()]);
+                let shown = format!("at={};", seen.unwrap_or("<none>"));
+                let ok = matches!(&out, Ok(s) if s.starts_with(&format!("{shown}ERR:precondition-failed:"))
+                    && s.ends_with(&format!(";{shown}")) && s.matches("ERR:").count() == 1);
+                if !ok {
+                    f.0.push(format!("{at}: got {out:?}"));
+                }
+                f.eq(&at, "stored", r.stored("t/o", "value"), json!(seen));
+            }
+        }
+    }
+    f.done();
+}
+
+/// The same with `compare` on another name that is held: only its committed value matches.
+#[test]
+fn a_conditional_write_does_not_compare_a_held_write_of_another_name() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for (op, after) in [("update-at-if", json!("v2")), ("remove-at-if", Value::Null)] {
+            for (label, held, seen) in held_writes("lock") {
+                let at = format!("{leg:?}/{op} after {label}");
+                let r = Rig::new(leg, level);
+                r.seed("t/o", json!({"value": "v1", "lock": "a"}));
+                r.put("t/o:run", &[]);
+                let get_lock = json!({"op": "get-at", "name": "lock"});
+                let refused = conditional(op, seen, Some("lock"));
+                let admitted = conditional(op, Some("a"), Some("lock"));
+                let out = r.run("t/o:run", &[held, get_lock, refused, get_own(), admitted, get_own()]);
+                let shown = format!("at={};", seen.unwrap_or("<none>"));
+                let end = format!(";at=v1;at={};", after.as_str().unwrap_or("<none>"));
+                let ok = matches!(&out, Ok(s) if s.starts_with(&format!("{shown}ERR:precondition-failed:"))
+                    && s.ends_with(&end) && s.matches("ERR:").count() == 1);
+                if !ok {
+                    f.0.push(format!("{at}: got {out:?}"));
+                }
+                f.eq(&at, "stored value", r.stored("t/o", "value"), after.clone());
+                f.eq(&at, "stored lock", r.stored("t/o", "lock"), json!(seen));
+            }
+        }
+    }
+    f.done();
+}
+
 /// A swap that creates the bound object, then a `set` of another member: both are stored, under the caller.
 #[test]
 fn a_swap_that_creates_the_bound_object_is_read_and_kept_beside_a_later_set() {
