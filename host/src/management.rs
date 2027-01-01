@@ -2915,7 +2915,8 @@ fn save_override(
         source_len: body.len(),
         stated_fuel: None,
         effective_fuel: saved.fuel,
-        deployment_tag: None,
+        // Read under the verb's lock, so it is the tag of the definition this write stored.
+        deployment_tag: state.exec.verb_info(route).as_ref().and_then(deployment_tag),
     };
     // `property_op` adds the accessor advisory, once the locks are released.
     let mut resp = created_response(state.accessor_dispatch, created, None);
