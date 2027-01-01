@@ -9,6 +9,7 @@
 //!   setat <path> <name> <value>       -> ok
 //!   getat <path> <name>               -> value | <none>
 //!   rmat <path> <name>                -> ok            (object.remove-at)
+//!   rmatif <path> <name> <expected|-> [compare|-] -> ok (object.remove-at-if; `-` is none)
 //!   del                               -> ok            (object.delete)
 //!   delat <path>                      -> ok            (object.delete-at)
 //!   rmb                               -> ok            (object.remove-bytes)
@@ -29,8 +30,8 @@
 //!   raise <code> <message...>         -> the invocation returns that error (code and message verbatim)
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
-//! and does not build against a `wit/object.wit` that lacks `remove`, `remove-at`, `delete`, `delete-at`,
-//! `remove-bytes`, `remove-bytes-at`, `update-at` and `update-at-if`.
+//! and does not build against a `wit/object.wit` that lacks `remove`, `remove-at`, `remove-at-if`, `delete`,
+//! `delete-at`, `remove-bytes`, `remove-bytes-at`, `update-at` and `update-at-if`.
 #[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
@@ -84,6 +85,11 @@ impl Guest for Component {
                 "setat" => unit(object::set_at(arg(1), arg(2), &tx(arg(3)))),
                 "getat" => object::get_at(arg(1), arg(2)).map_or_else(|| "<none>".into(), txt),
                 "rmat" => unit(object::remove_at(arg(1), arg(2))),
+                "rmatif" => {
+                    let expected = if arg(3) == "-" { None } else { Some(tx(arg(3))) };
+                    let compare = w.get(4).copied().filter(|c| *c != "-");
+                    unit(object::remove_at_if(arg(1), arg(2), expected.as_ref(), compare))
+                }
                 "del" => unit(object::delete()),
                 "delat" => unit(object::delete_at(arg(1))),
                 "rmb" => unit(object::remove_bytes()),

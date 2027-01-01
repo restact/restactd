@@ -124,6 +124,10 @@ impl object::Host for ForwardHost {
     fn remove_at(&mut self, path: String, name: String) -> Reply<()> {
         self.reply(o_object::remove_at(&path, &name))
     }
+    fn remove_at_if(&mut self, path: String, name: String, expected: Option<object::PropertyValue>, compare: Option<String>) -> Reply<()> {
+        let expected = expected.map(value_out);
+        self.reply(o_object::remove_at_if(&path, &name, expected.as_ref(), compare.as_deref()))
+    }
     fn delete(&mut self) -> Reply<()> {
         self.reply(o_object::delete())
     }
