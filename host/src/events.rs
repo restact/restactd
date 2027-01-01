@@ -3036,18 +3036,6 @@ mod tests {
         }
     }
 
-    /// `publish_unless_deleted_since_refuses_a_topic_deleted_after_the_mark`: ADR-0156 D8: the republish's check and its seq allocation share the rings' lock, so a delete that lands
-    /// after the mark is seen whenever it lands, on a durable (Fs) bus too; a topic nobody deleted keeps its event.
-    ///
-    /// `an_evicted_never_deleted_topic_is_delivered_and_the_log_is_asked`: ADR-0156 D7: a topic the bus evicted and forgot was never deleted, so no floor refuses its event; the
-    /// claim's log check goes to the transport (the PostgreSQL test pins its SQL).
-    ///
-    /// `a_durable_bus_refuses_an_event_below_the_floor_too`: The same floor on a durable (store-backed) bus.
-    ///
-    /// `the_floor_refuses_an_event_below_it_and_delivers_the_ondelete`: ADR-0156 D6: an event below the floor is refused whatever the stream's age; the `onDelete` at it is not.
-    ///
-    /// `a_catch_up_gap_is_refused_only_below_the_head_the_stream_is_measured_against`: A catch-up gap is dropped only when every row it reports trimmed sits at or below the head the stream
-    /// was measured against; one reaching past it, or one with no trim point, is delivered.
     /// `false` is a drop for the deletion mark alone: a topic nobody streams is not one.
     #[test]
     fn publish_ephemeral_says_when_the_deletion_mark_dropped_it() {
@@ -3103,6 +3091,36 @@ mod tests {
         assert_eq!(EventBus::with_store(fault.clone()).replay_mark().expect("mark").1, 1005);
     }
 
+    /// A counter that does not parse is no counter of 0: the boot adopts nothing of the record, and an offline mark
+    /// fails.
+    #[test]
+    fn a_stored_counter_that_does_not_parse_adopts_nothing() {
+        let store = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store.clone());
+        bus.publish("ctr/a", "note", "{}");
+        let (epoch, _) = bus.replay_mark().expect("mark");
+        let mut attrs = store.get_attrs(DURABLE_KEY).expect("record");
+        attrs.insert("counter".to_string(), serde_json::json!("x"));
+        store.put_attrs(DURABLE_KEY, &attrs).expect("seed");
+        let next = EventBus::with_store(store.clone());
+        let (fresh, seq) = next.replay_mark().expect("mark");
+        assert_ne!(fresh, epoch, "the stored epoch is not adopted");
+        assert_eq!(seq, 0, "nor is the log");
+        assert!(durable_mark(&*store).is_err());
+    }
+
+    /// `publish_unless_deleted_since_refuses_a_topic_deleted_after_the_mark`: ADR-0156 D8: the republish's check and its seq allocation share the rings' lock, so a delete that lands
+    /// after the mark is seen whenever it lands, on a durable (Fs) bus too; a topic nobody deleted keeps its event.
+    ///
+    /// `an_evicted_never_deleted_topic_is_delivered_and_the_log_is_asked`: ADR-0156 D7: a topic the bus evicted and forgot was never deleted, so no floor refuses its event; the
+    /// claim's log check goes to the transport (the PostgreSQL test pins its SQL).
+    ///
+    /// `a_durable_bus_refuses_an_event_below_the_floor_too`: The same floor on a durable (store-backed) bus.
+    ///
+    /// `the_floor_refuses_an_event_below_it_and_delivers_the_ondelete`: ADR-0156 D6: an event below the floor is refused whatever the stream's age; the `onDelete` at it is not.
+    ///
+    /// `a_catch_up_gap_is_refused_only_below_the_head_the_stream_is_measured_against`: A catch-up gap is dropped only when every row it reports trimmed sits at or below the head the stream
+    /// was measured against; one reaching past it, or one with no trim point, is delivered.
     /// Kills: dropping every catch-up gap; `<` for `<=`; measuring a gap against the replay's head, which an
     /// `onDelete` committed after the receiver existed is not covered by.
     #[test]
