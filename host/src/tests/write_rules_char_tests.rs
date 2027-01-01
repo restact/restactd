@@ -821,6 +821,13 @@ async fn write_rules_char_stored_second_colon_route_still_composes() {
         assert!(again.exec.verb_info("a:b:c").is_some(), "[{}] the stored route did not load", b.name);
         let (s, body) = call(&again, "colon/caller:run", "call a:b:c get k").await;
         assert_eq!((s, body.as_str()), (StatusCode::OK, "<none>"), "[{}]", b.name);
+
+        // The stored `calls` entry does not block a management write on the verb that holds it.
+        let policy = br#"{"read":"owner","execute":"owner","write":"owner"}"#;
+        let (s, body) = put(&again, "/act/colon/caller:run/policy", policy).await;
+        assert!(s.is_success(), "[{}] {s} {body}", b.name);
+        let (s, body) = call(&again, "colon/caller:run", "call a:b:c get k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "<none>"), "[{}] after the policy write", b.name);
     }
 }
 
@@ -836,6 +843,8 @@ async fn write_rules_char_set_at_stores_a_name_with_a_colon() {
         assert!(s.is_success(), "[{}] {s} {body}", b.name);
         let (s, body) = call(&st, "colonw/home:run", "multi\nsetat colonw/x:y k v\ngetat colonw/x:y k").await;
         assert_eq!((s, body.as_str()), (StatusCode::OK, "ok\nv"), "[{}]", b.name);
+        let (s, body) = call(&st, "colonw/home:run", "getat colonw/x:y k").await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "v"), "[{}] in a later call", b.name);
     }
 }
 

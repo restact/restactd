@@ -141,7 +141,7 @@ pub(crate) fn parse_kind(kind: Option<&str>, verb: &str) -> Result<VerbKind, Ref
 /// `/x`, `x/`, `a//b` and `/` (also after percent decoding) all alias a different spelling's registration; refuse
 /// them on the verb-defining and verb-property routes, for every caller. The empty object path (the service
 /// root, `:verb`) is canonical. A `:` is refused here and not in the shared path check: no request can name such a
-/// verb, but a verb may store an object whose name holds one.
+/// route, but a verb may store an object whose name holds one.
 pub(crate) fn non_canonical_object_path(route: &str) -> bool {
     let (object_path, _verb) = crate::wasm_exec::split_route(route);
     !object_path.is_empty()
@@ -634,8 +634,7 @@ impl WriteRules {
         if first.starts_with('{') || first == "*" {
             return Err(Refusal::invalid("a verb anchored at a leading wildcard cannot be seeded", ""));
         }
-        // The anchor is an object path: whatever an object entry may not be, a verb's anchor may not be (`a:b:c` is
-        // the verb `c` on `a:b`, which an object entry could not name).
+        // The anchor is an object path: whatever an object entry may not be, a verb's anchor may not be.
         self.check_seed_object_path(object_path)
     }
 
