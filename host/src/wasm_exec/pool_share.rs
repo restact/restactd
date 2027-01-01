@@ -80,6 +80,11 @@ impl PoolShares {
     }
 
     #[cfg(test)]
+    pub(super) fn held(&self, account: &CostAccount) -> Slots {
+        self.held.lock_safe().get(&account.quota_key()).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(super) fn live_accounts(&self) -> usize {
         self.held.lock_safe().len()
     }
