@@ -4926,12 +4926,12 @@ impl ExecCtx {
             name,
             pending_create,
         );
-        // Past the depth limit the empty path answers before any gate, so every gate's refusal
-        // is re-asked, except a store fault told to the row's recorded owner.
+        // Where the path takes no new object, the empty path answers before any gate, so every gate's
+        // refusal is re-asked, except a store fault told to the row's recorded owner.
         let reask = match &decided {
             Err(Deny::Forbidden(_) | Deny::PropertyForbidden(_)) => true,
             Err(Deny::Refused { code, .. }) => {
-                past_new_object_depth(object_path)
+                new_object_path_refusal(object_path).is_some()
                     && (code == "not-found" || (code == "unavailable" && !is_recorded_owner(instance_attrs, principal)))
             }
             _ => false,
@@ -5087,8 +5087,9 @@ impl ExecCtx {
         let resolved = self.registry.resolve_property(object_path, name);
         let shared_name = resolved.as_ref().is_some_and(PropertyRule::is_shared);
         // A shared row is not an object, so writing one creates none.
-        if !shared_name && pending_create && past_new_object_depth(object_path) {
-            return Err(Deny::Refused { code: "invalid-input".to_string(), detail: new_object_depth_detail() });
+        let creates_object = !shared_name && pending_create;
+        if let Some(detail) = creates_object.then(|| new_object_path_refusal(object_path)).flatten() {
+            return Err(Deny::Refused { code: "invalid-input".to_string(), detail });
         }
         match resolved {
             Some(rule) => {
@@ -6399,9 +6400,9 @@ impl ExecCtx {
     }
 
     /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same
-    /// write is told with nothing stored: `not-found` for a write that never creates, and past the depth limit, which a
-    /// creating write meets before any gate, the limit (ADR-0028). Everything else stands, as does a store
-    /// fault told to the row's recorded owner: their object is not new and the fault may pass.
+    /// write is told with nothing stored: `not-found` for a write that never creates, and where the path takes no new
+    /// object, which a creating write meets before any gate, that refusal (ADR-0028, ADR-0234). Everything else stands,
+    /// as does a store fault told to the row's recorded owner: their object is not new and the fault may pass.
     pub(crate) fn hidden_gate_refusal(
         &self,
         object_path: &str,
@@ -6410,13 +6411,14 @@ impl ExecCtx {
         never_creates: bool,
         refused: InvokeError,
     ) -> InvokeError {
+        let new_path = if never_creates { None } else { new_object_path_refusal(object_path) };
         let reshaped = match &refused {
             InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
             InvokeError::Forbidden(_) | InvokeError::PropertyForbidden(_) if never_creates => true,
             InvokeError::NotFound
             | InvokeError::Forbidden(_)
             | InvokeError::PropertyForbidden(_)
-            | InvokeError::Unavailable(_) => !never_creates && past_new_object_depth(object_path),
+            | InvokeError::Unavailable(_) => new_path.is_some(),
             _ => false,
         };
         // The policy is resolved only for a refusal that could change, so no other write reads more.
@@ -6424,11 +6426,7 @@ impl ExecCtx {
         {
             return refused;
         }
-        if never_creates {
-            InvokeError::NotFound
-        } else {
-            InvokeError::BadRequest(new_object_depth_detail())
-        }
+        new_path.map_or(InvokeError::NotFound, InvokeError::BadRequest)
     }
 
     /// A write refused for authority on an EXISTING object the caller may not read is answered

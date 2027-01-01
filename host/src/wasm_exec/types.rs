@@ -126,37 +126,40 @@ pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
 /// An object already stored deeper stays usable, and rows that are not objects are not held to it.
 pub const MAX_NEW_OBJECT_SEGMENTS: usize = 32;
 
-pub(crate) fn past_new_object_depth(path: &str) -> bool {
-    path.split('/').nth(MAX_NEW_OBJECT_SEGMENTS).is_some()
-}
+/// The `invalid-input` detail for a new object that breaks the character rule (ADR-0234).
+pub(crate) const HIDDEN_NEW_OBJECT_DETAIL: &str =
+    "a new object's path may hold no control, format or blank character, and no segment may start or end with a space";
 
-/// The `invalid-input` detail for a new object past the limit. Names the limit, never the path.
-pub(crate) fn new_object_depth_detail() -> String {
-    format!("a new object's path may have at most {MAX_NEW_OBJECT_SEGMENTS} segments")
-}
-
-/// Call only where nothing is stored at `path`, before the first ancestor or policy walk.
-pub(crate) fn refuse_new_object_depth(path: &str) -> std::result::Result<(), InvokeError> {
-    if past_new_object_depth(path) {
-        return Err(InvokeError::BadRequest(new_object_depth_detail()));
-    }
-    Ok(())
-}
+/// The same rule for the object path of a verb route or a `calls` entry.
+pub(crate) const HIDDEN_ROUTE_DETAIL: &str = "a verb's object path may hold no control, format or blank character, \
+     and no segment may start or end with a space";
 
 /// Whether `path` breaks the character rule for a new path (ADR-0234).
-#[allow(dead_code)]
-pub(crate) fn hidden_path_char(_path: &str) -> bool {
+pub(crate) fn hidden_path_char(path: &str) -> bool {
+    if path.split('/').any(|s| s.starts_with(' ') || s.ends_with(' ')) {
+        return true;
+    }
+    // A joiner passes only directly after a visible character above ASCII, a selector that passes included.
+    let mut joinable = false;
+    for (c, unseen) in crate::invisible::with_unseen(path) {
+        let joiner = joinable && matches!(c, '\u{200c}' | '\u{200d}');
+        if c.is_control() || (c.is_whitespace() && c != ' ') || (unseen && !joiner) {
+            return true;
+        }
+        joinable = !unseen && !c.is_ascii();
+    }
     false
 }
 
-/// The refusal text for a new object at `path`, if any.
-#[allow(dead_code)]
+/// The refusal text for a new object at `path`, if any. The segment limit answers first.
 pub(crate) fn new_object_path_refusal(path: &str) -> Option<String> {
-    past_new_object_depth(path).then(new_object_depth_detail)
+    if path.split('/').nth(MAX_NEW_OBJECT_SEGMENTS).is_some() {
+        return Some(format!("a new object's path may have at most {MAX_NEW_OBJECT_SEGMENTS} segments"));
+    }
+    hidden_path_char(path).then(|| HIDDEN_NEW_OBJECT_DETAIL.to_string())
 }
 
-/// Call only where nothing is stored at `path`.
-#[allow(dead_code)]
+/// Call only where nothing is stored at `path`, before the first ancestor or policy walk.
 pub(crate) fn refuse_new_object_path(path: &str) -> std::result::Result<(), InvokeError> {
     match new_object_path_refusal(path) {
         Some(detail) => Err(InvokeError::BadRequest(detail)),

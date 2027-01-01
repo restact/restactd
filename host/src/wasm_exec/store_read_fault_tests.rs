@@ -363,7 +363,8 @@ fn bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never
 fn snapshot_store_fault_targets_follow_who_chose_the_key() {
     use crate::telemetry::facade::{TARGET_GUEST_WASM, TARGET_WASM};
     let (store, exec, _ran) = snapshot_exec();
-    seed(&exec, "inv/o\n1", "alice", &[("title", "hi")]);
+    // No create takes a control character (ADR-0234), so the row goes into the store.
+    store.put_attrs("inv/o\n1", &attrs(&[("$owner", "alice"), ("title", "hi")])).expect("seed");
     store.fail_get_attrs("inv/o\n1");
     let ev = captured_events(|| {
         assert!(run(&exec, "inv/o\n1").is_err());

@@ -822,6 +822,10 @@ impl WasmtimeExecutor {
         if inherited.is_some() && prior_rec.is_some() {
             return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
         }
+        // A verb removed since the rollback's plan is not stored again on a route that takes no new one (ADR-0234).
+        if stamp_ctx.rollback_of.is_some() && prior_rec.is_none() && crate::write_rules::hidden_route(route) {
+            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+        }
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
         let held = prior_rec.as_ref().map(held_grants).or(inherited).unwrap_or_default().union(declared_caps(&imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
@@ -1245,6 +1249,10 @@ impl WasmtimeExecutor {
         };
         // An override only creates: a record here means the checks that allowed it no longer hold.
         if inherited.is_some() && prior_rec.is_some() {
+            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+        }
+        // A verb removed since the rollback's plan is not stored again on a route that takes no new one (ADR-0234).
+        if stamp_ctx.rollback_of.is_some() && prior_rec.is_none() && crate::write_rules::hidden_route(route) {
             return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
         }
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).

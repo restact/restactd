@@ -2698,13 +2698,13 @@ fn instance_gates(
 ) -> std::result::Result<Option<CreationGate>, InvokeError> {
     let created = fresh.is_empty();
     // Refused at the call, so only an object deleted since the call gets here.
-    if created && past_new_object_depth(&d.object_path) {
+    if let Some(detail) = created.then(|| new_object_path_refusal(&d.object_path)).flatten() {
         let object_path_esc = crate::egress::escape_field(&d.object_path);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "warning: dropped bound object.set create of '{}' ({})",
             object_path_esc,
-            new_object_depth_detail()
+            detail
         );
         return Ok(None);
     }
@@ -3323,13 +3323,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 .collect();
             if let Some(op) = p.object_path {
                 // Refused at the call, so only an object deleted since the call gets here.
-                if created && past_new_object_depth(op) {
+                if let Some(detail) = created.then(|| new_object_path_refusal(op)).flatten() {
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED (creating '{}': {})",
                         key_esc,
-                        new_object_depth_detail()
+                        detail
                     );
                     dropped.get_or_insert(InvokeError::Trap("atomic-invocation write inadmissible".into()));
                     continue;
