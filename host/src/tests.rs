@@ -403,6 +403,9 @@ pub(crate) mod object_remove_tests;
 // A write refused under a declared `acl` or `final` ends the verb's frame.
 #[cfg(test)]
 mod refused_property_write_tests;
+// A write refused when the call commits ends the call.
+#[cfg(test)]
+mod commit_refusal_tests;
 // `@`-prefixed property names are reserved everywhere, as `$` names are.
 #[cfg(test)]
 pub(crate) mod origin_guard_tests;

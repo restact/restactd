@@ -20,14 +20,14 @@ use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, Wasmt
 use crate::InvocationError;
 
 /// Public read; bob (and the owner) may write.
-const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
+pub(super) const OPEN: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"]}"#;
 /// `OPEN` for a topic anyone may publish to.
 const OPEN_TOPIC: &str =
     r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner","sub:bob"],"publish":["public"]}"#;
 /// `OPEN` without bob's delete.
 const SHUT: &str = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
-const OWNER_WRITES: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
-const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OWNER_WRITES: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+pub(super) const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
 fn def(name: &str, scope: PropScope, final_: bool, write: Subject) -> PropertyDef {
     PropertyDef {
@@ -62,16 +62,16 @@ fn declared() -> Vec<PropertyDef> {
 }
 
 #[derive(Clone, Default)]
-struct Seen {
+pub(super) struct Seen {
     lines: Arc<Mutex<Vec<String>>>,
-    runs: Arc<AtomicUsize>,
+    pub(super) runs: Arc<AtomicUsize>,
     /// For `shut`, which changes the store under the running call tree.
     store: Option<Arc<dyn Store>>,
     /// What the `mid` command does, once: a change made while the call is open.
     mid: Mid,
 }
 
-type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+pub(super) type Mid = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 fn line<T>(r: Result<T, InvocationError>) -> String {
     match r {
@@ -91,6 +91,8 @@ fn interpreter(seen: Seen) -> NativeHandler {
             let rest = |i: usize| w.get(i..).map(|r| r.join(" ")).unwrap_or_default();
             let res = match w[0] {
                 "set" => line(ctx.set(a(1), a(2))),
+                "setj" => line(ctx.set_value(a(1), &serde_json::from_str(a(2)).unwrap())),
+                "setjat" => line(ctx.set_value_at(a(1), a(2), &serde_json::from_str(a(3)).unwrap())),
                 "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "big" => line(ctx.set(a(1), &"x".repeat(2 << 20))),
                 "rm" => line(ctx.remove(a(1))),
@@ -135,21 +137,21 @@ fn interpreter(seen: Seen) -> NativeHandler {
     })
 }
 
-struct Fx {
-    st: Arc<AppState>,
+pub(super) struct Fx {
+    pub(super) st: Arc<AppState>,
     exec: Arc<WasmtimeExecutor>,
-    seen: Seen,
-    root: String,
+    pub(super) seen: Seen,
+    pub(super) root: String,
 }
 
-struct Resp {
-    status: StatusCode,
-    body: String,
+pub(super) struct Resp {
+    pub(super) status: StatusCode,
+    pub(super) body: String,
 }
 
 impl Resp {
     /// The `restact_code` of a problem body, or "" for a success.
-    fn code(&self) -> String {
+    pub(super) fn code(&self) -> String {
         if self.status.is_success() {
             return String::new();
         }
@@ -158,17 +160,17 @@ impl Resp {
             .and_then(|v| v["restact_code"].as_str().map(String::from))
             .unwrap_or_default()
     }
-    fn is(&self, status: u16, code: &str) -> bool {
+    pub(super) fn is(&self, status: u16, code: &str) -> bool {
         self.status.as_u16() == status && self.code() == code
     }
 }
 
 impl Fx {
-    async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+    pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
         Fx::build(store, atomic, false, runner).await
     }
 
-    async fn build(store: Arc<dyn Store>, atomic: bool, inheritance: bool, runner: Option<&str>) -> Fx {
+    pub(super) async fn build(store: Arc<dyn Store>, atomic: bool, inheritance: bool, runner: Option<&str>) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
         exec.set_policy_inheritance(inheritance);
@@ -208,12 +210,12 @@ impl Fx {
         Fx { st, exec, seen, root }
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(super) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
 
     /// Store an object owned by alice, past the declarations the data plane would enforce.
-    fn seed(&self, path: &str, members: Value, policy: &str) {
+    pub(super) fn seed(&self, path: &str, members: Value, policy: &str) {
         let mut m: crate::store::Attrs =
             members.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         m.insert("$owner".into(), "alice".into());
@@ -222,21 +224,29 @@ impl Fx {
     }
 
     /// The stored members without the host's `$` fields; empty when nothing is stored.
-    fn members(&self, path: &str) -> Value {
+    pub(super) fn members(&self, path: &str) -> Value {
         let m = self.st.store.get_attrs(path).unwrap_or_default();
         Value::Object(m.into_iter().filter(|(k, _)| !k.starts_with('$')).collect())
     }
 
-    fn mid(&self, f: impl FnOnce() + Send + 'static) {
+    pub(super) fn mid(&self, f: impl FnOnce() + Send + 'static) {
         *self.seen.mid.lock().unwrap() = Some(Box::new(f));
     }
 
     /// The record `{id}` verbs keep their shared values in.
-    fn shared_record(&self) -> String {
+    pub(super) fn shared_record(&self) -> String {
         format!("@shared/{}/{{id}}", self.root)
     }
 
-    async fn http(&self, method: &str, uri: &str, who: &str, extra: &[(&str, &str)], ctype: &str, body: &str) -> Resp {
+    pub(super) async fn http(
+        &self,
+        method: &str,
+        uri: &str,
+        who: &str,
+        extra: &[(&str, &str)],
+        ctype: &str,
+        body: &str,
+    ) -> Resp {
         let mut b = Request::builder()
             .method(method)
             .uri(uri)
@@ -254,16 +264,16 @@ impl Fx {
         Resp { status, body: String::from_utf8_lossy(&bytes).to_string() }
     }
 
-    async fn run(&self, path: &str, verb: &str, ops: &str) -> Resp {
+    pub(super) async fn run(&self, path: &str, verb: &str, ops: &str) -> Resp {
         self.run_as("bob", path, verb, &[], ops).await
     }
 
-    async fn run_as(&self, who: &str, path: &str, verb: &str, extra: &[(&str, &str)], ops: &str) -> Resp {
+    pub(super) async fn run_as(&self, who: &str, path: &str, verb: &str, extra: &[(&str, &str)], ops: &str) -> Resp {
         self.http("POST", &format!("/act/{path}:{verb}"), who, extra, "text/plain", ops).await
     }
 
     /// What the verbs saw since the last call: one `<command> => <result>` per command.
-    fn take_lines(&self) -> Vec<String> {
+    pub(super) fn take_lines(&self) -> Vec<String> {
         std::mem::take(&mut self.seen.lines.lock().unwrap())
     }
 
@@ -278,7 +288,7 @@ impl Fx {
 }
 
 /// Another writer's member, stored past every gate.
-fn poke(store: &Arc<dyn Store>, path: &str, name: &str, value: &str) {
+pub(super) fn poke(store: &Arc<dyn Store>, path: &str, name: &str, value: &str) {
     let mut m = store.get_attrs(path).expect("store read");
     m.insert(name.into(), value.into());
     store.put_attrs(path, &m).expect("poke");
@@ -305,13 +315,13 @@ fn on_delete_hook(fx: &Fx) {
     fx.exec.register_native_verb(&format!("{}/{{id}}:onDelete", fx.root), spec, Arc::new(hook));
 }
 
-fn check(bad: &mut Vec<String>, ok: bool, what: impl FnOnce() -> String) {
+pub(super) fn check(bad: &mut Vec<String>, ok: bool, what: impl FnOnce() -> String) {
     if !ok {
         bad.push(what());
     }
 }
 
-fn none(bad: &[String]) {
+pub(super) fn none(bad: &[String]) {
     assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
 }
 
@@ -709,7 +719,7 @@ fn built(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
-fn have_runner() -> Option<String> {
+pub(super) fn have_runner() -> Option<String> {
     let p = built("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
@@ -731,7 +741,7 @@ async fn hooks(fx: &Fx) {
     }
 }
 
-async fn deploy_js(fx: &Fx, verb: &str, extra: &str, src: &str) {
+pub(super) async fn deploy_js(fx: &Fx, verb: &str, extra: &str, src: &str) {
     let q = format!(
         "verb={}/{{id}}:{verb}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000{extra}",
         fx.root
