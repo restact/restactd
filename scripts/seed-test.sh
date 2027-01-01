@@ -214,6 +214,29 @@ cells() {
   if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] a repository bundle failed under RESTACT_DEMO_NATIVE=1: $(grep '^seed: ' "$LOG" | tr '\n' '|')"; else ok "[$p] the repository bundles seed with no failure beside the demo natives"; fi
 }
 
+# A folder that names `create` (ADR-0232): the server's own write asks `write`, so its seeds are stored as before.
+# create_right_seeds LABEL PREFIX [KEY=VAL...]
+create_right_seeds() {
+  local p="$1" x="$2" d="$W/$1-create" opts; shift 2
+  opts=(RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_POLICY_INHERITANCE=1)
+  local rules='"read":["public"],"create":["role:member"],"write":["owner"]'
+
+  say "[$p] a seed below a folder that names create is stored"
+  mkbundle "$d" '{"restact_seed":1,"entries":[{"object":"'"$x"'/dir","members":{"$policy":{"inherit":true,'"$rules"'}}},{"object":"'"$x"'/dir/item","members":{"k":"v"}}]}'
+  start_host "$d" "${opts[@]}" "$@" || return 0
+  body "[$p] the entry below the folder is stored" '"k":"v"' "$B/act/$x/dir/item"
+  if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] an entry failed: $(grep '^seed: ' "$LOG")"; else ok "[$p] no entry failed"; fi
+  local tok; tok="$(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub mia --role member --ttl 10m)"
+  code "[$p] premise: the folder's create rule is in force" 201 -X PUT -H "Authorization: Bearer $tok" -H "$JA" -d '{"k":"w"}' "$B/act/$x/dir/own"
+  start_host_same "$d" "${opts[@]}" "$@" || return 0
+  body "[$p] ... and a restart applies it again" '"k":"v"' "$B/act/$x/dir/item"
+
+  say "[$p] create beside no inherit refuses the boot"
+  mkbundle "$d-bad" '{"restact_seed":1,"entries":[{"object":"'"$x"'-bad","members":{"$policy":{'"$rules"'}}}]}'
+  REFUSE_PROBE="$x-bad" refuses "[$p] a seeded folder with create and no inherit" "$d-bad" "${opts[@]}" "$@"
+  inlog "[$p] ... naming the object" "$x-bad"
+}
+
 # A signed-out caller and seeded content: `anonymous` owns the record, yet `owner` in it is nobody without a credential.
 # signed_out LABEL PREFIX [KEY=VAL...]
 signed_out() {
@@ -413,6 +436,7 @@ if [ "$HAVE_JS" = 1 ]; then
   signed_out inproc sowna
   signed_out inproc-atomic sownb RESTACT_CONSISTENCY=atomic-invocation
 fi
+create_right_seeds inproc scra
 repo_bundles inproc
 say "Under process isolation"
 cells isolation RESTACT_ISOLATION=process
@@ -420,6 +444,7 @@ if [ "$HAVE_JS" = 1 ]; then
   signed_out isolation sownc RESTACT_ISOLATION=process
   signed_out isolation-atomic sownd RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
 fi
+create_right_seeds isolation scrc RESTACT_ISOLATION=process
 repo_bundles isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"

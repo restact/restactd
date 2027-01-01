@@ -378,9 +378,9 @@ strict_leg() {
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-strict.XXXXXX")"
   start_host "strict $label" \
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
-    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
+    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" RESTACT_POLICY_INHERITANCE=1 ${iso:+RESTACT_ISOLATION=process} \
     ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
-  for run in core ${atomic:+atomic-again} http-verbs read-tier coupled-authz object-delete; do
+  for run in core ${atomic:+atomic-again} http-verbs read-tier coupled-authz object-delete create-right; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
       core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
@@ -390,6 +390,9 @@ strict_leg() {
       coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP,AUTHZ/REDEPLOY-NONGRANTEE-403,AUTHZ/REDEPLOY-NONREADER-409,AUTHZ/REDEPLOY-GRANTEE,AUTHZ/REDEPLOY-MANAGE-403,OPT/VERB-OWNED-04' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
       object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      # The only legs with both strict binding and folder rules, which AUTHZ/CREATOR-NO-VERB needs.
+      create-right) RESTACT_CONFORMANCE_ONLY='AUTHZ/CREATE-,AUTHZ/CREATOR' CONF_REQUIRE=object-create-policy,creator-matcher,object-binding \
+        conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     grep -E '^ +FAIL ' "$out"
@@ -407,6 +410,16 @@ strict_leg() {
       coupled-authz)
         for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP AUTHZ/REDEPLOY-NONGRANTEE-403 AUTHZ/REDEPLOY-NONREADER-409 AUTHZ/REDEPLOY-GRANTEE AUTHZ/REDEPLOY-MANAGE-403 OPT/VERB-OWNED-04; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }
+        done ;;
+      create-right)
+        for id in AUTHZ/CREATE-RIGHT-ONLY \
+            AUTHZ/CREATE-EXACT \
+            AUTHZ/CREATE-REFUSED-FORMS \
+            AUTHZ/CREATOR-OWN \
+            AUTHZ/CREATOR-NOT-OTHERS \
+            AUTHZ/CREATOR-REFUSED-FORMS \
+            AUTHZ/CREATOR-NO-VERB; do
+          grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS"; RC=1; }
         done ;;
     esac
     grep -E '^(fatal|error)' "$out" || true
