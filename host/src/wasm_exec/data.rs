@@ -3095,7 +3095,13 @@ impl ExecCtx {
                 host_row,
                 ..Creation::new(object_path, principal, origin, origin_site(origin))
             };
-            self.admit(AUTHORITY, &mut creation)?;
+            self.admit(AUTHORITY, &mut creation).map_err(|e| match (e, precondition) {
+                // A swap that fails here fails before the size, as at an object its caller may not read.
+                (e @ InvokeError::PropertyTooLarge(_), Some(WritePrecondition::Cas { .. })) => {
+                    free_check(&fresh).err().unwrap_or(e)
+                }
+                (e, _) => e,
+            })?;
             creation.governors
         } else {
             // Creation-admission (ADR-0062 rule 5, ADR-0085), for a stored object decided as a creation: a

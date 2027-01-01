@@ -3673,7 +3673,7 @@ fn atomic_write_rules(
         effective.require_resolved()?;
     }
     data::check_object_write(&ctx.registry, op, principal, current, &authz, &effective, data::WriteFlags::default())?;
-    // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
+    // ADR-0042: judged again on the fresh row. A `final` or size refusal is the caller's answer and stays.
     member_list::check_all(current, written.iter().copied(), values)?;
     Ok(gate)
 }

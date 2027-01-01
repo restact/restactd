@@ -575,8 +575,10 @@ async fn earlier_refusals(limit: Option<u64>) {
             let policy =
                 json!({ "read": ["public", format!("prop:{MEMBER}")], "write": ["owner"], "delete": ["owner"] });
             store(&fx, &listed, json!({ MEMBER: ["x"], "$policy": policy.to_string() }));
-            let r = run(&fx, "alice", &listed, &format!("set {MEMBER} abcde")).await;
-            expect("member list", r.lines().join(","), "ERR:forbidden");
+            for (from, op) in [(&listed, "set".to_string()), (&o, format!("setat {listed}"))] {
+                let r = run(&fx, "alice", from, &format!("{op} {MEMBER} abcde")).await;
+                expect(&format!("member list, {op}"), r.lines().join(","), "ERR:forbidden");
+            }
 
             // No write list.
             declare(&fx, json!([with(decl(limit), "acl", json!({ "read": ["public"], "write": ["owner"] }))])).await;
@@ -595,6 +597,14 @@ async fn earlier_refusals(limit: Option<u64>) {
             let r = run(&fx, "alice", &o, &format!("set {MEMBER} abcde")).await;
             expect("final, set", r.brief(), "409 property-final");
             assert_eq!(held(&fx, &o), Some(json!("old")), "nothing is stored");
+
+            // Final and set by this call, in its own object and in another.
+            for (path, op) in [("first", "set".to_string()), ("second", format!("setat {}/second", fx.root))] {
+                fx.put(&format!("{}/{path}", fx.root), json!({ "x": "1" })).await;
+                let from = if path == "first" { format!("{}/first", fx.root) } else { fx.o() };
+                let r = run(&fx, "alice", &from, &format!("{op} {MEMBER} ab\n{op} {MEMBER} abcde")).await;
+                expect(&format!("final and held, {path}"), r.brief(), "409 property-final");
+            }
         }
     }
     clean(wrong);
@@ -628,7 +638,10 @@ async fn swaps_of_a_non_reader(limit: Option<u64>) {
                         continue;
                     };
                     let mut answers = Vec::new();
-                    for path in [&o, &absent] {
+                    // Where no object is stored, a swap that expects nothing creates one, and no update does.
+                    let nothing = format!("{}/nothing", fx.root);
+                    let free = (op == "set-at-if" && expected.is_some()).then_some(&nothing);
+                    for path in [&o, &absent].into_iter().chain(free) {
                         let before = row(&fx, path);
                         let answer = match op {
                             "set-at-if" => {
@@ -645,8 +658,8 @@ async fn swaps_of_a_non_reader(limit: Option<u64>) {
                         answers.push(answer);
                     }
                     let n = format!("[{}] final={is_final} {op} expected={how}", b.name);
-                    if answers[0] != answers[1] {
-                        wrong.push(format!("{n}: set answers {:?}, unset answers {:?}", answers[0], answers[1]));
+                    if answers.iter().any(|a| *a != answers[0]) {
+                        wrong.push(format!("{n}: set, unset and free answer {answers:?}"));
                     }
                     if !answers.iter().all(|a| a.contains("precondition-failed")) {
                         wrong.push(format!("{n}: {answers:?}"));
@@ -727,6 +740,46 @@ async fn a_caller_who_may_not_write_learns_nothing_from_the_size() {
 #[tokio::test]
 async fn control_a_caller_who_may_not_write_without_a_limit() {
     writes_of_a_non_writer(None).await;
+}
+
+/// bob may create an object at a free path. At one he may not read, a large value gets the free path's answer.
+#[tokio::test]
+async fn a_large_value_does_not_tell_a_hidden_object_from_a_free_path() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for atomic in LEVELS {
+            let fx = fixture(b.store.clone(), atomic).await;
+            declare(&fx, json!([decl(Some(4))])).await;
+            let [hidden, listed, free] = ["hidden", "listed", "free"].map(|n| format!("{}/{n}", fx.root));
+            for path in [&hidden, &listed] {
+                fx.put(path, json!({ "x": "1" })).await;
+            }
+            let policy = |read: Value| json!({ "read": read, "write": ["owner"], "delete": ["owner"] }).to_string();
+            store(&fx, &hidden, json!({ MEMBER: "old", "$policy": policy(json!(["owner"])) }));
+            let read = json!(["owner", format!("prop:{MEMBER}")]);
+            store(&fx, &listed, json!({ MEMBER: ["x"], "$policy": policy(read) }));
+            let mut answers = Vec::new();
+            for path in [&free, &hidden, &listed] {
+                let before = row(&fx, path);
+                let body = json!({ MEMBER: "abcde" });
+                let p = patch(&fx, "bob", path, body.clone()).await;
+                let w = put(&fx, "bob", path, body).await;
+                let s = run(&fx, "bob", path, &format!("set {MEMBER} abcde")).await;
+                let a = run(&fx, "bob", &fx.o(), &format!("setat {path} {MEMBER} abcde")).await;
+                assert_eq!(row(&fx, path), before, "{path}: nothing is stored");
+                answers.push([p, w, s, a].map(|r| format!("{} {}", r.status, r.text.replace(path.as_str(), "PATH"))));
+            }
+            for (n, a) in ["hidden", "listed"].into_iter().zip(&answers[1..]) {
+                if *a != answers[0] {
+                    wrong.push(format!("[{} atomic={atomic}] free {:?}, {n} {a:?}", b.name, answers[0]));
+                }
+            }
+            if !answers[0].iter().all(|a| a.contains("object-too-large")) {
+                wrong.push(format!("[{} atomic={atomic}] free {:?}", b.name, answers[0]));
+            }
+        }
+    }
+    clean(wrong);
 }
 
 // ---- several declarations -----------------------------------------------------------------------------
