@@ -125,7 +125,8 @@ as before, so it has no row in the code table. A firing records it as `applicati
 cuts the record back when it ends. What it returns is recorded again, as judged. So a covered verb cannot provoke a host
 refusal that quotes its data and leave it for a parent to raise. What stays in the record of a native verb's own refusal
 is what was judged. And when a preparation replaced the input of any frame of a request, the response carries no `Restact-Read-Set` field; the client
-falls back to an untargeted refresh.
+falls back to an untargeted refresh. The host also withholds `Restact-Compute-Used` for that tree because
+the cost of processing the replacement could reveal its contents (ADR-0022 item 13).
 
 **D10. Threads, time and panics.** Hooks run on the invocation's blocking thread, holding its wasm permit and principal
 slot, with no host lock held. A stored read holds the same two. A listing and an event hold a read permit. Checks on
@@ -218,7 +219,8 @@ the blob read of a binary value, so the memory, file and PostgreSQL stores behav
   12 MiB of output per call, limited by the per-principal wasm cap. It gains no authority: a hook grants the guest nothing.
 - A covered verb that got a prepared input can put it in an uncaught error. Whoever may replace the failing code then reads
   it in `restact_failure`. The contract accepts this. Do not prepare data that the function's editor may not see.
-- Time, fuel use, the `Vary: Accept` field and the choice between statuses can each carry a few bits past a check.
+- Time, the `Vary: Accept` field and the choice between statuses can each carry a few bits past a check.
+  Without a replacement input, an operator or the owner of the whole tree can also ask for its exact fuel use.
 - With a stored **object**, an attacker who may write the member a preparation reads decides the rule. The owner check does
   not cover a member others may write. Whoever may write a covered object can make a check spend time on it at each read,
   and make it unreadable by storing refused content.

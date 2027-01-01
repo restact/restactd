@@ -176,8 +176,7 @@ pub(crate) async fn handle_act(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    // `Some` for a read of a bare object, holding whether its caller is signed in.
-    let mut object_read = None;
+    let mut marks = ResponseMarks::default();
     let cache_state = state.0.clone();
     let mut resp = handle_act_inner(
         eff_method,
@@ -191,14 +190,15 @@ pub(crate) async fn handle_act(
         deadline.map(|d| d.0),
         write_scope,
         body,
-        &mut object_read,
+        &mut marks,
     )
     .instrument(auth_span)
     .await;
     if covered {
         keep_from_shared_caches(&mut resp);
     }
-    if let Some(signed_in) = object_read {
+    marks.report_compute(&mut resp);
+    if let Some(signed_in) = marks.object_read {
         data_plane::mark_object_read(&cache_state, &mut resp, signed_in);
     }
     if is_head {
@@ -358,6 +358,64 @@ pub(crate) fn access_bound_admits_change(
         && write_scope.is_none_or(|ws| crate::write_scope::admits_write(ws, path))
 }
 
+#[derive(Default)]
+struct ResponseMarks {
+    /// A read of a bare object, holding whether its caller is signed in.
+    object_read: Option<bool>,
+    compute: Option<ComputeRequest>,
+}
+
+enum ComputeRequest {
+    Owner,
+    Operator,
+}
+
+impl ComputeRequest {
+    fn from_headers(state: &AppState, headers: &HeaderMap, principal: &Principal, delegated: bool) -> Option<Self> {
+        let mut fields = headers.get_all("restact-want-compute").iter();
+        if fields.next()?.as_bytes() != b"?1"
+            || fields.next().is_some()
+            || principal.is_anonymous()
+            || principal.sub_scope.is_some()
+            || delegated
+        {
+            return None;
+        }
+        Some(if ancestry_guard::is_operator_request(state, principal, delegated) {
+            Self::Operator
+        } else {
+            Self::Owner
+        })
+    }
+}
+
+impl ResponseMarks {
+    fn report_compute(&self, resp: &mut Response) {
+        use axum::http::{header::CACHE_CONTROL, HeaderValue};
+        let Some(m) = resp.extensions_mut().remove::<crate::request::MeasuredFuel>() else { return };
+        let admitted = match self.compute {
+            Some(ComputeRequest::Operator) => true,
+            Some(ComputeRequest::Owner) => m.caller_owned,
+            None => false,
+        };
+        // HTTP verbs may redirect on success. A 304 ran the tree to check its validator too.
+        if admitted && (resp.status().is_success() || resp.status().is_redirection()) {
+            let headers = resp.headers_mut();
+            headers.insert("restact-compute-used", m.units.into());
+            let cache = headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !cache.split(',').any(|d| d.trim().eq_ignore_ascii_case("no-store")) {
+                let value = if cache.is_empty() {
+                    HeaderValue::from_static("no-store")
+                } else {
+                    HeaderValue::from_str(&format!("{cache}, no-store"))
+                        .unwrap_or_else(|_| HeaderValue::from_static("no-store"))
+                };
+                headers.insert(CACHE_CONTROL, value);
+            }
+        }
+    }
+}
+
 /// Dispatcher for `/act/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -374,7 +432,7 @@ async fn handle_act_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     body: Bytes,
-    object_read: &mut Option<bool>,
+    marks: &mut ResponseMarks,
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
@@ -395,17 +453,18 @@ async fn handle_act_inner(
             // An event stream sets its own caching fields.
             let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             if method == Method::GET && !wants_sse {
-                *object_read = Some(false);
+                marks.object_read = Some(false);
             }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            if let Some(signed_in) = object_read {
+            if let Some(signed_in) = &mut marks.object_read {
                 *signed_in = principal.subject.is_some();
             }
             // Read and logged before any later refusal, so every operator request that carries a choice is on record.
             let operator = ancestry_guard::is_operator_request(&state, &principal, deleg.is_some());
+            marks.compute = ComputeRequest::from_headers(&state, &headers, &principal, deleg.is_some());
             let choice = AccessorChoice::from_headers(&headers);
             if operator && choice != AccessorChoice::None {
                 log_accessor_choice(choice, &method, &path, principal.label());
@@ -838,6 +897,7 @@ async fn handle_act_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    marks.compute = ComputeRequest::from_headers(&state, &headers, &principal, deleg.is_some());
     // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
     // resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());

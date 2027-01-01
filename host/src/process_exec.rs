@@ -477,6 +477,10 @@ pub struct WireResponse {
     pub detail: Option<String>,
     #[serde(default)]
     pub consumed_fuel: u64,
+    /// Present only for a measured tree. The worker saw the actual definitions, including composed
+    /// calls the parent never resolves. Missing evidence never authorizes a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_caller_owned: Option<bool>,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
     /// ADR-0030). Each is `(topic, name, data, by_verb, read_set)`; the parent assigns the seq. `by_verb` is set by
@@ -563,6 +567,7 @@ impl WireResponse {
             code: None,
             detail: None,
             consumed_fuel: 0,
+            measured_caller_owned: None,
             events: Vec::new(),
             pending_marks: Vec::new(),
             outcome: None,
@@ -2133,6 +2138,9 @@ impl ProcessExecutor {
                 None,
             )
         } else if let Some(body) = ok_body {
+            if let (Some(caller_owned), Some(ctx)) = (resp.measured_caller_owned, crate::request::current()) {
+                let _ = ctx.measured_fuel.set(crate::request::MeasuredFuel { units: consumed, caller_owned });
+            }
             (Ok(body), consumed, WorkerExit::Ok, None)
         } else {
             // The worker's OWN native classification, decoded from its typed
@@ -5929,6 +5937,24 @@ mod tests {
         assert_eq!(ran_produces_of(&pe, "any:thing"), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_fuel_charge_alone_is_not_a_measurement() {
+        let caller = Principal { subject: Some("alice".into()), ..Principal::anonymous() };
+        for owned in [None, Some(false), Some(true)] {
+            let mut reply = serde_json::json!({"ok": true, "output_b64": "", "consumed_fuel": 17});
+            if let Some(value) = owned {
+                reply["measured_caller_owned"] = value.into();
+            }
+            let (pe, _dir) = stub_worker(&reply.to_string());
+            let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+            crate::request::with_request(ctx.clone(), || {
+                pe.invoke("any:thing", Some(VerbKind::Action), &caller, Vec::new()).expect("successful reply");
+            });
+            assert_eq!(ctx.measured_fuel.get().map(|m| (m.units, m.caller_owned)), owned.map(|o| (17, o)));
+        }
+    }
+
     #[test]
     fn a_real_worker_reports_the_produces_of_the_definition_it_ran() {
         let Some(demo) = demo_bytes() else {
@@ -5975,6 +6001,7 @@ mod tests {
             code: Some(code.into()),
             detail: Some(format!("detail {R14_MARK}")),
             consumed_fuel: 1,
+            measured_caller_owned: None,
             events: Vec::new(),
             pending_marks: Vec::new(),
             outcome: None,
@@ -8104,6 +8131,7 @@ mod tests {
             code: None,
             detail: None,
             consumed_fuel: u64::MAX,
+            measured_caller_owned: None,
             events,
             pending_marks: Vec::new(),
             outcome: None,
@@ -8198,6 +8226,7 @@ mod tests {
             code: None,
             detail: None,
             consumed_fuel: u64::MAX,
+            measured_caller_owned: None,
             events,
             pending_marks: (0..50).map(|i| format!("marked/{i}")).collect(),
             outcome: None,
@@ -8822,6 +8851,7 @@ mod tests {
                 code: Some("\u{1}".repeat(WORKER_CODE_MAX_BYTES)),
                 detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
                 consumed_fuel: u64::MAX,
+                measured_caller_owned: None,
                 events: Vec::new(),
                 pending_marks: Vec::new(),
                 outcome: None,

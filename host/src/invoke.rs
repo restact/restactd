@@ -440,7 +440,7 @@ pub(crate) async fn invoke_op(
                         r.headers_mut()
                             .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
                         r.headers_mut().insert(axum::http::header::VARY, vary);
-                        return r;
+                        return measured_response(&reqctx, r);
                     }
                 }
                 let mut resp = produced_response_with_read_set(bytes, chosen.clone(), read_set);
@@ -456,9 +456,9 @@ pub(crate) async fn invoke_op(
                 resp.headers_mut()
                     .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
                 resp.headers_mut().insert(axum::http::header::VARY, vary);
-                return resp;
+                return measured_response(&reqctx, resp);
             }
-            produced_response_with_read_set(bytes, chosen, read_set)
+            measured_response(&reqctx, produced_response_with_read_set(bytes, chosen, read_set))
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
@@ -467,6 +467,14 @@ pub(crate) async fn invoke_op(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
+}
+
+/// Only a fresh execution carries a measurement to the HTTP edge. A replay has no request tree.
+fn measured_response(ctx: &crate::request::RequestContext, mut resp: Response) -> Response {
+    if let Some(m) = ctx.measured_fuel.get() {
+        resp.extensions_mut().insert(*m);
+    }
+    resp
 }
 
 /// RAII claim on an in-flight Idempotency-Key. Inserting `Pending` reserves the key for
@@ -972,7 +980,9 @@ pub(crate) async fn invoke_action(
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
-        Ok(Ok((bytes, read_set))) => produced_response_with_read_set(bytes, chosen, read_set),
+        Ok(Ok((bytes, read_set))) => {
+            measured_response(&reqctx, produced_response_with_read_set(bytes, chosen, read_set))
+        }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -1401,7 +1411,8 @@ fn http_run_response(
     match run {
         Ok(Ok(o)) => {
             let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
-            http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, read_set, pre, route)
+            let resp = http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, read_set, pre, route);
+            measured_response(reqctx, resp)
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {

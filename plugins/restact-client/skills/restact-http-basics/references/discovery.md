@@ -117,6 +117,7 @@ owner-only, `403` for others).
 | `verb-relative-location` | An HTTP verb's `Location` may be a relative reference, which the host resolves against the request URL and sends as a path. Offered with `verb-http-handler` |
 | `host-api-root` | Every verb reads the API root's path (`apiRoot()` in JavaScript, `api_root()` in Python; `/act` on restactd). Always advertised on the reference host |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
+| `compute-used` | A caller can request the measured compute of a call tree. See `http-cheatsheet.md` for the disclosure rules. |
 | `invocation-write-scope` | a request may send `Restact-Write-Scope` (a list of object path prefixes, or `none`) to bound every write its call tree makes as the caller; a write outside it is `403 forbidden`, and the host echoes the applied scope. Send the field only when the token is present; see `http-cheatsheet.md` |
 
 A host may omit any of these. An optional feature that is not advertised is not

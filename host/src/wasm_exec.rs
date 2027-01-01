@@ -8356,6 +8356,11 @@ fn invoke_core_resolved(
     let (object_path, _verb) = split_route(route);
     let (dv, def_path, route_pattern) = resolved;
 
+    // Use the definition selected at this hop and the original caller, even across runs-as-owner.
+    if invoker.subject.as_deref() != Some(&dv.policy.owner) {
+        call_stack.foreign_owner.store(true, Ordering::Relaxed);
+    }
+
     // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
     // representation; a composed sub-verb gets `None`.
@@ -8699,6 +8704,8 @@ fn invoke_core_resolved(
         Err(e) => Err(e),
         Ok((pre, replaced, prepared)) => {
             if replaced.is_some() {
+                // Fuel can reveal a site's private choice of input (ADR-0022 item 13).
+                call_stack.withhold_fuel.store(true, Ordering::Relaxed);
                 if let Some(request) = crate::request::current() {
                     request.mark_prepared_input();
                 }
@@ -10425,6 +10432,9 @@ impl WasmtimeExecutor {
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
         if let Some(o) = outer {
+            if let Some(m) = ctx.measured_fuel.get() {
+                let _ = o.measured_fuel.set(*m);
+            }
             if ctx.unknown_outcome() {
                 o.mark_unknown_outcome();
             }
@@ -10594,6 +10604,18 @@ fn run_tree(
     let consumed = budget
         .saturating_sub(pool.load(Ordering::Relaxed))
         .saturating_add(call_stack.forfeited.load(Ordering::Acquire));
+    if origin == TreeOrigin::Request
+        && result.is_ok()
+        && !principal.is_anonymous()
+        && !call_stack.withhold_fuel.load(Ordering::Relaxed)
+    {
+        if let Some(ctx) = crate::request::current() {
+            let _ = ctx.measured_fuel.set(crate::request::MeasuredFuel {
+                units: consumed,
+                caller_owned: !call_stack.foreign_owner.load(Ordering::Relaxed),
+            });
+        }
+    }
     (result, consumed)
 }
 
@@ -10621,6 +10643,8 @@ pub(crate) struct CallStack {
     hook_route: Option<String>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
+    foreign_owner: std::sync::atomic::AtomicBool,
+    withhold_fuel: std::sync::atomic::AtomicBool,
     /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
     /// before the reply that carries the sum. Outside a worker the send is a no-op.
     report_forfeits: bool,
@@ -10818,12 +10842,16 @@ impl CallStack {
             sender: None,
             hook_route: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
+            foreign_owner: Default::default(),
+            withhold_fuel: Default::default(),
             report_forfeits: false,
         }
     }
 
     /// A trapped frame's stale leftover, which the quota is charged on top of what the pool measured.
     fn forfeit(&self, fuel: u64) {
+        // Even a zero estimate or a trap caught by a parent invalidates the measurement.
+        self.withhold_fuel.store(true, Ordering::Relaxed);
         let _ = self.forfeited.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(fuel)));
         if self.report_forfeits {
             crate::frames::report_forfeit(fuel);

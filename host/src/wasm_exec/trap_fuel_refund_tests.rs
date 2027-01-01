@@ -442,7 +442,9 @@ fn a_composed_child_that_traps_after_a_loop_is_charged_at_least_what_it_burned()
             false,
         );
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
-        let (result, charged) = run(&rig, &parent);
+        let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+        let (result, charged) = crate::request::with_request(ctx.clone(), || run(&rig, &parent));
+        assert!(ctx.measured_fuel.get().is_none(), "{n} a caught trap still makes the total an estimate");
         assert_eq!(
             result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")),
             b"trap",
@@ -543,7 +545,9 @@ fn a_composed_child_that_returns_after_a_loop_is_charged_what_it_burned() {
         let parent = route("parent");
         deploy(&rig, &child, &guest(false, &format!("{} {PLAIN}", burn())), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
-        let (result, charged) = run(&rig, &parent);
+        let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+        let (result, charged) = crate::request::with_request(ctx.clone(), || run(&rig, &parent));
+        assert_eq!(ctx.measured_fuel.get().map(|m| m.units), Some(charged), "{n} report the whole tree");
         assert_eq!(
             result.unwrap_or_else(|e| panic!("{n} the parent returns the child's output: {e:?}")),
             b"plain-bytes",

@@ -111,6 +111,15 @@ together rather than as one ADR each.
     per-verb fuel ceiling, so in practice a wall stop is charged its whole grant and the cap mainly bounds
     instant and early traps.
 
+13. **Disclosing fuel per call.** The quota can contain an estimate, so even a caught trap with a
+    zero forfeit rules out a report. Count only the request tree, since each lifecycle hook has its own
+    budget. Compare every resolved owner with the original caller before any authority switch. Looking
+    up the route after the run could authorize a different definition. A mixed tree can reveal data
+    another owner kept private, so only a direct operator (`RESTACT_ADMIN_REOWN`, as for an accessor
+    choice) may see its total. A site that replaces input also keeps the cost of processing it private.
+    The HTTP edge checks the caller's own credential and opt-in, and adds `no-store` even on revalidation.
+    Replays and asynchronous starts have no measurement of their own.
+
 ## Operational consequences
 
 - Host knobs this ADR introduced (`RESTACT_WORKER_TIMEOUT_MS`, `RESTACT_BIND`,

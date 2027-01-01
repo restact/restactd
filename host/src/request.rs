@@ -20,8 +20,8 @@
 //! safe for the reused blocking pool. NOTE: under `RESTACT_ISOLATION=process` the
 //! context does not cross to the worker, so Accept-negotiation by a native verb (and
 //! ADR-0083 read-set observation) is in-process for now (documented; the request
-//! would ride the worker IPC to extend it). The one exception is the `produces` of the definition
-//! that ran, which comes back on the worker's reply and is recorded on the parent's context.
+//! would ride the worker IPC to extend it). The worker returns the definition's
+//! `produces` and the tree's fuel measurement for the parent's context.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +69,13 @@ pub(crate) struct EdgeMarks {
     pub operator_unchosen: bool,
 }
 
+/// The request tree's measured fuel and whether the original caller owned every frame (ADR-0022).
+#[derive(Clone, Copy)]
+pub(crate) struct MeasuredFuel {
+    pub units: u64,
+    pub caller_owned: bool,
+}
+
 /// The request's negotiation inputs + the verb's response-Content-Type channel +
 /// the ADR-0083 read-set collector.
 pub struct RequestContext {
@@ -95,6 +102,7 @@ pub struct RequestContext {
     /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
     /// only a guard.
     ran_produces: Mutex<Option<Option<String>>>,
+    pub(crate) measured_fuel: std::sync::OnceLock<MeasuredFuel>,
     /// ADR-0083 half 1: every DISTINCT object path this invocation's call tree read
     /// through the `object` capability (bound `get`, `get-at`, `get-bytes`(`-at`),
     /// `shape`(`-at`) with each child it lists, and each row a `query`/verb-object-query page returned).
@@ -140,6 +148,7 @@ impl RequestContext {
             http_response: Mutex::new(None),
             location_text: Mutex::new(None),
             ran_produces: Mutex::new(None),
+            measured_fuel: Default::default(),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
             prepared_input: AtomicBool::new(false),

@@ -422,6 +422,13 @@ rm -f "$HOSTILE_WASM"
 say "Routing & method taxonomy (function=GET, action=POST)"
 check_code "upload text:wc2 (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=text:wc2&kind=function&$WALL"
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/act/text:wc2"
+check_body "advertises per-call compute" '"compute-used"' "$B/.well-known/restact"
+if curl -gfsS -D - -o /dev/null -H 'Restact-Want-Compute: ?1' "$B/act/text:wc2?input=count%20a" >"$RUN_DIR/compute.headers" &&
+   ! grep -qi '^restact-compute-used:' "$RUN_DIR/compute.headers"; then
+  ok "the anonymous caller gets no compute report"
+else
+  bad "the anonymous call failed or disclosed compute"
+fi
 # GET functions are cacheable: carry an ETag, and a matching If-None-Match -> 304 (M-perf3).
 check_header "GET function carries ETag" "etag" -X GET --data-binary 'count a b c' "$B/act/text:wc2"
 ETAG="$(curl -gs -o /dev/null -D - -X GET --data-binary 'count a b c' "$B/act/text:wc2" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"

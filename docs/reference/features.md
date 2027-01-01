@@ -48,6 +48,7 @@ for the feature registry.
 | `async-operations` | An action can accept `Prefer: respond-async` and return `202` with a poll URL in `Location`. HTTP verbs ignore this preference. On hosts with authentication enabled, anonymous calls also run synchronously. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
+| `compute-used` | A verb owner or operator can request the measured fuel of a whole call tree. | **default** | [HTTP API](../http-api.md#compute-per-call) |
 | `invocation-write-scope` | A request can send `Restact-Write-Scope`, a list of object path prefixes or `none`; every write the call tree makes as the caller outside them is `403 forbidden`, and the host echoes the applied scope. | **default** | [HTTP API](../http-api.md#write-scope-invocation-write-scope) |
 | `atomic-conditional` | A conditional write is checked inside the object's write lock, so at most one of two racing writers succeeds. | **default** | [HTTP API](../http-api.md) |
 

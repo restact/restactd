@@ -124,7 +124,8 @@ without waiting for the application team to ship a new version.
 - The host checks access as the verb runs. See [one verb, two callers](docs/guides/caller-walkthrough.md)
   for a library where a staff member and a visitor get different answers at the same URL.
 - Wasmtime runs uploaded code in a WebAssembly sandbox. The host limits compute,
-  memory and elapsed time, and verbs that call each other share a budget. Code has
+  memory and elapsed time, and verbs that call each other share a budget. Owners
+  and operators can [measure fuel per call](docs/http-api.md#compute-per-call). Code has
   no direct network access. An operator can allow [specific outbound calls](docs/guides/egress.md).
 
 Before accepting uploads from others, review the [security model](docs/architecture/security-model.md),

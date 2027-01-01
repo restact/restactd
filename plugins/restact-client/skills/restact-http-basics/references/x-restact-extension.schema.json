@@ -144,7 +144,8 @@
         "webhook-verification",
         "verb-relative-location",
         "host-api-root",
-        "invocation-write-scope"
+        "invocation-write-scope",
+        "compute-used"
       ]
     },
     "httpVerb": {

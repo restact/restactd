@@ -411,6 +411,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PYG-RETURN-JSON",
     "OPT/PYG-RETURN-NONE",
     "OPT/PYG-RETURN-STRING",
+    "OPT/COMPUTE",
+    "OPT/COMPUTE-TREE",
     "OPT/WSCOPE-ROWS",
     "OPT/WSCOPE-INSIDE",
     "OPT/WSCOPE-SAME-ANSWER",
@@ -846,6 +848,7 @@ fn runner_source() -> String {
             include_str!("guest_contract.rs"),
             include_str!("failure_detail.rs"),
             include_str!("compose_limits.rs"),
+            include_str!("compute.rs"),
             include_str!("secrets.rs"),
         ]
         .join("\n")

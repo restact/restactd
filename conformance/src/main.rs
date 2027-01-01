@@ -24,6 +24,7 @@ use std::time::Duration;
 mod checkdocs;
 mod client;
 mod compose_limits;
+mod compute;
 mod failure_detail;
 mod guest_contract;
 mod secrets;
@@ -2447,7 +2448,7 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
-/// bff40dbe7): (field, binding token; `None` is every server).
+/// bff40dbe7) plus the proposed compute fields (restact/restact#450). A missing token binds every server.
 const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -2456,6 +2457,7 @@ const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("idempotency-key", None),
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-want-compute", Some("compute-used")),
     ("last-event-id", Some("event-subscriptions")),
     ("mcp-protocol-version", Some("mcp-facet")),
 ];
@@ -2467,6 +2469,7 @@ const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("allow", None),
     ("www-authenticate", None),
     ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-compute-used", Some("compute-used")),
     ("restact-read-set", Some("targeted-invalidation")),
     ("restact-read-set-coarse", Some("targeted-invalidation")),
     ("content-disposition", Some("verb-http-handler")),
@@ -7562,6 +7565,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    compute::checks(r, alice.as_deref(), bob.as_deref());
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());

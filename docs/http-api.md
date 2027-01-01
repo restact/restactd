@@ -6,6 +6,7 @@ For your first request, follow the [Quickstart](start/quickstart.md). Use this r
 |---|---|
 | Find available verbs and features | [Discovery](#discovery) and [feature flags](reference/features.md) |
 | Call a verb | [Run a function with GET](#run-a-function) or [run an action with POST](#run-an-action) |
+| Measure the fuel a call used | [Compute per call](#compute-per-call) |
 | Store or find data | [Read and write objects](#data-plane-the-noun), [store binary values](#binary-object-values) or [query a collection](#object-collection-get-act-and-queries) |
 | Keep a credential for webhooks and outbound calls | [Secrets](#secrets) |
 | Publish a verb and control access | [Deploy a verb](#deploy-a-verb) and [edit its policy or code](#verb-properties) |
@@ -1419,6 +1420,33 @@ A verb that ran never produces the code for its caller. When a verb returns `ver
 passes it up from a call it made, the caller of that verb gets `404 not-found` with the same
 message. A composing verb can therefore read `verb-not-deployed`, and only that, as "nothing is
 deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+
+### Compute per call
+
+When discovery lists `compute-used`, send one `Restact-Want-Compute: ?1` field to measure a synchronous
+verb call. For example, to size the `fuel=` limit for your report function, call it with a typical input
+and inspect the response headers.
+
+```sh
+curl -i -H "Authorization: Bearer $TOKEN" -H 'Restact-Want-Compute: ?1' \
+  'http://localhost:8080/act/reports:weekly?input=team'
+```
+
+An answer such as `Restact-Compute-Used: 18432` means the root and all the verbs it composed spent
+18,432 units of this server's fuel together. Compare runs on the same server with the same runtime.
+Servers can count in different units. Native code consumes no Wasm fuel. Lifecycle hooks run on their
+own budgets. To estimate a daily `RESTACT_QUOTA_FUEL`, allow for larger inputs, failed calls and
+deployment validation too.
+
+You must be signed in with a direct, unscoped credential and own **every** verb in the tree, or be
+[a named operator](configuration.md) in `RESTACT_ADMIN_REOWN`. A switch to `runs_as=owner` grants
+no right to see the count. Other callers get the usual answer. An absent field never means zero.
+
+The field can appear on a successful function or action, including an accessor or an HTTP verb that
+redirects the caller. A `304` can carry it too because the host ran the function to check its validator. The host adds
+`Cache-Control: no-store` whenever it sends the count. It omits the count on errors, asynchronous starts, replays,
+verified webhook deliveries and calls with site-supplied replacement input. A trap anywhere in the
+tree, even one a parent catches, also suppresses the count because the quota may include an estimate.
 
 ### Write scope (`invocation-write-scope`)
 
