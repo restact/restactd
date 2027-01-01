@@ -104,6 +104,8 @@ impl PgEventTransport {
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
         let start_head = self.start_head;
         event_bus.note_head(start_head.max(0) as u64);
+        // Weak: the bus owns this transport, so a strong one here would keep the bus and the backend alive for good.
+        let event_bus = Arc::downgrade(&event_bus);
         self.backend.spawn(async move {
             let mut last_seen: i64 = start_head;
             loop {
@@ -127,16 +129,18 @@ impl PgEventTransport {
                     continue;
                 }
                 // Catch up everything published while (re)connecting, then tail.
-                deliver_since(&pool, &event_bus, &mut last_seen).await;
+                let Some(bus) = event_bus.upgrade() else { return };
+                deliver_since(&pool, &bus, &mut last_seen).await;
+                drop(bus);
                 loop {
-                    match listener.recv().await {
+                    let received = listener.recv().await;
+                    let Some(bus) = event_bus.upgrade() else { return };
+                    match received {
                         // Drain all new rows (not just this seq) — idempotent + covers
                         // any notification coalescing/loss.
-                        Ok(n) if n.channel() != EPHEMERAL_CHANNEL => {
-                            deliver_since(&pool, &event_bus, &mut last_seen).await
-                        }
+                        Ok(n) if n.channel() != EPHEMERAL_CHANNEL => deliver_since(&pool, &bus, &mut last_seen).await,
                         Ok(n) => match ephemeral_event(n.payload()) {
-                            Some(ev) => event_bus.publish_local_ephemeral(ev),
+                            Some(ev) => bus.publish_local_ephemeral(ev),
                             None => tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_STORE_PG,
                                 "an ephemeral event notification could not be read; it is dropped"
