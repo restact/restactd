@@ -731,6 +731,9 @@ pub(crate) mod confine_tests;
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
 
+/// ADR-0233: events that only the streams open at that moment receive, and that the host never stores.
+#[cfg(test)]
+pub(crate) mod ephemeral_event_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
@@ -741,9 +744,6 @@ pub(crate) mod set_subject_consent_tests;
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
 pub(crate) mod sse_event_gate_tests;
-/// ADR-0233: events that only the streams open at that moment receive, and that the host never stores.
-#[cfg(test)]
-pub(crate) mod ephemeral_event_tests;
 /// ADR-0144: one account's and the anonymous callers' shares of the open event streams.
 #[cfg(test)]
 pub(crate) mod sse_share_tests;

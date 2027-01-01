@@ -449,6 +449,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push("event-subscriptions");
         // The publish list of `$policy` (ADR-0223 D10).
         features.push("event-publish-policy");
+        // `publish-ephemeral` and a stream's `?ephemeral=1` (ADR-0233).
+        features.push("ephemeral-events");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
         // SSE `event-subscriptions` token above; killed by the same switch (no

@@ -363,6 +363,13 @@ impl NativeCtx {
             .map_err(|e| self.trap_ie(e))?
     }
 
+    /// [`Self::publish`] for the streams open on the topic only, kept nowhere (`event.publish-ephemeral`, ADR-0233).
+    pub fn publish_ephemeral(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _EventHost::publish_ephemeral(&mut self.inner, topic.to_string(), name.to_string(), data.to_string())
+            .map_err(|e| self.trap_ie(e))?
+    }
+
     // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
     //
     // The default accessors answer what a guest of the same owner reads in this frame, so a value a native

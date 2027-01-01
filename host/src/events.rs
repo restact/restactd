@@ -275,20 +275,28 @@ pub fn max_event_data_bytes() -> usize {
     })
 }
 
-/// Refuse a payload of `payload_len` bytes whose stamped form must pass the per-event cap: the stamp
+/// The most data an ephemeral event carries, so that one PostgreSQL notification can hold it (ADR-0233 D7).
+const EPHEMERAL_MAX_DATA_BYTES: usize = 4096;
+
+/// The most events an ephemeral channel holds for its slowest stream (ADR-0233 D4).
+const EPHEMERAL_CHANNEL_CAP: usize = 32;
+
+pub fn max_ephemeral_data_bytes() -> usize {
+    max_event_data_bytes().min(EPHEMERAL_MAX_DATA_BYTES)
+}
+
+/// Refuse a payload of `payload_len` bytes whose stamped form must pass `cap`: the stamp
 /// alone adds `"$publisher":<value>` to whatever the verb sent.
-pub fn check_event_data_floor(payload_len: usize, publisher: &serde_json::Value) -> Result<(), String> {
+pub fn check_event_data_floor(payload_len: usize, publisher: &serde_json::Value, cap: usize) -> Result<(), String> {
     let stamp = "\"$publisher\":".len() + publisher.to_string().len();
-    let cap = max_event_data_bytes();
     if payload_len.saturating_add(stamp) > cap {
         return Err(format!("event data is {payload_len} bytes before the host stamps it; limit is {cap} stamped"));
     }
     Ok(())
 }
 
-/// Refuse stored event data (stamp included) over the per-event cap.
-pub fn check_event_data_len(data: &str) -> Result<(), String> {
-    let cap = max_event_data_bytes();
+/// Refuse stored event data (stamp included) over `cap`.
+pub fn check_event_data_len(data: &str, cap: usize) -> Result<(), String> {
     if data.len() > cap {
         return Err(format!("event data is {} bytes; limit is {cap}", data.len()));
     }
@@ -741,6 +749,74 @@ impl LiveReceiver {
     }
 }
 
+/// A topic's live-only channel, there while a stream holds a receiver of it (ADR-0233 D5).
+struct EphemeralTopic {
+    tx: broadcast::Sender<std::sync::Arc<Event>>,
+    /// The sizes of the last events sent, so a test can tell what waits.
+    #[cfg(test)]
+    sizes: VecDeque<usize>,
+}
+
+type EphemeralTopics = std::sync::Arc<Mutex<HashMap<String, EphemeralTopic>>>;
+
+/// One stream's receiver of a topic's ephemeral events. One that falls behind loses the oldest and is not told.
+pub struct EphemeralReceiver {
+    /// `None` only while it drops.
+    rx: Option<broadcast::Receiver<std::sync::Arc<Event>>>,
+    topics: EphemeralTopics,
+    topic: String,
+}
+
+impl EphemeralReceiver {
+    /// The next event without waiting.
+    #[cfg(test)]
+    pub fn try_recv(&mut self) -> Option<std::sync::Arc<Event>> {
+        use broadcast::error::TryRecvError as E;
+        loop {
+            match self.rx.as_mut()?.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(E::Lagged(_)) => {}
+                Err(E::Empty | E::Closed) => return None,
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> Option<std::sync::Arc<Event>> {
+        use broadcast::error::RecvError as E;
+        loop {
+            match self.rx.as_mut()?.recv().await {
+                Ok(ev) => return Some(ev),
+                Err(E::Lagged(_)) => {}
+                Err(E::Closed) => return None,
+            }
+        }
+    }
+
+    /// The events as a stream, ending when the channel closes.
+    pub fn into_stream(self) -> impl futures_util::Stream<Item = std::sync::Arc<Event>> {
+        futures_util::stream::unfold(self, |mut r| async move { r.recv().await.map(|ev| (ev, r)) })
+    }
+}
+
+impl Drop for EphemeralReceiver {
+    fn drop(&mut self) {
+        let mut topics = self.topics.lock_safe();
+        self.rx = None;
+        if topics.get(&self.topic).is_some_and(|t| t.tx.receiver_count() == 0) {
+            topics.remove(&self.topic);
+        }
+    }
+}
+
+/// What an ephemeral channel holds, for a test.
+#[cfg(test)]
+pub struct EphemeralChannel {
+    pub streams: usize,
+    /// Events that some stream has not taken.
+    pub waiting: usize,
+    pub bytes: usize,
+}
+
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
@@ -754,6 +830,8 @@ pub struct EventBus {
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
     transport: std::sync::OnceLock<std::sync::Arc<dyn EventTransport>>,
     topics: Mutex<Rings>,
+    /// The channels of the topics whose ephemeral events a stream asked for. Locked after `topics`.
+    ephemeral: EphemeralTopics,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
     /// Byte budget of one topic's ring.
@@ -884,6 +962,7 @@ impl EventBus {
             boot_seq: 0,
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
+            ephemeral: EphemeralTopics::default(),
             ring_cap: 256,
             ring_max_bytes,
             total_max_bytes,
@@ -1369,6 +1448,60 @@ impl EventBus {
         (ev, persisted)
     }
 
+    /// A receiver of `topic`'s ephemeral events from now on (ADR-0233 D4).
+    pub fn subscribe_ephemeral(&self, topic: &str) -> EphemeralReceiver {
+        let mut topics = self.ephemeral.lock_safe();
+        let t = topics.entry(topic.to_string()).or_insert_with(|| EphemeralTopic {
+            tx: broadcast::channel(EPHEMERAL_CHANNEL_CAP).0,
+            #[cfg(test)]
+            sizes: VecDeque::new(),
+        });
+        EphemeralReceiver { rx: Some(t.tx.subscribe()), topics: self.ephemeral.clone(), topic: topic.to_string() }
+    }
+
+    /// Send an event to the streams open on `topic` and keep it nowhere (ADR-0233): no ring, log, gap, subscription
+    /// or hook. With a mark, one whose topic was deleted after it is dropped.
+    pub fn publish_ephemeral(&self, topic: &str, name: &str, data: &str, unless_deleted_since: Option<u64>) {
+        // Neither a worker's capture nor the shared log carries one, and it must never arrive as a kept event.
+        if self.is_capturing() || self.transport.get().is_some() {
+            return;
+        }
+        {
+            // The number is taken under the lock a kept event takes, in one step with the deletion check (D6).
+            let rings = self.topics.lock_safe();
+            if unless_deleted_since.is_some_and(|m| rings.deleted_since(topic, m)) {
+                return;
+            }
+            if let Some(t) = self.ephemeral.lock_safe().get_mut(topic) {
+                let ev = Event {
+                    seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+                    topic: topic.to_string(),
+                    name: name.to_string(),
+                    data: data.to_string(),
+                    ..Default::default()
+                };
+                #[cfg(test)]
+                {
+                    t.sizes.push_back(event_bytes(&ev));
+                    if t.sizes.len() > EPHEMERAL_CHANNEL_CAP {
+                        t.sizes.pop_front();
+                    }
+                }
+                let _ = t.tx.send(std::sync::Arc::new(ev));
+            }
+        }
+        crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(topic));
+    }
+
+    #[cfg(test)]
+    pub fn ephemeral_channel(&self, topic: &str) -> Option<EphemeralChannel> {
+        let topics = self.ephemeral.lock_safe();
+        let t = topics.get(topic)?;
+        let waiting = t.tx.len();
+        let bytes = t.sizes.iter().rev().take(waiting).sum();
+        Some(EphemeralChannel { streams: t.tx.receiver_count(), waiting, bytes })
+    }
+
     /// A receiver over EVERY published event (all topics), for the
     /// subscription-delivery loop (ADR-0045).
     pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
@@ -1723,6 +1856,7 @@ impl EventBus {
             }
         }
         *self.topics.lock_safe() = Rings::new();
+        self.ephemeral.lock_safe().clear();
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);

@@ -181,6 +181,7 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.delete-at": trappable,
         "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
+        "rest-act:plugin/event.publish-ephemeral": trappable,
         "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
         // answering the real value (ADR-0173).
@@ -6229,6 +6230,28 @@ impl rest_act::plugin::event::Host for HostState {
         name: String,
         data: String,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, false)
+    }
+
+    fn publish_ephemeral(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, true)
+    }
+}
+
+impl HostState {
+    /// Both event publishes: the same checks, in one order, with the same codes (ADR-0233 D1).
+    fn publish_event(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+        ephemeral: bool,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
@@ -6282,13 +6305,19 @@ impl rest_act::plugin::event::Host for HostState {
                 None
             };
             let publisher = crate::events::verb_publisher(&self.route_pattern);
+            let cap = if ephemeral {
+                crate::events::max_ephemeral_data_bytes()
+            } else {
+                crate::events::max_event_data_bytes()
+            };
             // The payload plus the stamp it will carry is already a floor on the stored size, so an
             // oversized payload is refused before it is parsed or copied.
-            crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
+            crate::events::check_event_data_floor(data.len(), &publisher, cap)
+                .map_err(|m| ie("payload-too-large", m))?;
             let data =
                 crate::events::stamp_publisher(&data, &publisher).map_err(|m| ie("invalid-input", m.to_string()))?;
-            // The cap counts the data as stored, `$publisher` included.
-            crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
+            // The cap counts the data as sent, `$publisher` included.
+            crate::events::check_event_data_len(&data, cap).map_err(|m| ie("payload-too-large", m))?;
             // What one invocation publishes in total is bounded too.
             crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
             // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
@@ -6301,10 +6330,11 @@ impl rest_act::plugin::event::Host for HostState {
             }
             // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
             if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(topic, name, data, second_look);
+                h.buffer_event(crate::http_verb::frame::BufferedEvent { topic, name, data, second_look, ephemeral });
                 return Ok(());
             }
             match second_look {
+                _ if ephemeral => self.ctx.event_bus.publish_ephemeral(&topic, &name, &data, None),
                 Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, who),
                 None => {
                     self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
@@ -9230,7 +9260,11 @@ impl ExecCtx {
         let bus = &self.event_bus;
         let Some(marks) = marks else {
             for e in &events {
-                bus.publish_by_verb(&e.topic, &e.name, &e.data);
+                if e.ephemeral {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, None);
+                } else {
+                    bus.publish_by_verb(&e.topic, &e.name, &e.data);
+                }
             }
             return;
         };
@@ -9241,14 +9275,18 @@ impl ExecCtx {
         let mut gapped: HashSet<&str> = HashSet::new();
         for e in &events {
             match verdicts.get(&e.topic) {
+                // The deletion check is decided again where the event takes its seq.
+                Some(LateVerdict::Deliver) if e.ephemeral => {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, Some(marks.deletion));
+                }
                 Some(LateVerdict::Deliver) => {
-                    // The deletion check is decided again where the event takes its seq.
                     bus.publish_unless_deleted_since(&e.topic, &e.name, &e.data, marks.deletion);
                 }
                 Some(LateVerdict::Deleted) => {}
                 // Every topic has a verdict; a missing one withholds rather than delivers.
                 Some(LateVerdict::Withheld) | None => {
-                    if gapped.insert(e.topic.as_str()) {
+                    // A withheld ephemeral event causes no gap (ADR-0233 D6).
+                    if !e.ephemeral && gapped.insert(e.topic.as_str()) {
                         bus.signal_topic_gap(&e.topic);
                     }
                 }
