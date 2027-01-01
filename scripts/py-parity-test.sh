@@ -659,8 +659,10 @@ ephemeral_matrix() {
     case "$out" in *"event: $n"*) ok "[$p] $n arrives";; *) bad "[$p] $n did not arrive: $out";; esac
   done
   [ "$(grep -c 'event: pe-data' "$live")" = 1 ] && ok "[$p] once, from the action only" || bad "[$p] pe-data arrived $(grep -c 'event: pe-data' "$live") times"
-  case "$out" in *'"m":"text"'*) ok "[$p] with its data";; *) bad "[$p] its data is not in: $out";; esac
-  case "$out" in *'event: pe-kw'*) grep -q '^id:' "$live" && bad "[$p] a frame has an id: $out" || ok "[$p] no frame has an id";; *) bad "[$p] no frame to look for an id in";; esac
+  case "$out" in *'"m": "text"'*) ok "[$p] with its data";; *) bad "[$p] its data is not in: $out";; esac
+  # The stream also replays stored events, which do have an id.
+  n="$(awk 'BEGIN { RS = "" } /(^|\n)event: pe-/ { f++; if (/(^|\n)id:/) i++ } END { print f + 0, i + 0 }' "$live")"
+  [ "$n" = '3 0' ] && ok "[$p] no ephemeral frame has an id" || bad "[$p] wanted 3 ephemeral frames and 0 with an id, got '$n': $out"
   case "$out" in *pe-big*|*pe-list*|*'event: gap'*) bad "[$p] a refused event was sent";; *'event: pe-kw'*) ok "[$p] no refused event was sent";; *) bad "[$p] no later event, so the absence shows nothing";; esac
 }
 
