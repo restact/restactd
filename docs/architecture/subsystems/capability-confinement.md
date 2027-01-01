@@ -91,6 +91,7 @@ buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in 
 The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): where nothing is
 stored, the write calls ask it for both the caller's authority and the admission rules (the bound object's buffered
 write and the checks repeated at commit call the same rules one by one), and the answer for an object the caller may not read walks the whole list over an empty path.
+Below a marked anchor, `ExecCtx::creation_gate_anchor` asks the anchor's `create` list where it has one and nothing is stored, and its `write` list otherwise; the server's own writes (seeds, host rows) ask `write`. `EffectivePolicy` answers two write questions: `allows_data_write` counts `creator` (the object's own signed-in `$owner`), and `allows_verb_write`, which defining, replacing or removing a verb and a cascading delete ask, does not.
 `HostState::get_at_bound` answers a `get-at` of the bound object's own path (a literal comparison, as `set-at` makes) from the invocation's buffer for the names it wrote or removed, through the bound `get`'s read gate, and from a fresh store read for every other name (ADR-0080).
 
 `delete` and `delete-at` are not property helpers: both run the data plane's checks (`ExecCtx::delete_checks_locked`, whose `delete_authority` decides `$policy.delete` and the governing anchor) and its removal (`object_delete_checked`). `delete-at` runs them at the call, through `object_delete_as`. A bound `delete` is checked against the snapshot at the call. At commit, under one lock set, its checks run first, then `judge_at_commit` checks each buffered name against its declared `final` and `acl` (a refusal ends the call and nothing is stored), then the object is removed and the frame's `shared` writes are stored. A bound `delete` closes only the deleted path, so the verb's `shared` members stay writable. Where a frame's writes commit together (the `atomic-invocation` level, and every HTTP frame) both buffer instead (`ObjData.deleted`, `ForeignBuf.deleted`, counted against `MAX_FOREIGN_PATHS`): `persist_atomic` re-runs the delete's checks under the sorted lock set (`delete_checks_locked`, with the other deleted paths as `departing`, so an anchor can go with the objects below it), then records each `onDelete` boundary and tombstone (`delete_prepare_locked`), and commits the deletions with the puts in one `Store::put_delete_batch`; the hooks fire after the locks are released.
@@ -121,7 +122,8 @@ state: `object.set`/`set-at`/`update-at`/`update-at-if`/`remove`/`remove-at`/`de
 The subject matcher vocabulary
 (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, plus the instance-only `prop:<name>`)
 lives in `host/src/policy.rs`. Verb policies, property ACLs and `$policy` draw from this
-vocabulary. Only the `read` list of an object's `$policy` accepts `inherited`. Verb policies also accept `readers:<path>`. This makes three decisions possible (`policy::Decision`). The check
+vocabulary. Only the `read` list of an object's `$policy` accepts `inherited`, and only `write` and `delete` of a `$policy`
+with `inherit: true` accept `creator`. Verb policies also accept `readers:<path>`. This makes three decisions possible (`policy::Decision`). The check
 can admit the caller, refuse the caller or fail to decide because a store read failed. A
 failed read never grants access. If no other matcher admits the caller, the host returns `503`.
 The black-box checks run in `scripts/spike-smoke.sh` and `scripts/auth-test.sh`.

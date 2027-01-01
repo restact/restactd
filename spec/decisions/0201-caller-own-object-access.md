@@ -38,8 +38,8 @@ request's principal and credential, taken from the one effective policy the read
 - `read` is the object read gate; it is always `true` in a `200`.
 - `write` is the object grant a data member write meets (the object-level `write` decision, from the object's own
   policy, a governing anchor's or the default), and the creation gate (`check_creation_gate`) admitting the write: a
-  row with neither `$owner` nor `$policy` is not yet created, so under a marked anchor the anchor's `write` policy must admit the
-  caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
+  row with neither `$owner` nor `$policy` has to pass it, so under a marked anchor the anchor's `write` policy, and never its
+  `create` list ([ADR-0232](0232-create-right-below-a-folder.md)), must admit the caller, and under `RESTACT_GOVERNED_CREATION` with no anchor a write without its own `$policy` is refused. A
   declared member's `acl` is not consulted.
 - `delete` is `allows_delete` and, for a governing anchor, the authority to write its `$policy` (ADR-0199).
 - `manage` is whether the caller may set `$policy`: `may_set_policy`, and on a row with neither `$owner` nor `$policy` also the creation
@@ -90,10 +90,10 @@ attempt, so a deny among them is no refusal in the policy metrics. The write gra
 
 ### D7 — `create` is reserved
 
-The name `create` is reserved for a later revision. A marked policy governs its anchor and the whole subtree with one
-record, so "the owner alone may change this object, an agent may create and write below it" cannot be said, and a
-`create` member would equal `write` wherever the object is marked or inherits. It waits for a policy model that can
-tell an object from its subtree and creating from updating, and is designed with that change (restact/restact#292).
+The name `create` is reserved for a later revision. Who may create below a folder is the `create` list of a governing
+anchor ([ADR-0232](0232-create-right-below-a-folder.md)), and this facet does not report it. It answers for one stored
+object, and a creation is decided for a path: a nearer anchor, the operator's list of creators and the objects stored
+below the path all count (restact/restact#292). A member that said `true` for the folder could be wrong for the path.
 
 ## Alternatives considered
 

@@ -123,8 +123,8 @@ Consequences of the rule as stated:
   authenticated caller sets its `$policy`, whatever its `write` policy admits (below a governing anchor, the anchor's
   owner does, ADR-0062). The refusal is `403` to a caller who may read the object and `404` to one who may not.
   Data-member writes to it claim nothing. When it stores a `$policy` of its own, that policy decides them,
-  and a delete, as for any other object, and `owner` in it admits no authenticated caller. Without one they pass the same
-  anchor admission as a creating write (restact#375): a governing anchor's `write` policy must admit
+  and a delete, as for any other object, and `owner` in it admits no authenticated caller. Without one they need
+  the anchor's admission (restact#375): a governing anchor's `write` policy, never its `create` list, must admit
   the caller (its `owner` matcher means the anchor's `$owner`), and with no governing anchor the write
   is admitted unless `RESTACT_GOVERNED_CREATION` is on, which refuses it. The data plane, the bound
   `object.set` and the foreign `set-at` agree on this.

@@ -11,6 +11,8 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 This is what changed for users, operators and embedding programs since that candidate.
 
+- A folder's `$policy` with `"inherit": true` can say who may create an object below it, with `create`, apart from who may change what is there (feature `object-create-policy`). Without `create`, `write` decides as before. It needs `RESTACT_POLICY_INHERITANCE`.
+- The matcher `creator` in the `write` and `delete` lists of such a policy lets the owner of an object change and delete it, without a right over the folder, its verbs or its `$policy` (feature `creator-matcher`). It needs `RESTACT_POLICY_INHERITANCE`.
 - No verb changes a list of names that only the `list` member of the object's own `$policy` names with `prop:`. Such a write or removal is refused `403` `forbidden`, as it already was for the policy's other lists. Change the list with a `PUT` of the object.
 
 ### Changed since v0.1.0-rc.4

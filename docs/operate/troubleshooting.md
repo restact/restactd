@@ -367,6 +367,17 @@ object does not admit it. Read the list with `GET /act/<object>?meta=policy`, as
 
 Both lists are read at startup, and each node reads its own environment, so set the same value on every node. See [Configuration](../configuration.md).
 
+### `403` "may not create objects under governed prefix"
+
+The named folder governs the path and does not admit this caller to create there. A caller it does not let read gets `404` instead.
+
+- Where the folder's `$policy` has a `create` list, that list alone decides, and `write` does not. It is exact, so the folder's owner must be in it to create.
+- Without `create`, the `write` list decides.
+- A lifecycle hook, a schedule or subscription firing and a `runs_as=owner` verb hold a subject and no role, so a `role:` entry does not admit them.
+- At the default consistency level each `set-at` of a plain verb is stored by itself. A caller on `create` and not on `write` creates the object with the first and is refused at the second. Name `creator` in `write`, write through the bound object, use an HTTP verb or a `PUT`, or run the server at `atomic-invocation`.
+
+A `400` that names `create` or `creator` means the word stands where it is not taken: both need a `$policy` with `"inherit": true` and `RESTACT_POLICY_INHERITANCE`. See [Who may create below a folder](../concepts/identity-and-authority.md#who-may-create-below-a-folder).
+
 ### `403` only for authors its operator trusts
 
 | `detail` | Cause and fix |

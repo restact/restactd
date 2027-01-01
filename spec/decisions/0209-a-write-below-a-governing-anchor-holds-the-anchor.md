@@ -22,7 +22,7 @@ a lock on the anchor and a fresh index, two things let an object end up below a 
 the control its owner had set.
 
 - **The locks do not meet.** A creating write holds the new object's lock and not the anchor's. A creation that passed
-  the anchor's `write` policy before the walk can store its object after the removal. Clearing a descendant's
+  the anchor's check of who may create before the walk can store its object after the removal. Clearing a descendant's
   `$policy`, or removing the marker from an anchor nested below, races the delete the same way.
 - **The walk can read an old index.** The filesystem store caches the list of object paths and drops the cache when it
   writes, or when an isolation worker exits. A verb in a worker can create an object below the anchor and keep
