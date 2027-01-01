@@ -24,6 +24,7 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - Under `RESTACT_ISOLATION=process` the server keeps the compiled components in use in memory, up to 64 MiB besides the script runners, so a repeated call no longer reads and verifies the cache entry each time. An entry whose cache file was removed or changed is not served from memory.
 - A JavaScript verb starts faster: the runner builds `obj`, `caller`, `console` and the other host globals when a script first uses them. In a test, a small verb that uses none took about 7 % less time per call in process.
 - `THIRD-PARTY-LICENSES.txt` names the crates that the Rust standard library is built with, and carries the licence texts they add.
+- An event stream with `?scope=subtree` ends when an admin reset clears the topic while the stream opens, so the client connects again. It could stay open without the topic's own events.
 
 ### Changed since v0.1.0-rc.3
 
