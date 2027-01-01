@@ -129,6 +129,12 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
             Some(None)
         }
         InvokeError::Busy { retry_after_secs, .. } => Some(Some(*retry_after_secs)),
+        // The same for a composed call that found the instance pool empty, which its caller let through.
+        InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
+            if code == "unavailable" && text == crate::wasm_exec::POOL_EMPTY_DETAIL =>
+        {
+            Some(Some(1))
+        }
         _ => None,
     };
     // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
