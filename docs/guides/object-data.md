@@ -335,7 +335,7 @@ In Python the call is `obj.query_select("docs/", ["title"], limit=100, cursor=cu
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The comparison uses committed data. It does not see a `set` or `remove` that the call still holds, although `getAt` shows it, so on the verb's own object do not set or remove a property and then compare it in the same call. The same goes for `updateAtIf` and `removeAtIf`. The host advertises it as `object-cas`.
 
 ### Write only to an object that exists
 
