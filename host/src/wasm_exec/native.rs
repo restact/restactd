@@ -261,10 +261,10 @@ impl NativeCtx {
         compare: Option<&str>,
     ) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = stored_form(value)?;
+        let value = stored_form(value)?;
         let expected = expected.map(stored_form).transpose()?;
-        let swap = super::Swap::Update { compare: compare.map(str::to_string) };
-        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), v, expected, swap))
+        let swap = super::Swap::Update { value, compare: compare.map(str::to_string) };
+        self.probed(|s| s.swap_at(super::strip_leading_slash(path.to_string()), name.to_string(), expected, swap))
     }
 
     /// [`Self::remove_at`], only if the property `compare` names (`name` with none) equals `expected`, or only if it
@@ -293,7 +293,7 @@ impl NativeCtx {
         let expected = expected.map(stored_form).transpose()?;
         let swap = super::Swap::Remove { compare: compare.map(str::to_string) };
         let path = super::strip_leading_slash(path.to_string());
-        self.probed(|s| s.swap_at(path, name.to_string(), None, expected, swap))
+        self.probed(|s| s.swap_at(path, name.to_string(), expected, swap))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
