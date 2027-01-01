@@ -272,6 +272,61 @@ async fn pg_vcr_plain_post_cannot_take_peer_route() {
     assert_eq!(stored(&a, &route).owner, "alice", "the stored owner must stay alice");
 }
 
+/// POST /act/modules under `If-Match: tag`, with `extra` query parameters.
+async fn deploy_if(n: &Node, route: &str, tok: &str, tag: &str, extra: &str, bytes: Vec<u8>) -> (StatusCode, String) {
+    let uri = format!("/act/modules?verb={route}&kind=action{extra}");
+    let (s, _, b) = send(n, "POST", &uri, tok, Some("application/wasm"), &[("if-match", tag)], bytes).await;
+    (s, b)
+}
+
+fn deployment_tag(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body).expect("201 body is JSON")["deploymentTag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no deploymentTag: {body}"))
+        .to_string()
+}
+
+async fn pg_vcr_if_match_compares_the_committed_deployment() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let old = deployment_tag(&body);
+    b.st.exec.reload_route(&route); // B keeps this definition: no LISTEN loop runs
+    let (s, body) = deploy_if(&a, &route, &alice, &old, "&fuel=2000000", v1()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (new, sha) = (deployment_tag(&body), stored(&a, &route).sha256);
+    let (s, body) = deploy_if(&b, &route, &alice, &old, "", v2()).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "B compared with its stale definition: {body}");
+    assert_eq!(stored(&a, &route).sha256, sha, "the refused deploy wrote");
+    let (s, body) = deploy_if(&b, &route, &alice, &new, "", v2()).await;
+    assert_eq!(s, StatusCode::CREATED, "B refused the committed tag: {body}");
+}
+
+async fn pg_vcr_if_match_concurrent() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    for i in 0..8 {
+        let r = format!("{}y{i}:go", obj());
+        let (s, body) = deploy(&a, &r, &alice, false, v1()).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let tag = deployment_tag(&body);
+        let ((sa, ba), (sb, bb)) = tokio::join!(
+            deploy_if(&a, &r, &alice, &tag, "&fuel=2000000", v1()),
+            deploy_if(&b, &r, &alice, &tag, "&fuel=3000000", v2())
+        );
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(
+            got,
+            [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED],
+            "route {r}: exactly one 201 and one 412 ({ba} / {bb})"
+        );
+        let winner = if sa == StatusCode::CREATED { sha_of(&ba) } else { sha_of(&bb) };
+        assert_eq!(stored(&a, &r).sha256, winner, "route {r}: the stored code is the winner's");
+    }
+}
+
 /// A native default is never dropped by the route refresh, and its key takes no write.
 async fn pg_vcr_native_default_survives_refresh() {
     let r = route();
@@ -1177,6 +1232,8 @@ async fn pg_vcr_create_only_and_policy_merge_cases() {
         pg_vcr_reupload_keeps_peer_policy,
         pg_vcr_stale_if_match_refused,
         pg_vcr_plain_post_cannot_take_peer_route,
+        pg_vcr_if_match_compares_the_committed_deployment,
+        pg_vcr_if_match_concurrent,
     );
 }
 

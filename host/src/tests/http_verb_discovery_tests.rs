@@ -63,6 +63,7 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         action_calls: vec![],
         limits: crate::wasm_exec::Limits::default(),
         source_media_type: "application/wasm".to_string(),
+        code_sha256: String::new(),
         granted_compose: imports.contains(&"compose"),
         granted_data: imports.contains(&"object"),
         granted_event: imports.contains(&"event"),

@@ -367,7 +367,7 @@ model {
     restactd.host.llm -> restactd.host.wasm_exec "uses" #Minor
     restactd.host.management -> restactd.host.compile_cache "uses"
     restactd.host.management -> restactd.host.discovery "uses" #Minor
-    restactd.host.management -> restactd.host.executors "uses" #Minor
+    restactd.host.management -> restactd.host.executors "uses"
     restactd.host.management -> restactd.host.http_verb "uses"
     restactd.host.management -> restactd.host.lib "uses" #Minor
     restactd.host.management -> restactd.host.policy "uses" #Minor
@@ -739,6 +739,7 @@ views {
         include restactd.host.compile_cache
         include restactd.host.egress
         include restactd.host.events
+        include restactd.host.executors
         include restactd.host.grants
         include restactd.host.http_util
         include restactd.host.http_verb
@@ -755,8 +756,10 @@ views {
         include restactd.host.server
         include restactd.host.wasm_exec
         exclude restactd.host.compile_cache -> restactd.host.wasm_exec
+        exclude restactd.host.executors -> restactd.host.registry
         exclude restactd.host.http_util -> restactd.host.wasm_exec
         exclude restactd.host.http_verb -> restactd.host.http_util
+        exclude restactd.host.lib -> restactd.host.executors
         exclude restactd.host.lib -> restactd.host.registry
         exclude restactd.host.lib -> restactd.host.server
         exclude restactd.host.lib -> restactd.host.wasm_exec
@@ -834,7 +837,6 @@ views {
         exclude restactd.host.frames -> restactd.host.site_checks
         exclude restactd.host.http_verb -> restactd.host.auth
         exclude restactd.host.http_verb -> restactd.host.telemetry
-        exclude restactd.host.management -> restactd.host.executors
         exclude restactd.host.management -> restactd.host.policy
         exclude restactd.host.policy -> restactd.host.auth
         exclude restactd.host.policy -> restactd.host.registry
@@ -912,7 +914,6 @@ views {
         exclude restactd.host.compile_cache -> restactd.host.wasm_exec
         exclude restactd.host.coordinator -> restactd.host.wasm_exec
         exclude restactd.host.frames -> restactd.host.site_checks
-        exclude restactd.host.management -> restactd.host.executors
         exclude restactd.host.wasm_exec -> restactd.host.compile_child
         exclude restactd.host.wasm_exec -> restactd.host.coordinator
         exclude restactd.host.wasm_exec -> restactd.host.frames

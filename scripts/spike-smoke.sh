@@ -330,7 +330,8 @@ check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X 
 check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
 check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
-check_code "other precondition on POST /act/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
+check_code "a stale deployment tag on POST /act/modules -> 412 (ADR-0108 D15)" 412 -X POST -H 'If-Match: "x"' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
+check_code "If-Match together with If-None-Match on POST /act/modules -> 400 (ADR-0108 D15)" 400 -X POST -H 'If-Match: "x"' -H 'If-None-Match: *' -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=bp:pub&kind=action&$WALL"
 # restact#1153: an unrecognised deploy parameter is refused 400 invalid-input naming it, and nothing is deployed.
 UNK_BODY="$(curl -gs -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/modules?verb=sp1153:unk&kind=action&frobnicate=1&$WALL")"
 case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac

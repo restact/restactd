@@ -129,6 +129,7 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | `--lib FILE` | Put a library file in front of a `.js` or `.py` source. Repeatable; each file is followed by a newline. |
 | `--update` | Replace the code of an existing verb. Where the verb is only inherited, this [creates your own definition](http-api.md#overriding-an-inherited-verb), and the command says so. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
+| `--if-match TAG` | Replace the verb only while its deployment tag is `TAG`, else `412`; `*` replaces any existing verb and never creates one. The tag is `deploymentTag` in the deploy answer and in `GET .../meta`, quotes included. The server must advertise `verb-conditional-deployment`, else exit 3 naming it. |
 
 Use `--update` to replace only the code. A full redeploy replaces the
 descriptor and resets omitted options to the server’s defaults, with some
@@ -176,6 +177,8 @@ that differ from `defaultCapabilities`. If the server advertises no defaults,
 the client omits the limits. If the operator sets ceilings below the defaults,
 the server stores the lower values, so those limits always appear in the
 warning. Use `--update` to keep all settings.
+
+`--if-match` cannot be combined with `--exec`, `--create-only` or `--update` (exit 2): the tag does not cover the policy, and `--update` compares the code tag, not the deployment tag.
 
 `--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--redirects`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written. A deploy that returns `warnings` prints each as a `warning:` line on stderr (not with `--json`, whose `result` carries them).
 

@@ -15,6 +15,7 @@ mod client_core;
 mod config_lock;
 mod config_symlink;
 mod deploy_calls_encoding;
+mod deploy_if_match;
 mod deploy_kind_required;
 mod deploy_lib;
 mod deploy_redeploy_warning;

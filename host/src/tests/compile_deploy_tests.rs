@@ -751,7 +751,7 @@ async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
     let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
     // A malformed precondition, and a malformed verb name (a cheap static check).
     for (uri, extra) in [
-        ("/act/modules?verb=t1b:pre&kind=action&wall_ms=30000", Some(("if-match", "\"x\""))),
+        ("/act/modules?verb=t1b:pre&kind=action&wall_ms=30000", Some(("if-none-match", "\"x\""))),
         ("/act/modules?verb=NOT%20A%20VERB&kind=action&wall_ms=30000", None),
     ] {
         let mut b = Request::builder()
