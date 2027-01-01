@@ -68,6 +68,10 @@ build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025
 build-wasm-runner: ## Build the wasm-runner pair (compiler + runtime components, ADR-0162) into examples/wasm-runner/target/wasm-runner/
 	./scripts/build-wasm-runner.sh
 
+.PHONY: build-wasm-runner-variant
+build-wasm-runner-variant: ## Build the wasm-runner compiler without its pool-parity check, for the calibration only, into examples/wasm-runner/target/wasm-runner-no-pool-parity/
+	./scripts/build-wasm-runner-variant.sh
+
 .PHONY: test-wasm-runner
 test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
 	EXAMPLES="demo word-count netizen http-probe" ./scripts/build-examples.sh
