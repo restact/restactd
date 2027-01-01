@@ -17,6 +17,7 @@
 use crate::bound_port;
 
 use bound_port::{free_port, BoundHost};
+use std::net::TcpListener;
 
 /// F-PORT bullet 1+2: `RESTACT_BIND=127.0.0.1:0` boots, the boot line names
 /// the REAL (non-zero) port the OS chose, and that port actually answers
@@ -46,13 +47,49 @@ fn f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz() {
 /// text — the format downstream embedders and `support/c7a_host.rs`'s `HostProc`
 /// identity check both parse must never change shape.
 fn f_port_fixed_bind_boot_line_is_byte_identical_to_today() {
-    let port = free_port();
-    let host = BoundHost::start(&format!("127.0.0.1:{port}"), &[]);
+    fixed_bind_boot_line(free_port);
+}
+
+/// The check above holds when another process has the first port it picks.
+fn f_port_fixed_bind_moves_on_from_a_taken_port() {
+    let taken = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let taken = (taken.local_addr().expect("local_addr").port(), taken);
+    let mut picks = 0;
+    let port = fixed_bind_boot_line(|| {
+        picks += 1;
+        if picks == 1 {
+            taken.0
+        } else {
+            free_port()
+        }
+    });
+    assert!(picks > 1 && port != taken.0, "the host came up on a taken port: {picks} picks, bound {port}");
+}
+
+/// Boots on a fixed port from `pick` and checks the boot line; returns the port. Only an exit because the address is
+/// in use picks again.
+fn fixed_bind_boot_line(mut pick: impl FnMut() -> u16) -> u16 {
+    const TRIES: usize = 5;
+    let mut last = String::new();
+    let (port, host) = (0..TRIES)
+        .find_map(|_| {
+            let port = pick();
+            match BoundHost::try_start(&format!("127.0.0.1:{port}"), &[]) {
+                Ok(host) => Some((port, host)),
+                Err(exit) => {
+                    assert!(exit.contains("Address already in use"), "{exit}");
+                    last = exit;
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| panic!("every port was taken, {TRIES} times: {last}"));
     assert_eq!(
         host.boot_line,
         format!("REST:ACT host on http://127.0.0.1:{port}"),
         "a fixed-port boot line must stay byte-identical to today's text"
     );
+    port
 }
 
 #[test]
@@ -60,5 +97,6 @@ fn adr0100_hardening_f_port_bound_addr_batch_01() {
     batch!(
         f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz,
         f_port_fixed_bind_boot_line_is_byte_identical_to_today,
+        f_port_fixed_bind_moves_on_from_a_taken_port,
     );
 }

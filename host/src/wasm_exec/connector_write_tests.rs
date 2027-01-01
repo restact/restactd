@@ -163,6 +163,7 @@ fn the_commit_refuses_a_buffered_write_of_a_connector() {
             deleted,
             noted: u64::MAX,
             trail: Default::default(),
+            compared: Default::default(),
         }
     }
     let cases: [(&str, &str, Buffer); 5] = [

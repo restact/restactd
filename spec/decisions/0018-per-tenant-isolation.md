@@ -71,10 +71,18 @@ not withheld.
 
 - `WasmtimeExecutor::new` configures the pooling allocator (generous, tunable limits) + bounded
   stack, with an on-demand fallback (`wasm_exec/lifecycle.rs`).
-- The pool holds a slot for every frame the in-flight cap admits: `RESTACT_MAX_WASM_INFLIGHT` calls (at least 256, at
-  most 1024) composed to `MAX_DEPTH`, since a caller keeps its instance while its callee runs. What one store may
-  create (1000 core instances, 256 memories, 256 tables) and the operator's memory ceiling are held by the store's own
-  limiter, so they are the same on the pool, on the fallback and in a worker (restactd#2856).
+- The pool holds one memory and two tables, what an ordinary verb has, for every frame of
+  `RESTACT_MAX_WASM_INFLIGHT` calls (at least 256, at most 1024) composed to `MAX_DEPTH`, since a caller keeps its
+  instance while its callee runs. What one store may create (1000 core instances, 256 memories, 256 tables) and the
+  operator's memory ceiling are held by the store's own limiter, so they are the same on the pool, on the fallback and
+  in a worker (restactd#2856).
+- A verb may have more memories and tables than that, and a lifecycle hook's frames run while the writer's wait, so each
+  frame's memories and tables are counted against the account it is billed to. An account holds at most a quarter of the
+  pool, and anonymous callers on a host with authentication share half: the shares of
+  [ADR-0144](0144-per-principal-inflight-cap.md), counted in slots. A larger per-principal or anonymous cap raises the
+  share to that many calls at full depth. A frame past the share is refused `429` `quota`, and a frame that finds the
+  pool empty `503` `unavailable`, both with `Retry-After: 1` and neither recorded as the verb's failure. Several
+  accounts together can still empty the pool. The fallback and a worker have no pool and count nothing (restactd#2891).
 - An isolation worker ([ADR-0019](0019-process-isolation-backend.md)) uses the on-demand allocator. It runs one call
   tree and exits, so there are no neighbours for a pool to bound, and a pool of any size costs it milliseconds.
 - **The in-process default is not a Spectre mitigation:** in-process isolation does not fully

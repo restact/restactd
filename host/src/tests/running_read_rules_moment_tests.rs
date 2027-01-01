@@ -56,15 +56,18 @@ impl Stop {
     }
 }
 
-struct Call {
+pub(super) struct Call {
     thread: JoinHandle<Result<(), String>>,
     seen: Seen,
 }
 
 /// The recording script at `pattern`, run by `who` on `bound`.
-fn start(fx: &Fx, pattern: &str, bound: &str, who: &str, input: &[String]) -> Call {
+pub(super) fn start(fx: &Fx, pattern: &str, bound: &str, who: &str, input: &[String]) -> Call {
     let seen = register_recording(&fx.exec, &format!("{pattern}:rec"));
     let (exec, call, pr) = (fx.exec.clone(), format!("{bound}:rec"), principal(who));
+    // Lets the `subject` command store who calls.
+    let mut pr = pr;
+    pr.scopes = vec!["identity:disclose".to_string()];
     let input = input.join("\n").into_bytes();
     let thread = std::thread::spawn(move || match exec.invoke(&call, Some(VerbKind::Action), &pr, input) {
         Ok(_) => Ok(()),
@@ -76,7 +79,11 @@ fn start(fx: &Fx, pattern: &str, bound: &str, who: &str, input: &[String]) -> Ca
 }
 
 impl Call {
-    fn end(self) -> (Result<(), String>, Vec<String>) {
+    pub(super) fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    pub(super) fn end(self) -> (Result<(), String>, Vec<String>) {
         let ended = self.thread.join().expect("invocation thread");
         let out = self.seen.lock().expect("answers").clone();
         (ended, out)
@@ -85,7 +92,12 @@ impl Call {
 
 /// Runs `during` while the call `begin` starts is held on its next read of `gate`. The store holds one park at a
 /// time, so the next one is armed in `during`.
-async fn at_gate<T, D, Fut>(fx: &Fx, gate: &str, begin: impl FnOnce() -> T, during: impl FnOnce() -> Fut) -> (T, D)
+pub(super) async fn at_gate<T, D, Fut>(
+    fx: &Fx,
+    gate: &str,
+    begin: impl FnOnce() -> T,
+    during: impl FnOnce() -> Fut,
+) -> (T, D)
 where
     Fut: std::future::Future<Output = D>,
 {
@@ -97,6 +109,38 @@ where
     assert_still_parked(parked);
     park.release();
     (call, made)
+}
+
+/// The parent loses the value after the pass took it from the copy the call holds.
+#[tokio::test]
+async fn a_held_ancestor_that_changes_during_the_pass_is_read_as_stored() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for (erase, want) in [(true, NONE), (false, VALUE)] {
+            let fx = Fx::new(b.store.clone(), Cfg { atomic: true, ..Cfg::default() }).await;
+            let (ws, home) = (format!("{}/ws", fx.root), format!("{}/home", fx.root));
+            declare(&fx, &format!("{ws}/{{id}}:keep"), "instance", true, PUBLIC, OWNER);
+            fx.put(&ws, json!({ "x": "1", MEMBER: VALUE })).await;
+            fx.put(&format!("{ws}/o"), json!({ "x": "1" })).await;
+            fx.put(&home, json!({ "x": "1" })).await;
+            let input = [format!("setat {ws} note n"), format!("getat {ws}/o {MEMBER}")];
+            let (judging, hook) = stop();
+            hooks::once_at(Point::HolderVerdict, &ws, MEMBER, hook);
+            let call = start(&fx, &format!("{}/{{id}}", fx.root), &home, "bob", &input);
+            judging.during(|| {
+                let mut row = fx.st.store.get_attrs(&ws).expect("read");
+                if erase {
+                    row.remove(MEMBER);
+                }
+                fx.st.store.put_attrs(&ws, &row).expect("write");
+            });
+            let (_ended, out) = call.end();
+            if out != ["ok", want] {
+                wrong.push(format!("[{}] erase={erase}", b.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
 }
 
 #[derive(Clone, Copy, Debug)]

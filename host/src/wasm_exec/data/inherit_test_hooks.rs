@@ -8,10 +8,21 @@ use std::sync::{Mutex, PoisonError};
 /// Where a one-shot hook runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Point {
+    /// In the pass, before it asks for the record of the ancestor at `path` (`name` is empty).
+    AskAncestor,
     /// In the pass, before it judges the value of `name` on the ancestor at `path`.
     HolderVerdict,
     /// In a bound `get` of `name`, before it resolves again what stands in place of a value the call removed.
     RemovedName,
+    /// In a `get` of a `shared` name, after the store said nothing is at the path and before the shared value is
+    /// read.
+    AbsentShared,
+    /// In a walk, before it asks the store for the ancestor at `path` (`name` is `whole` where it asks for more than
+    /// the rule).
+    AskAbove,
+    /// Between the read of an object's row and the read of a `shared` value judged by it (`name` is empty where
+    /// a call loads both).
+    BetweenRowAndShared,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -41,6 +52,28 @@ thread_local! {
     static LOADED: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
     static KEPT: Cell<usize> = const { Cell::new(0) };
+    static RULES_AHEAD: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// The bound on rules asked for ahead set for this thread, read by a page in place of its constant.
+pub(crate) fn rules_ahead_override() -> Option<usize> {
+    RULES_AHEAD.get()
+}
+
+/// Sets the bound on rules asked for ahead until dropped.
+pub(crate) struct RulesAheadOverride(());
+
+impl RulesAheadOverride {
+    pub(crate) fn set(rules: usize) -> Self {
+        RULES_AHEAD.set(Some(rules));
+        RulesAheadOverride(())
+    }
+}
+
+impl Drop for RulesAheadOverride {
+    fn drop(&mut self) {
+        RULES_AHEAD.set(None);
+    }
 }
 
 /// The inherited-values bound set for this thread, read by the pass in place of its constant.
