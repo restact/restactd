@@ -919,6 +919,7 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
         by: &'static str,
         root: &'static str,
         ops: Value,
+        /// What each operation answered, or the code of a call that its held write ended.
         saw: Value,
         /// The paths stored afterwards and their owners.
         stored: &'static [(&'static str, &'static str)],
@@ -1128,7 +1129,8 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                     ["call", "$t/b:own", [["at", "$t/a"]]],
                     ["call", "$t/c:run", [["at", "$t/x"]]]
                 ]),
-                saw: serde_json::json!(["ok", ["ok"], ["ok"]]),
+                // The caller may not write alice's object, so its held `set` ends the call.
+                saw: "forbidden".into(),
                 stored: &[("a", "alice"), ("x", "bob")],
             },
             Case {
@@ -1163,8 +1165,13 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                 let ops = case.ops.to_string().replace("$t", &t);
                 let uri = format!("/act/{t}/{}", case.root);
                 let r = req(&st, "POST", &uri, Some(&who(&t, case.by)), Some("text/plain"), &ops).await;
-                assert_eq!(r.status, StatusCode::OK, "[{n}] the callers' commits are admitted: {}", r.text);
-                assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+                if case.saw.is_string() {
+                    assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the held write is refused: {}", r.text);
+                    assert_eq!(r.json["restact_code"], case.saw, "[{n}] {}", r.text);
+                } else {
+                    assert_eq!(r.status, StatusCode::OK, "[{n}] the callers' commits are admitted: {}", r.text);
+                    assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+                }
                 for p in ["a", "b", "c", "x", "y"] {
                     let want = case.stored.iter().find(|(q, _)| *q == p).map(|(_, o)| who(&t, o));
                     assert_eq!(owner_of(&st, &format!("{t}/{p}")), want, "[{n}] the owner of {p}");

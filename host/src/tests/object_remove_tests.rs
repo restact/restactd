@@ -1414,7 +1414,7 @@ fn vr_default_level_call_removed_racing_cases() {
     );
 }
 
-/// When every name in a commit is dropped, nothing is stored, stamped, published or hooked.
+/// When every name in a commit is refused, the call fails and nothing is stored, stamped, published or hooked.
 async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1443,12 +1443,12 @@ async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
                 *before.lock().unwrap() = Some(fx.trace(&gone).await);
             })
             .await;
-        res.expect("the invocation itself succeeds");
-        assert_eq!(fx.members(&gone).await, json!({"a":"1","k":"v0"}), "[{n}] the removal was dropped");
+        assert!(matches!(res, Err(InvokeError::Forbidden(_))), "[{n}] the refused removal ends the call: {res:?}");
+        assert_eq!(fx.members(&gone).await, json!({"a":"1","k":"v0"}), "[{n}] nothing was removed");
         assert_eq!(
             Some(fx.trace(&gone).await),
             before.into_inner().unwrap(),
-            "[{n}] a dropped removal records no stamp, event, hook or ETag change"
+            "[{n}] a refused removal records no stamp, event, hook or ETag change"
         );
     }
 }
