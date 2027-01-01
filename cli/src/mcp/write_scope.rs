@@ -91,6 +91,7 @@ const CLASSES: &[(&str, Class)] = &[
     (admin::GET_BLOB, Class::Send),
     (tools::LIST_OBJECTS_TOOL_NAME, Class::Plain),
     (admin::GET_VERB, Class::Plain),
+    (admin::GET_VERB_ACCESS, Class::Plain),
     (admin::VERB_HISTORY, Class::Plain),
     (admin::LIST_REGISTRATIONS, Class::Plain),
     (admin::GET_OPERATION, Class::Plain),

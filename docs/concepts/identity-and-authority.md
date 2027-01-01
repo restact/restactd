@@ -149,13 +149,15 @@ Name its readers in `$policy.read` to share it. An object that `anonymous` owns 
 so on a server without authentication every object is. Undeclared
 properties follow the effective object policy. Property ACLs can narrow access further, and
 `final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
+A property's read ACL hides its value. Whoever may read the object still learns that it was written, when and by whom,
+from its [events](../http-api.md#event-streams-sse). To keep that private too, store the value in an object of its own.
 
 `publish` decides who publishes events to the object's topic. It can name the code that publishes as well as the
 principal it runs as: `code:owner` admits verbs the object's owner wrote, whoever runs them. Without a list, only the
 owner and the owner's code may publish, unless the operator sets another default. See
 [Who may publish to a topic](../http-api.md#who-may-publish-to-a-topic).
 
-A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
+A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)). `GET /act/<object>:<verb>/access` does the same for a verb: which definition the path runs, whether it runs as its owner, and whether the caller may read and run it ([details](../http-api.md#your-own-access-to-a-verb)).
 
 ### Share what is below a folder
 

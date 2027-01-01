@@ -11564,6 +11564,8 @@ fn oidc_state() -> Arc<AppState> {
         header: crate::oidc::OidcConfig::default_header(),
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+        roles_claim: None,
+        groups_claim: None,
     };
     let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));

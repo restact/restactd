@@ -21,6 +21,7 @@ pub(crate) const VERB_HISTORY: &str = "verb_history";
 pub(crate) const GET_POLICY: &str = "get_policy";
 pub(crate) const GET_PROVENANCE: &str = "get_provenance";
 pub(crate) const GET_ACCESS: &str = "get_access";
+pub(crate) const GET_VERB_ACCESS: &str = "get_verb_access";
 pub(crate) const HOST_FEATURES: &str = "host_features";
 pub(crate) const LIST_REGISTRATIONS: &str = "list_registrations";
 pub(crate) const GET_OPERATION: &str = "get_operation";
@@ -36,12 +37,13 @@ pub(crate) const GET_BLOB: &str = "get_blob";
 /// Every tool name this module owns, so `tools::RESERVED_NAMES` (which keeps a
 /// discovered verb from shadowing a built-in) and `bridge::call_tool`'s reserved-name
 /// dispatch both read ONE list.
-pub(crate) const ALL: [&str; 16] = [
+pub(crate) const ALL: [&str; 17] = [
     GET_VERB,
     VERB_HISTORY,
     GET_POLICY,
     GET_PROVENANCE,
     GET_ACCESS,
+    GET_VERB_ACCESS,
     HOST_FEATURES,
     LIST_REGISTRATIONS,
     GET_OPERATION,
@@ -274,6 +276,19 @@ pub(crate) fn tools_for(
             "Reads the caller's own access to an object (GET /act/<path>?meta=access): `{read, write, delete, manage}`, each a boolean. `read` is always true for an object you can see; `write`, `delete` and `manage` say whether the host would let this caller change the object, delete it, or change its policy. They are false for an anonymous caller on a host with authentication and under a read-only delegated grant. The answer is advisory: an accessor verb, a precondition or a quota can still refuse a call it allows. A caller who may not read the object gets the same refusal as get_object. Needs the host's `object-access-read` feature.",
             props(&[("path", string("The object's path."))]),
             &["path"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if any_host(restact::host::VERB_ACCESS_READ) {
+        out.push(read_tool(
+            GET_VERB_ACCESS,
+            "Reads which definition a verb path runs and what the caller may do with it (GET /act/<object>:<verb>/access): `{route, kind, runsAs, invoker, read, execute}`. `route`, `kind` (function or action), `runsAs` (`owner` or `caller`) and `invoker` (whether the verb learns who invoked it) are those of the definition an invocation at that path would run; `route` is as discovery lists it. `read` says whether the caller may read the verb's descriptor, `execute` whether the caller may run it. `execute: true` is not a promise that a call succeeds, and a webhook-signed verb also needs a valid signature. Needs the host's `verb-access-read` feature.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+            ]),
+            &["object", "verb"],
             multi_host,
             host_names,
         ));

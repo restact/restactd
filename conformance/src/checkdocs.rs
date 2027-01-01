@@ -243,6 +243,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CREATOR-NOT-OTHERS" Objects "Prefix-inherited object policy";
     "AUTHZ/CREATOR-REFUSED-FORMS" Objects "Prefix-inherited object policy";
     "AUTHZ/CREATOR-NO-VERB" Objects "Prefix-inherited object policy";
+    "AUTHZ/VERB-ACCESS" Core "Verb properties (the program itself)";
     "AUTHZ/READ-INHERITED" Objects "Prefix-inherited object policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/PY-OTHER-403" Core "Execution identity";

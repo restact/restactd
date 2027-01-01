@@ -2731,6 +2731,61 @@ else
 fi
 
 # ============================================================================
+# A write of a property with a read list is an ordinary change event (ADR-0236): written on A, read on B, whose
+# replay is a query of the shared event_log.
+say "Phase: the change event of a property with a read list, live and replayed"
+truncate_all
+start_two || exit 2
+SAM=$(mint sam); OPS=$(mint ops)
+hw="$RUN_DIR/hw"; mkdir -p "$hw"
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/wasm' \
+  --data-binary @examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm "$A/act/modules?verb=hwpeople/%7Bid%7D:card&kind=action&$WALL"
+setup_ok "change-event phase setup: deploy hwpeople/{id}:card" || exit 2
+hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"dataProperties":[{"name":"location","acl":{"read":["owner","sub:ops"]}}]}' "$A/act/hwpeople%2F%7Bid%7D:card/props"
+setup_ok "change-event phase setup: declare location" || exit 2
+hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"name":"Ann","location":"start","$policy":{"read":["public"],"write":["owner","sub:ops"]}}' "$A/act/hwpeople/ann"
+setup_ok "change-event phase setup: create hwpeople/ann" || exit 2
+hw_sees() { case "$(curl -gs -m $REQ_MAX -H "Authorization: Bearer $1" "$B/act/hwpeople/ann")" in *location*) echo yes;; *'"name"'*) echo no;; esac; }
+poll_eq no hw_sees "$SAM"; hws=$POLL_GOT
+[ "$hws" = no ] && [ "$(hw_sees "$OPS")" = yes ] && ok "control: on B ops reads location and sam does not" || bad "control: sam='$hws' ops='$(hw_sees "$OPS")' (want no, yes)"
+hw_count() { grep -c '^event: onChange' "$1"; }
+# The nth onChange frame of a stream, which also opens with the object's creation.
+hw_frame() { awk -v RS= -v n="$2" '/event: onChange/ && ++i == n' "$1"; }
+curl -gsN -m $STREAM_MAX -D "$hw/h" -o "$hw/live" -H "Authorization: Bearer $SAM" -H 'Accept: text/event-stream' "$B/act/hwpeople/ann" & hwl=$!
+poll_eq 1 grep -c '^HTTP/[^ ]* 200' "$hw/h" || bad "sam's stream on B did not open"
+code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"name":"Ann before"}' "$A/act/hwpeople/ann" >/dev/null
+poll_eq 1 hw_count "$hw/live"
+cur=$(hw_frame "$hw/live" 1 | sed -n 's/^id: *//p')
+code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"location":"Reykjavik-marker"}' "$A/act/hwpeople/ann" >/dev/null
+poll_eq 2 hw_count "$hw/live"
+# The marker write is ops', so its frame is not one the location write could have made.
+code_of -X PUT -H "Authorization: Bearer $OPS" -H 'Content-Type: application/json' -d '{"name":"Ann after"}' "$A/act/hwpeople/ann" >/dev/null
+hw_marked() { grep -q '^data: .*"subject":"ops"' "$1" && echo yes || echo no; }
+poll_eq yes hw_marked "$hw/live"
+[ "$(grep '^event: ' "$hw/live" | grep -vc onCreate)" = 3 ] && [ "$(hw_count "$hw/live")" = 3 ] \
+  && hw_frame "$hw/live" 2 | grep -q '"subject":"alice"' && hw_frame "$hw/live" 3 | grep -q '"subject":"ops"' \
+  && ok "the location write is one onChange on sam's stream on B" || bad "sam's stream on B: $(cat "$hw/live")"
+hwd=$(hw_frame "$hw/live" 2 | sed -n 's/^data: *//p')
+hwm=$(printf '%s' "$hwd" | python3 -c 'import json,sys; print(" ".join(sorted(json.load(sys.stdin))))' 2>/dev/null)
+[ "$hwm" = '$publisher event object subject' ] && ok "the payload members are \$publisher, event, object and subject" || bad "payload: $hwd"
+if [ ! -s "$hw/live" ]; then bad "the live stream holds nothing"
+elif grep -qe location -e Reykjavik "$hw/live"; then bad "a frame shows the property"
+else ok "no frame shows the property or its value"; fi
+kill "$hwl" 2>/dev/null; wait "$hwl" 2>/dev/null
+curl -gsN -m $STREAM_MAX -o "$hw/replay" -H "Authorization: Bearer $SAM" -H 'Accept: text/event-stream' -H "Last-Event-ID: ${cur:-0}" "$B/act/hwpeople/ann" & hwl=$!
+poll_eq yes hw_marked "$hw/replay"
+hwr=$(hw_frame "$hw/replay" 1)
+[ -n "$cur" ] && [ -n "$hwd" ] && [ "$(hw_count "$hw/replay")" = 2 ] && [ "$hwr" = "$(hw_frame "$hw/live" 2)" ] \
+  && ok "a replay from before the write holds the same frame, once" || bad "replay from '$cur': $(cat "$hw/replay")"
+if [ ! -s "$hw/replay" ]; then bad "the replay holds nothing"
+elif grep -qe location -e Reykjavik "$hw/replay"; then bad "the replay shows the property"
+else ok "the replay shows neither the property nor its value"; fi
+kill "$hwl" 2>/dev/null; wait "$hwl" 2>/dev/null
+stop_hosts
+
+# ============================================================================
 # An operator's object write asks before it runs another's accessor (ADR-0031): alice deploys on A, B answers.
 say "Phase: an operator's object write over another's accessor"
 truncate_all

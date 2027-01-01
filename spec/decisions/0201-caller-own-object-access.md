@@ -1,17 +1,17 @@
 ---
 status: accepted
 summary: >-
-  GET /act/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each the
-  decision the real gate makes, false for write, delete and manage under a bound the request carries. A non-reader gets
-  a GET's 404. No entity tag, no-store, always advertised as object-access-read.
+  GET /act/<obj>?meta=access answers the caller's own read, write, delete and manage decisions for an object, each as
+  the real gate decides, and a non-reader gets a GET's 404. A verb's /access answers which definition a route runs and
+  the caller's own read and execute. No entity tag, no-store. Tokens object-access-read and verb-access-read.
 ---
 # ADR-0201 — A caller's own access to an object (feature `object-access-read`, restactd#2183)
 
 **Status.** Accepted 2026-12-15 · **Date:** 2026-12-15 ·
-**Amends:** none; it adds a facet to the metadata channel of ADR-0031 · **Feature token:** `object-access-read` ·
-**Driven by:** restactd#2183, a consequence of restactd#1320 · **Relates to:** ADR-0031, ADR-0062, ADR-0109,
+**Amends:** none; it adds a facet to the metadata channel of ADR-0031 · **Feature tokens:** `object-access-read`, `verb-access-read` ·
+**Driven by:** restactd#2183, a consequence of restactd#1320, and restactd#2205 · **Relates to:** ADR-0031, ADR-0062, ADR-0109,
 ADR-0175, ADR-0187. The specification text is in the core draft beside `object-policy-read`. No `wit/`
-change; the x-restact schema gains the token in its `featureToken` list.
+change; the x-restact schema gains both tokens in its `featureToken` list.
 
 
 
@@ -95,6 +95,27 @@ anchor ([ADR-0232](0232-create-right-below-a-folder.md)), and this facet does no
 object, and a creation is decided for a path: a nearer anchor, the operator's list of creators and the objects stored
 below the path all count (restact/restact#292). A member that said `true` for the folder could be wrong for the path.
 
+### D8: A verb answers the same question at `…:verb/access` (feature `verb-access-read`)
+
+`GET /act/<obj>:<verb>/access` answers `200` with `{"route": "lists/{id}:tidy", "kind": "action", "runsAs":
+"owner", "invoker": false, "read": false, "execute": true}`.
+
+- **`route`, `kind`, `runsAs` and `invoker`** are those of the definition an invocation at that path runs, found
+  by the same resolution. `route` is the one discovery shows. `runsAs` is `owner` or `caller`. All are always present.
+- **`read`** is the verb policy's `read` decision, the one `meta` and `code` ask.
+- **`execute`** is the policy's `execute` decision and the operator's trusted authors (ADR-0227), and for an action
+  it is `false` under a read-only delegated grant (ADR-0109). An anonymous caller may run a public action, so the
+  anonymous bound of D2 has no part here.
+- **Who is answered.** A caller who may read `meta`, and a caller to whom discovery lists the verb
+  (`listed_to`, ADR-0139). Anyone else gets the refusal `meta` gives, a route where nothing resolves gets the
+  `404` `meta` gives, and a policy that cannot be decided is `503`. The property therefore shows nothing that
+  discovery or `meta` does not show the same caller.
+- **D4 to D6 hold**: no entity tag, `no-store`, preconditions ignored, always advertised, no recorded decision. A
+  path-scoped sub-token is `403` and a `Restact-Write-Scope` field `400`, as on every verb property.
+- **The limits of the answer.** A call can still be refused by a quota, a missing webhook signature, a required feature
+  the server lacks, a grant that has ended or a change since the read. The method closes that gap for the kind: a `GET` never runs an action and
+  a `POST` never runs a function. Nothing closes it for `runsAs` and `invoker`.
+
 ## Alternatives considered
 
 - **A representation member (`$access`) or listing rows.** The object's `ETag` does not cover an anchor's policy, a
@@ -110,6 +131,11 @@ below the path all count (restact/restact#292). A member that said `true` for th
   accessor dispatch), a large surface for four booleans.
 - **A listing parameter.** Useful for list views but adds paging and a per-row governance walk; it can extend the
   same token later.
+- **D8 in `meta`, opened to callers who may only execute.** `meta` has one body for every reader, and it holds the
+  owner, the limits and the grants.
+- **`?meta=access` on the verb's address.** The query of that address is the verb's own input.
+- **A precondition "run only a function".** `GET` already is one. A precondition on `runsAs` or `invoker` is a
+  separate feature.
 
 ## Consequences
 
@@ -124,12 +150,12 @@ below the path all count (restact/restact#292). A member that said `true` for th
 
 ## Channel reach (consumer ADR-0052)
 
-- HTTP: the facet, on the data plane of every host that advertises the token.
-- `restact mcp` bridge: a read tool `get_access`, listed only when the host advertises `object-access-read`, beside
-  `get_policy` and `get_provenance`; it has no `RESTACT_MCP_*` flag.
+- HTTP: the facet on the data plane and the property on a verb, on every host that advertises the token of each.
+- `restact mcp` bridge: the read tools `get_access` and `get_verb_access`, each listed only when the host advertises
+  its token, beside `get_policy` and `get_provenance`; they have no `RESTACT_MCP_*` flag.
 - `/mcp` facet: no tool; its tool set is fixed by the MCP draft.
-- `restact` CLI: no command; it has no facet commands.
-- `/openapi.json`: documents no `?meta=` facet, so it is unchanged.
+- `restact` CLI: no command; it has no facet commands. `restact get` reads the verb property by its path.
+- `/openapi.json`: documents no `?meta=` facet and no verb property, so it is unchanged.
 
 ## Residual risk
 

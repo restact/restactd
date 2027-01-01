@@ -220,12 +220,23 @@ impl Policy {
     /// ADR-0139 D1: whether discovery lists this verb to `p` -- the policy admits `p` for read or
     /// execute, or `p` owns it. A path-scoped sub-token reaches no verb route, so it sees none.
     pub(crate) fn visible_to(&self, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+        self.visibility(p, readers).admits()
+    }
+
+    /// [`Policy::visible_to`], telling an undecided policy from a refusal.
+    pub(crate) fn visibility(&self, p: &Principal, readers: &dyn ReadersResolver) -> Decision {
         if p.sub_scope.is_some() {
-            return false;
+            return Decision::Refuses;
         }
-        self.allows(Action::Read, p, readers).admits()
-            || self.allows(Action::Execute, p, readers).admits()
-            || self.allows(Action::Manage, p, readers).admits()
+        let mut answer = Decision::Refuses;
+        for action in [Action::Read, Action::Execute, Action::Manage] {
+            match self.allows(action, p, readers) {
+                Decision::Admits => return Decision::Admits,
+                Decision::Unknown => answer = Decision::Unknown,
+                Decision::Refuses => {}
+            }
+        }
+        answer
     }
 }
 
@@ -247,9 +258,9 @@ pub enum Subject {
     Owner,
     /// A specific token subject (`sub:` claim).
     Sub(String),
-    /// A role the token carries (`roles` claim).
+    /// A role the token carries (`roles` claim, or the one the operator names for OIDC).
     Role(String),
-    /// A group the token carries (`groups` claim / trusted groups header).
+    /// A group the token carries (`groups` claim, or the one the operator names for OIDC / trusted groups header).
     Group(String),
     /// An OAuth scope the token carries (`scope` claim).
     Scope(String),
@@ -752,7 +763,7 @@ pub(crate) struct AuthorFacts<'a> {
     pub(crate) llm: bool,
     pub(crate) runs_as_owner: bool,
     pub(crate) native: bool,
-    /// It verifies webhook signatures. Only the lists read this.
+    /// It verifies webhook signatures. Only the lists and `GET :verb/access` read this.
     pub(crate) verifies: bool,
 }
 
