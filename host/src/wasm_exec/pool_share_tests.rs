@@ -174,6 +174,27 @@ fn an_empty_pool_is_unavailable_and_not_the_verbs_failure() {
     }
 }
 
+/// A composed call that finds the pool empty keeps its `503` and its retry time when its caller lets the error through.
+#[test]
+fn a_composed_call_on_an_empty_pool_keeps_the_retry_time() {
+    let rig = Rig::new(false);
+    rig.deploy_waiting("anonymous", "many:go", 8, 0);
+    rig.deploy_waiting("anonymous", "seven:go", 7, 0);
+    rig.deploy("anonymous", "plain:go", &waiting_free(), None, false);
+    let parent = wat::parse_str(chain_wat(0, 0, Some("plain:go"), false, Late::Nothing)).expect("fixture is valid WAT");
+    rig.deploy("anonymous", "outer:go", &parent, Some("plain:go"), false);
+    // 63 of the 64 memories, so the outer frame gets the last one.
+    let mut calls = rig.start(7, "anonymous", "many:go");
+    calls.extend(rig.start(1, "anonymous", "seven:go"));
+    let refused = rig.call("anonymous", "outer:go").expect_err("no slot for the inner frame");
+    assert!(matches!(refused, InvokeError::Guest { .. }), "the inner frame is the one refused, got {refused:?}");
+    let answer = crate::http_util::invoke_error_to_problem("outer:go", refused);
+    assert_eq!(answer.status(), 503);
+    assert_eq!(answer.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("1"));
+    let (ran, errors) = rig.finish(calls);
+    assert_eq!(ran, 8, "{errors:?}");
+}
+
 /// A composed call counts against the account that pays for the tree, and its refusal is the caller's to handle.
 #[test]
 fn a_composed_call_counts_against_the_callers_account() {
@@ -219,6 +240,15 @@ fn without_a_pool_nothing_is_counted() {
     shares.set_call_caps(Some(1), Some(1), true);
     let held: Vec<_> = (0..20).map(|_| shares.take(&CostAccount::principal("alice"), || (256, 256))).collect();
     assert!(held.iter().all(|h| matches!(h, Ok(None))));
+}
+
+/// A cap that is off leaves its callers uncounted.
+#[test]
+fn a_cap_that_is_off_counts_nothing() {
+    let shares = Arc::new(super::pool_share::PoolShares::new(Some(PoolSlots::for_frames(FRAMES))));
+    shares.set_call_caps(None, Some(1), true);
+    assert!(matches!(shares.take(&CostAccount::principal("alice"), || (64, 128)), Ok(None)));
+    assert!(shares.take(&CostAccount::principal("anonymous"), || (64, 128)).is_err());
 }
 
 /// (per-principal cap, anonymous cap) to the frames each may hold on the default pool of 2,048.

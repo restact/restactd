@@ -3719,6 +3719,10 @@ const STORE_CORE_INSTANCES: usize = 1000;
 const STORE_MEMORIES: usize = 256;
 const STORE_TABLES: usize = 256;
 
+/// The detail of the `503` for a frame that found no slot in the instance pool.
+pub(crate) const POOL_EMPTY_DETAIL: &str =
+    "the server's instance pool has no free slot; retry when other verbs have finished";
+
 /// The memories and tables one frame of `pre` takes from the pool, which the component declares.
 fn frame_slots(pre: &VerbPre) -> (u32, u32) {
     match pre.instance_pre().component().resources_required() {
@@ -7053,10 +7057,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
         };
     }
     if err.downcast_ref::<wasmtime::PoolConcurrencyLimitError>().is_some() {
-        return InvokeError::Busy {
-            detail: "the server's instance pool is full; retry when other verbs have finished".into(),
-            retry_after_secs: 1,
-        };
+        return InvokeError::Busy { detail: POOL_EMPTY_DETAIL.into(), retry_after_secs: 1 };
     }
     if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
         return match trap {

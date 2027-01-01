@@ -79,7 +79,12 @@ fn an_account_past_its_share_of_the_pool_gets_429() {
             env.push(("RESTACT_ISOLATION", "process"));
         }
         let h = HostProc::start(&env);
-        let made = http().put(format!("{}/act/many", h.base)).header(IDENTITY, "alice").send("{}").expect("put");
+        let made = http()
+            .put(format!("{}/act/many", h.base))
+            .header("Content-Type", "application/json")
+            .header(IDENTITY, "alice")
+            .send("{}")
+            .expect("put");
         assert_eq!(made.status().as_u16(), 201, "the object the verbs are bound to");
         deploy(&h, "many:c", None);
         deploy(&h, "many:b", Some("many:c"));
