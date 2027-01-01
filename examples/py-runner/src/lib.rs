@@ -3984,3 +3984,195 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), r#"[{"$repr":"<coroutine object work>"}]"#);
     }
 }
+
+/// ADR-0240: `max_bytes` on `get_many_at`, `query` and `query_select`, and the refusal of an unknown key of `llm.complete`.
+#[cfg(test)]
+mod max_bytes_tests {
+    use super::object::{PropertyValue, QueryObject};
+    use super::run;
+    use super::test_host::{set_many, set_page, take_calls};
+
+    fn text(v: &str) -> PropertyValue {
+        PropertyValue::Text(v.into())
+    }
+
+    fn json(v: &str) -> PropertyValue {
+        PropertyValue::Json(v.into())
+    }
+
+    fn pairs(properties: &[(&str, PropertyValue)]) -> Vec<(String, PropertyValue)> {
+        properties.iter().map(|(n, v)| ((*n).to_string(), v.clone())).collect()
+    }
+
+    fn row(path: &str, properties: &[(&str, PropertyValue)], order_value: PropertyValue) -> QueryObject {
+        QueryObject { path: path.into(), properties: pairs(properties), order_value }
+    }
+
+    /// What `invoke` returns for `body`, as the runner serializes it.
+    fn returned(body: &str) -> String {
+        let script = format!("def invoke(i):\n    {body}\n");
+        let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{body}: {}: {}", e.code, e.message));
+        String::from_utf8(out).unwrap()
+    }
+
+    const FUNCTIONS: [&str; 3] = ["get_many_at", "query", "query_select"];
+
+    /// A call of `function` with `extra` as its last arguments.
+    fn call_of(function: &str, extra: &str) -> String {
+        match function {
+            "get_many_at" => format!("obj.get_many_at('p', ['a'], {extra})"),
+            "query" => format!("obj.query({extra})"),
+            _ => format!("obj.query_select('', ['a'], {extra})"),
+        }
+    }
+
+    /// `[properties, too_large]` of the one answer or row that `function` gives for `values`.
+    fn read(function: &str, values: &[(&str, PropertyValue)], max: u64) -> String {
+        set_many(pairs(values));
+        set_page(vec![row("t/1", values, text("t/1"))], None);
+        let row = if function == "get_many_at" { "" } else { ".objects[0]" };
+        let call = call_of(function, &format!("max_bytes={max}"));
+        returned(&format!("a = {call}{row}\n    return [a.properties, a.too_large]"))
+    }
+
+    #[test]
+    fn a_value_of_the_limit_is_returned_and_one_byte_more_is_not() {
+        // Without the option the answer has no `too_large` at all.
+        set_many(pairs(&[("a", text("abcde"))]));
+        set_page(vec![row("t/1", &[("a", text("abcde"))], text("t/1"))], None);
+        assert_eq!(returned("return obj.get_many_at('p', ['a'])"), r#"{"a":"abcde"}"#);
+        for source in ["obj.query()", "obj.query_select('', ['a'])"] {
+            let got = returned(&format!(
+                "r = {source}.objects[0]\n    try:\n        r.too_large\n        absent = False\n    except AttributeError:\n        absent = True\n    return [absent, r.properties['a'], r.order_value]"
+            ));
+            assert_eq!(got, r#"[true,"abcde","t/1"]"#, "{source}");
+        }
+        for function in FUNCTIONS {
+            let ascii = [("exact", text("abcd")), ("over", text("abcde"))];
+            assert_eq!(read(function, &ascii, 4), r#"[{"exact":"abcd"},["over"]]"#, "{function}: ASCII");
+            // Four bytes in two characters, and five in three.
+            let two_byte = [("exact", text("\u{e9}\u{e9}")), ("over", text("\u{e9}\u{e9}x"))];
+            assert_eq!(read(function, &two_byte, 4), "[{\"exact\":\"\u{e9}\u{e9}\"},[\"over\"]]", "{function}: 2-byte");
+            // The JSON text as handed over is counted, its spaces included.
+            let values = [("exact", json("[1,2]")), ("over", json("[1, 2]"))];
+            assert_eq!(read(function, &values, 5), r#"[{"exact":[1,2]},["over"]]"#, "{function}: JSON");
+            for large in [1_u64 << 40, i64::MAX as u64] {
+                assert_eq!(read(function, &[("a", text("x"))], large), r#"[{"a":"x"},[]]"#, "{function}: {large}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_left_out_is_not_parsed() {
+        for function in FUNCTIONS {
+            let values = [("bad", json("{not json")), ("ok", text("v"))];
+            assert_eq!(read(function, &values, 4), r#"[{"ok":"v"},["bad"]]"#, "{function}");
+        }
+        set_page(vec![row("t/1", &[], json("{not json"))], None);
+        for source in ["obj.query(order_by='o', max_bytes=4)", "obj.query_select('', [], order_by='o', max_bytes=4)"] {
+            let got = returned(&format!("r = {source}.objects[0]\n    return [r.order_value is None, r.too_large]"));
+            assert_eq!(got, r#"[true,["o"]]"#, "{source}");
+        }
+    }
+
+    #[test]
+    fn too_large_has_each_name_once_in_byte_order() {
+        let big = || text("0123456789");
+        for function in FUNCTIONS {
+            let values = [("b", big()), ("\u{e9}", big()), ("a", big()), ("Z", big())];
+            assert_eq!(read(function, &values, 4), "[{},[\"Z\",\"a\",\"b\",\"\u{e9}\"]]", "{function}");
+            assert_eq!(read(function, &[("a", text("x"))], 4), r#"[{"a":"x"},[]]"#, "{function}: all fit");
+        }
+        // The order value is the value of `m`: not selected, then selected.
+        for values in [vec![("z", big()), ("a", big())], vec![("z", big()), ("m", big()), ("a", big())]] {
+            set_page(vec![row("t/1", &values, big())], None);
+            for source in ["obj.query(", "obj.query_select('', ['a'], "] {
+                let got = returned(&format!(
+                    "r = {source}order_by='m', max_bytes=4).objects[0]\n    return [r.properties, r.order_value is None, r.too_large]"
+                ));
+                assert_eq!(got, r#"[{},true,["a","m","z"]]"#, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_order_value_that_is_a_property_has_the_limit() {
+        let path = "t/a-path-that-is-longer-than-the-limit";
+        let long = "a-sealed-cursor-that-is-longer-than-the-limit";
+        for (source, order_value, want) in [
+            ("obj.query(", path, path),
+            ("obj.query_select('', [], ", path, path),
+            ("obj.query(order_by='e', ", "", ""),
+            ("obj.query_select('', [], order_by='e', ", "", ""),
+        ] {
+            set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
+            let got = returned(&format!(
+                "p = {source}max_bytes=4)\n    r = p.objects[0]\n    return [r.path, r.order_value, r.too_large, p.cursor.order_value]"
+            ));
+            assert_eq!(got, format!(r#"["{path}","{want}",[],"{long}"]"#), "{source}");
+        }
+        // The host is asked for the same page with and without the option.
+        take_calls();
+        for source in ["obj.query(prefix='t/'", "obj.query_select('t/', ['a']"] {
+            returned(&format!("return len({source}).objects)"));
+            let without = take_calls();
+            returned(&format!("return len({source}, max_bytes=4).objects[0].too_large)"));
+            assert_eq!(take_calls(), without, "{source}");
+        }
+    }
+
+    /// A call that must be refused before the host is reached, uncaught and caught.
+    fn assert_refused(source: &str, names: &[&str]) {
+        take_calls();
+        let uncaught = format!("def invoke(i):\n    {source}\n    return 'no-error'\n");
+        match run(uncaught.as_bytes(), b"") {
+            Ok(out) => panic!("{source}: not refused, returned {:?}", String::from_utf8_lossy(&out)),
+            Err(e) => {
+                assert_eq!(e.code, "invalid-input", "{source}: {}", e.message);
+                for name in names {
+                    assert!(e.message.contains(name), "{source}: the message must name `{name}`: {}", e.message);
+                }
+            }
+        }
+        let caught = returned(&format!(
+            "try:\n        {source}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)"
+        ));
+        assert!(caught.starts_with("caught:") && caught.contains("invalid-input"), "{source}: {caught}");
+        assert_eq!(take_calls(), vec![], "{source}: the host was reached");
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_positive_int_is_refused() {
+        for function in FUNCTIONS {
+            for bad in ["0", "-1", "1.5", "4.0", "'4'", "float('nan')", "True", "False", "None"] {
+                assert_refused(&call_of(function, &format!("max_bytes={bad}")), &[function, "max_bytes"]);
+            }
+        }
+        // By keyword only: a further positional argument is not the limit.
+        for source in [
+            "obj.get_many_at('p', ['a'], 4)",
+            "obj.query('', None, False, None, 0, None, 4)",
+            "obj.query_select('', ['a'], None, False, None, 0, None, 4)",
+        ] {
+            let name = source.split(['.', '(']).nth(1).unwrap();
+            assert_refused(source, &[name]);
+        }
+    }
+
+    #[test]
+    fn a_request_key_that_llm_complete_does_not_have_is_refused() {
+        let request = "'connector': 'c', 'messages': [{'role': 'user', 'content': 'x', 'extra': 1}]";
+        // Every declared key passes, as `None` too, and the keys of a message are not checked.
+        take_calls();
+        let good =
+            format!("{{{request}, 'system': None, 'model': None, 'max_output_tokens': None, 'temperature': None}}");
+        let _ = run(format!("def invoke(i):\n    llm.complete({good})\n").as_bytes(), b"");
+        assert_eq!(take_calls().len(), 1);
+        for (extra, name) in
+            [("'max_tokens': 5", "max_tokens"), ("'maxOutputTokens': 5", "maxOutputTokens"), ("'bogus': None", "bogus")]
+        {
+            assert_refused(&format!("llm.complete({{{request}, {extra}}})"), &["complete", name]);
+        }
+        assert_refused(&format!("llm.complete({{{request}, 1: 2}})"), &["complete"]);
+    }
+}

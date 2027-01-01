@@ -31,6 +31,7 @@ struct State {
     error: Option<(String, String)>,
     row: Option<(String, String, String)>,
     many: Vec<(String, crate::bindings::rest_act::plugin::object::PropertyValue)>,
+    page: Option<crate::bindings::rest_act::plugin::object::QueryPage>,
 }
 
 thread_local! {
@@ -57,6 +58,17 @@ pub fn set_json(v: Option<&str>) {
 /// after it.
 pub fn set_row(path: &str, name: &str, value: &str) {
     STATE.with(|s| s.borrow_mut().row = Some((path.to_string(), name.to_string(), value.to_string())));
+}
+
+/// Make `object::query` and `object::query_select` answer these rows and this cursor, `(order value, path)`.
+pub fn set_page(rows: Vec<crate::bindings::rest_act::plugin::object::QueryObject>, cursor: Option<(&str, &str)>) {
+    use crate::bindings::rest_act::plugin::object::{QueryCursor, QueryPage};
+    let cursor = cursor.map(|(v, p)| QueryCursor { order_value: v.to_string(), path: p.to_string() });
+    STATE.with(|s| s.borrow_mut().page = Some(QueryPage { objects: rows, cursor }));
+}
+
+fn page() -> Option<crate::bindings::rest_act::plugin::object::QueryPage> {
+    STATE.with(|s| s.borrow().page.clone())
 }
 
 /// Make `object::get_many_at` answer exactly these pairs.
@@ -370,6 +382,9 @@ pub mod object {
                 format!("{properties:?}"),
             ],
         );
+        if let Some(page) = super::page() {
+            return page;
+        }
         match STATE.with(|s| s.borrow().row.clone()) {
             None => QueryPage { objects: Vec::new(), cursor: None },
             Some((path, name, value)) => QueryPage {
@@ -417,7 +432,7 @@ pub mod object {
                 cursor.map_or_else(|| "<none>".to_string(), |c| format!("{}|{}", c.order_value, c.path)),
             ],
         );
-        QueryPage { objects: Vec::new(), cursor: None }
+        super::page().unwrap_or(QueryPage { objects: Vec::new(), cursor: None })
     }
 }
 
