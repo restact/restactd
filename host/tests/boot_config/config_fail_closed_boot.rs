@@ -24,12 +24,14 @@ type Log = Arc<Mutex<Vec<u8>>>;
 
 // Every variable these refusals read; cleared from the inherited env so a
 // developer's shell cannot change a verdict.
-const AUTH_VARS: [&str; 14] = [
+const AUTH_VARS: [&str; 16] = [
     "RESTACT_OIDC_ISSUER",
     "RESTACT_OIDC_JWKS_URL",
     "RESTACT_OIDC_AUDIENCE",
     "RESTACT_OIDC_JWT_HEADER",
     "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_ROLES_CLAIM",
+    "RESTACT_OIDC_GROUPS_CLAIM",
     "RESTACT_OIDC_JWKS_TTL_SECS",
     "RESTACT_JWT_SECRET",
     "RESTACT_TRUSTED_IDENTITY_HEADER",
@@ -241,6 +243,8 @@ fn a_non_utf8_auth_variable_refuses_boot() {
         "RESTACT_TRUSTED_IDENTITY_HEADER",
         "RESTACT_OIDC_ISSUER",
         "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_ROLES_CLAIM",
+        "RESTACT_OIDC_GROUPS_CLAIM",
         "RESTACT_OIDC_JWKS_TTL_SECS",
     ] {
         assert_refuses_boot(&[(var, bad())], var);
@@ -354,6 +358,70 @@ fn config_fail_closed_boot_batch_01() {
         a_partial_oidc_set_refuses_boot,
         the_full_valid_oidc_set_boots,
     );
+}
+
+const CLAIM_VARS: [&str; 2] = ["RESTACT_OIDC_ROLES_CLAIM", "RESTACT_OIDC_GROUPS_CLAIM"];
+
+fn a_claim_name_that_cannot_work_refuses_boot() {
+    for var in CLAIM_VARS {
+        for v in ["", "  ", "zq7roles ", "zq7\troles", "/zq7~2", "/zq7//b", "sub", "/scope/zq7inner"] {
+            assert_refuses_boot(&[ISSUER, JWKS, AUD, (var, v)], var);
+        }
+        assert_refuses_boot(&[ISSUER, JWKS, AUD, ("RESTACT_OIDC_SUBJECT_CLAIM", "email"), (var, "email")], var);
+    }
+}
+
+fn a_claim_variable_without_oidc_refuses_boot() {
+    for var in CLAIM_VARS {
+        assert_refuses_boot(&[(var, "/realm_access/roles")], "RESTACT_OIDC_ISSUER");
+    }
+}
+
+/// Boot with `env` and return what the host printed up to the point it serves.
+fn boot_output(env: &[(&str, &str)]) -> String {
+    let data = private_tempdir::private_tempdir();
+    let mut child = spawn(data.path(), env);
+    let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
+    let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
+    let _port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = r1.join();
+    let _ = r2.join();
+    format!("{}\n{}", text(&stdout), text(&stderr))
+}
+
+/// A dotted name is a legal top-level claim name, not a mistake the host can see.
+fn the_boot_line_names_both_claims() {
+    let set = [("RESTACT_OIDC_ROLES_CLAIM", "realm_access.roles"), ("RESTACT_OIDC_GROUPS_CLAIM", "/zq7org/teams")];
+    let cases = [
+        (&set[..0], ["roles claim 'roles'", "groups claim 'groups'"]),
+        (&set[..], ["roles claim 'realm_access.roles'", "groups claim '/zq7org/teams'"]),
+    ];
+    for (extra, named) in cases {
+        let mut env = vec![ISSUER, JWKS, AUD];
+        env.extend_from_slice(extra);
+        let out = boot_output(&env);
+        assert!(
+            out.lines().any(|l| l.contains("OIDC") && named.iter().all(|n| l.contains(n))),
+            "one OIDC boot line must name {named:?}; output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn config_fail_closed_boot_claim_refusals() {
+    batch!(a_claim_name_that_cannot_work_refuses_boot,);
+}
+
+#[test]
+fn config_fail_closed_boot_claim_without_oidc() {
+    batch!(a_claim_variable_without_oidc_refuses_boot,);
+}
+
+#[test]
+fn config_fail_closed_boot_claim_line() {
+    batch!(the_boot_line_names_both_claims,);
 }
 
 #[test]

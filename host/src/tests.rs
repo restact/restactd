@@ -156,6 +156,9 @@ pub(crate) mod unreadable_body_tests;
 /// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
 #[cfg(test)]
 pub(crate) mod upload_kind_tests;
+/// What a verb route resolves to for the caller: `GET /act/<obj>:<verb>/access` (feature `verb-access-read`).
+#[cfg(test)]
+pub(crate) mod verb_access_read_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
 #[cfg(test)]
@@ -242,6 +245,9 @@ pub(crate) mod fenced_record_tests;
 pub(crate) mod grants_exchange_tests;
 #[cfg(test)]
 pub(crate) mod grants_tests;
+/// A write of a property some readers do not see is an event like any other.
+#[cfg(test)]
+pub(crate) mod hidden_write_event_tests;
 /// restact#984: a hook runs the definition its authority was resolved from.
 #[cfg(test)]
 pub(crate) mod hook_definition_tests;

@@ -19,7 +19,9 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > `mcp__restact__get_provenance` (who last changed an object and when, with the
 > delegated `actor` when a session acted on someone's behalf) and
 > `mcp__restact__get_access` (what the caller itself may do with an object; needs
-> `object-access-read`); `set_verb_policy`
+> `object-access-read`) and
+> `mcp__restact__get_verb_access` (whether the caller may read and run a verb path,
+> and which definition it runs; needs `verb-access-read`); `set_verb_policy`
 > changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
