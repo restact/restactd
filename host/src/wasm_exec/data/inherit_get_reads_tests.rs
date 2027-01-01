@@ -45,7 +45,7 @@ fn rig(store: Arc<dyn Store>, read: Subject) -> Rig {
     Rig { exec, fs, root }
 }
 
-fn declaring_verb(prop: PropertyDef, policy: Policy) -> DeployedVerb {
+pub(super) fn declaring_verb(prop: PropertyDef, policy: Policy) -> DeployedVerb {
     DeployedVerb {
         call_owners: Default::default(),
         declared: Default::default(),
