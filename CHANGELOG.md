@@ -15,6 +15,7 @@ This is what changed for users, operators and embedding programs since that cand
 - No verb changes a list of names that only the `list` member of the object's own `$policy` names with `prop:`. Such a write or removal is refused `403` `forbidden`, as it already was for the policy's other lists. Change the list with a `PUT` of the object.
 - `RESTACT_OIDC_ROLES_CLAIM` and `RESTACT_OIDC_GROUPS_CLAIM` name the claims of an OIDC token that hold the caller's roles and groups, for a provider that does not send them in `roles` and `groups`. A value that starts with `/` is a JSON Pointer, such as `/realm_access/roles` ([Authentication](docs/guides/authentication.md#name-the-claims-for-roles-and-groups)).
 - **Breaking:** an OIDC token whose `roles` or `groups` claim is a list with an entry that is not a string gives the caller no roles (or groups) at all, where the other entries used to count. The server logs a warning when a claim is not a list of strings.
+- `GET /act/<object>:<verb>/access` (feature `verb-access-read`, always advertised) says which definition a path runs, its kind, whether it runs as its owner or learns who called, and whether the caller may read and run it, so a client knows before it calls. A caller who may only run the verb gets the answer too; one who may do neither gets what `…/meta` answers. The `restact mcp` bridge lists a read tool, `get_verb_access`, when the host advertises the token ([HTTP API](docs/http-api.md#your-own-access-to-a-verb)).
 
 ### Changed since v0.1.0-rc.4
 

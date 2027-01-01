@@ -1456,6 +1456,38 @@ seal_name_cells() { # <label> [KEY=VAL...]
   act "$AH" "sm/1/none/x:seal" x; want_status "[$p] where nobody deployed one it is absent" 404
 }
 
+# ---- GET <verb>/access ------------------------------------------------------------------------------
+# want_access DESC AUTH-HEADER ROUTE READ EXECUTE: a 200 with exactly the six members, marked no-store.
+want_access() {
+  req -H "$2" "$B/act/$3/access"
+  if [ "$ST" = 200 ] && printf '%s' "$BODY" | python3 -c 'import json,sys
+r, x = (v == "true" for v in sys.argv[2:4])
+sys.exit(0 if json.load(sys.stdin) == {"route": sys.argv[1], "kind": "action", "runsAs": "caller", "invoker": False, "read": r, "execute": x} else 1)' "$3" "$4" "$5" 2>/dev/null; then
+    ok "$1: read $4, execute $5"
+  else
+    bad "$1: wanted read $4 and execute $5, got $ST $BODY"
+  fi
+  tr -d '\r' <"$HDR" | grep -qi '^cache-control:.*no-store' && ok "$1: no-store" || bad "$1: no Cache-Control: no-store"
+}
+verb_access_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ] || ! command -v python3 >/dev/null 2>&1; then echo "  (skip) [$p] the verb access cells need $JS_RUNNER and python3"; return; fi
+  local route="vaccess/$p:go" ch dh meta
+  ch="Authorization: Bearer $(mint carol)"; dh="Authorization: Bearer $(mint dave)"
+  start_ws "$@" || return 1
+  dep js "$AH" "$route" action 'function invoke(i){ return "ran"; }'
+  req -H "$AH" -X PUT -H "$JA" -d '{"read":["owner","sub:bob"],"execute":["owner","sub:carol"]}' "$B/act/$route/policy"
+  want_2xx "[$p] the owner shares the verb"
+  want_access "[$p] an execute-only caller" "$ch" "$route" false true
+  act "$ch" "$route" x; want_status "[$p] ...and runs it" 200
+  req -H "$ch" "$B/act/$route/meta"; [ "$ST" != 200 ] && ok "[$p] ...and reads no meta" || bad "[$p] an execute-only caller read meta: $BODY"
+  want_access "[$p] a reader" "$BH" "$route" true false
+  act "$BH" "$route" x; want_status "[$p] ...and may not run it" 403
+  req -H "$dh" "$B/act/$route/meta"; meta="$ST"
+  req -H "$dh" "$B/act/$route/access"
+  if [ "$meta" -ge 400 ] && [ "$ST" = "$meta" ]; then ok "[$p] a stranger gets meta's refusal ($ST)"; else bad "[$p] a stranger: meta $meta, access $ST $BODY"; fi
+}
+
 # ---- PUT <verb>/code --------------------------------------------------------------------------------
 # leb N: N as an unsigned LEB128, written as printf escapes.
 leb() {
@@ -1609,6 +1641,10 @@ seal_name_cells isolation RESTACT_ISOLATION=process
 
 policy_graph_cells inproc
 policy_graph_cells isolation RESTACT_ISOLATION=process
+
+say "Verb access for the caller"
+verb_access_cells inproc
+verb_access_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process
