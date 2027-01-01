@@ -27,6 +27,8 @@ Fourth public release candidate of restactd, v0.1.0-rc.4: the reference host for
 - A JavaScript verb starts faster: the runner builds `obj`, `caller`, `console` and the other host globals when a script first uses them. In a test, a small verb that uses none took about 7 % less time per call in process.
 - Verbs that declare many memories or tables can no longer take the whole instance pool for one caller. Each account holds at most a quarter of it, and anonymous callers together half when authentication is configured; a call past that is refused `429` `quota` with `Retry-After: 1`. Ordinary verbs stay within it at the default caps. A call that still finds the pool empty gets `503` `unavailable` with `Retry-After: 1`, where it was reported as the verb's own failure.
 - `THIRD-PARTY-LICENSES.txt` names the crates that the Rust standard library is built with, and carries the licence texts they add.
+- On PostgreSQL a read of an object usually takes the access rules of the folders above the nearest one in one query once no inherited value is looked for, instead of one query for each folder.
+- On PostgreSQL one page of a listing or of a verb's query asks for at most 4,096 access rules ahead, and for each further one when it needs it.
 
 ### Changed since v0.1.0-rc.3
 

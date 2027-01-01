@@ -93,6 +93,7 @@ pub(super) fn bound(path: &str, def: &str, stored: &[(&str, &str)], pending: boo
         swapped: HashSet::new(),
         compared: Default::default(),
         shared_differs: Default::default(),
+        row_asked: false,
     }
 }
 

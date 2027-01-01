@@ -2132,6 +2132,9 @@ struct ObjData {
     compared: std::sync::OnceLock<Compared>,
     /// How `shared_attrs` compares with the store, set at the first allowed `get` of a shared name.
     shared_differs: std::sync::OnceLock<Compared>,
+    /// Whether a `get` asked for the object's row with the rules above it. Once a call is enough: a refused `get` drops
+    /// the row.
+    row_asked: bool,
 }
 
 impl ObjData {
@@ -2190,8 +2193,17 @@ impl ObjData {
 /// A value from the loaded copy, with the shared value read for it (`Some(None)`: absent).
 type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
 
-/// [`Copied`], and whether the object's policy let the caller read.
-type CopiedOf = (Option<serde_json::Value>, Option<Option<serde_json::Value>>, bool);
+/// [`Copied`], with what the object's policy said and read.
+#[derive(Default)]
+struct CopiedOf {
+    found: Option<serde_json::Value>,
+    /// The shared value read, for the caller to keep if it gives the answer.
+    seen: Option<Option<serde_json::Value>>,
+    /// Whether the object's policy let the caller read.
+    admitted: bool,
+    /// The object's row, where it was asked for and nothing `found` depends on was read after it.
+    row: Option<std::io::Result<crate::store::Attrs>>,
+}
 
 /// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
 /// leaves nothing (ADR-0127 D5).
@@ -2402,7 +2414,8 @@ impl LoadedCopy<'_> {
 
     /// Whether the copy still answers for `name`, judged by its rule at the object or `by`. Every read of an
     /// object asks this after the copy was judged, whatever the copy said (ADR-0080). `shared`: the loaded shared
-    /// record gave the answer. `admitted`: the caller, where the object's policy let it read on the copy.
+    /// record gave the answer. `admitted`: the caller, where the object's policy let it read on the copy. `row`: the
+    /// stored row, where that decision read it.
     fn answers(
         &self,
         ctx: &ExecCtx,
@@ -2410,13 +2423,14 @@ impl LoadedCopy<'_> {
         by: Option<&PropertyRule>,
         shared: bool,
         admitted: Option<&Principal>,
+        row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<bool, InvokeError> {
         // What the call wrote, and the own names of an object it deleted, are not the store's to answer.
         let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
         let own =
             !shared && (self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone());
         if !own {
-            self.compare(ctx, name, by, shared, admitted)?;
+            self.compare(ctx, name, by, shared, admitted, row)?;
         } else if self.bound.is_none() {
             return Ok(true);
         }
@@ -2439,6 +2453,7 @@ impl LoadedCopy<'_> {
         by: Option<&PropertyRule>,
         shared: bool,
         admitted: Option<&Principal>,
+        row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<(), InvokeError> {
         let here = self.written.then(|| ctx.registry.resolve_property(self.path, name)).flatten();
         let mut rules = [by, here.as_ref()].into_iter().flatten();
@@ -2456,7 +2471,7 @@ impl LoadedCopy<'_> {
         // A read the object refused keeps a difference it finds, never that all is the same.
         let settles = |now: &Compared| admitted.is_some() || !now.all_same();
         if self.compared.get().is_none() || (again && !self.differs(ctx, name)) {
-            let now = ctx.compare_stored(self.path, self.row)?;
+            let now = ctx.compare_stored(self.path, self.row, row)?;
             if settles(&now) {
                 Compared::keep(self.compared, now);
             }
@@ -4710,10 +4725,10 @@ impl HostState {
         if from_store {
             return self.get_from_store(&name);
         }
-        let (found, seen, admitted) = self.copy_value(&name)?;
+        let CopiedOf { found, seen, admitted, row } = self.copy_value(&name, true)?;
         let admitted = admitted.then_some(&self.principal);
         let stands = match &self.data {
-            Some(d) => d.copy().answers(&self.ctx, &name, None, seen.is_some(), admitted)?,
+            Some(d) => d.copy().answers(&self.ctx, &name, None, seen.is_some(), admitted, row)?,
             None => true,
         };
         if !stands {
@@ -4749,7 +4764,7 @@ impl HostState {
                     data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
                     self.forget_inherited();
                 }
-                let (found, seen, _) = self.copy_value(name)?;
+                let CopiedOf { found, seen, .. } = self.copy_value(name, false)?;
                 (found, seen)
             };
             turn.check_read(&path, name);
@@ -4767,14 +4782,27 @@ impl HostState {
         }
     }
 
-    /// `get` from the frame's loaded copy. The second item is the shared value read, for the caller to keep if
-    /// it gives the answer; the third, whether the object's policy let the caller read.
-    fn copy_value(&mut self, name: &str) -> std::result::Result<CopiedOf, InvokeError> {
+    /// `get` from the frame's loaded copy. `compares`: the caller goes on to compare the copy with the stored row,
+    /// which is then asked for with the rules above the object where the comparison is the first.
+    fn copy_value(&mut self, name: &str, compares: bool) -> std::result::Result<CopiedOf, InvokeError> {
+        let (mut row, mut asked) = (None, false);
         {
-            let Some(d) = self.data.as_ref() else { return Ok((None, None, false)) };
+            let Some(d) = self.data.as_ref() else { return Ok(CopiedOf::default()) };
             let (path, attrs, creating) = (&d.object_path, &d.instance_attrs, d.pending_create);
-            if !self.ctx.bound_read_allowed(path, attrs, &self.principal, name, creating)? {
-                return Ok((None, None, false));
+            let first = compares && !d.row_asked && !d.wrote_object() && d.compared.get().is_none();
+            let allowed = if first && self.ctx.read_from_above(path, attrs, &self.principal) {
+                let (allowed, beside) = self.ctx.bound_read_beside(path, attrs, &self.principal, name, creating)?;
+                row = beside;
+                asked = true;
+                allowed
+            } else {
+                self.ctx.bound_read_allowed(path, attrs, &self.principal, name, creating)?
+            };
+            if let Some(d) = self.data.as_mut().filter(|_| asked) {
+                d.row_asked = true;
+            }
+            if !allowed {
+                return Ok(CopiedOf::default());
             }
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
@@ -4782,11 +4810,13 @@ impl HostState {
         // A frame on lent authority remembers none (ADR-0112).
         let mut unkept = BTreeMap::new();
         {
-            let Some(d) = self.data.as_mut() else { return Ok((None, None, false)) };
+            let Some(d) = self.data.as_mut() else { return Ok(CopiedOf::default()) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(name) && !d.inherit_checked.contains(name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, name, d.held())?
                 {
+                    // The folders were read after the row, which may not judge them.
+                    row = None;
                     let unfit = match found {
                         found if self.lent => found,
                         found => {
@@ -4826,9 +4856,10 @@ impl HostState {
                 !d.shared_loaded && self.ctx.registry.rules_if_shared_at(&d.object_path, &d.def_path).is_some()
             });
         if turned_shared && self.load_shared_late()? {
+            row = None;
             found = read(self);
         }
-        Ok((found, seen, true))
+        Ok(CopiedOf { found, seen, admitted: true, row })
     }
 
     fn set_value(
@@ -5064,7 +5095,7 @@ impl HostState {
                     self.ctx.object_read_allowed_checked(path, &judged, &self.principal)?
                 });
             // Judged first, then asked. A held creation with nothing stored there answers all the same.
-            if buf.copy(path).answers(&self.ctx, name, None, false, admitted.then_some(&self.principal))?
+            if buf.copy(path).answers(&self.ctx, name, None, false, admitted.then_some(&self.principal), None)?
                 || (pending && self.ctx.is_absent(path)?)
             {
                 return Ok((found?, None));
@@ -9345,6 +9376,7 @@ fn try_load_frame_snapshot(
         swapped: HashSet::new(),
         compared: Default::default(),
         shared_differs: Default::default(),
+        row_asked: false,
     };
     for (name, found) in seeded.into_iter().flatten() {
         // Together within the bound, so each is kept.
@@ -11664,6 +11696,7 @@ mod script_blob_read_tests {
                 swapped: HashSet::new(),
                 compared: Default::default(),
                 shared_differs: Default::default(),
+                row_asked: false,
             }),
             request: None,
             script_heap,
