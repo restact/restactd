@@ -7,10 +7,10 @@ summary: >-
   visible non-ASCII character. A stored object at such a path stays readable, listable, writable and deletable. No
   feature token.
 ---
-# ADR-0234: A new path holds no hidden character (restactd#NNNN)
+# ADR-0234: A new path holds no hidden character (restactd#2946)
 
 **Status.** Accepted. · **Amends:** ADR-0028 (which characters a path may hold), ADR-0140 (control characters other
-than U+0000) · **Feature token:** none · **Driven by:** https://github.com/restact/restactd/issues/NNNN · **Relates
+than U+0000) · **Feature token:** none · **Driven by:** https://github.com/restact/restactd/issues/2946 · **Relates
 to:** ADR-0100, ADR-0121, ADR-0193, ADR-0221.
 
 ## Context
