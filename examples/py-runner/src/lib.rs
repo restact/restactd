@@ -2811,6 +2811,17 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), r#"["a/1","val","a/1","a/1","a/1"]"#);
     }
 
+    /// A row of `query_select` holds each property the host sent, whatever its name.
+    #[test]
+    fn a_query_row_holds_every_property() {
+        for name in ["__proto__", "constructor", "__class__", "keys"] {
+            super::test_host::set_row("a/1", name, "val");
+            let out =
+                run(b"def invoke(i):\n    return obj.query_select('a/', []).objects[0].properties\n", b"").unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), format!(r#"{{"{name}":"val"}}"#));
+        }
+    }
+
     /// Host double canned values/errors and typed `json` property-value parsing/round-trip (#859).
     #[test]
     fn host_double_and_json_property_values() {

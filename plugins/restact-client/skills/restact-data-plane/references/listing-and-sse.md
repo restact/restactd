@@ -41,7 +41,8 @@ object's events instead of its representation:
 curl -N -gsS -H 'Accept: text/event-stream' "$BASE/act/rooms/lobby"
 ```
 
-- **Read-gated** exactly like a data-plane `GET`.
+- **Read-gated** exactly like a data-plane `GET`. The object's `$policy` decides, not a property's read ACL: an `onChange` also
+  reaches a reader from whom the written property is hidden. It names the writer, never the property.
 - A stream takes only `?after=`, `?scope=` and `?ephemeral=`; any other query name is `400`.
 - Each stored event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell

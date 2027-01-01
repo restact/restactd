@@ -16,20 +16,20 @@ use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::read_limiter_tests::built;
 use crate::wasm_exec::registrant_principal;
 
-const SECRET: &[u8] = b"read-limiter-secret";
+pub(crate) const SECRET: &[u8] = b"read-limiter-secret";
 const WAIT: Duration = Duration::from_millis(50);
 /// How long an event that must not arrive is waited for.
 const ABSENT: Duration = Duration::from_millis(300);
-const ARRIVES: Duration = Duration::from_secs(5);
+pub(crate) const ARRIVES: Duration = Duration::from_secs(5);
 
-fn mint(sub: &str) -> String {
+pub(crate) fn mint(sub: &str) -> String {
     crate::auth::mint_hs256(&serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET)
 }
 
 /// The body of an open event stream, read frame by frame; a read that times out loses nothing.
-struct Frames {
-    body: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
-    seen: String,
+pub(crate) struct Frames {
+    pub(crate) body: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
+    pub(crate) seen: String,
 }
 
 impl Frames {
@@ -49,7 +49,7 @@ impl Frames {
     }
 }
 
-async fn open(st: &Arc<AppState>, uri: &str, who: Option<&str>, last_event_id: Option<u64>) -> Frames {
+pub(crate) async fn open(st: &Arc<AppState>, uri: &str, who: Option<&str>, last_event_id: Option<u64>) -> Frames {
     let mut b = Request::builder()
         .method("GET")
         .uri(uri)

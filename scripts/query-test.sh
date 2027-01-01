@@ -172,6 +172,14 @@ select_leg() { # select_leg <mode>
   got="$(q q:sel '{"prefix":"sel/","properties":[],"limit":50}' | jq -c '[.objects[].properties] | unique' 2>/dev/null)"
   [ "$got" = '[{}]' ] && ok "[$m] querySelect: each row of the empty list has no property" || bad "[$m] querySelect: the empty list - got '$got'"
 
+  # A row holds each stored property as its own, whatever its name; `constructor` is the control.
+  code "[$m] seed own/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":"text","constructor":"c"}' "$B/act/own/1"
+  code "[$m] seed own/2" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":{"x":1},"constructor":"c"}' "$B/act/own/2"
+  for row in q:selbase q:sel; do
+    got="$(q "$row" '{"prefix":"own/","properties":["__proto__","constructor"],"limit":50}' | jq -cS '[.objects[].properties]' 2>/dev/null)"
+    [ "$got" = '[{"__proto__":"text","constructor":"c"},{"__proto__":{"x":1},"constructor":"c"}]' ] && ok "[$m] $row: a row holds every stored property" || bad "[$m] $row: a row holds every stored property - got '$got'"
+  done
+
   first="$(q q:sel '{"prefix":"sel/","properties":["name"],"orderBy":"rk","limit":2}')"
   cur="$(printf '%s' "$first" | jq -c .cursor 2>/dev/null)"
   next="$(q q:sel "{\"prefix\":\"sel/\",\"properties\":[\"grp\"],\"orderBy\":\"rk\",\"limit\":2,\"cursor\":${cur:-null}}")"
