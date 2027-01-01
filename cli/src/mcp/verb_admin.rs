@@ -1,8 +1,8 @@
 //! M9 task 3 (DESIGN.md D24): the bodies of the verb admin tools (`get_verb`,
 //! `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`) and `get_policy`.
 //!
-//! Every verb tool here goes through `route::verb_route` (validate, drop empty segments) and
-//! then `resolve_route` (the route discovery names, matched by `forge::canonical_route`), so
+//! Every verb tool here goes through `route::verb_route` (validate, drop empty segments) and,
+//! but for `get_verb_access` (which asks the host what a path resolves to), then `resolve_route` (the route discovery names, matched by `forge::canonical_route`), so
 //! an alias spelling of an existing route is that route and an unlisted route is refused with
 //! only the discovery fetch sent. The URL itself is built, and re-checked, by `host.rs`.
 //!
@@ -427,6 +427,34 @@ pub(crate) async fn call(
             let reply = call.read_object(&format!("{}?meta=access", args.path)).await;
             let path = format!("/act/{}?meta=access", args.path);
             if let Some(result) = tools::not_json_error("GET", &path, false, &reply) {
+                return Ok(result);
+            }
+            match reply {
+                Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::mcp::admin_tools::GET_VERB_ACCESS => {
+            let args: VerbArgs = deserialize_args(arguments, name)?;
+            // Not `resolve_route`: a concrete path under a listed template must reach the host.
+            let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
+            let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(timed_out),
+            };
+            if !doc.service.has_feature(restact::host::VERB_ACCESS_READ) {
+                return Ok(tool_error(
+                    "get_verb_access unavailable",
+                    &format!(
+                        "get_verb_access needs the host's `{}` feature, which this host \
+                         does not advertise; nothing was sent",
+                        restact::host::VERB_ACCESS_READ
+                    ),
+                ));
+            }
+            let reply = call.verb_get(&route, "access").await;
+            if let Some(result) = tools::not_json_error("GET", &format!("/act/{route}/access"), false, &reply) {
                 return Ok(result);
             }
             match reply {
