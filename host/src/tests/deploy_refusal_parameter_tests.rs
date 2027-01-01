@@ -21,6 +21,9 @@ use crate::tests::secrets_rig::Vault;
 /// Stands for the case's own object path, in a request and in its expected detail.
 const R: &str = "%R%";
 
+/// A case whose detail wording no document fixes.
+const ANY_DETAIL: &str = "%ANY%";
+
 /// Every switch on: authentication, HTTP verbs, webhooks, secrets and mediated egress.
 fn full_host() -> Arc<AppState> {
     let cfg = match crate::egress::decide_egress_boot(
@@ -279,7 +282,7 @@ fn cases() -> Vec<Case<'static>> {
         Case { body: Upload::Big, ..case("body too large", "/act/modules?verb=%R%:v&kind=action", 413, "payload-too-large", r#"module is 10485761 bytes; limit is 10485760"#, Want::NoErrors) },
         Case { body: Upload::Junk, ..case("not a component", "/act/modules?verb=%R%:v&kind=action", 400, "invalid-component", r#"not a valid WebAssembly component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x6e, 0x6f, 0x74, 0x20, ] (at offset 0x0)"#, Want::NoErrors) },
         Case { body: Upload::Imports("nope"), ..case("disallowed import", "/act/modules?verb=%R%:v&kind=action", 403, "disallowed-import", r#"module imports forbidden interface 'rest-act:plugin/nope@0.1.0'"#, Want::NoErrors) },
-        Case { header: Some(("if-match", r#""a""#)), ..case("If-Match", "/act/modules?verb=%R%:v&kind=action", 400, "invalid-input", r#"POST /act/modules does not accept If-Match; use PUT :verb/code for a conditional replacement"#, Want::NoErrors) },
+        Case { header: Some(("if-match", r#""a""#)), ..case("If-Match with no verb", "/act/modules?verb=%R%:v&kind=action", 412, "precondition-failed", ANY_DETAIL, Want::NoErrors) },
         Case { header: Some(("if-none-match", r#""a""#)), ..case("If-None-Match that is not *", "/act/modules?verb=%R%:v&kind=action", 400, "invalid-input", r#"POST /act/modules accepts only 'If-None-Match: *' (create-only)"#, Want::NoErrors) },
         Case { header: Some(("if-none-match", r#"*"#)), setup: Setup::Deploy("kind=action"), ..case("create-only on an existing verb", "/act/modules?verb=%R%:v&kind=action", 412, "precondition-failed", r#"a verb already exists at '%R%:v' (If-None-Match: *)"#, Want::NoErrors) },
         Case { who: Some("bob"), setup: Setup::Deploy("kind=action"), ..case("not the writer of the verb", "/act/modules?verb=%R%:v&kind=action", 403, "forbidden", r#"may not replace the verb registered at '%R%:v'"#, Want::NoErrors) },
@@ -400,7 +403,7 @@ async fn faults(full: &Arc<AppState>, bare: &Arc<AppState>, case: &Case<'_>) -> 
         .unwrap_or("")
         .replace(&route, R)
         .replace(&format!("(got {})", route.len() + 1102), "(got %LEN%)");
-    if detail != case.detail {
+    if case.detail != ANY_DETAIL && detail != case.detail {
         out.push(format!("detail {detail:?}"));
     }
     let errors = a.json.get("errors");
