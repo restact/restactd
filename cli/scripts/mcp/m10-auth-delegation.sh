@@ -260,7 +260,9 @@ run_access_round() {
   fi
   mcp_stop
 
-  # get_verb_access: alice's verb, which bob may run and not read
+  # get_verb_access: alice's verb, which bob may run and not read. Strict binding needs its object first.
+  req PUT "$BASE/act/vdesk" '{"v":0}' "$ALICE"
+  is_2xx || bad "seed vdesk ($RC): $BODY"
   deploy_js "vdesk:peek" function "" "$ALICE" 'function invoke(i){ return "ok"; }'
   local DEPLOY_RC="$RC"
   req PUT "$BASE/act/vdesk:peek/policy" '{"read":["owner"],"execute":["owner","sub:bob"]}' "$ALICE"

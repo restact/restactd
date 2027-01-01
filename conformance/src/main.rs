@@ -10238,7 +10238,7 @@ fn verb_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>
                 }
                 Ok(())
             };
-            let refused = |who: &[(&str, &str)], path: &str, what: &str| {
+            let refused = |c: &Client, who: &[(&str, &str)], path: &str, what: &str| {
                 let meta = c.send("GET", &format!("{path}/meta"), who, None)?;
                 let got = c.send("GET", &format!("{path}/access"), who, None)?;
                 if meta.status < 400 {
@@ -10259,12 +10259,12 @@ fn verb_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>
             policy(r#"["owner"]"#, r#"["owner","sub:bob"]"#)?;
             want(&a_only, true, true, "the owner")?;
             want(&b_only, false, true, "a caller who may only run it")?;
-            refused(&[], &at, "an anonymous caller who may neither read nor run it")?;
-            refused(&a_only, &format!("/act/{ns}/1:absent"), "a route nothing is defined at")?;
+            refused(&c.anonymous(), &[], &at, "an anonymous caller who may neither read nor run it")?;
+            refused(c, &a_only, &format!("/act/{ns}/1:absent"), "a route nothing is defined at")?;
             policy(r#"["owner","sub:bob"]"#, r#"["owner"]"#)?;
             want(&b_only, true, false, "a caller who may only read it")?;
             policy(r#"["owner"]"#, r#"["owner"]"#)?;
-            refused(&b_only, &at, "a caller who may neither read nor run it")
+            refused(c, &b_only, &at, "a caller who may neither read nor run it")
         })();
         remove_fixtures(c, &a_only, &[&format!("{definition}/code")]);
         res
