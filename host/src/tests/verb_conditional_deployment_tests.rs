@@ -691,9 +691,9 @@ fn lose_code(dir: &Path, sha: &str) {
     }
 }
 
-/// As for `PUT :verb/code`: a verb whose code is lost has no validator, so only `*` admits a replacement.
+/// The tag names the lost code by its hash, so it still proves what the deploy replaces, and the deploy repairs the verb.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn over_lost_code_only_a_star_admits_the_deploy() {
+async fn over_lost_code_the_tag_of_meta_admits_the_repair() {
     for backend in Backend::ALL {
         let n = backend.name();
         let dir = data_dir();
@@ -704,11 +704,16 @@ async fn over_lost_code_only_a_star_admits_the_deploy() {
         lose_code(dir.path(), made.json["sha256"].as_str().expect("sha256"));
         assert_eq!(host.meta(verb).await.tag(), tag, "[{n}] meta shows the tag without reading the code");
         let record = host.record(verb);
-        for (what, sent) in [("the old tag", tag.as_str()), ("a stale list", "\"old\","), ("empty", "")] {
+        for (what, sent) in [("another tag", "\"old\""), ("a stale list", "\"old\","), ("empty", "")] {
             host.replace(verb, "kind=action", sent, &other()).await.assert_412(&format!("[{n}] {what}"));
         }
         assert_eq!(host.record(verb), record, "[{n}] a refusal wrote the record");
-        host.replace(verb, "kind=action", "*", &other()).await.assert_201(&format!("[{n}] *"));
+        let repaired = host.replace(verb, "kind=action", &tag, &other()).await;
+        repaired.assert_201(&format!("[{n}] the tag of meta"));
+        assert_eq!(host.run(verb).await, StatusCode::OK, "[{n}]");
+
+        lose_code(dir.path(), repaired.json["sha256"].as_str().expect("sha256"));
+        host.replace(verb, "kind=action", "*", &plain()).await.assert_201(&format!("[{n}] *"));
         assert_eq!(host.run(verb).await, StatusCode::OK, "[{n}]");
     }
 }

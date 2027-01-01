@@ -1117,8 +1117,6 @@ enum GateOrDeploy {
     Invoke(InvokeError),
     /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
     CountFailed(String),
-    /// The stored code `If-Match` is compared with could not be read.
-    CodeRead(std::io::Error),
 }
 
 /// ADR-0108 D11: the per-verb critical section. One lock per canonical
@@ -1367,17 +1365,6 @@ fn component_code(
 /// The code validator `GET …/code` returns by default.
 fn current_code_etag(exec: &dyn crate::executors::Executor, route: &str) -> std::io::Result<Option<String>> {
     Ok(default_code(exec, route)?.map(|(_, sha, _)| format!("\"{sha}\"")))
-}
-
-/// [`deployment_tag`] of `vi`, which `route` resolves to; `None` also when its code is lost, so only `*` admits a
-/// replacement.
-fn stored_deployment_tag(
-    exec: &dyn crate::executors::Executor,
-    route: &str,
-    vi: &crate::registry::VerbInfo,
-) -> std::io::Result<Option<String>> {
-    let Some(tag) = deployment_tag(vi) else { return Ok(None) };
-    Ok(current_code_etag(exec, route)?.map(|_| tag))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -2041,15 +2028,12 @@ async fn upload_module_inner(
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
         }
-        // ADR-0108 D15: only the registration at the exact key counts, so `If-Match` never creates. `*` reads no code.
+        // ADR-0108 D15: only the registration at the exact key counts, so `If-Match` never creates. The tag names the
+        // code by its hash, so a deploy can repair lost code under it.
         if let Some(im) = &if_match {
             let admitted = match exec.verb_registration_at(&verb).and_then(|_| exec.verb_info(&verb)) {
                 None => false,
-                Some(_) if im.trim() == "*" => true,
-                Some(vi) => {
-                    let current = stored_deployment_tag(&*exec, &verb, &vi).map_err(GateOrDeploy::CodeRead)?;
-                    if_match_admits(im, current.as_deref())
-                }
+                Some(vi) => if_match_admits(im, deployment_tag(&vi).as_deref()),
             };
             if !admitted {
                 return Err(GateOrDeploy::Gate {
@@ -2168,7 +2152,6 @@ async fn upload_module_inner(
         Err(GateOrDeploy::CountFailed(d)) => {
             store_error_problem("count the owner's verbs", &d, Retry::Invited, &p.verb)
         }
-        Err(GateOrDeploy::CodeRead(e)) => read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, &p.verb),
         Err(GateOrDeploy::Deploy(e)) => deploy_refusal(e, &p.verb, "persist the module", parameter),
     }
 }
@@ -3571,7 +3554,6 @@ fn property_op_locked(
             }
             match state.exec.verb_info(route) {
                 // One body for every reader allowed to read it (ADR-0206).
-                // The tag needs no code read: a deploy that sends it over lost code is refused by the comparison.
                 Some(info) => json_response(StatusCode::OK, verb_meta_json(&info, deployment_tag(&info))),
                 None => absent("verb not found"),
             }

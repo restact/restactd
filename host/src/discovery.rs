@@ -121,8 +121,7 @@ pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo, deployment_tag: Opt
 }
 
 /// The deployment tag (ADR-0108 D15): a quoted sha256 over the code tag and the descriptor without the data
-/// properties, both from one snapshot. `None` for a native, which no deploy replaces. The caller answers for the
-/// code still being stored.
+/// properties, both from one snapshot. `None` for a native, which no deploy replaces.
 pub(crate) fn deployment_tag(vi: &crate::registry::VerbInfo) -> Option<String> {
     if vi.source_media_type == crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE {
         return None;
