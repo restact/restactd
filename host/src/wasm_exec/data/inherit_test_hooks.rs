@@ -23,6 +23,9 @@ pub(crate) enum Point {
     /// Between the read of an object's row and the read of a `shared` value judged by it (`name` is empty where
     /// a call loads both).
     BetweenRowAndShared,
+    /// In a read of several names, after the bound object's own steps and before the names they handed on are read
+    /// from the store (`name` is empty).
+    BeforeStoreRead,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;

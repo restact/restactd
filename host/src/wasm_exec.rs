@@ -5525,6 +5525,8 @@ impl HostState {
         } else {
             stored = names.iter().map(String::as_str).collect();
         }
+        #[cfg(test)]
+        data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::BeforeStoreRead, &path, "");
         if !stored.is_empty() {
             let registry = self.ctx.registry.clone();
             let (found, seen) =
