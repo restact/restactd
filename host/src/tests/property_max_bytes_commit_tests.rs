@@ -1,7 +1,7 @@
 //! A limit declared while a call holds a larger value fails the call at its commit (ADR-0238 D7).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -125,4 +125,84 @@ async fn control_the_held_writes_commit_when_nothing_changes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn control_a_write_list_declared_during_a_call_fails_it_at_the_commit() {
     held_writes(Change::WriteList).await;
+}
+
+// ---- the events of the call ----
+
+const KEPT: &str = "said";
+const EPHEMERAL: &str = "typing";
+
+/// A call at the `atomic-invocation` level writes MEMBER, goes on whatever the answer is, and publishes an event of
+/// each kind. `before` is declared before the call and `during` while it runs.
+async fn events_of_a_call(before: Change, during: Change, want: (u16, &str), heard: bool) {
+    for b in backends() {
+        let n = format!("[{}]", b.name);
+        let (fx, _) = fixture(b.store.clone(), Cfg { atomic: true, ..Cfg::default() }).await;
+        deploy_declarer(&fx.exec, &keep(&fx));
+        declare(&fx, "instance", before).await;
+        let (o, gate) = (fx.o(), fx.gate());
+        let mut spec = action_spec(Vec::new());
+        spec.granted_event = true;
+        let set = Arc::new(Mutex::new(None));
+        let (said, topic) = (set.clone(), o.clone());
+        fx.exec.register_native_verb(
+            &format!("{}/{{id}}:say", fx.root),
+            spec,
+            Arc::new(move |ctx: &mut NativeCtx| {
+                let wrote = ctx.set(MEMBER, "abcde").err().map_or_else(|| "ok".to_string(), |e| e.code);
+                ctx.publish(&topic, KEPT, "{}")?;
+                ctx.publish_ephemeral(&topic, EPHEMERAL, "{}")?;
+                *said.lock().expect("answer") = Some(wrote);
+                ctx.get_at(&gate, "x")?;
+                Ok(Vec::new())
+            }),
+        );
+        let bus = fx.exec.event_bus();
+        let mut stream = bus.subscribe_ephemeral(&o);
+
+        let park = fx.fault.park_next_get_attrs(&fx.gate());
+        let call = request(&fx.st, "POST", format!("/act/{o}:say"), String::new(), None);
+        assert!(park.wait_reached(Duration::from_secs(60)), "{n}: the gate read never came");
+        let since = Instant::now();
+        if during != Change::Nothing {
+            declare(&fx, "instance", during).await;
+        }
+        assert_still_parked(since);
+        park.release();
+        let (status, body) = call.join().expect("call");
+        let wrote = set.lock().expect("answer").clone();
+        let refused_at_the_call = before == Change::Limit;
+        let answer = if refused_at_the_call { "object-too-large" } else { "ok" };
+        assert_eq!(wrote.as_deref(), Some(answer), "{n}: the write, and both events were accepted after it");
+        let code = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["restact_code"].as_str().map(String::from));
+        assert_eq!((status.as_u16(), code.as_deref().unwrap_or_default()), want, "{n}: {body}");
+
+        // The last event shows that the stream still hears.
+        bus.publish_ephemeral(&o, "after", "{}", None);
+        let mut live = Vec::new();
+        while let Some(e) = stream.try_recv() {
+            live.push(e.name.clone());
+        }
+        let kept = bus.subscribe(&o, 0).0.iter().filter(|e| e.name == KEPT).count();
+        let want_live: &[&str] = if heard { &[EPHEMERAL, "after"] } else { &["after"] };
+        assert_eq!(live, want_live, "{n}: the ephemeral events heard");
+        assert_eq!(kept, usize::from(heard), "{n}: the kept events");
+        let stored = row(&fx, &o).contains_key(MEMBER);
+        assert_eq!(stored, want.0 == 200 && !refused_at_the_call, "{n}: the value is stored");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_event_of_a_call_refused_at_the_commit_is_heard() {
+    events_of_a_call(Change::Nothing, Change::Limit, (413, "object-too-large"), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_the_events_of_a_call_that_commits_are_heard() {
+    events_of_a_call(Change::Nothing, Change::Nothing, (200, ""), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_goes_on_after_a_refused_write_sends_its_events() {
+    events_of_a_call(Change::Limit, Change::Nothing, (200, ""), true).await;
 }

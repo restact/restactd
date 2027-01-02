@@ -459,6 +459,57 @@ async fn a_removal_passes_where_the_stored_value_is_over_the_limit() {
     clean(wrong);
 }
 
+/// `remove-at-if` where the removed or the compared value is over the limit: a match removes it, and no match leaves
+/// it. The `atomic-invocation` level has no such call.
+#[tokio::test]
+async fn a_conditional_removal_passes_where_the_stored_value_is_over_the_limit() {
+    // (removed name, expected value, compared name, removed)
+    let cases = [
+        (MEMBER, "long-value", None, true),
+        (MEMBER, "other", None, false),
+        (MEMBER, "1", Some("x"), true),
+        (MEMBER, "2", Some("x"), false),
+        ("x", "long-value", Some(MEMBER), true),
+        ("x", "other", Some(MEMBER), false),
+    ];
+    let mut wrong = Vec::new();
+    for b in backends() {
+        let fx = fixture(b.store.clone(), false).await;
+        let (o, p) = (fx.o(), format!("{}/p", fx.root));
+        fx.put(&p, json!({ "x": "1" })).await;
+        declare(&fx, json!([decl(Some(2))])).await;
+        let drop: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+            let a: Value = serde_json::from_slice(ctx.input()).expect("json input");
+            let s = |k: &str| a[k].as_str();
+            let path = s("path").expect("path");
+            let out = ctx.remove_at_if(path, s("name").expect("name"), s("expected"), s("compare"));
+            Ok(out.err().map_or_else(|| "ok".to_string(), |e| e.code).into_bytes())
+        });
+        fx.exec.register_native_verb(&format!("{}/{{id}}:drop", fx.root), action_spec(Vec::new()), drop);
+        for path in [&o, &p] {
+            for (name, expected, compare, removed) in cases {
+                let stored = json!({ "x": "1", MEMBER: "long-value" });
+                store(&fx, path, stored.clone());
+                let body = json!({ "path": path, "name": name, "expected": expected, "compare": compare });
+                let r = req(&fx, "alice", "POST", &format!("/act/{o}:drop"), JSON, &body.to_string()).await;
+                let after = row(&fx, path);
+                let kept = |n: &str| after.get(n) == stored.get(n);
+                let other = if name == "x" { MEMBER } else { "x" };
+                let as_told = if removed { !after.contains_key(name) } else { kept(name) };
+                let want = if removed { "ok" } else { "precondition-failed" };
+                if r.text != want || !as_told || !kept(other) {
+                    let bound = path == &o;
+                    wrong.push(format!(
+                        "[{}] bound={bound} {name} {expected} {compare:?}: {} {}",
+                        b.name, r.status, r.text
+                    ));
+                }
+            }
+        }
+    }
+    clean(wrong);
+}
+
 #[tokio::test]
 async fn a_binary_value_is_not_limited() {
     for b in backends() {
