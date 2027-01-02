@@ -42,6 +42,11 @@ and `404` if they cannot. On an object somebody else owns, that anchor owner
 names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
 the object's owner, so add your own `sub:` to the lists you want to stay in.
 
+A `$policy` with `"inherit": true` (needs `RESTACT_POLICY_INHERITANCE`) may also say who creates below it with
+`create` (feature `object-create-policy`; without it `write` decides, and with it `create` alone does) and may
+name `creator` (feature `creator-matcher`) in `write`/`delete`, the owner of the object changed. A refused
+creation is `404` to a non-reader, else `403`. The rules are in `restact-auth-tokens`.
+
 `prop:<name>` (feature `prop-matchers`) admits whom the object's `<name>` property names: one name, or each text element
 of a list. Whoever may write the property decides who gets in. No verb changes a list that the object's own `$policy`
 names (`403` `forbidden`); change it with a `PUT`.

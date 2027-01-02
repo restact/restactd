@@ -367,7 +367,7 @@ fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
 fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
         return Err(format!(
-            "'$policy' has an unknown member '{m}'; the members are read, list, write, delete, publish and inherit"
+            "'$policy' has an unknown member '{m}'; the members are read, list, write, delete, create, publish and inherit"
         ));
     }
     // Ahead of the record parse, so the refusal names the list and the entry rather than the policy's shape.
@@ -386,13 +386,19 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
     if v.get("read").is_none() {
         return Err("'$policy' must name 'read', the list of who may read".to_string());
     }
+    let folder = rec.inherit == store::Inherit::Folder;
     for (name, list) in [("read", &rec.read), ("write", &rec.write), ("delete", &rec.delete)] {
-        if let Some(fault) = v.get(name).and_then(|_| list_fault(list, name == "read")) {
+        if let Some(fault) = v.get(name).and_then(|_| list_fault(name, list, folder)) {
             return Err(format!("'$policy' list '{name}' {fault}"));
         }
     }
-    if let Some(fault) = rec.list.as_deref().and_then(list_only_fault) {
-        return Err(format!("'$policy' list 'list' {fault}"));
+    if rec.create.is_some() && !folder {
+        return Err("'$policy' list 'create' needs \"inherit\": true; without it the list decides nothing".to_string());
+    }
+    for (name, list) in [("list", &rec.list), ("create", &rec.create)] {
+        if let Some(fault) = list.as_deref().and_then(|list| exact_list_fault(name, list, folder)) {
+            return Err(format!("'$policy' list '{name}' {fault}"));
+        }
     }
     // A marker the host does not apply would tell its writer that the folder's rule protects what is below.
     if rec.inherit == store::Inherit::Folder && !folder_rules {
@@ -411,7 +417,17 @@ pub(crate) fn secret_policy(v: &serde_json::Value) -> Result<String, &'static st
                           each an array of 1 to 64 known subject matchers";
     for (name, member) in v.as_object().ok_or(DETAIL)? {
         match name.as_str() {
-            "read" | "write" | "delete" => {}
+            "read" | "write" | "delete" => {
+                let mut words = member.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+                if words.any(crate::policy::is_creator_word) {
+                    return Err(match name.as_str() {
+                        "read" => "'$policy' of a secret: 'read' does not take 'creator'; use 'owner'",
+                        "write" => "'$policy' of a secret: 'write' does not take 'creator'; use 'owner'",
+                        _ => "'$policy' of a secret: 'delete' does not take 'creator'; use 'owner'",
+                    });
+                }
+            }
+            "create" => return Err("'$policy' of a secret takes no 'create': it governs nothing below it"),
             "inherit" if *member == serde_json::Value::Bool(false) => {}
             "inherit" => {
                 return Err("'$policy' of a secret takes 'inherit' only as false: it governs nothing below it")
@@ -450,13 +466,14 @@ pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {
 /// The first member of a `$policy` object whose value has the wrong JSON type.
 fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
-    let list = ["read", "list", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
+    let list =
+        ["read", "list", "write", "delete", "create"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
     let inherit = |x: &serde_json::Value| <store::Inherit as serde::Deserialize>::deserialize(x).is_err();
     list.or_else(|| v.get("inherit").is_some_and(inherit).then_some("inherit"))
 }
 
-/// What is wrong with a list a `$policy` sends. Only the `read` list may hold `inherited` (ADR-0062).
-fn list_fault(list: &[String], read: bool) -> Option<String> {
+/// What is wrong with the list `name` that a `$policy` sends. Only the `read` list may hold `inherited` (ADR-0062).
+fn list_fault(name: &str, list: &[String], folder: bool) -> Option<String> {
     if list.is_empty() {
         return Some("is empty; [\"owner\"] admits nobody else".to_string());
     }
@@ -467,7 +484,10 @@ fn list_fault(list: &[String], read: bool) -> Option<String> {
         if word.len() > MAX_MATCHER_LEN {
             Some(format!("holds a matcher of {} bytes; the limit is {MAX_MATCHER_LEN}", word.len()))
         } else if word.trim() == "inherited" {
-            (!read).then(|| "holds 'inherited', which only 'read' may hold".to_string())
+            (name != "read").then(|| "holds 'inherited', which only 'read' may hold".to_string())
+        } else if crate::policy::is_creator_word(word) {
+            (!(folder && matches!(name, "write" | "delete")))
+                .then(|| "does not take 'creator'; use 'owner'".to_string())
         } else if !Subject::accepted_in_list(word) {
             Some(
                 "holds an unrecognized subject matcher, or one without its name \
@@ -480,8 +500,9 @@ fn list_fault(list: &[String], read: bool) -> Option<String> {
     })
 }
 
-/// [`list_fault`] for `list`, which names the two words another list in the host takes and this one does not.
-fn list_only_fault(list: &[String]) -> Option<String> {
+/// [`list_fault`] for an exact list (`list`, `create`), which names the two words another list in the host takes and
+/// these do not.
+fn exact_list_fault(name: &str, list: &[String], folder: bool) -> Option<String> {
     let foreign = |word: &String| {
         if word == "inherited" {
             Some("'inherited'")
@@ -493,7 +514,7 @@ fn list_only_fault(list: &[String]) -> Option<String> {
     };
     match list.iter().find_map(foreign) {
         Some(word) => Some(format!("does not take {word} (use public/owner/sub:/role:/group:/scope:/claim:/prop:)")),
-        None => list_fault(list, false),
+        None => list_fault(name, list, folder),
     }
 }
 

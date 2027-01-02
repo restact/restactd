@@ -535,13 +535,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   nothing. The obligation already sits in four ADRs and `docs/configuration.md`.
 - **(d) Parent must exist, as in WebDAV (RFC 4918 §9.7.1: PUT or MKCOL under a missing parent is
   409).** It would also close H2, but every client that creates leaves first would break. The
-  parent's authority would then be needed to create a child, which needs a `create` policy action
-  (H2 below).
+  parent's authority would then be needed to create a child at every path, and not only below a governing
+  anchor, where ADR-0232 asks for it.
 - **(e) An allowlist of operator-configured creation roots.** It is coarse and was already weighed
   and set aside in ADR-0085.
 - **(f) Admit a writer who owns X's nearest existing ancestor**, even above foreign objects. Left
   out of phase 1 (by a 5–1 board vote) and recorded as a design input to the parent-authority issue
-  (H2), where consent from the owners below can be designed with the `create` action.
+  (H2). It needs a way for the owners below to consent, which a `create` list on the parent is not.
 
 **Q2. Must ancestor dispatch be owned or consented to at dispatch time?**
 - **Consent at creation (D1/D6). Chosen.** No cost per request.
@@ -660,22 +660,21 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   absent ancestor, are not caught when a leaf is created below their anchor. Audit item 3 lists
   them. The runbook removes them with a `subtree: true` reown, or with the plain reown of their
   anchor (D6).
-- **H2, prospective claims and insertion inside a subtree.** Anyone may still create an absent
-  root, or a child under someone else's object (bob creates `ws/1/pages` before alice does), and
-  then hold authority over whatever is created under it later; squatting a predictable name is
-  one case. Closing H2 needs authority from the parent at creation, meaning a `create` policy
-  action and a follow-up ADR. Until then, use ADR-0062 anchors with `governed-creation`, ids that
-  cannot be predicted, and container objects created before their children.
+- **H2, prospective claims and insertion inside a subtree.** Where no governing anchor reaches, anyone may
+  still create an absent root, or a child under someone else's object (bob creates `ws/1/pages` before alice
+  does), and then hold authority over whatever is created under it later; squatting a predictable name is
+  one case. Below a governing anchor, its `create` list, or its `write` list where it has none, says who may
+  do so ([ADR-0232](0232-create-right-below-a-folder.md)). Use ADR-0062 anchors with `governed-creation`,
+  ids that cannot be predicted, and container objects created before their children.
 
-  The parent-authority issue (#389) records the triggers (embedder flows that hit it; the first deployment
-  that needs a non-owner to create beneath another principal's object without the operator; the first reported
-  squat); the `create` policy action and its two consent sources, a `create` grant on the existing ancestor
-  from its owner and a `create` grant on the absent X from the owner of the objects below, which is the only
-  delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases to
-  evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission function (D2) as the
-  point where it plugs in; and, as design inputs, the nearest-ancestor admission (Q1(f)) with Security's
-  conditions, DX's designated-owner creation and a link to a future parent-required hierarchy-mode ADR. Orphan
-  definitions stay in this ADR.
+  #389 records what would reopen the rest (embedder flows that hit it; the first deployment
+  that needs a non-owner to create beneath another principal's object without the operator, where no anchor
+  governs; the first reported squat): a right to create an absent X from the owner of the objects below it,
+  which is the only delegation the invariant permits (neither a `create` nor a `write` grant of an anchor
+  counts as one); the cases to evaluate (workspace-name squatting, an owner-and-agent tree); the
+  creation-admission function (D2) as the point where it plugs in; and, as design inputs, the nearest-ancestor
+  admission (Q1(f)) with Security's conditions, DX's designated-owner creation and a link to a future
+  parent-required hierarchy-mode ADR. Orphan definitions stay in this ADR.
 - **H3, denial by planting.** A foreign object planted under a predictable path blocks creation of
   its ancestor. Planting needs no authentication: action invocation stays open to anonymous callers
   under M3, and a run-as-caller verb's creating write stamps the anonymous owner, so any public

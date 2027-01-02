@@ -2631,7 +2631,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
 /// `check_object_write`'s object-level write
 /// check sat INSIDE `for name in incoming.keys()`, so an ADMITTED write
 /// with N undeclared properties minted N identical `restact.policy` spans
-/// — the decision (`effective.allows_write(principal)`) does not depend on
+/// — the decision (`effective.allows_data_write`) does not depend on
 /// `name` at all. Fixed: exactly one span for the whole PUT, regardless of
 /// how many undeclared properties it carries.
 async fn one_policy_span_per_put_regardless_of_property_count() {

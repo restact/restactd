@@ -834,7 +834,13 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// Who may create below a folder (`$policy.create`).
+#[cfg(test)]
+mod create_permission_tests;
 mod creation_allow_tests;
+/// What a creator may do below a folder (`$policy` matcher `creator`).
+#[cfg(test)]
+mod creator_permission_tests;
 /// Which forms of `$policy.inherit` a write may carry.
 #[cfg(test)]
 mod inherit_form_tests;

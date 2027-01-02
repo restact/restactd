@@ -64,7 +64,7 @@ async fn meta(st: &Arc<AppState>, obj: &str, tok: &str) -> Resp {
 }
 
 /// Every route that defines, replaces or removes the verb `obj:v`, with a label.
-async fn mutate_every_way(st: &Arc<AppState>, obj: &str, tok: &str) -> Vec<(&'static str, Resp)> {
+pub(super) async fn mutate_every_way(st: &Arc<AppState>, obj: &str, tok: &str) -> Vec<(&'static str, Resp)> {
     let u = format!("/act/{obj}:v");
     vec![
         ("POST /act/modules (replace)", deploy(st, obj, tok).await),

@@ -1,6 +1,6 @@
 # Access control
 
-This page says how restactd decides who may do what, and shows three things people often set up: sharing with one person, sharing with a group, and blocking a sender. [Identity and authority](identity-and-authority.md) covers the other half: whose permissions a verb uses while it runs.
+This page says how restactd decides who may do what, and shows four things people often set up: sharing with one person, sharing with a group, blocking a sender, and running a forum. [Identity and authority](identity-and-authority.md) covers the other half: whose permissions a verb uses while it runs.
 
 ## The model in short
 
@@ -21,6 +21,7 @@ On a server without authentication every caller is `anonymous`, and so is the ow
 | `group:<g>`, `role:<r>`, `scope:<s>`, `claim:<k>=<v>` | whoever has it in their token |
 | `prop:<name>` | the people named in that property of the object: one name, or a list of names |
 | `inherited` | whoever a folder above lets read it ([only in an object's `read` list](identity-and-authority.md#share-what-is-below-a-folder)) |
+| `creator` | the owner of the object that is written or deleted ([only in `write` and `delete` of a governing folder](identity-and-authority.md#who-may-create-below-a-folder)) |
 | `readers:<path>` | whoever may read that object (verb policies only) |
 
 A list is exact. `"read": ["sub:bob"]` lets Bob in and leaves the owner out, so name `owner` too. An empty list, an unknown word or a policy without `read` is refused with `400`, and nothing is stored.
@@ -31,6 +32,7 @@ A list is exact. `"read": ["sub:bob"]` lets Bob in and leaves the owner out, so 
 |---|---|---|
 | Read an object | `read` in its `$policy` | the owner |
 | Find it in a listing | `list` in its `$policy` | whoever may read it |
+| Create an object below a governing folder | `create` in the folder's `$policy`, or its `write` where it has none | the folder's owner |
 | Change it | `write` | the owner |
 | Delete it | `delete` | the owner |
 | Publish to its topic | `publish` | the owner, and code the owner wrote |
@@ -202,6 +204,30 @@ Bob's next message is answered `422`, and nothing is stored. Three things to kee
 - Keep `post` as the owner of the verb. Another owner's verb sees other names, and the stored blocks would match nobody.
 
 The verb uses `setAtIf` with `null` so that a sender can't overwrite a message that is already there. That needs a server that advertises `object-cas`. A person with a second account can still write to Ann from it.
+
+### Run a forum
+
+A board is a folder. Members add posts and edit their own, moderators edit and remove any post, and only moderators and the owner of the board change the board. This needs `RESTACT_POLICY_INHERITANCE=1`, and tokens that carry the roles `member` and `moderator`. The owner of the board stores one policy:
+
+```json
+{"$policy":{"inherit":true,
+  "read":["role:member"],
+  "create":["role:member"],
+  "write":["owner","role:moderator","creator"],
+  "delete":["owner","role:moderator","creator"]}}
+```
+
+| | member | author of the post | moderator | owner of the board |
+|---|---|---|---|---|
+| add a post | yes | yes | if also a member | if also a member |
+| change or remove the post | no | yes | yes | yes |
+| change the board | no | no | yes | yes |
+| set a `$policy` on the board or a post | no | no | no | yes |
+
+- [`create` and `creator`](identity-and-authority.md#who-may-create-below-a-folder) have their rules on the identity page.
+- `read` names members alone, so add `role:moderator` and `owner` to it if they are not members.
+- Whoever moderates posts may also change the board. Keep what moderators must not change in an object beside the board.
+- Put replies beside posts, not below them. When somebody's reply lies below a deleted post, the post cannot be made again (`409`).
 
 ## What is left out
 

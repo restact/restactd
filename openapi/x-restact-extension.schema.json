@@ -97,6 +97,8 @@
         "object-policy-inheritance",
         "object-read-inheritance",
         "object-list-policy",
+        "object-create-policy",
+        "creator-matcher",
         "policy-deny-rules",
         "property-inheritance",
         "caller-identity",
@@ -229,7 +231,7 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "subjectMatcher": {
-      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`, or `prop:<name>` (per-instance, ADR-0042: a subject named by THIS object's `<name>` property value, which is one name or a list of names; valid only in per-property ACLs and object `$policy`, rejected in verb policy). Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032). The `read` list of an object `$policy` can also hold `inherited` (ADR-0062), which no list described by this schema accepts.",
+      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`, or `prop:<name>` (per-instance, ADR-0042: a subject named by THIS object's `<name>` property value, which is one name or a list of names; valid only in per-property ACLs and object `$policy`, rejected in verb policy). Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032). The `read` list of an object `$policy` can also hold `inherited` (ADR-0062), and the `write` and `delete` lists of a `$policy` with `inherit: true` can hold `creator` (ADR-0232); no list described by this schema accepts either.",
       "type": "string",
       "pattern": "^(public|owner|(sub|role|group|scope):.+|prop:[a-zA-Z][a-zA-Z0-9_-]*|claim:[^=]+=.*)$"
     },
