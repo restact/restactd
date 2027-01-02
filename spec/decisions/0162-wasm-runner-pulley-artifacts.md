@@ -333,7 +333,7 @@ publishes them, re-measured whenever the pair's sha256s change:
 - a workerd RUN at 32 MiB inner memory with a 12 MiB input and a 1 MiB component
 
 The compiler's linear-memory peaks equal native Wasmtime's on workerd at all 66 points compared, and on
-Node 22 lie between 0.8 MiB below and 6.8 MiB above them, at 15 points. Peak isolate memory on
+Node 22 are at most 7 MiB above them, at 15 points. Peak isolate memory on
 Cloudflare's own platform can only be measured there; where it comes from elsewhere, the reference
 says so.
 
