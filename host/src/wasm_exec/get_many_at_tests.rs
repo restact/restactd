@@ -2101,6 +2101,28 @@ fn a_written_shared_name_that_became_own_answers_with_its_neighbour(stores: Stor
     });
 }
 
+/// The same where the name is redeclared before the read begins.
+fn a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&[]), |ctx, exec, root, own| {
+        let route = format!("{root}/{{id}}:s");
+        redeclare(exec, &route, vec![shared("s")]);
+        ctx.set("mine", "w")?;
+        ctx.set("s", "kept")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        redeclare(exec, &route, vec![prop("s", PropScope::Instance, false, Subject::Public, None)]);
+        let (store, at) = (exec.ctx.store.clone(), own.to_string());
+        let fired = arm_once(Point::AskAncestor, root, move || {
+            store.put_attrs(&at, &theirs(&["a", "s"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "mine", "p", "s"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the read");
+        assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a", "s"]);
+        Ok(())
+    });
+}
+
 /// A name that was `shared` when the read began is the object's own, and the object stored, before the store is
 /// read: it and its neighbour answer from one version.
 fn a_shared_name_that_became_own_answers_with_its_neighbour(stores: Stores) {
@@ -2280,6 +2302,9 @@ local! {
         shown_values_over_the_bound_end_the_call_beside_a_written_name_mem, shown_values_over_the_bound_end_the_call_beside_a_written_name_fs;
     a_written_shared_name_that_became_own_answers_with_its_neighbour =>
         a_written_shared_name_that_became_own_answers_with_its_neighbour_mem, a_written_shared_name_that_became_own_answers_with_its_neighbour_fs;
+    a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour =>
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour_mem,
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour_fs;
     a_shared_name_that_became_own_answers_with_its_neighbour =>
         a_shared_name_that_became_own_answers_with_its_neighbour_mem, a_shared_name_that_became_own_answers_with_its_neighbour_fs;
     a_name_redeclared_twice_answers_with_its_neighbour =>
@@ -2515,6 +2540,12 @@ mod pg {
     fn pg_sf_get_many_at_a_written_shared_name_that_became_own_answers_with_its_neighbour() {
         let Some(store) = pg_stores() else { return };
         a_written_shared_name_that_became_own_answers_with_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour() {
+        let Some(store) = pg_stores() else { return };
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour(&store);
     }
 
     #[test]
