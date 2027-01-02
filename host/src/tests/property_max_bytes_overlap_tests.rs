@@ -46,7 +46,9 @@ async fn a_change_of_only(member: &str, kept: Value, other: Value) {
         w.refused(&w.props(LO, &lo, vec![with(&n, member, &other)]).await, "only the member changes");
         w.refused(&w.props(LO, &lo, vec![json!({"name": n})]).await, "only the member goes");
         let r = w.get(LO, &format!("/act/{lo}/props")).await;
-        assert_eq!(r.json.to_string().matches(&kept.to_string()).count(), 1, "[{}] unchanged: {}", w.ctx, r.text);
+        let entries = r.json["dataProperties"].as_array().expect("dataProperties");
+        assert_eq!(entries.len(), 1, "[{}] one entry: {}", w.ctx, r.text);
+        assert_eq!(entries[0][member], kept, "[{}] unchanged: {}", w.ctx, r.text);
     }
 }
 
