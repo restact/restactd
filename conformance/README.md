@@ -94,7 +94,9 @@ Both formats use the same exit codes and stderr. Only the table supports
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
   deterministically on every call ([ADR-0029](https://github.com/restact/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
-  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
+  on mismatch); a new object path or verb route that holds a control, format or blank character, or a space at the
+  edge of a segment, is `400 invalid-input` and creates nothing, while a Persian word with U+200C is accepted
+  (`CORE/ADDR-07`); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result

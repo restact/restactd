@@ -2704,9 +2704,9 @@ fn gone_update() -> InvokeError {
 /// the commit's creation of an object, when a buffered removal names a reserved (`$`/`@`) property, or
 /// when the store failed while committing (a reload, a write or a lock that could not be taken:
 /// `Unavailable`). A refusal discards the invocation's writes and the caller receives it, a
-/// refusal by the object itself too (its `$policy`, a member list it names, the size caps, the path depth, governed
-/// creation), which [`refused_at_commit`] words. All of them but the store's own object count are decided before the
-/// first write. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
+/// refusal by the object itself too (its `$policy`, a member list it names, the size caps, the path depth, the rule on
+/// hidden characters in a new path, governed creation), which [`refused_at_commit`] words. All of them but the store's
+/// own object count are decided before the first write. A stored object whose governing policy cannot be resolved fails with `Unavailable`.
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2897,7 +2897,7 @@ fn ask_commit(
         if incoming.is_empty() && !removed.iter().any(|n| row.contains_key(*n)) {
             return Ok(true);
         }
-        if row.is_empty() && past_new_object_depth(writes.path) {
+        if row.is_empty() && new_object_path_refusal(writes.path).is_some() {
             return Ok(false);
         }
         atomic_write_rules(ctx, writes.path, row, (&incoming, &removed), &names, writes.values, principal)?;
@@ -3188,10 +3188,11 @@ fn refused_at_commit(refusal: InvokeError) -> InvokeError {
             "a write this call held would take an object past its size limits; none of the writes it still held were stored"
                 .into(),
         ),
-        // A verb's too-deep write is the code alone at the call, never the data plane's `400`.
+        // A verb's write at a path that takes no new object is the code alone at the call, never the data plane's `400`.
         InvokeError::BadRequest(_) => InvokeError::Refused {
             code: "invalid-input".into(),
-            detail: "a write this call held would create an object too deep; none of the writes it still held were stored"
+            detail: "a write this call held would create an object whose path is too deep, holds a hidden character or \
+                     has a segment that starts or ends with a space; none of the writes it still held were stored"
                 .into(),
         },
         other => other,
@@ -3199,7 +3200,7 @@ fn refused_at_commit(refusal: InvokeError) -> InvokeError {
 }
 
 /// Whether `refusal` is for a stored object, `row`, that the caller may not read: [`unseen_answer`] then answers in
-/// its place. `creates`: the held writes would create the object, so they meet the depth limit first. A removal or an
+/// its place. `creates`: the held writes would create the object, so they meet the rules of a new path first. A removal or an
 /// update has one answer with nothing stored.
 fn refused_unseen(
     ctx: &ExecCtx,
@@ -3211,8 +3212,8 @@ fn refused_unseen(
 ) -> bool {
     let asked_again = match refusal {
         InvokeError::Forbidden(_) => true,
-        InvokeError::NotFound => !creates || data::depth_answers_first(path, row, principal, false),
-        InvokeError::Unavailable(_) => creates && data::depth_answers_first(path, row, principal, true),
+        InvokeError::NotFound => !creates || data::path_answers_first(path, row, principal, false),
+        InvokeError::Unavailable(_) => creates && data::path_answers_first(path, row, principal, true),
         _ => false,
     };
     asked_again && !row.is_empty() && !ctx.write_policy(path, row, principal).allows_read(principal)
@@ -3246,8 +3247,8 @@ fn unseen_answer(
 
 /// Why an object refuses a buffered instance write at the commit.
 enum GateClosed {
-    /// It would create the object too deep.
-    Depth,
+    /// It would create the object at a path that takes no new one; holds the refusal's text.
+    Path(String),
     /// Governed-tree admission refused it.
     Admission(InvokeError),
     /// The object's `$policy.write` does not admit the caller.
@@ -3262,8 +3263,8 @@ fn decide_instance_gates(
     principal: &Principal,
 ) -> std::result::Result<std::result::Result<CreationGate, GateClosed>, InvokeError> {
     // Refused at the call, so only an object deleted since the call gets here.
-    if fresh.is_empty() && past_new_object_depth(path) {
-        return Ok(Err(GateClosed::Depth));
+    if let Some(detail) = fresh.is_empty().then(|| new_object_path_refusal(path)).flatten() {
+        return Ok(Err(GateClosed::Path(detail)));
     }
     // Governed-tree creation admission (ADR-0062 rule 5, extended by
     // ADR-0085): if this bound `set` is creating the object under a
@@ -3316,15 +3317,14 @@ fn instance_gates(
     };
     let created = fresh.is_empty();
     let refusal = match closed {
-        GateClosed::Depth => {
+        GateClosed::Path(detail) => {
             let object_path_esc = crate::egress::escape_field(&d.object_path);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "warning: dropped bound object.set create of '{}' ({})",
-                object_path_esc,
-                new_object_depth_detail()
+                "warning: dropped bound object.set create of '{}' ({detail})",
+                object_path_esc
             );
-            InvokeError::BadRequest(new_object_depth_detail())
+            InvokeError::BadRequest(detail)
         }
         GateClosed::Admission(refusal) => {
             // ADR-0100 D10: `d.object_path` is the CALLER's written
@@ -3963,16 +3963,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             );
             if let Some(op) = p.object_path {
                 // Refused at the call, so only an object deleted since the call gets here.
-                if created && past_new_object_depth(op) {
+                if let Some(detail) = created.then(|| new_object_path_refusal(op)).flatten() {
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED (creating '{}': {})",
-                        key_esc,
-                        new_object_depth_detail()
+                        "warning: atomic-invocation commit DISCARDED (creating '{}': {detail})",
+                        key_esc
                     );
-                    let e = InvokeError::BadRequest(new_object_depth_detail());
-                    refused.get_or_insert((refused_at_commit(e), None));
+                    refused.get_or_insert((refused_at_commit(InvokeError::BadRequest(detail)), None));
                     continue;
                 }
                 // Creation-admission for a governed tree (ADR-0062 rule 5, extended

@@ -417,11 +417,19 @@ async fn cr_a_committed_foreign_write_stays() {
     none(&bad);
 }
 
+/// Where a pair's object is stored. All but `Plain` take no new object.
+#[derive(Clone, Copy)]
+enum Path {
+    Plain,
+    Deep,
+    Hidden,
+}
+
 /// One held write, and the row another request leaves at its path while the call is open: one the caller may not
 /// read, or none.
 struct Pair {
     label: &'static str,
-    deep: bool,
+    path: Path,
     /// The row before the call, its `$owner` and `$policy` included.
     seed: Value,
     hidden: Value,
@@ -438,13 +446,33 @@ fn row_of(v: &Value) -> Attrs {
     v.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// A set at a path that takes no new object. The row is hidden by its own `policy`, or has no owner and is hidden by
+/// what the `folder`'s policy becomes.
+fn refused_path(path: Path, label: &'static str, policy: Option<&str>, folder: Option<&'static str>) -> Pair {
+    let row = |policy: Option<&str>| match policy {
+        Some(p) => json!({"$owner":"alice","$policy":p,"k":"old"}),
+        None => json!({"k":"old"}),
+    };
+    Pair {
+        label,
+        path,
+        seed: row(policy.map(|_| OPEN)),
+        hidden: row(policy),
+        folder: folder.map(|f| (ANCHOR_OPEN, f)),
+        bound: "set k new",
+        foreign: "setat @ k new",
+        status: 422,
+        code: "invalid-input",
+    }
+}
+
 fn pairs() -> Vec<Pair> {
     let keeper = |policy: &str| json!({"$owner":"alice","$policy":policy,"keeper":"bob"});
     let plain = |policy: &str| json!({"$owner":"alice","$policy":policy,"k":"old"});
     vec![
         Pair {
             label: "a property's own list",
-            deep: false,
+            path: Path::Plain,
             seed: keeper(OPEN),
             hidden: keeper(OWNER_ONLY),
             folder: None,
@@ -455,7 +483,7 @@ fn pairs() -> Vec<Pair> {
         },
         Pair {
             label: "an update",
-            deep: false,
+            path: Path::Plain,
             seed: plain(OPEN),
             hidden: plain(OWNER_ONLY),
             folder: None,
@@ -466,7 +494,7 @@ fn pairs() -> Vec<Pair> {
         },
         Pair {
             label: "an update of a row with no owner",
-            deep: false,
+            path: Path::Plain,
             seed: json!({"k":"old"}),
             hidden: json!({"k":"old"}),
             folder: Some((ANCHOR_OPEN, ANCHOR_OWNER_ONLY)),
@@ -475,39 +503,12 @@ fn pairs() -> Vec<Pair> {
             status: 409,
             code: "conflict",
         },
-        Pair {
-            label: "past the depth limit, the folder's policy cannot be read",
-            deep: true,
-            seed: json!({"k":"old"}),
-            hidden: json!({"k":"old"}),
-            folder: Some((ANCHOR_OPEN, "{")),
-            bound: "set k new",
-            foreign: "setat @ k new",
-            status: 422,
-            code: "invalid-input",
-        },
-        Pair {
-            label: "past the depth limit",
-            deep: true,
-            seed: plain(OPEN),
-            hidden: plain(OWNER_ONLY),
-            folder: None,
-            bound: "set k new",
-            foreign: "setat @ k new",
-            status: 422,
-            code: "invalid-input",
-        },
-        Pair {
-            label: "past the depth limit, a row with no owner",
-            deep: true,
-            seed: json!({"k":"old"}),
-            hidden: json!({"k":"old"}),
-            folder: Some((ANCHOR_OPEN, ANCHOR_OWNER_ONLY)),
-            bound: "set k new",
-            foreign: "setat @ k new",
-            status: 422,
-            code: "invalid-input",
-        },
+        refused_path(Path::Deep, "past the depth limit, the folder's policy cannot be read", None, Some("{")),
+        refused_path(Path::Deep, "past the depth limit", Some(OWNER_ONLY), None),
+        refused_path(Path::Deep, "past the depth limit, a row with no owner", None, Some(ANCHOR_OWNER_ONLY)),
+        refused_path(Path::Hidden, "a hidden character, the folder's policy cannot be read", None, Some("{")),
+        refused_path(Path::Hidden, "a hidden character", Some(OWNER_ONLY), None),
+        refused_path(Path::Hidden, "a hidden character, a row with no owner", None, Some(ANCHOR_OWNER_ONLY)),
     ]
 }
 
@@ -518,8 +519,12 @@ async fn answer_of(b: &Arc<dyn Store>, atomic: bool, foreign: bool, c: &Pair, af
         fx.seed(&fx.root, json!({}), before);
     }
     fx.seed(&fx.p("home"), json!({"k":"0"}), OPEN);
-    let x = if c.deep { fx.p(&["d"; 32].join("/")) } else { fx.p("x") };
-    if c.deep {
+    let x = match c.path {
+        Path::Plain => fx.p("x"),
+        Path::Deep => fx.p(&["d"; 32].join("/")),
+        Path::Hidden => fx.p("x\u{200b}"),
+    };
+    if matches!(c.path, Path::Deep) {
         fx.run_below(x.rsplit_once('/').expect("a folder").0);
     }
     fx.st.store.put_attrs(&x, &row_of(&c.seed)).expect("seed");
@@ -534,7 +539,7 @@ async fn answer_of(b: &Arc<dyn Store>, atomic: bool, foreign: bool, c: &Pair, af
             None => store.delete_attrs(&p).map(|_| ()).expect("delete"),
         }
     });
-    let on = if foreign { fx.p("home") } else { x.clone() };
+    let on = if foreign { fx.p("home") } else { x.replace('\u{200b}', "%E2%80%8B") };
     let ops = format!("{}\nmid", if foreign { c.foreign } else { c.bound }.replace('@', &x));
     let key = format!("\"pair-{}\"", fx.root);
     let headers = [("Idempotency-Key", key.as_str())];

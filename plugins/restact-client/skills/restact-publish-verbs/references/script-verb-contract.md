@@ -78,7 +78,7 @@ declared in `request_headers`. An accessor's `request_query` also decides which 
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments, or at a path that holds a control, format or blank character or a segment with a space at its edge. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
@@ -182,7 +182,8 @@ scales to dozens of verbs sharing one helper file).
   HTTP verbs commit them at the call). The rule is checked again when the held writes commit, so a change made by another
   call can still end this one with the same refusal and none of them stored. A verb that composed the refused one may catch its error and go on. The object's own policy, a failed
   `setAtIf`, `updateAtIf`, `removeAtIf` and other refusals stay catchable.
-- A write still held that the object itself refuses at the commit (its policy, a size cap, governed creation, path depth)
+- A write still held that the object itself refuses at the commit (its policy, a size cap, governed creation, a path
+  that is too deep, holds a hidden character or has a segment that starts or ends with a space)
   ends the call with the code the same write gets when it is made, and none of the held writes are stored.
 - Where the writes are held (`atomic-invocation`, HTTP verbs), `publish` and `publishEphemeral` are too: the events go out
   after the commit, in call order, and a call that fails sends none. Elsewhere an event goes out at the call.

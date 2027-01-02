@@ -18,8 +18,8 @@ const CHECKS: [&str; 21] = [
     "storage_over_cap",
     "no_subject_refusal",
     "NO_SUBJECT_REFUSAL",
-    "refuse_new_object_depth",
-    "past_new_object_depth",
+    "refuse_new_object_path",
+    "new_object_path_refusal",
     "check_creation_gate",
     "creation_gate_anchor",
     "creation_gate_at_call",
@@ -32,9 +32,11 @@ const CHECKS: [&str; 21] = [
 ];
 
 /// (file under host/src, check, calls).
-const PINNED: [(&str, &str, usize); 28] = [
+const PINNED: [(&str, &str, usize); 29] = [
     // A startup seed is sized when it is planned, before there is an executor.
     ("seed.rs", "check_object_size_stamped", 1),
+    // The plan refuses a hidden character before any entry is written, with the text a write gets.
+    ("write_rules.rs", "new_object_path_refusal", 1),
     // Commit rechecks, under the locks, of writes already admitted at the call; and the shared scope, which
     // creates no object.
     ("wasm_exec.rs", "NO_SUBJECT_REFUSAL", 1),
@@ -43,7 +45,7 @@ const PINNED: [(&str, &str, usize); 28] = [
     ("wasm_exec.rs", "check_object_size_with", 1),
     ("wasm_exec.rs", "no_subject_refusal", 1),
     // The third is a read asking whether the commit would take the call's writes.
-    ("wasm_exec.rs", "past_new_object_depth", 3),
+    ("wasm_exec.rs", "new_object_path_refusal", 3),
     ("wasm_exec.rs", "creation_gate_anchor", 2),
     ("wasm_exec.rs", "connector_birth_refusal", 2),
     // The same rechecks, a held `set-at` of a stored row, and a held removal, which creates nothing.
@@ -57,8 +59,8 @@ const PINNED: [(&str, &str, usize); 28] = [
     ("wasm_exec/data.rs", "check_object_size_stamped", 1),
     ("wasm_exec/data.rs", "check_object_size_with", 1),
     ("wasm_exec/data.rs", "storage_over_cap", 1),
-    // One in `depth_answers_first`, which the refusal of a hidden row asks.
-    ("wasm_exec/data.rs", "past_new_object_depth", 2),
+    // One in `path_answers_first`, which the refusal of a hidden row asks.
+    ("wasm_exec/data.rs", "new_object_path_refusal", 3),
     ("wasm_exec/data.rs", "creation_gate_at_call", 2),
     ("wasm_exec/data.rs", "connector_birth_check", 1),
     // A permission query, which writes nothing, and the wrapper of the bound `set`.
@@ -74,8 +76,8 @@ const PINNED: [(&str, &str, usize); 28] = [
     ("wasm_exec/data.rs", "connector_birth_refusal", 2),
     // Reads, changes and deletes of a stored secret.
     ("wasm_exec/data/secret_records.rs", "require_resolved", 6),
-    // The wrapper `refuse_new_object_depth`.
-    ("wasm_exec/types.rs", "past_new_object_depth", 1),
+    // The wrapper `refuse_new_object_path`.
+    ("wasm_exec/types.rs", "new_object_path_refusal", 1),
 ];
 
 const LIST: &str = "wasm_exec/creation.rs";

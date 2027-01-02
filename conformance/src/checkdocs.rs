@@ -274,6 +274,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
     "CORE/ADDR-06" Core "Grammar";
+    "CORE/ADDR-07" Core "Grammar";
     "CORE/CALLS-SCHEME-01" Core "Grammar";
     "CORE/PATH-UTF8-01" Core "Grammar";
     "CORE/PATH-UTF8-02" Core "Grammar";

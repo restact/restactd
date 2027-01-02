@@ -28,8 +28,8 @@ operation that never settled.
   U+0000: any string or member name in a property value, a property name, an object path, a route,
   an upload parameter, any string or member name of a JSON request body the host acts on, and a
   credential snapshot a grant records. HTTP: `400 invalid-input`; verb tier: `invalid-input`.
-  Refused before any side effect; the detail names the rule and never echoes the value. Other
-  control characters are not affected.
+  Refused before any side effect; the detail names the rule and never echoes the value. This rule
+  covers no other control character; ADR-0234 refuses them in a new path.
 - **D2 — Choke points.** `normalize_value` (values; ADR-0136 D2 gains a string rule);
   `strict_json::from_slice` (request bodies; its duplicate-member pre-check is unchanged); a
   router-wide URL-path guard (`%00`); `is_addressable_object_path`; the upload query; the verb-tier

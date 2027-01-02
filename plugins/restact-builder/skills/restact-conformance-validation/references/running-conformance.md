@@ -118,7 +118,9 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`
   bound-verb patterns, literal-entity-overrides-wildcard determinism, unbound `/:verb`; the
-  function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
+  function/action method taxonomy (`405` on mismatch); a new object path or verb route with a control,
+  format or blank character, or a space at the edge of a segment, is `400 invalid-input` and creates
+  nothing (`CORE/ADDR-07`); RFC 9457 Problem Details shape; the
   required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
