@@ -1783,8 +1783,10 @@ fn a_redeclared_name_and_its_neighbour_give_one_version(stores: Stores) {
     r.public(&bound, &[]);
     let ran = Arc::new(AtomicBool::new(false));
     let (done, writer, exec, t, route) =
-        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), x, format!("{}:decl", r.root));
+        (ran.clone(), r.exec.ctx.store.clone(), Arc::downgrade(&r.exec), x, format!("{}:decl", r.root));
     r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+        // Weak: a handler that held its own executor would keep the store's connections for good.
+        let exec = exec.upgrade().expect("executor");
         ctx.set_at(&t, "mine", "w")?;
         assert_eq!(ctx.get_at(&t, "a")?.as_deref(), Some("v1"));
         redeclare(&exec, &route, a_and_b(true));
@@ -1816,12 +1818,13 @@ fn a_redeclared_name_of_a_created_object_answers_like_its_neighbour(stores: Stor
     let own = format!("{}/new", r.root);
     let ran = Arc::new(AtomicBool::new(false));
     let (done, writer, exec, route, root) =
-        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), format!("{}:decl", r.root), r.root.clone());
+        (ran.clone(), r.exec.ctx.store.clone(), Arc::downgrade(&r.exec), format!("{}:decl", r.root), r.root.clone());
     r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
         let own = ctx.object_path().to_string();
         ctx.set("mine", "w")?;
         assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
         let fired = Arc::new(AtomicBool::new(false));
+        let exec = exec.upgrade().expect("executor");
         let (f, store, exec, route, at) = (fired.clone(), writer.clone(), exec.clone(), route.clone(), own.clone());
         once_at(
             Point::AskAncestor,
@@ -1898,7 +1901,7 @@ fn a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(stores: St
     r.public(&own, &[("p", json!("local"))]);
     let ran = Arc::new(AtomicBool::new(false));
     let (done, writer, exec, route) =
-        (ran.clone(), r.exec.ctx.store.clone(), r.exec.clone(), format!("{}/s:more", r.root));
+        (ran.clone(), r.exec.ctx.store.clone(), Arc::downgrade(&r.exec), format!("{}/s:more", r.root));
     r.verb(&format!("{}/s/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
         let own = ctx.object_path().to_string();
         ctx.remove("p")?;
@@ -1908,6 +1911,7 @@ fn a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(stores: St
             .expect("another writer's save");
         assert_eq!(ctx.get("other")?.as_deref(), Some("changed"), "the copy no longer answers");
         let fired = Arc::new(AtomicBool::new(false));
+        let exec = exec.upgrade().expect("executor");
         let (f, store, exec, route, at) = (fired.clone(), writer.clone(), exec.clone(), route.clone(), own.clone());
         once_at(
             Point::RemovedName,
@@ -1931,6 +1935,258 @@ fn a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(stores: St
     });
     let _ = r.call(&format!("{own}:go"), &principal("alice"));
     assert!(ran.load(SeqCst), "the verb compared");
+}
+
+// ---- values that would not show, beside a written name ----
+
+/// Three inherited names whose holder values are together over the bound.
+fn over_the_bound_rig(stores: Stores) -> (Rig, String) {
+    let r = rig_at(stores(), ["p", "q", "u"].iter().map(|n| inherited(n, Subject::Public)).collect(), true);
+    r.public(&r.root, &[("p", part()), ("q", part()), ("u", part())]);
+    let x = format!("{}/x", r.root);
+    r.public(&x, &[]);
+    r.public(&format!("{}/w", r.root), &[]);
+    (r, x)
+}
+
+/// A held object that has small values of its own by the time they are read answers them, whatever the ancestors
+/// hold, beside a name the call wrote.
+fn small_own_values_answer_beside_a_written_name(stores: Stores) {
+    let (r, x) = over_the_bound_rig(stores);
+    let bound = format!("{}/w", r.root);
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let ran = Arc::new(AtomicBool::new(false));
+    let (done, writer, t) = (ran.clone(), r.exec.ctx.store.clone(), x);
+    r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+        ctx.set_at(&t, "mine", "w")?;
+        let own = record(&["public"], &[("p", json!("p1")), ("q", json!("q1")), ("u", json!("u1"))]);
+        writer.put_attrs(&t, &own).expect("another writer's save");
+        let names = ["mine", "p", "q", "u"];
+        let by_one = native_one_by_one(ctx, &t, &names)?;
+        assert_eq!(by_one.len(), names.len(), "control: get-at answers each: {by_one:?}");
+        let got = ctx.get_many_at(&t, &names);
+        let code = got.as_ref().err().map(|e| e.code.clone());
+        assert_eq!(code, None, "get-at answers each name, so the read of all of them does too");
+        assert_eq!(got?, by_one);
+        done.store(true, SeqCst);
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{bound}:go"), &principal("bob"));
+    assert!(ran.load(SeqCst), "the verb compared");
+}
+
+/// Inherited values that do show and are over the bound end the call, beside a written name too, whether or not
+/// another writer saved the object.
+fn shown_values_over_the_bound_end_the_call_beside_a_written_name(stores: Stores) {
+    for saved in [false, true] {
+        let (r, x) = over_the_bound_rig(stores);
+        let bound = format!("{}/w", r.root);
+        let _bound = LimitOverride::set(SMALL_BOUND);
+        let ran = Arc::new(AtomicBool::new(false));
+        let (done, writer, t) = (ran.clone(), r.exec.ctx.store.clone(), x);
+        r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+            ctx.set_at(&t, "mine", "w")?;
+            if saved {
+                let next = record(&["public"], &[("other", json!("changed"))]);
+                writer.put_attrs(&t, &next).expect("another writer's save");
+            }
+            let got = ctx.get_many_at(&t, &["mine", "p", "q", "u"]);
+            let code = got.as_ref().err().map(|e| e.code.clone());
+            assert_eq!(code.as_deref(), Some("memory-limit"), "saved {saved}: {got:?}");
+            done.store(true, SeqCst);
+            Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+        });
+        let _ = r.call(&format!("{bound}:go"), &principal("bob"));
+        assert!(ran.load(SeqCst), "the verb compared");
+    }
+}
+
+// ---- names that change between `shared` and the object's own while an object is being created ----
+
+/// `a` and `b`, each the object's own or one `shared` value of the root, the object's own `m` likewise, and an
+/// inherited `p`, which has a read ask the ancestors.
+fn own_or_shared(shared_names: &[&str]) -> Vec<PropertyDef> {
+    let mut props: Vec<PropertyDef> = ["a", "b", "m"]
+        .iter()
+        .map(|&n| match shared_names.contains(&n) {
+            true => shared(n),
+            false => prop(n, PropScope::Instance, false, Subject::Public, None),
+        })
+        .collect();
+    props.push(inherited("p", Subject::Public));
+    props
+}
+
+/// What another writer stores at the object being created.
+fn theirs(names: &[&str]) -> Attrs {
+    let values: Vec<(&str, Value)> = names.iter().map(|n| (*n, json!("theirs"))).collect();
+    record(&["public"], &values)
+}
+
+/// The values of `names`, which the call did not write where they are kept, all come from the stored object or none
+/// of them is there.
+fn assert_one_version(got: &[(String, Value)], names: &[&str]) {
+    let there: Vec<&(String, Value)> = got.iter().filter(|(n, _)| names.contains(&n.as_str())).collect();
+    let all_stored = there.len() == names.len() && there.iter().all(|(_, v)| *v == json!("theirs"));
+    assert!(there.is_empty() || all_stored, "values of two versions: {got:?}");
+}
+
+/// Runs `body` as a verb on an object it is creating, under a root that holds `p`. `body` is given the executor,
+/// the root and the object.
+fn while_creating(
+    stores: Stores,
+    declared: Vec<PropertyDef>,
+    body: impl Fn(&mut NativeCtx, &Arc<WasmtimeExecutor>, &str, &str) -> std::result::Result<(), InvocationError>
+        + Send
+        + Sync
+        + 'static,
+) {
+    let r = rig(stores(), declared);
+    r.public(&r.root, &[("p", json!("held"))]);
+    let own = format!("{}/new", r.root);
+    let ran = Arc::new(AtomicBool::new(false));
+    // Weak: a handler that held its own executor would keep the store's connections for good.
+    let (done, exec, root) = (ran.clone(), Arc::downgrade(&r.exec), r.root.clone());
+    r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, vec![], &[], move |ctx| {
+        let own = ctx.object_path().to_string();
+        body(ctx, &exec.upgrade().expect("executor"), &root, &own)?;
+        done.store(true, SeqCst);
+        // The creation is refused at commit, which these cells do not judge.
+        Err(InvocationError { code: "conflict".into(), message: "stop".into() })
+    });
+    let _ = r.call(&format!("{own}:go"), &principal("alice"));
+    assert!(ran.load(SeqCst), "the verb compared");
+}
+
+/// Arms `act` at `point` for `path` and returns whether it has run.
+fn arm_once(
+    point: super::data::inherit_test_hooks::Point,
+    path: &str,
+    act: impl FnOnce() + Send + 'static,
+) -> Arc<AtomicBool> {
+    let fired = Arc::new(AtomicBool::new(false));
+    let f = fired.clone();
+    super::data::inherit_test_hooks::once_at(
+        point,
+        path,
+        "",
+        Box::new(move || {
+            act();
+            f.store(true, SeqCst);
+        }),
+    );
+    fired
+}
+
+/// A `shared` name the call wrote is redeclared as the object's own during the read and another writer stores the
+/// object: it and its unwritten neighbour answer from one version.
+fn a_written_shared_name_that_became_own_answers_with_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&[]), |ctx, exec, root, own| {
+        let route = format!("{root}/{{id}}:s");
+        redeclare(exec, &route, vec![shared("s")]);
+        ctx.set("mine", "w")?;
+        ctx.set("s", "kept")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        let (exec, store, at) = (exec.clone(), exec.ctx.store.clone(), own.to_string());
+        let fired = arm_once(Point::AskAncestor, root, move || {
+            redeclare(&exec, &route, vec![prop("s", PropScope::Instance, false, Subject::Public, None)]);
+            store.put_attrs(&at, &theirs(&["a", "s"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "mine", "p", "s"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the read");
+        assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a", "s"]);
+        Ok(())
+    });
+}
+
+/// The same where the name is redeclared before the read begins.
+fn a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&[]), |ctx, exec, root, own| {
+        let route = format!("{root}/{{id}}:s");
+        redeclare(exec, &route, vec![shared("s")]);
+        ctx.set("mine", "w")?;
+        ctx.set("s", "kept")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        redeclare(exec, &route, vec![prop("s", PropScope::Instance, false, Subject::Public, None)]);
+        let (store, at) = (exec.ctx.store.clone(), own.to_string());
+        let fired = arm_once(Point::AskAncestor, root, move || {
+            store.put_attrs(&at, &theirs(&["a", "s"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "mine", "p", "s"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the read");
+        assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a", "s"]);
+        Ok(())
+    });
+}
+
+/// A name that was `shared` when the read began is the object's own, and the object stored, before the store is
+/// read: it and its neighbour answer from one version.
+fn a_shared_name_that_became_own_answers_with_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&["b"]), |ctx, exec, root, own| {
+        ctx.set("mine", "w")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        let (exec, store, at, route) = (exec.clone(), exec.ctx.store.clone(), own.to_string(), format!("{root}:decl"));
+        let fired = arm_once(Point::AskAncestor, root, move || {
+            redeclare(&exec, &route, own_or_shared(&[]));
+            store.put_attrs(&at, &theirs(&["a", "b"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "b", "mine", "p"])?;
+        assert!(fired.load(SeqCst), "the object was stored during the read");
+        assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a", "b"]);
+        Ok(())
+    });
+}
+
+/// A name that turns `shared` during the read is the object's own again, and the object stored, before the store is
+/// read: it and its neighbour answer from one version.
+fn a_name_redeclared_twice_answers_with_its_neighbour(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&[]), |ctx, exec, root, own| {
+        ctx.set("mine", "w")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        let route = format!("{root}:decl");
+        let (first, again) = (exec.clone(), route.clone());
+        let turned = arm_once(Point::AskAncestor, root, move || redeclare(&first, &again, own_or_shared(&["b"])));
+        let (second, store, at) = (exec.clone(), exec.ctx.store.clone(), own.to_string());
+        let back = arm_once(Point::BeforeStoreRead, own, move || {
+            redeclare(&second, &route, own_or_shared(&[]));
+            store.put_attrs(&at, &theirs(&["a", "b"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "b", "mine", "p"])?;
+        assert!(turned.load(SeqCst) && back.load(SeqCst), "redeclared both ways during the read");
+        assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a", "b"]);
+        Ok(())
+    });
+}
+
+/// The same of a name the call wrote: it answers with the call's value, as `get-at` does.
+fn a_written_name_redeclared_twice_answers_with_the_calls_value(stores: Stores) {
+    use super::data::inherit_test_hooks::Point;
+    while_creating(stores, own_or_shared(&[]), |ctx, exec, root, own| {
+        ctx.set("m", "w")?;
+        assert_eq!(ctx.get("a")?, None, "nothing is stored yet");
+        let route = format!("{root}:decl");
+        let (first, again) = (exec.clone(), route.clone());
+        let turned = arm_once(Point::AskAncestor, root, move || redeclare(&first, &again, own_or_shared(&["m"])));
+        let (second, store, at) = (exec.clone(), exec.ctx.store.clone(), own.to_string());
+        let back = arm_once(Point::BeforeStoreRead, own, move || {
+            redeclare(&second, &route, own_or_shared(&[]));
+            store.put_attrs(&at, &theirs(&["a", "m"])).expect("the other writer");
+        });
+        let got = ctx.get_many_at(own, &["a", "m", "p"])?;
+        assert!(turned.load(SeqCst) && back.load(SeqCst), "redeclared both ways during the read");
+        assert_eq!(ctx.get_at(own, "m")?.as_deref(), Some("w"), "control: get-at");
+        assert!(got.contains(&("m".to_string(), json!("w"))), "the written name: {got:?}");
+        assert_one_version(&got, &["a"]);
+        Ok(())
+    });
 }
 
 /// Runs each cell over the memory and the filesystem store.
@@ -2040,6 +2296,21 @@ local! {
         inherited_values_of_two_views_are_held_under_one_bound_mem, inherited_values_of_two_views_are_held_under_one_bound_fs;
     a_removed_name_redeclared_shared_during_the_read_answers_as_get_at =>
         a_removed_name_redeclared_shared_during_the_read_answers_as_get_at_mem, a_removed_name_redeclared_shared_during_the_read_answers_as_get_at_fs;
+    small_own_values_answer_beside_a_written_name =>
+        small_own_values_answer_beside_a_written_name_mem, small_own_values_answer_beside_a_written_name_fs;
+    shown_values_over_the_bound_end_the_call_beside_a_written_name =>
+        shown_values_over_the_bound_end_the_call_beside_a_written_name_mem, shown_values_over_the_bound_end_the_call_beside_a_written_name_fs;
+    a_written_shared_name_that_became_own_answers_with_its_neighbour =>
+        a_written_shared_name_that_became_own_answers_with_its_neighbour_mem, a_written_shared_name_that_became_own_answers_with_its_neighbour_fs;
+    a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour =>
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour_mem,
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour_fs;
+    a_shared_name_that_became_own_answers_with_its_neighbour =>
+        a_shared_name_that_became_own_answers_with_its_neighbour_mem, a_shared_name_that_became_own_answers_with_its_neighbour_fs;
+    a_name_redeclared_twice_answers_with_its_neighbour =>
+        a_name_redeclared_twice_answers_with_its_neighbour_mem, a_name_redeclared_twice_answers_with_its_neighbour_fs;
+    a_written_name_redeclared_twice_answers_with_the_calls_value =>
+        a_written_name_redeclared_twice_answers_with_the_calls_value_mem, a_written_name_redeclared_twice_answers_with_the_calls_value_fs;
 }
 
 #[cfg(feature = "postgres")]
@@ -2251,6 +2522,48 @@ mod pg {
     fn pg_sf_get_many_at_a_name_that_became_shared_answers_as_get_at() {
         let Some(store) = pg_stores() else { return };
         a_removed_name_redeclared_shared_during_the_read_answers_as_get_at(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_small_own_values_answer_beside_a_written_name() {
+        let Some(store) = pg_stores() else { return };
+        small_own_values_answer_beside_a_written_name(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_shown_values_over_the_bound_end_the_call() {
+        let Some(store) = pg_stores() else { return };
+        shown_values_over_the_bound_end_the_call_beside_a_written_name(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_written_shared_name_that_became_own_answers_with_its_neighbour() {
+        let Some(store) = pg_stores() else { return };
+        a_written_shared_name_that_became_own_answers_with_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour() {
+        let Some(store) = pg_stores() else { return };
+        a_written_shared_name_redeclared_before_the_read_answers_with_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_shared_name_that_became_own_answers_with_its_neighbour() {
+        let Some(store) = pg_stores() else { return };
+        a_shared_name_that_became_own_answers_with_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_name_redeclared_twice_answers_with_its_neighbour() {
+        let Some(store) = pg_stores() else { return };
+        a_name_redeclared_twice_answers_with_its_neighbour(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_written_name_redeclared_twice_answers_with_the_calls_value() {
+        let Some(store) = pg_stores() else { return };
+        a_written_name_redeclared_twice_answers_with_the_calls_value(&store);
     }
 
     #[test]

@@ -2206,8 +2206,11 @@ type JudgedView<'n> = (crate::store::Attrs, bool, Vec<&'n str>);
 /// The values resolved again from the copy, and the names that are the store's.
 type GotAgain<'n> = (Vec<(&'n str, serde_json::Value)>, Vec<&'n str>);
 
+/// A `shared` value of the verb's own definition that a read was given from, by name; `None`: absent.
+type SharedSeen = (String, Option<serde_json::Value>);
+
 /// The values one attempt of `get-many-at` gave, and the shared values of the verb's own definition it read.
-type ManySeen = (Vec<(String, data::Given)>, Vec<(String, Option<serde_json::Value>)>);
+type ManySeen = (Vec<(String, data::Given)>, Vec<SharedSeen>);
 
 /// The most names one `get-many-at` takes (ADR-0237 D5).
 const MAX_GET_MANY_NAMES: usize = 2048;
@@ -4884,17 +4887,21 @@ impl HostState {
             return Ok(None);
         }
         match self.get_from_copy(&name, several)? {
-            Some(found) => Ok(found),
+            Some((found, seen)) => {
+                self.note_seen(&name, seen);
+                Ok(found)
+            }
             None => self.get_from_store(&name),
         }
     }
 
-    /// What the frame's copy answers `get` of `name` with; `None` where it does not stand for the name.
+    /// What the frame's copy answers `get` of `name` with, and the shared value it gave that from, for the caller to
+    /// keep; `None` where it does not stand for the name.
     fn get_from_copy(
         &mut self,
         name: &str,
         several: Option<&BoundRead>,
-    ) -> std::result::Result<Option<Option<serde_json::Value>>, InvokeError> {
+    ) -> std::result::Result<Option<Copied>, InvokeError> {
         // A shared value that is not in the frame's copy is the store's to answer. A write of one loads the record.
         let from_store = self.data.as_ref().is_some_and(|d| {
             let rule = self.ctx.registry.resolve_property(&d.object_path, name);
@@ -4917,11 +4924,7 @@ impl HostState {
             }
             None => true,
         };
-        if !stands {
-            return Ok(None);
-        }
-        self.note_seen(name, seen);
-        Ok(Some(found))
+        Ok(stands.then_some((found, seen)))
     }
 
     /// `get` of a name the frame's copy does not answer for: what the call wrote, and what an object nobody has
@@ -4992,47 +4995,42 @@ impl HostState {
     }
 
     /// [`get_from_store`](Self::get_from_store) for several names the copy answers when resolved again, with one
-    /// resolve for them all. Returns the values given, and the names that are the store's to answer.
+    /// resolve for them all, as part of the caller's attempt. Returns the values given, and the names that are the
+    /// store's to answer.
     fn get_again_from_copy<'n>(
         &mut self,
-        path: &str,
         names: &[&'n str],
+        seen: &mut Vec<SharedSeen>,
     ) -> std::result::Result<GotAgain<'n>, InvokeError> {
-        let registry = self.ctx.registry.clone();
-        settle_read(&registry, |turn| {
-            // Asked in each attempt: a redeclaration can make a name the store's.
-            let mut absent = None;
-            let (mut here, mut stored) = (Vec::new(), Vec::new());
-            for &name in names {
-                match self.answered_from(name, &mut absent)? {
-                    AnsweredFrom::Copy => here.push(name),
-                    AnsweredFrom::Store => stored.push(name),
-                    AnsweredFrom::Nothing => {}
-                }
+        // Asked in each attempt: a redeclaration can make a name the store's.
+        let mut absent = None;
+        let (mut here, mut stored) = (Vec::new(), Vec::new());
+        for &name in names {
+            match self.answered_from(name, &mut absent)? {
+                AnsweredFrom::Copy => here.push(name),
+                AnsweredFrom::Store => stored.push(name),
+                AnsweredFrom::Nothing => {}
             }
-            let mut out = Vec::new();
-            if !here.is_empty() {
-                self.forget_replaced(&here);
-                let mut read = self.resolve_bound(&here)?;
-                for name in here {
-                    if self.wall.expired() {
-                        return Err(InvokeError::Timeout);
-                    }
-                    let CopiedOf { found, seen, .. } = match read.admitted {
-                        true => self.read_copy(name, Some(&read.inherited), None)?,
-                        false => CopiedOf::default(),
-                    };
-                    // Not held twice.
-                    read.inherited.remove(name);
-                    turn.check_read(path, name);
-                    if !turn.changed() {
-                        self.note_seen(name, seen);
-                    }
-                    out.extend(found.map(|value| (name, value)));
+        }
+        let mut out = Vec::new();
+        if !here.is_empty() {
+            self.forget_replaced(&here);
+            let mut read = self.resolve_bound(&here)?;
+            for name in here {
+                if self.wall.expired() {
+                    return Err(InvokeError::Timeout);
                 }
+                let copied = match read.admitted {
+                    true => self.read_copy(name, Some(&read.inherited), None)?,
+                    false => CopiedOf::default(),
+                };
+                // Not held twice.
+                read.inherited.remove(name);
+                seen.extend(copied.seen.map(|value| (name.to_string(), value)));
+                out.extend(copied.found.map(|value| (name, value)));
             }
-            Ok((out, stored))
-        })
+        }
+        Ok((out, stored))
     }
 
     /// A name that is not the definition's and that the call neither wrote nor deleted with its object.
@@ -5181,12 +5179,14 @@ impl HostState {
     }
 
     /// The names of the bound object that `get` answers, each as it does. Their counted values are bounded as they
-    /// are collected. Returns what was counted, and the names that are the store's to answer.
+    /// are collected, and the shared values they were given from go to `seen`. Returns what was counted, and the
+    /// names that are the store's to answer.
     fn get_many_bound<'n>(
         &mut self,
         path: &str,
         names: &[&'n str],
         given: &mut BTreeMap<String, data::Given>,
+        seen: &mut Vec<SharedSeen>,
     ) -> std::result::Result<(data::Counted, Vec<&'n str>), InvokeError> {
         let mut counted = data::Counted::default();
         let (mut again, mut stored) = (Vec::new(), Vec::new());
@@ -5205,8 +5205,12 @@ impl HostState {
                 return Err(InvokeError::Timeout);
             }
             match self.get_from_copy(name, Some(&read))? {
-                Some(Some(value)) => self.give_bound(path, name, value, &mut counted, given)?,
-                Some(None) => {}
+                Some((found, from)) => {
+                    seen.extend(from.map(|value| (name.to_string(), value)));
+                    if let Some(value) = found {
+                        self.give_bound(path, name, value, &mut counted, given)?;
+                    }
+                }
                 None => match self.answered_from(name, &mut absent)? {
                     AnsweredFrom::Copy => again.push(name),
                     AnsweredFrom::Store => stored.push(name),
@@ -5216,14 +5220,15 @@ impl HostState {
         }
         drop(read);
         if !again.is_empty() {
-            let (found, turned) = self.get_again_from_copy(path, &again)?;
+            let (found, turned) = self.get_again_from_copy(&again, seen)?;
             for (name, value) in found {
                 self.give_bound(path, name, value, &mut counted, given)?;
             }
             stored.extend(turned);
         }
-        // Once one unwritten name is the store's, they all are, so that they answer from one version.
-        if stored.iter().any(|name| self.unwritten(path, name)) {
+        // Once a name that is not shared is the store's, every unwritten one is, so that they answer from one version.
+        let shared = |name: &str| self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        if stored.iter().any(|name| !shared(name)) {
             let there: BTreeSet<&str> = stored.iter().copied().collect();
             for &name in names.iter().filter(|name| !there.contains(*name) && self.unwritten(path, name)) {
                 given.remove(name);
@@ -5581,35 +5586,55 @@ impl HostState {
         if names.is_empty() || !is_addressable_object_path(&path) || self.path_closed(&path) {
             return Ok(Vec::new());
         }
+        let registry = self.ctx.registry.clone();
+        // One turn for what the copy answers and what the store does, so a redeclaration between them repeats both.
+        let (given, seen) = settle_read(&registry, |turn| {
+            let read = self.get_many_once(&path, &names, turn);
+            names.iter().for_each(|name| turn.check_read(&path, name));
+            read
+        })?;
+        for (name, value) in seen {
+            self.note_seen(&name, Some(value));
+        }
+        data::check_counted(given.values())?;
+        Ok(given.into_iter().map(|(name, g)| (name, g.value)).collect())
+    }
+
+    /// One attempt of [`get_many_at_values`](Self::get_many_at_values). The shared values it was given from are
+    /// handed back, to keep only if it is the attempt that counts.
+    fn get_many_once(
+        &mut self,
+        path: &str,
+        names: &BTreeSet<String>,
+        turn: &Turn<'_>,
+    ) -> std::result::Result<(BTreeMap<String, data::Given>, Vec<SharedSeen>), InvokeError> {
         let mut given = BTreeMap::new();
+        let mut seen = Vec::new();
         let mut stored: Vec<&str> = Vec::new();
         // The stored names that are read as `get` reads them, and what the copy's values already count.
         let (mut as_get, mut counted) = (Vec::new(), data::Counted::default());
         if self.data.as_ref().is_some_and(|d| d.object_path == path) {
             let mut absent = None;
             let mut buffered = Vec::new();
-            for name in &names {
-                match self.bound_get_answers(&path, name, &mut absent)? {
+            for name in names {
+                match self.bound_get_answers(path, name, &mut absent)? {
                     true => buffered.push(name.as_str()),
                     false => stored.push(name),
                 }
             }
-            (counted, as_get) = self.get_many_bound(&path, &buffered, &mut given)?;
+            (counted, as_get) = self.get_many_bound(path, &buffered, &mut given, &mut seen)?;
             stored.extend(&as_get);
         } else {
             stored = names.iter().map(String::as_str).collect();
         }
+        #[cfg(test)]
+        data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::BeforeStoreRead, path, "");
         if !stored.is_empty() {
-            let registry = self.ctx.registry.clone();
-            let (found, seen) =
-                settle_read(&registry, |turn| self.get_many_seen(&path, &stored, &as_get, &counted, turn))?;
-            for (name, value) in seen {
-                self.note_seen(&name, Some(value));
-            }
+            let (found, from_store) = self.get_many_seen(path, &stored, &as_get, &counted, turn)?;
+            seen.extend(from_store);
             given.extend(found);
         }
-        data::check_counted(given.values())?;
-        Ok(given.into_iter().map(|(name, g)| (name, g.value)).collect())
+        Ok((given, seen))
     }
 
     /// [`get_at_seen`](Self::get_at_seen) for several names, as one attempt under the caller's `turn`. `as_get` are
@@ -5631,23 +5656,26 @@ impl HostState {
         // As in `get_at_seen`: an instance name of a buffered path reads through the buffer.
         if let Some(buf) = held.foreign.get(path) {
             let shared = |name: &&str| self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
-            let (from_store, buffered): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(shared);
+            let (from_store, mut buffered): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(shared);
             stored = from_store;
             if !buffered.is_empty() {
                 let pending = buf.pending_create;
                 let rules = self.ctx.rules_of(path, &buffered);
-                let found = self.ctx.object_get_many_in(
-                    path,
-                    &buffered,
-                    &rules,
-                    &self.principal,
-                    &buf.attrs,
-                    pending,
-                    held,
-                    data::Shared::Records(&[], counted),
-                    &mut |_, _, _| (),
-                    until,
-                );
+                let judge = |names: &[&str]| {
+                    self.ctx.object_get_many_in(
+                        path,
+                        names,
+                        &rules,
+                        &self.principal,
+                        &buf.attrs,
+                        pending,
+                        held,
+                        data::Shared::Records(&[], counted),
+                        &mut |_, _, _| (),
+                        until,
+                    )
+                };
+                let mut found = judge(&buffered);
                 buffered.iter().for_each(|name| turn.check_read(path, name));
                 let (mut answering, mut gate, mut absent) = (Vec::new(), None, None);
                 // Whether an unwritten name is the store's, which makes them all its own.
@@ -5696,6 +5724,12 @@ impl HostState {
                         }
                         written
                     });
+                }
+                // What did not fit may be of a name that is the store's now, so those that stay are judged alone.
+                if found.is_err() && !answering.is_empty() && answering.len() < buffered.len() {
+                    buffered = answering.iter().map(|&place| buffered[place]).collect();
+                    answering = (0..buffered.len()).collect();
+                    found = judge(&buffered);
                 }
                 if !answering.is_empty() {
                     let mut found = found?;

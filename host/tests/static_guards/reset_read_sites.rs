@@ -73,6 +73,7 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "answered_from", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "forget_replaced", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "unwritten", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "get_many_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "differs", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_get_answers", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "resolve_bound", calls: &["resolve_property"], why: VERB },
