@@ -197,6 +197,7 @@ For `obj.set_at_if`, `obj.update_at_if` and `obj.remove_at_if`, `expected` maps 
 | `obj.update_at(path, name, value)`, `obj.update_at_if(path, name, value, expected=None, compare=None)` | Write only if an object is stored at `path` (feature `object-update`), and for the second only if the property `compare` (default `name`) equals `expected`. Raises `not-found` for an absent object and `precondition-failed` for a differing value. See [Write only to an object that exists](object-data.md#write-only-to-an-object-that-exists). |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See below. |
 | `obj.query_select(prefix, properties, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `obj.query` whose rows carry only the names in `properties`, which may be empty (feature `verb-object-query-select`). `prefix` must be given; `None` is the whole store. |
+| `obj.get_many_at(path, names)`, `obj.get_many_at(path, names, max_bytes=…)` | Several properties of one object in one call, as a `dict` (feature `object-get-many`). With `max_bytes` it returns an object with `.properties` and `.too_large` and leaves out each value of more bytes; `query` and `query_select` take it too. `None` is refused. See [Read a value that may be very large](object-data.md#read-a-value-that-may-be-very-large). |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
@@ -273,7 +274,7 @@ curl -X POST localhost:8080/act/tickets/2:close
 
 ## Ask a model
 
-`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict:
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict, and a key it does not have is refused with `invalid-input`:
 
 ```python
 def invoke(input):

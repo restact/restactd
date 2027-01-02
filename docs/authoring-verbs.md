@@ -649,6 +649,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `publishEphemeral(topic, name, data?)` | `event.publish-ephemeral` | `publish` for the [streams open now](http-api.md#events-for-open-streams-only) only, never stored (feature `ephemeral-events`) |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix, or one no object path can begin with, fails the call with `invalid-input`), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.querySelect(options)` | `object.query-select` | `obj.query` whose rows carry only `options.properties`, a required array of names that may be empty (feature `verb-object-query-select`) |
+| `obj.getManyAt(path, names, options?)` | `object.get-many-at` | several properties of one object in one call, as an object without a prototype (feature `object-get-many`). With `{maxBytes}` it returns `{properties, tooLarge}`: a value of more bytes is left out and named. `obj.query` and `obj.querySelect` take `maxBytes` too. See [Read a value that may be very large](guides/object-data.md#read-a-value-that-may-be-very-large) |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -831,6 +832,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` fails the call with `invalid-input` |
 | `obj.query_select(prefix, properties, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query-select` | `obj.query` whose rows carry only the names in `properties`, which may be empty (feature `verb-object-query-select`) |
+| `obj.get_many_at(path, names)` / `obj.get_many_at(path, names, max_bytes=…)` | `object.get-many-at` | several properties of one object in one call, as a `dict` (feature `object-get-many`). With `max_bytes` it returns an object with `.properties` and `.too_large`: a value of more bytes is left out and named. `obj.query` and `obj.query_select` take `max_bytes=` too |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the effective principal's ID (pairwise by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -851,10 +853,11 @@ one is required (`None` included), an extra positional argument or an unknown ke
 and the `data` of `publish` and `publish_ephemeral` may be left out, and then read as empty. If one is given it must be a
 string, and `None` is not a string: `compose("v", None)` and `compose_limited("v", None,
 wall_ms=50)` raise `invalid-input`. The optional arguments of `set_at_if`, `update_at_if`, `remove_at_if`, `query`
-and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted. The
+and `query_select`, and the `fuel` and `wall_ms` of `compose_limited`, read `None` as omitted,
+except `max_bytes`, which refuses it. The
 `prefix` of `query_select` must be given, and `None` there is the whole store. A
 limit must be an int; a bool or a float raises `invalid-input`. A method belongs to its own object,
-so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier also throws on a missing or non-string argument.
+so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier also throws on a missing or non-string argument, and on an options or request object with a member it does not know.
 
 Deploy the source the same way as a component. The `Content-Type` declares the
 language. On `POST /act/modules` a `lang` query parameter, when sent, decides instead:

@@ -243,6 +243,49 @@ function invoke() {
 }
 ```
 
+### Read a value that may be very large
+
+One object can hold 1 MiB, and all of it may be one value. A script pays compute for turning a value into one of its own, most of all for long or nested lists. At the default budget one list of numbers of about 360 KB in JavaScript, or 120 KB in Python, uses all of it. The call then ends with `429` `cpu-budget`, which the verb cannot catch. In a page of `query` or `querySelect` the whole page is lost, and the verb cannot list past that row.
+
+If others may write what your verb reads, give the read a size limit (feature `object-get-many`):
+
+```js
+function invoke(input) {
+  const { path } = JSON.parse(input);
+  const read = obj.getManyAt(path, ["title", "tags"], { maxBytes: 4096 });
+  if (read.tooLarge.length > 0) return { tooLarge: read.tooLarge };
+  return { title: read.properties.title, tags: read.properties.tags };
+}
+```
+
+`maxBytes` is the most that one value may have: bytes of UTF-8 for a string, bytes of JSON text for anything else. A larger value is not in `properties`, and its name is in `tooLarge`. A name that is in neither has no value that the caller can read, so look at `tooLarge` before you take a missing value for one that is not set. `get` and `getAt` have no such option, so read a single property this way too, with a list of one name.
+
+`query` and `querySelect` take `maxBytes` among their options, and each row then has `tooLarge`:
+
+```js
+function invoke() {
+  const titles = [], skipped = [];
+  let cursor = null;
+  do {
+    const page = obj.querySelect({ prefix: "docs/", properties: ["title"], maxBytes: 200, limit: 100, cursor: cursor });
+    for (const row of page.objects) {
+      if (row.tooLarge.includes("title")) skipped.push(row.path);
+      else titles.push(row.properties.title);
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  return { titles, skipped };
+}
+```
+
+In Python the option is `max_bytes=`. `obj.get_many_at(path, ["title"], max_bytes=4096)` returns an object with `.properties` and `.too_large`, and a row has `.too_large`.
+
+Choose the limit by what the call reads in all: rows times names times `maxBytes`, over every page. Lists nested in lists cost the most. At the default budget, a total of 100,000 bytes in JavaScript or 30,000 in Python fits whatever the values are, and leaves a little for the rest of the verb. Ordinary text and records cost much less, so a verb that reads more can measure its own data, or be deployed with a higher `fuel=`. Prefer `querySelect`: with `query`, whoever writes an object decides how many properties a row has.
+
+Order such a page by path. When a page is ordered by a property, its cursor carries the value of the last row whatever `maxBytes` says, and a long one costs compute on the way out and back.
+
+A `maxBytes` that is not a whole number of at least 1 is refused with `invalid-input`, also `null` and `undefined`, so a limit is never missing without an error. A Rust verb needs no option. It gets each value as text and can check the length before it parses.
+
 ### Find the object's own path
 
 `obj.path()` returns the concrete path the verb was invoked on, never the route pattern it was deployed at. A verb deployed at `ws/{id}/pages/{id}:render` and called on `ws/w1/pages/p3` reads `ws/w1/pages/p3`. This lets a verb address itself without the caller passing the path in:
@@ -321,6 +364,9 @@ The options, all optional:
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
 | `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its rows reach a share of the memory your verb has for data: at the default memory limit 6 MiB in JavaScript, 2 MiB in Python and 8 MiB in a compiled verb. Go on until there is no cursor. A page can be short, or empty, before the end. A script's page of many small values can use up the default CPU budget before it reaches that size: ask for fewer rows, or deploy the verb with more `fuel`. |
 | `cursor` | The `cursor` of the previous page. |
+| `maxBytes` | Leave out each value of more bytes and list its name in the row's `tooLarge` (feature `object-get-many`). See [Read a value that may be very large](#read-a-value-that-may-be-very-large). |
+
+An option that is not in this table is refused with `invalid-input`, so a misspelled one never runs as a query without it.
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
 
