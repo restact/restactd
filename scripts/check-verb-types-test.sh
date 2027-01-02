@@ -550,6 +550,20 @@ js_rec val-js-rec-none "tooLarge: string[];"
 bad "a record without a value in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
 js_rec val-js-rec-method "properties: { [name: string]: RestactValue }; first(): string;"
 bad "a record with a method in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-quoted 'properties: { [name: string]: RestactValue }; "first": string;'
+bad "a record with a quoted field in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-index "properties: { [name: string]: RestactValue }; [name: string]: string;"
+bad "a record with an index signature in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-getter "properties: { [name: string]: RestactValue }; get first(): string;"
+bad "a record with a getter in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-list "properties: { [name: string]: RestactValue }; values: string[];"
+bad "a record with another list of strings in the d.ts" "whose field \`values\` is typed \`string[]\`"
+js_rec val-js-rec-twice "properties: { [name: string]: RestactValue }; } interface Many { first: string;"
+bad "a record declared twice in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+mkfix val-js-rec-and; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "type Many = { properties: RestactValue } & { first: string };
+interface ObjectApi {"
+edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): Many;"
+bad "a record that is an intersection in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
 py_rec() { # case, the body of the class
   mkfix "$1"; edit "$t/sdk/python/restact.pyi" "class _Obj:" "class Many:
 $2
@@ -567,6 +581,13 @@ bad "a record with a str-valued dict in the pyi" "restact.pyi: obj.get return is
 py_rec val-py-rec-plain "    properties: dict[str, PropertyValue]
     first: str"
 bad "a record with a plain str field in the pyi" "whose field \`first\` is typed \`str\`"
+py_rec val-py-rec-list "    properties: dict[str, PropertyValue]
+    values: list[str]"
+bad "a record with another list of str in the pyi" "whose field \`values\` is typed \`list[str]\`"
+py_rec val-py-rec-twice "    properties: dict[str, PropertyValue]
+class Many:
+    first: str"
+bad "a record declared twice in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
 py_rec val-py-rec-none "    too_large: list[str]"
 bad "a record without a value in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
 py_rec val-py-rec-method "    properties: dict[str, PropertyValue]
