@@ -123,6 +123,16 @@ interface RestactQueryOptions {
   limit?: number | null;
   /** The cursor from the previous page. Pass back exactly what you were given. */
   cursor?: RestactQueryCursor | null;
+  /** The most bytes one value may have: UTF-8 for a string, JSON text for anything else. A larger value is left out and its name is in the row's `tooLarge`. A whole number of at least 1; null and undefined are refused. Needs the object-get-many feature. */
+  maxBytes?: number;
+}
+
+/** What obj.getManyAt returns when it is given a limit. */
+interface RestactManyProperties {
+  /** The values within the limit, by name: an object without a prototype. */
+  properties: { [name: string]: RestactValue | undefined };
+  /** The names whose value is over the limit, in byte order. */
+  tooLarge: string[];
 }
 
 /** Options for obj.querySelect. */
@@ -143,8 +153,10 @@ interface RestactQueryRow {
   path: string;
   /** The properties the caller can read, by name. */
   properties: { [name: string]: RestactValue };
-  /** The value of the orderBy property for this row. */
-  orderValue: RestactValue;
+  /** The value of the orderBy property for this row, or undefined when it is over `maxBytes`. */
+  orderValue: RestactValue | undefined;
+  /** With `maxBytes`: the names whose value is over it, in byte order. Not set without it. */
+  tooLarge?: string[];
 }
 
 /** One page of query results. */
@@ -170,6 +182,8 @@ interface RestactObj {
   getAt(path: string, name: string): RestactValue | undefined;
   /** Read several properties of one object in one call: an object without a prototype, with a property for each name `getAt` would give a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the call with invalid-input, and values that are too large together end it with memory-limit, so ask for the names you need. Needs the object-get-many feature. */
   getManyAt(path: string, names: string[]): { [name: string]: RestactValue | undefined };
+  /** The same with a limit for the bytes of each value, so that a large value cannot use up the verb's compute budget. Look at `tooLarge` before you take a missing value for one that is not set. */
+  getManyAt(path: string, names: string[], options: { maxBytes: number }): RestactManyProperties;
   /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
   getBytes(): RestactBinaryValue | undefined;
   /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */

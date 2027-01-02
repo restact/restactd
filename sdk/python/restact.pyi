@@ -28,7 +28,7 @@ is final, even when the script catches it. A verb not deployed with `http=true` 
 called, so an existing function of that name keeps working.
 """
 
-from typing import Literal, Mapping, NamedTuple, NotRequired, Optional, Sequence, TypedDict, Union
+from typing import Literal, Mapping, NamedTuple, NotRequired, Optional, Sequence, TypedDict, Union, overload
 
 PropertyValue = Union[str, int, float, bool, Sequence[Optional["PropertyValue"]], Mapping[str, Optional["PropertyValue"]]]
 """A property value: a `str`, or a JSON value. The runner refuses None as the value itself, a tuple, a set, bytes,
@@ -96,8 +96,19 @@ class QueryRow:
     """Full path of the object."""
     properties: dict[str, PropertyValue]
     """The properties the caller can read."""
-    order_value: PropertyValue
-    """The value the page was ordered by. It is the path when `order_by` was not given."""
+    order_value: Optional[PropertyValue]
+    """The value the page was ordered by. It is the path when `order_by` was not given, and None when the value is
+    over `max_bytes`."""
+    too_large: list[str]
+    """Only with `max_bytes`: the names whose value is over it, in byte order."""
+
+class ManyProperties:
+    """What `obj.get_many_at` returns when it is given `max_bytes`."""
+
+    properties: dict[str, PropertyValue]
+    """The values within the limit."""
+    too_large: list[str]
+    """The names whose value is over the limit, in byte order."""
 
 class QueryCursor:
     """Where the next page starts. Pass it back as `cursor=`."""
@@ -125,6 +136,13 @@ class Obj:
         """Read a property of another object. Returns None if it is absent or not readable."""
         ...
 
+    @overload
+    def get_many_at(self, path: str, names: Union[list[str], tuple[str, ...]], *, max_bytes: int) -> ManyProperties:
+        """The same with a limit for the bytes of each value (UTF-8 for a str, JSON text for anything else), so that a
+        large value cannot use up the verb's compute budget. `max_bytes` is an int of at least 1; None is refused."""
+        ...
+
+    @overload
     def get_many_at(self, path: str, names: Union[list[str], tuple[str, ...]]) -> dict[str, PropertyValue]:
         """Read several properties of one object in one call: a dict with a key for each name `get_at` would give
         a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the
@@ -228,10 +246,12 @@ class Obj:
         predicate: Optional[dict[str, str]] = None,
         limit: Optional[int] = None,
         cursor: Optional[Union[QueryCursor, dict[str, str]]] = None,
+        *,
+        max_bytes: int = ...,
     ) -> QueryPage:
         """Read one page of the objects under a path prefix that the caller can read.
 
-        A non-empty `prefix` must end in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`. `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict holding both of its members exactly as received) to continue."""
+        A non-empty `prefix` must end in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`. `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict holding both of its members exactly as received) to continue. `max_bytes` leaves out each value of more bytes and lists its name in the row's `too_large` (the `object-get-many` feature); None is refused."""
         ...
 
     def query_select(
@@ -243,6 +263,8 @@ class Obj:
         predicate: Optional[dict[str, str]] = None,
         limit: Optional[int] = None,
         cursor: Optional[Union[QueryCursor, dict[str, str]]] = None,
+        *,
+        max_bytes: int = ...,
     ) -> QueryPage:
         """`query`, returning only the named properties of each row, at most 1024 names; an empty list selects
         none. A name that is not set or not readable is left out. Needs the `verb-object-query-select` feature."""
