@@ -390,6 +390,7 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-data-access", "object-data-read"),
     ("object-self-path", "object-data-read"),
     ("object-binary", "object-data-read"),
+    ("object-get-many", "object-data-read"),
     ("verb-object-query", "object-data-read"),
     ("object-cas", "object-data-access"),
     ("object-remove", "object-data-access"),
@@ -5992,6 +5993,71 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 true => Ok(()),
                 false => Err(format!("compare must name the property tested, not the one written: {v}")),
             }
+        });
+    }
+
+    // `getManyAt` reads several properties of one object in one call (feature object-get-many). The verb holds each
+    // answer against `getAt` name by name, so the two cannot differ on a name.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJGETMANY-01", "object-get-many") {
+        let declares = r.features.contains("data-properties");
+        r.run("OPT/OBJGETMANY-01", Optional("object-get-many"), |c| {
+            let base = format!("confmany{}", run_uid());
+            let src = br#"function invoke(i){ var a=JSON.parse(i), one={};
+                a.names.forEach(function(n){ var v=obj.getAt(a.path,n); if(v!==null&&v!==undefined) one[n]=v; });
+                var many=obj.getManyAt(a.path,a.names);
+                return JSON.stringify({one:one, many:many, order:Object.keys(many)}); }"#;
+            let route = format!("{base}/%7Bid%7D:many");
+            deploy_replaced(&c.send(
+                "POST",
+                &format!("/act/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000"),
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?)?;
+            if declares {
+                let acl = r#"{"read":["role:conf-nobody"],"write":["public"]}"#;
+                dp_props(c, &route, &format!(r#"[{{"name":"kept","acl":{acl}}}]"#))?;
+            }
+            let j = &[("content-type", "application/json")];
+            let rec = br#"{"b":"two","a":{"n":[1,true]},"c":3,"kept":"k"}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/rec"), j, Some(rec))?)?;
+            let locked =
+                br#"{"a":"x","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/locked"), j, Some(locked))?)?;
+            if c.send("GET", &format!("/act/{base}/locked"), &[], None)?.status == 200 {
+                return Err("control: the caller must not be able to read the locked object".to_string());
+            }
+            // The values, once the two reads agree, and the order of the names.
+            let ask = |path: &str, names: &[&str]| -> Result<(serde_json::Value, Vec<String>), String> {
+                let args = serde_json::json!({"path": format!("{base}/{path}"), "names": names}).to_string();
+                let got = c.send("GET", &qin(&format!("/act/{base}/rec:many"), &args), &[], None)?;
+                status(&got, 200)?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+                if v["one"] != v["many"] {
+                    return Err(format!("{path} {names:?}: getAt gives {}, getManyAt gives {}", v["one"], v["many"]));
+                }
+                let order = v["order"].as_array().ok_or_else(|| format!("no names: {v}"))?;
+                let order = order.iter().map(|n| n.as_str().unwrap_or_default().to_string()).collect();
+                Ok((v["many"].clone(), order))
+            };
+            let (values, order) = ask("rec", &["c", "b", "nosuch", "a", "b", "$owner", "c"])?;
+            if values != serde_json::json!({"a": {"n": [1, true]}, "b": "two", "c": 3}) {
+                return Err(format!("the three names that are set, and no other: {values}"));
+            }
+            if order != ["a", "b", "c"] {
+                return Err(format!("each name once and in order: {order:?}"));
+            }
+            let nothing = serde_json::json!({});
+            if declares && ask("rec", &["kept"])?.0 != nothing {
+                return Err("a property the caller may not read must look like one that is not set".to_string());
+            }
+            for (path, names) in [("rec", &[][..]), ("rec", &["nosuch"]), ("locked", &["a"]), ("absent", &["a"])] {
+                let (values, _) = ask(path, names)?;
+                if values != nothing {
+                    return Err(format!("{path} {names:?} must answer nothing: {values}"));
+                }
+            }
+            Ok(())
         });
     }
 
@@ -19083,6 +19149,7 @@ mod tests {
             &["object-data-access"][..],
             &["object-self-path"],
             &["object-binary"],
+            &["object-get-many"],
             &["verb-object-query"],
             &["object-data-read", "object-cas"],
             &["object-data-read", "object-remove"],

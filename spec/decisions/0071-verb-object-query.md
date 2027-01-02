@@ -573,7 +573,8 @@ placed.
 order values only. More than 1024 names, the most an object holds, fail the invocation with `invalid-input`.
 
 **C4.** The page limit weighs what the row carries after the selection. A verb that may meet a row too large to
-hold selects the small names it needs, or none, and reads the rest with `get-at`. A cursor is not bound to the
+hold selects the small names it needs, or none, and reads the rest with `get-at` or, several at once, with
+`get-many-at` (ADR-0237). A cursor is not bound to the
 selection.
 
 **C5.** The store builds only the values that the selection, the filter and the order name (B7). It may still read the

@@ -668,6 +668,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
+    "OPT/OBJGETMANY-01" Objects "Object Data Access";
     "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";

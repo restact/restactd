@@ -67,6 +67,7 @@ owner-only, `403` for others).
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
+| `object-get-many` | verb `get-many-at` (several properties of one object in one call) |
 | `verb-object-query` / `verb-object-query-select` | verb `query` / `query-select` (the same page with named properties only) |
 | `object-update` | verb `update-at` / `update-at-if`: write only if the object exists |
 | `object-remove-if` | verb `remove-at-if`: remove a property only if a value matches |

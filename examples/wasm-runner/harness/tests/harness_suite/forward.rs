@@ -232,6 +232,22 @@ fn forwarded_update_at_and_update_at_if() {
 }
 
 #[test]
+fn forwarded_get_many_at() {
+    let seeded = || {
+        let mut d = plain();
+        d.objects.insert("/p#a".into(), PropertyValue::Text("one".into()));
+        d.objects.insert("/p#__proto__".into(), PropertyValue::Json("[2]".into()));
+        d
+    };
+    let r = same("obj-get-many-at /p __proto__,gone,a,__proto__", "object.get-many-at(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.get-many-at("/p", ["__proto__", "gone", "a", "__proto__"])"#]);
+    assert_eq!(String::from_utf8_lossy(r.ok()), "__proto__=json:[2];a=text:one;__proto__=json:[2]");
+    let r = same("obj-get-many-at /p -", "object.get-many-at(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.get-many-at("/p", [])"#]);
+    assert_eq!(r.ok(), b"");
+}
+
+#[test]
 fn forwarded_remove_at_if() {
     let seeded = || {
         let mut d = plain();

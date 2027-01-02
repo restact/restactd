@@ -147,7 +147,8 @@ pub trait Coordinator: Send + Sync {
 
     /// Runs `body`, which only reads, so that what it read had no [`with_locks`](Self::with_locks) holder of `key`
     /// beside it. `body` may run more than once and only the last run counts. `false`: `until` passed first, and
-    /// nothing `body` read may be used. The default reads under the lock and waits as `with_locks` does. An
+    /// nothing `body` read may be used. The default reads under the lock and waits as `with_locks` does, past
+    /// `until` too; the shipped implementations end the wait there. An
     /// implementation that reads without the lock must see every holder, [`with_locks_shared`](Self::with_locks_shared)
     /// included.
     fn read_settled(

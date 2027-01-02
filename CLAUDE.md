@@ -14,7 +14,7 @@ agent files write it as `restact/<file>`.
 sandboxed WebAssembly **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cacheable) and
 `POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
-extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0230 with `update-at`/`update-at-if`, ADR-0071 with
+extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0237 with `get-many-at`, ADR-0061 with `set-at-if`, ADR-0230 with `update-at`/`update-at-if`, ADR-0071 with
 `query`/`query-select`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and `remove-at-if`, feature `object-remove-if`, and ADR-0208 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**

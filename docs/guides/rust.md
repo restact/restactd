@@ -196,6 +196,8 @@ pairwise host, a caller outside the verb owner’s chain needs the
 The `object` module also supports these operations.
 
 - Read and update other objects with `get_at`, `set_at` and `set_at_if`.
+- Read several properties of one object in one call with `get_many_at` (host
+  feature `object-get-many`). It returns pairs of name and value, ordered by name.
 - Write only to an object that exists with `update_at` and `update_at_if`
   (host feature `object-update`).
 - Remove a property only while another value is unchanged with `remove_at_if`

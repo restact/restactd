@@ -176,7 +176,7 @@ const HIJACKS: &[(&str, &str)] = &[
     ),
 ];
 
-const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,removeAtIf,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
+const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getManyAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,removeAtIf,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
 
 #[test]
 fn a_build_after_the_script_replaced_what_it_can_reach_gives_the_same_globals() {
@@ -239,7 +239,7 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
         assert!(!names.contains(&"publish"), "a catch clause ran: {filler} {read}");
         (r, names)
     };
-    for (name, last, members) in [("obj", "shapeAt", 23), ("caller", "subjectKind", 9), ("console", "error", 5)] {
+    for (name, last, members) in [("obj", "shapeAt", 24), ("caller", "subjectKind", 9), ("console", "error", 5)] {
         // The largest filler that still fits when the call builds nothing.
         let (mut fits, mut over) = (0, HEAP);
         while over - fits > 64 {
@@ -305,7 +305,7 @@ fn a_build_at_the_end_of_the_stack_is_whole_or_ends_the_call() {
     for spare in 0..16 {
         match call(fits - spare, "typeof obj + Object.keys(obj).length + typeof obj.shapeAt") {
             Ok(v) => {
-                assert_eq!(v, "object23function", "{spare} frames to spare");
+                assert_eq!(v, "object24function", "{spare} frames to spare");
                 whole += 1;
             }
             Err(e) => assert_eq!(e, overflow, "{spare} frames to spare"),

@@ -164,6 +164,11 @@ fn a_function_behind_an_advertised_token_deploys() {
         ),
         ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#)),
         ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#)),
+        (
+            "object",
+            "get-many-at",
+            r#"(param "path" string) (param "names" (list string)) (result (list (tuple string $value)))"#.to_string(),
+        ),
     ];
     for (interface, function, signature) in cases {
         let name = format!("rest-act:plugin/{interface}@0.1.0");

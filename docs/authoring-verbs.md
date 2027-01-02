@@ -299,7 +299,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   Where it is not refused, it also clears the `shared` values that removed verbs left at the object's path and at the `{id}` patterns directly anchored at it.
   Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
-  `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
+  `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`, `get-many-at`,
   `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at`, `query` and `query-select` read
   committed state), a write to it answers `conflict` (`409`), and an `update-at`, an `update-at-if`, a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. A
@@ -322,6 +322,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   their order, the bounds and the refusals are those of `query`, and `order-by` and `predicate` may name a property that is not selected.
   A name that is unset, unreadable or reserved is left out without an error, an empty list gives no properties, more than 1,024 names are
   `invalid-input`, and a cursor is not bound to the selection. See [Return only some properties](guides/object-data.md#return-only-some-properties).
+- `get-many-at(path, names)` (feature `object-get-many`) reads several properties of one object in one call, instead of one `get-at`
+  for each. Each name answers as `get-at` would, and a name that is unset, unreadable or reserved is left out without an error. All
+  values that the object itself stores come from one version of it. More than 2048 names are `invalid-input` (`422` for a verb call).
+  Inherited and `shared` values together have a bound of 32 MiB, past which the call fails with `memory-limit`.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
@@ -628,6 +632,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
+| `obj.getManyAt(path, names)` | `object.get-many-at` | several properties of one object in one call, as an object with a key for each name that `getAt` would give a value for; at most 2048 names (feature `object-get-many`) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
@@ -818,6 +823,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
+| `obj.get_many_at(path, names)` | `object.get-many-at` | several properties of one object in one call, as a `dict` with a key for each name that `get_at` would give a value for; at most 2048 names (feature `object-get-many`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.remove_at_if(path, name, expected=None, compare=None)` | `object.remove-at-if` | removes only if the property `compare` (default `name`) equals `expected` (`None` means not set), else `precondition-failed`; `not-found` for an absent object (feature `object-remove-if`) |

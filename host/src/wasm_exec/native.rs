@@ -214,6 +214,19 @@ impl NativeCtx {
             .get_at_value(super::strip_leading_slash(path.to_string()), name.to_string())
             .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
+    /// Several properties of the object at `path` in one read (`object.get-many-at`, ADR-0237): each name
+    /// [`Self::get_value_at`] would give a value for, with it, in byte order. The object's record is read once.
+    /// More than 2048 names are `invalid-input`, and inherited and shared values too large together `memory-limit`.
+    pub fn get_many_at(
+        &mut self,
+        path: &str,
+        names: &[&str],
+    ) -> Result<Vec<(String, serde_json::Value)>, InvocationError> {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        self.inner
+            .get_many_at_values(super::strip_leading_slash(path.to_string()), names)
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
+    }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;

@@ -30,6 +30,7 @@ struct State {
     json: Option<String>,
     error: Option<(String, String)>,
     row: Option<(String, String, String)>,
+    many: Vec<(String, crate::bindings::rest_act::plugin::object::PropertyValue)>,
 }
 
 thread_local! {
@@ -56,6 +57,11 @@ pub fn set_json(v: Option<&str>) {
 /// after it.
 pub fn set_row(path: &str, name: &str, value: &str) {
     STATE.with(|s| s.borrow_mut().row = Some((path.to_string(), name.to_string(), value.to_string())));
+}
+
+/// Make `object::get_many_at` answer exactly these pairs.
+pub fn set_many(pairs: Vec<(String, crate::bindings::rest_act::plugin::object::PropertyValue)>) {
+    STATE.with(|s| s.borrow_mut().many = pairs);
 }
 
 fn pv_out() -> Option<crate::bindings::rest_act::plugin::object::PropertyValue> {
@@ -299,6 +305,10 @@ pub mod object {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
         super::pv_out()
     }
+    pub fn get_many_at(path: &str, names: &[String]) -> Vec<(String, PropertyValue)> {
+        rec("object::get_many_at", vec![path.to_string(), format!("{names:?}")]);
+        super::STATE.with(|s| s.borrow().many.clone())
+    }
     pub fn set_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
         unit()
@@ -462,6 +472,7 @@ mod pins {
     pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
+    pin!(fn(&str, &[String]) -> Vec<(String, real::object::PropertyValue)>; real::object::get_many_at, dbl::object::get_many_at);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::update_at, dbl::object::update_at);
