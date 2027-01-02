@@ -160,6 +160,19 @@ pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether `route` names a verb on an object path that takes no new code (ADR-0234).
+pub(crate) fn hidden_route(route: &str) -> bool {
+    crate::wasm_exec::hidden_path_char(crate::wasm_exec::split_route(route).0)
+}
+
+/// Asked wherever a request would store new code at `route`, whether or not a verb is there.
+pub(crate) fn check_new_code_route(route: &str) -> Result<(), Refusal> {
+    if hidden_route(route) {
+        return Err(Refusal::invalid(crate::wasm_exec::HIDDEN_ROUTE_DETAIL, route).about("verb"));
+    }
+    Ok(())
+}
+
 /// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`)
 /// form: every discovery surface repeats the route.
 fn route_len(route: &str) -> usize {
@@ -180,21 +193,35 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
     format!("{}:{verb}", path.join("/"))
 }
 
-/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable
-/// and without a `:`, and its verb name is one a definition may have.
+/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable,
+/// without a `:` and within the character rule (ADR-0234), and its verb name is one a definition may have.
 fn is_callable_entry(e: &str) -> bool {
     let e = canonical_call_entry(e);
     let (path, verb) = crate::wasm_exec::split_route(&e);
     (path.is_empty() || (crate::wasm_exec::is_addressable_object_path(path) && !path.contains(':')))
+        && !hidden_route(&e)
         && crate::wasm_exec::is_verb_name(verb)
 }
 
-/// The start of an entry, enough to find it in the request without repeating a long one.
+/// The start of an entry, enough to find it in the request without repeating a long one, with what a reader
+/// would not see escaped. An entry within the character rule (ADR-0234) is shown as written.
 fn shown_entry(e: &str) -> String {
-    match e.char_indices().nth(64) {
-        Some((cut, _)) => format!("{}…", &e[..cut]),
-        None => e.to_string(),
+    let (start, cut) = match e.char_indices().nth(64) {
+        Some((cut, _)) => (&e[..cut], "…"),
+        None => (e, ""),
+    };
+    if !crate::wasm_exec::hidden_path_char(start) {
+        return format!("{start}{cut}");
     }
+    let mut shown = String::new();
+    for (c, unseen) in crate::invisible::with_unseen(start) {
+        if unseen || c.is_control() || (c.is_whitespace() && c != ' ') {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown + cut
 }
 
 /// The most placeholder entries one deploy's warnings name; the rest are counted.
@@ -622,12 +649,13 @@ impl WriteRules {
         check_route_len(self.max_route_bytes, route)
     }
 
-    /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
-    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing). The data plane keeps accepting control characters (ADR-0028).
+    /// A seed's object path: what the data plane accepts, within the character rule (ADR-0234) and without a `:`.
+    /// The segment limit alone is left to the apply, since an object already stored deeper stays seedable.
     pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
         check_object_path(path)?;
-        if path.chars().any(char::is_control) {
-            return Err(Refusal::invalid("object path may not contain a control character", ""));
+        let refusal = crate::wasm_exec::new_object_path_refusal(path);
+        if let Some(detail) = refusal.filter(|_| crate::wasm_exec::hidden_path_char(path)) {
+            return Err(Refusal::invalid(detail, ""));
         }
         if path.contains(':') {
             return Err(Refusal::invalid("object path may not contain ':'", ""));
@@ -639,6 +667,9 @@ impl WriteRules {
     /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), on an anchor an object entry
     /// could name.
     pub(crate) fn check_seed_route(&self, route: &str) -> Result<(), Refusal> {
+        if hidden_route(route) {
+            return Err(Refusal::invalid(crate::wasm_exec::HIDDEN_ROUTE_DETAIL, ""));
+        }
         if route.chars().any(char::is_control) {
             return Err(Refusal::invalid("route may not contain a control character", ""));
         }
@@ -685,13 +716,17 @@ impl WriteRules {
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         if let Some(e) = entries.iter().find(|e| !e.contains('*') && !is_callable_entry(e)) {
-            let detail = format!(
-                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a ':' \
-                 or a '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); entries \
-                 are separated by a ',' that is not percent-encoded",
-                shown_entry(e),
-                crate::wasm_exec::MAX_OBJECT_PATH_BYTES
-            );
+            let why = if hidden_route(&canonical_call_entry(e)) {
+                crate::wasm_exec::HIDDEN_ROUTE_DETAIL.to_string()
+            } else {
+                format!(
+                    "an entry is '<object path>:<verb>', the path without a ':' or a '.', '..' or '@' segment and at most \
+                     {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); entries are separated by a ',' that is not \
+                     percent-encoded",
+                    crate::wasm_exec::MAX_OBJECT_PATH_BYTES
+                )
+            };
+            let detail = format!("calls entry '{}' names no route a verb can have: {why}", shown_entry(e));
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         Ok(())

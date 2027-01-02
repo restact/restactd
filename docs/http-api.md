@@ -236,9 +236,10 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   ([Count in a shared property](guides/object-data.md#count-in-a-shared-property)).
 - A held write that the object itself refuses at the commit ends the call with the code the same write gets when it is
   made: `403` `forbidden` (its `$policy`, or governed creation), `404` `not-found` for a caller who may not read the
-  object, `413` `object-too-large` (a size cap) or `422` `invalid-input` (the path depth). The detail is fixed and names
-  neither the object nor a size. None of the writes the call still held are stored, and a delete held with them deletes
-  nothing. Writes to other objects that were already stored at the call stay.
+  object, `413` `object-too-large` (a size cap) or `422` `invalid-input` (the path is too deep, holds a hidden
+  character or has a segment that starts or ends with a space). The detail is fixed and names neither the object nor a
+  size. None of the writes the call still held are stored, and a delete held with them deletes nothing. Writes to other
+  objects that were already stored at the call stay.
 
 ## Data plane (the noun)
 
@@ -403,6 +404,17 @@ Boundaries:
   if the object it writes is deleted before the commit, the commit refuses it with the same code. An object
   already stored deeper stays readable, writable and deletable. A `shared` property's value is not an
   object and has no such limit.
+- **A new object's path holds no hidden character.** A `PUT`, a verb's write or a seed that would
+  create an object is refused `invalid-input` (`400` for a `PUT`; a verb gets the error and, uncaught,
+  answers `422`; a seed refuses startup) when the path holds a control, format or blank character, or
+  when a segment starts or ends with a space. Such characters
+  are a line break, U+200B, U+202E, U+3164, U+2800, a no-break space and the full-width space U+3000.
+  U+200C, U+200D and variation selectors are accepted directly after a visible non-ASCII character,
+  so Persian words and joined emoji work. The detail states the rule, never the path or the
+  character. As with the segment limit, the commit refuses a verb's write to such an object deleted
+  before it, an object already stored at such a path stays usable, and a
+  caller who may neither read nor write it is refused as at an absent path. A deploy and a
+  `PUT …/code` hold the route to the same rule, and a deploy each `calls` entry.
 - **Per-object caps:** at most 1024 properties, 1 MiB of data and 24 MiB once parsed per object
   (`413` `object-too-large` beyond), and data-plane writes are metered against the per-tenant quota
   (`RESTACT_QUOTA_CALLS`). The parsed size is the host's estimate of the memory the object takes; a
@@ -898,7 +910,7 @@ again.
 
 `calls` is split on a literal `,` before each entry is percent-decoded, so a `,` inside a route is written `%2C`; a client encodes each entry and joins them with a raw comma. Entries are recorded in canonical form (`a/:x` is recorded as `a:x`), and an empty value declares no calls. Each edge's kind is recorded when the verb's code or declarations are written (a deploy, a code replacement, a rollback); the `…/meta` `callGraph` shows the recorded kinds. A call over an edge recorded as a function call whose target is now an action is refused `403` `forbidden-side-effect` until the verb is written again, and an exact declared edge wins over a matching `*:<verb>` pattern.
 
-`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry, once decoded, is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed. An entry that begins with a URI scheme and `://` (`https://other.example/a:b`) is `400 invalid-input` too: a `calls` entry names a route on this host. So is an entry without a `*` that no call can match: one whose object path has a `:`, a `.`, `..` or `@…` segment or is over 1024 bytes, or whose verb name is not camelCase (`a:b:c`, `a/../b:x`, `a:Bad-name`). A list whose separating commas are written `%2C` is one entry with a second `:`, so it is refused too.
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry, once decoded, is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed. An entry that begins with a URI scheme and `://` (`https://other.example/a:b`) is `400 invalid-input` too: a `calls` entry names a route on this host. So is an entry without a `*` that no call can match: one whose object path has a `:`, a `.`, `..` or `@…` segment, holds a control, format or blank character, has a segment that starts or ends with a space, or is over 1024 bytes, or whose verb name is not camelCase (`a:b:c`, `a/../b:x`, `a:Bad-name`). A list whose separating commas are written `%2C` is one entry with a second `:`, so it is refused too.
 
 An entry without a `*` names one object, also when a segment is written `{…}`: `rooms/{id}:accept` allows a call to the object called `rooms/{id}` and to no other room. The deploy is accepted, and its `warnings` names each such entry (the first eight, then a count). To call `accept` on any object, declare `*:accept`, which a function and an HTTP verb may not do.
 
