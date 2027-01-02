@@ -672,9 +672,6 @@ const QUERY_SELECT_OPTIONS: &[&str] =
 const CALL_LIMITS: &[&str] = &["fuel", "wallMs"];
 const COMPLETION_REQUEST: &[&str] = &["connector", "system", "messages", "model", "maxOutputTokens", "temperature"];
 
-/// The most characters of an unknown member's name that an error repeats.
-const MEMBER_NAME_CHARS: usize = 64;
-
 /// Refuses an own enumerable member that is not in `known`: a misspelled option must not be a call without it (ADR-0240).
 fn known_members<'js>(ctx: &Ctx<'js>, object: &Object<'js>, function: &str, known: &[&str]) -> rquickjs::Result<()> {
     for key in object.own_keys::<Value>(Filter::new().string().symbol().enum_only()) {
@@ -689,7 +686,7 @@ fn known_members<'js>(ctx: &Ctx<'js>, object: &Object<'js>, function: &str, know
             Err(_) => char::REPLACEMENT_CHARACTER.to_string(),
         };
         if !known.contains(&name.as_str()) {
-            let name: String = name.chars().take(MEMBER_NAME_CHARS).collect();
+            let name = printable(&name, "(unprintable name)");
             return Err(throw(ctx, "invalid-input", &format!("`{function}` has no option `{name}`")));
         }
     }
@@ -703,11 +700,10 @@ fn bad_max_bytes(ctx: &Ctx, function: &str) -> rquickjs::Error {
 /// `maxBytes` of an options object or its prototypes. One that is there and is not an integer of at least 1,
 /// `undefined` included, is refused: a limit the script asked for is never dropped (ADR-0240 D5).
 fn js_max_bytes<'js>(ctx: &Ctx<'js>, options: &Object<'js>, function: &str) -> rquickjs::Result<Option<u64>> {
-    let v: Value = options.get("maxBytes")?;
-    if v.is_undefined() && !options.contains_key("maxBytes")? {
+    if !options.contains_key("maxBytes")? {
         return Ok(None);
     }
-    match v.as_number() {
+    match options.get::<_, Value>("maxBytes")?.as_number() {
         Some(n) if n >= 1.0 && n.fract() == 0.0 => Ok(Some(n as u64)),
         _ => Err(bad_max_bytes(ctx, function)),
     }
@@ -737,6 +733,11 @@ fn exceeds(v: &object::PropertyValue, max_bytes: Option<u64>) -> bool {
     max_bytes.is_some_and(|max| text.len() as u64 > max)
 }
 
+/// An ordinary property, to define where an assignment would run a setter of the prototype.
+fn own<T>(value: T) -> Property<T> {
+    Property::from(value).writable().enumerable().configurable()
+}
+
 /// Puts each pair on `target` as a property of its own. A value of more than `max_bytes` is dropped unparsed and its
 /// name kept in `too_large`.
 fn define_pairs<'js>(
@@ -752,7 +753,7 @@ fn define_pairs<'js>(
             continue;
         }
         // Defined, not assigned: an assignment to `__proto__` creates no property.
-        target.prop(name, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
+        target.prop(name, own(pv_to_js(ctx, v)?))?;
     }
     Ok(())
 }
@@ -781,8 +782,8 @@ fn limited_pairs_to_js<'js>(
     let mut too_large = Vec::new();
     define_pairs(ctx, &properties, pairs, Some(max_bytes), &mut too_large)?;
     let answer = Object::new(ctx.clone())?;
-    answer.set("properties", properties)?;
-    answer.set("tooLarge", too_large_to_js(ctx, too_large)?)?;
+    answer.prop("properties", own(properties))?;
+    answer.prop("tooLarge", own(too_large_to_js(ctx, too_large)?))?;
     Ok(answer.into_value())
 }
 
@@ -820,6 +821,7 @@ struct RowLimit {
     order_by: Option<String>,
 }
 
+#[cfg(test)]
 impl<'js> IntoJs<'js> for JsQueryPage {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         JsLimitedPage(self, None).into_js(ctx)
@@ -846,7 +848,7 @@ impl<'js> IntoJs<'js> for JsLimitedPage {
                 _ => o.set("orderValue", pv_to_js(ctx, row.order_value)?)?,
             }
             if max_bytes.is_some() {
-                o.set("tooLarge", too_large_to_js(ctx, too_large)?)?;
+                o.prop("tooLarge", own(too_large_to_js(ctx, too_large)?))?;
             }
             objects.set(i, o)?;
         }
