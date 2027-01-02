@@ -366,7 +366,7 @@ The options, all optional:
 | `cursor` | The `cursor` of the previous page. |
 | `maxBytes` | Leave out each value of more bytes and list its name in the row's `tooLarge` (feature `object-get-many`). See [Read a value that may be very large](#read-a-value-that-may-be-very-large). |
 
-An option that is not in this table is refused with `invalid-input`, so a misspelled one never runs as a query without it.
+An option that is not in this table (or `properties`, for `querySelect`) is refused with `invalid-input`, so a misspelled one never runs as a query without it.
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
 
