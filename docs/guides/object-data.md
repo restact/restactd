@@ -252,6 +252,8 @@ function invoke() {
 
 One object can hold 1 MiB, and all of it may be one value. A script pays compute for turning a value into one of its own, most of all for long or nested lists. At the default budget one list of numbers of about 360 KB in JavaScript, or 120 KB in Python, uses all of it. The call then ends with `429` `cpu-budget`, which the verb cannot catch. In a page of `query` or `querySelect` the whole page is lost, and the verb cannot list past that row.
 
+For a property that you declare, a [`maxBytes` in the declaration](../http-api.md#property-size-limits) refuses the large value at the write, for every reader.
+
 If others may write what your verb reads, give the read a size limit (feature `object-get-many`):
 
 ```js
