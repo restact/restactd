@@ -3573,7 +3573,15 @@ impl ExecCtx {
             no_subject: check_only,
             ..Creation::new(object_path, principal, origin, origin_site(origin))
         };
-        self.hidden_answer(write, &BTreeMap::new())
+        match self.hidden_answer(write, &BTreeMap::new()) {
+            // A swap that fails at a path with nothing stored fails before the size (see `write_object_props_held`).
+            InvokeError::Refused { code, detail }
+                if code == "object-too-large" && matches!(precondition, Some(WritePrecondition::Cas { .. })) =>
+            {
+                free_check(&BTreeMap::new()).err().unwrap_or(InvokeError::Refused { code, detail })
+            }
+            answer => answer,
+        }
     }
 
     /// The stateless refusals every binary write meets before any store access, shared by the

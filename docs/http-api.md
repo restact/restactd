@@ -1320,7 +1320,7 @@ declaration, whoever may delete its missing bound object in the case above may a
 
 With the feature `property-max-bytes`, a declaration of either scope may carry `maxBytes`: the largest value, in bytes, that a write stores in the property. A string counts its UTF-8 bytes and any other value its canonical JSON. A host without the feature refuses the member with `400` `invalid-input`.
 
-Every write of a value is checked, from a client or a verb. A larger one is `413` `object-too-large`, and the `detail` names the property and the limit. A verb may catch the error and store a shorter value; this refusal does not end the call, as one by `acl` or `final` does. A write held until the commit is checked again there, and if it no longer fits, the call answers `413` and none of its held writes is stored.
+Every write of a value is checked, from a client or a verb. A larger one is `413` `object-too-large`, and the `detail` names the property and the limit. A verb may catch the error and store a shorter value; this refusal does not end the call, as one by `acl` or `final` does. Where no object is stored, a `set-at-if` whose comparison fails answers `precondition-failed`, whatever the size of the new value. A write held until the commit is checked again there, and if it no longer fits, the call answers `413` and none of its held writes is stored.
 
 A stored value that is over a new limit stays readable. The next write of the property must fit, or the property is removed: a removal is never refused for size. A binary value is not covered.
 

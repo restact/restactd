@@ -234,6 +234,24 @@ hidden_cap_matrix() {
   done
 }
 
+# A failed swap answers alike at an absent and a hidden object, whatever the size of the new value (ADR-0238).
+hidden_swap_matrix() {
+  local p="hs-$1" AH BH size free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  need_js "[$p] a swap at a hidden object" || return 0
+  say "[$p] a swap at a hidden object"
+  code "[$p] deploy the swapper" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var a=i.split(" "); obj.setAtIf(a[1],"title",a[0],"old"); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:swap&kind=action&exec=public&lang=text/javascript&$WALL"
+  deploy_props "$(mint alice)" "$p/%7Bid%7D:keep" action 'function invoke(i){ return "ok"; }' '[{"name":"title","maxBytes":4,"acl":{"read":["public"],"write":["public"]}}]'
+  code "[$p] seed a hidden object" 201 -X PUT -H "$AH" -H "$JA" -d '{"title":"old","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/hidden"
+  for size in abc abcde; do
+    free="$(cap_answer "act/$p-w/1:swap" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$size $p/absent" | sed "s|$p/absent|{p}|g")"
+    want_sub "[$p] a failed swap at the absent path is precondition-failed ($size)" '"restact_code":"precondition-failed"' "$free"
+    got="$(cap_answer "act/$p-w/1:swap" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$size $p/hidden" | sed "s|$p/hidden|{p}|g")"
+    same_val "[$p] a hidden object answers as the absent path ($size)" "$free" "$got"
+  done
+  body "[$p] the hidden object is unchanged" '"title":"old"' -H "$AH" "$B/act/$p/hidden"
+}
+
 # A verb's refused creation answers alike at an absent and a hidden object, wherever the verb runs.
 # The ancestor guard is on under authentication.
 hidden_refusal_matrix() {
@@ -2492,6 +2510,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     keyed_refusal_matrix "inproc-conditional"
     object_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
+    hidden_swap_matrix "inproc"
     member_list_suite "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
@@ -2510,6 +2529,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     keyed_refusal_matrix "isolation-conditional"
     object_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
+    hidden_swap_matrix "isolation"
     member_list_suite "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi

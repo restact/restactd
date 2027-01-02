@@ -758,7 +758,7 @@ async fn a_large_value_does_not_tell_a_hidden_object_from_a_free_path() {
             store(&fx, &hidden, json!({ MEMBER: "old", "$policy": policy(json!(["owner"])) }));
             let read = json!(["owner", format!("prop:{MEMBER}")]);
             store(&fx, &listed, json!({ MEMBER: ["x"], "$policy": policy(read) }));
-            let mut answers = Vec::new();
+            let (mut answers, mut swaps) = (Vec::new(), Vec::new());
             for path in [&free, &hidden, &listed] {
                 let before = row(&fx, path);
                 let body = json!({ MEMBER: "abcde" });
@@ -766,8 +766,38 @@ async fn a_large_value_does_not_tell_a_hidden_object_from_a_free_path() {
                 let w = put(&fx, "bob", path, body).await;
                 let s = run(&fx, "bob", path, &format!("set {MEMBER} abcde")).await;
                 let a = run(&fx, "bob", &fx.o(), &format!("setat {path} {MEMBER} abcde")).await;
-                assert_eq!(row(&fx, path), before, "{path}: nothing is stored");
                 answers.push([p, w, s, a].map(|r| format!("{} {}", r.status, r.text.replace(path.as_str(), "PATH"))));
+                let mut swapped = Vec::new();
+                let large = [None, Some("old"), Some("oth")].map(|e| ("abcde", e));
+                let small = [Some("old"), Some("oth")].map(|e| ("abc", e));
+                for (value, expected) in large.into_iter().chain(small) {
+                    let (code, message) = set_at_if(&fx, "bob", path, json!(value), expected.map(|e| json!(e))).await;
+                    swapped.push(format!("{code} {}", message.replace(path.as_str(), "PATH")));
+                }
+                // An update never creates, so it finds no object at any of the three.
+                let want = if atomic { "ERR:unsupported-consistency" } else { "ERR:not-found" };
+                for (from, expected) in [(&fx.o(), "old"), (&fx.o(), "oth"), (path, "old"), (path, "oth")] {
+                    for value in ["abc", "abcde"] {
+                        let r = run(&fx, "bob", from, &format!("swap {path} {MEMBER} {value} {expected}")).await;
+                        if r.lines() != [want] {
+                            wrong.push(format!("[{} atomic={atomic}] update-at-if {value}: {}", b.name, r.text));
+                        }
+                        swapped.push(format!("{} {}", r.status, r.text.replace(path.as_str(), "PATH")));
+                    }
+                }
+                swaps.push(swapped);
+                assert_eq!(row(&fx, path), before, "{path}: nothing is stored");
+            }
+            for (n, a) in ["hidden", "listed"].into_iter().zip(&swaps[1..]) {
+                if *a != swaps[0] {
+                    wrong.push(format!("[{} atomic={atomic}] swaps: free {:?}, {n} {a:?}", b.name, swaps[0]));
+                }
+            }
+            // A swap that expects nothing holds at a free path, so its size is refused. The others fail first.
+            let failed = ["precondition-failed"; 4];
+            let codes = ["object-too-large"].into_iter().chain(failed);
+            if !swaps[0].iter().zip(codes).all(|(a, code)| a.starts_with(code)) {
+                wrong.push(format!("[{} atomic={atomic}] swaps: free {:?}", b.name, swaps[0]));
             }
             for (n, a) in ["hidden", "listed"].into_iter().zip(&answers[1..]) {
                 if *a != answers[0] {
