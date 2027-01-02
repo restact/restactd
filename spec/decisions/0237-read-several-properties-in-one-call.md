@@ -11,7 +11,7 @@ summary: >-
 
 **Status.** Accepted. · **Amends:** ADR-0033 (the `object` interface gains a function) · **Feature token:**
 `object-get-many` · **Driven by:** https://github.com/restact/restactd/issues/2908 · **Relates to:** ADR-0020, ADR-0023,
-ADR-0046, ADR-0053, ADR-0071, ADR-0080, ADR-0083, ADR-0112, ADR-0116, ADR-0136.
+ADR-0046, ADR-0053, ADR-0071, ADR-0080, ADR-0083, ADR-0112, ADR-0116, ADR-0136, ADR-0240.
 
 The function is in `wit/object.wit` (additive under ADR-0116). The token is in the x-restact schema and in the feature
 registry.
@@ -38,8 +38,9 @@ properties in one call, but it takes a folder and not an object, and it does not
 - **D5. At most 2048 names,** counted as given. More fail with `invalid-input` before anything is read. It is twice what
   an object can hold, because `shape-at` lists inherited names beside stored ones. With a limit of 1024, anyone who may
   write the object could fill it up and so end every call that asks for all the names `shape-at` gave.
-- **D6. What one object stores always fits.** No limit applies to it beyond those on storing an object, so one large
-  value cannot make the read fail. Inherited and `shared` values together have the bound that a read of an object has for
+- **D6. What one object stores always fits.** The server applies no limit to it beyond those on storing an object, so
+  it does not refuse the read because of one large value. A script sets a limit of its own for what its runner parses
+  (ADR-0240). Inherited and `shared` values together have the bound that a read of an object has for
   inherited values, 32 MiB of parsed size, and past it the call fails with `memory-limit`. Only values that the caller
   may read count.
 - **D7. An error ends the invocation,** as in `get-at` and `query-select`. It names no property, and the list marks none
@@ -53,8 +54,9 @@ properties in one call, but it takes a folder and not an object, and it does not
 - **D9. Backends and stores.** It runs where `get-at` runs, in the worker under process isolation. It adds no store
   operation and no message between worker and server.
 - **D10. Tiers.** `obj.getManyAt` in JavaScript returns an object without a prototype, so a property called
-  `constructor` or `__proto__` is like any other. `obj.get_many_at` in Python returns a `dict`. `restact-sdk` and
-  `NativeCtx` have `get_many_at`.
+  `constructor` or `__proto__` is like any other. `obj.get_many_at` in Python returns a `dict`. With the limit of
+  ADR-0240 both return the properties together with the names that were too large. `restact-sdk` and `NativeCtx` have
+  `get_many_at`.
 - **D11. Switch.** None of its own. The token is advertised wherever `object-data-read` is, and the function is in the
   read tier. A host without it refuses a component that imports it at upload.
 
@@ -67,8 +69,10 @@ properties in one call, but it takes a folder and not an object, and it does not
 - **A `result` as the return value.** What can fail is a store, a list that is too long, or inherited values that are too
   large. The other reads end the invocation for these, and one read that differs is one more rule to learn.
 - **All properties when no names are given.** A property added later would appear unasked. `shape-at` gives the names.
-- **A limit in bytes, with an error that names the large property or a mark in the answer.** An object's own size is
-  already limited, so the limit would only let one writer break the read for everyone.
+- **A limit in bytes as an argument of the function.** An object's own size is already limited, and the function hands
+  each value over as text, so a compiled verb compares the length itself. A script's runner does it for the script
+  (ADR-0240).
+- **An error that names the large property.** One writer could then make the read fail for everyone.
 - **A cursor for the rest.** The values of two calls are of two versions, and a verb that ignores the cursor works with
   half the data.
 - **1024 names, as in `query-select`.** See D5.
@@ -76,9 +80,9 @@ properties in one call, but it takes a folder and not an object, and it does not
 ## Consequences
 
 - Reads of the object and decisions on its policy do not grow with the number of names.
-- An answer can be as large as an object can be. A script whose memory cannot hold it ends with `memory-limit`, and a
-  writer who fills an object can cause that in a verb that asks for everything. A verb that has to survive it asks for the
-  names it needs, or for a few at a time.
+- An answer can be as large as an object can be. A script that turns all of it into values of its own can end
+  with `cpu-budget` or `memory-limit`, and a writer who fills an object can cause that. A script that has to survive it
+  sets `maxBytes` (ADR-0240), and a compiled verb checks the length of each value.
 - Every script and SDK surface has one more function.
 
 ## Channel reach
