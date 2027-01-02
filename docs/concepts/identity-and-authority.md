@@ -109,9 +109,9 @@ The server trusts all code from a listed account. A verb from an untrusted autho
 
 The `identity` interface describes the principal the verb runs as. In an owner-run verb,
 `subject()` identifies the owner. A verb deployed with `invoker=1` can also read the original
-caller's identifier with `invoker()`. Where another owner's `runs_as=owner` verb made the call, that
-works only if the policy of the verb that asks lists this owner in `invokerVia`; otherwise the verb ends with `403`
-([Who started the call](../authoring-verbs.md#who-started-the-call)). By default both identifiers are **pairwise**. Each is
+caller's identifier with `invoker()`. That works only if every verb on the way belongs to the caller, to the
+owner of the verb that asks, or to an account in its `invokerVia`, and runs code its owner saved; otherwise the
+verb ends with `403` ([Who started the call](../authoring-verbs.md#who-started-the-call)). By default both identifiers are **pairwise**. Each is
 stable for one user and one verb owner, and differs across owners. `subject-kind()` reports
 `pairwise` or `real`. On a pairwise host, `claim()` returns only claims the operator lists and
 `actor()` reports `delegated` when a delegation bounds the call.

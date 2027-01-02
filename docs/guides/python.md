@@ -296,7 +296,7 @@ def invoke(input):
     }
 ```
 
-`caller.actor()` is the string `delegated` when the request runs under a delegated token (the actor's id on a host that discloses real identities), else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs. It ends the verb with `403` unless the verb was deployed with `?invoker=1`, so the example leaves it out; see [Who started the call](../authoring-verbs.md#who-started-the-call).
+`caller.actor()` is the string `delegated` when the request runs under a delegated token (the actor's id on a host that discloses real identities), else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs. It ends the verb with `403` unless the verb was deployed with `?invoker=1` and may ask here, so the example leaves it out; see [Who started the call](../authoring-verbs.md#who-started-the-call).
 
 Without authentication, a call returns
 `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"kind":"pairwise","actor":null}`.

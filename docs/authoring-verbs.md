@@ -461,11 +461,32 @@ that can end your verb.
   the grant to your callers.
 - No value means that nobody is signed in, and nothing else. A verb that keeps a list of blocked people
   has to decide what it does then.
-- Another owner's `runs_as=owner` verb may call yours. The person who started that call did not choose
-  yours, and may not know about it, so `invoker()` ends your verb with `403` there as well, unless you list that owner's
-  account in `invokerVia` in your verb's policy.
+- `caller.invoker()` answers only if every verb on the way to yours belongs to the person who started the call,
+  to you, or to an account you listed in `invokerVia` in your verb's policy, and runs code its owner saved.
+  Otherwise the call ends with `403`. This holds for a verb that runs as its caller as much as for one that runs
+  as its owner: where somebody else's code chose the call, the person who started it may not know about yours.
 
-Your own verbs pass the name on to each other, and so does a verb that runs as its caller.
+Each step on the way is judged by the policy of the verb it calls, both for the account the calling verb runs as
+and for the account that owns it, and a refused step holds for everything below it. A server's native verb counts
+by the account it runs as alone.
+
+An owner counts only for code saved with their own full credential:
+
+- Code that somebody else saved under a `write` grant, and the code of a verb an operator moved to a new owner,
+  counts for nobody until the owner saves it again.
+- A save by an agent counts in the verbs of the person it acts for, and only when that person started the call.
+- When the refusal is about unsaved code, the error says so. It ends when the owner saves the code again with
+  their own credential.
+- A seeded verb counts as `anonymous`'s code, and so does one deployed while the server ran without
+  authentication. To accept it, list `sub:anonymous` in `invokerVia`.
+
+An action that runs as its owner and does something a person has to have asked for is deployed with `invoker=1`
+and calls `invoker()` before anything else, even if it has no use for the name. A verb that never asks can be
+composed by any verb whose caller its `execute` list admits.
+
+The answer does not say that the person meant it. A page that holds their token, an agent that read a hostile
+text and a link to a function all send the request the person would send. Ask for a confirmation in the client
+before an action that cannot be undone.
 
 For example, a site asks a hook of each member whether a visitor may enter, from a `runs_as=owner` verb.
 The member's hook is deployed with `runs_as=owner` and `invoker=1`, so it reads the member's own list whoever
@@ -488,9 +509,59 @@ echo '{"execute":["sub:site"],"invokerVia":["sub:site"]}' |
 ```
 
 Without `invokerVia` every call from the site ends with `403`, so a forgotten entry shows at once and
-lets nobody in. List only accounts you trust: the entry covers every `runs_as=owner` verb the account has
-or will have. The verb cannot catch the refusal, so ask for the name before you write anything. A verb that
-composed yours gets an ordinary `forbidden` error.
+lets nobody in. List only accounts you trust: the entry covers every verb of the account, whoever it runs as,
+those it has now and those it adds later. The account's code counts once it saved it with its own credential.
+The verb cannot catch the refusal, so ask for the name before you write anything. A verb that composed yours
+gets an ordinary `forbidden` error.
+
+#### Answer less instead of failing
+
+A verb cannot catch its own refused read. The verb that composed it can. To answer with less where the name is
+not available, put the read in a small verb of your own with `invoker=1`, and compose it in a `try`/`catch`.
+
+Both verbs are bound to an object `board` that holds an `entries` list. `board:mine` runs as its owner and returns
+the entries meant for the person who asks:
+
+```js
+function invoke() {
+  const me = caller.invoker();
+  if (me === undefined) return [];                  // not signed in
+  return (obj.get("entries") ?? []).filter((entry) => entry.for === me);
+}
+```
+
+`board:show` is what people call. It runs as its caller, and its script also holds the `hostCode` function from
+[Distinguishing host errors](#distinguishing-host-errors-both-scripting-tiers):
+
+```js
+function invoke() {
+  let mine = null;                                  // null: not shown this way
+  try {
+    mine = JSON.parse(compose("board:mine"));
+  } catch (e) {
+    if (hostCode(e) !== "forbidden") throw e;
+  }
+  return { title: "Message board", mine };
+}
+```
+
+```sh
+curl -g -X POST -H 'Content-Type: text/javascript' --data-binary @mine.js \
+  'localhost:8080/act/modules?verb=board:mine&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public'
+curl -g -X POST -H 'Content-Type: text/javascript' --data-binary @show.js \
+  'localhost:8080/act/modules?verb=board:show&kind=function&lang=text/javascript&calls=board:mine&exec=public'
+```
+
+`board:mine` admits `public` because `board:show` calls it as the caller. A `board:show` that ran as its owner would
+need only `execute` for the owner. When another account's verb composes `board:show`, the read in `board:mine` is
+refused and `board:show` answers without the entries. The `catch` does not learn the name, so do nothing there
+that depends on knowing who asked.
+
+A public helper that only speaks or reads for its caller uses `subject()`, not `invoker()`. A helper that reads
+`invoker()` stops working behind other people's verbs unless they are listed in `invokerVia`. In a verb that runs
+as its caller, `subject()` names the caller whoever composed it. Where a list admits such a verb because of who
+wrote it, as a [publish list](http-api.md#who-may-publish-to-a-topic) does with `code:owner`, it does more than its
+caller could, so ask `invoker()` there.
 
 ### When the caller scopes your writes
 

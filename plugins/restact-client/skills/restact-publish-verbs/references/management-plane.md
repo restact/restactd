@@ -80,9 +80,10 @@ code as a deploy does: calls a deploy now refuses are `400 invalid-call-graph`
 and an import the host no longer offers is `403 disallowed-import`, with no
 `Retry-After`. Deploy the verb again; retrying the write does not help.
 
-`invokerVia` (feature `identity-invoker`, `sub:<id>` matchers only) names the accounts whose `runs_as=owner`
+`invokerVia` (feature `identity-invoker`, `sub:<id>` matchers only) names the accounts whose
 verbs may call this verb for somebody else, so that its `caller.invoker()` answers there and does not end it with `403`. It
-admits nobody: put the account in `execute` as well. Omitted keeps it, `[]` clears it.
+admits nobody: put the account in `execute` as well. Omitted keeps it, `[]` clears it. The account's code counts once
+it saved it with its own credential.
 
 With `verb-private-default`, a new verb starts owner-only for every action
 unless you request `exec=public` to open execution. Older hosts default to

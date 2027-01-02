@@ -1182,7 +1182,7 @@ Omitted actions keep their current values, so `{"execute":"owner"}` leaves `read
 or matcher, or either limit exceeded returns `400 invalid-input` without changing the policy.
 `GET` returns a single matcher as a string and multiple matchers as an array.
 
-`invokerVia` (feature `identity-invoker`) names the accounts whose `runs_as=owner` verbs may call this
+`invokerVia` (feature `identity-invoker`) names the accounts whose verbs, whoever they run as, may call this
 verb for somebody else, so that it can still ask who that is with `invoker()`
 ([Who started the call](authoring-verbs.md#who-started-the-call)). It takes one `sub:<id>` matcher or an array of
 them, within the same limits, and any other matcher is `400` `invalid-input`. It lets nobody call the verb:

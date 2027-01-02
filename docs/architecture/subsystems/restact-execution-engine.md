@@ -37,6 +37,7 @@ sources:
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
   - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
   - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
+  - path: spec/decisions/0241-whose-code-may-speak-for-the-person-who-started-a-call.md
   - path: host/src/identity.rs
   - path: host/src/write_scope.rs
 ---
@@ -160,7 +161,7 @@ graph) interprets the stored source under the same limits (ADR-0024/0025). Nativ
 `NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an upload at a more specific route shadows one only if its `NativeVerbSpec` opted in with `Shadow::Allow` (`registry.rs` `Entries::walk`: the deepest definition, a literal child before a wildcard at each segment, and at one path the native slot before the uploaded one, so a record stored at a native's exact key is dormant). Management refuses a write at a native's own route and, under `Shadow::Deny`, a definition that would win over it (`Registry::native_conflict`), before any store read.
 
 Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
-ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. Whether a frame may read `invoker()` at all is one more host-set bit, passed down on composition like `owner_chain` below; without it, or without the grant, the read traps the frame with `forbidden` (ADR-0084). `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
+ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. Whether a frame may read `invoker()` at all is one more host-set value, passed down on composition like `owner_chain` below: each call judges the calling frame's principal, the calling verb's owner and who saved its code against the called verb's `invokerVia` (ADR-0084, ADR-0241). Where a step refused it, or without the grant, the read traps the frame with `forbidden` (ADR-0084). `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
 Native verbs read the same values through `NativeCtx`, over the native verb's own owner, through the same helpers on `HostState`; a keyless read fails the frame with `internal`. The real identity is available only through its `real_*` accessors. Each frame also carries an `owner_chain` bit, set by the host when every frame from the root runs as its verb's owner and passed down on composition; `set-subject` and `set-subject-at`, in every tier and in `NativeCtx`, consult it in `HostState::subject_consent` before storing a real subject.
 
 **A refused write of a declared property ends its frame** (ADR-0020, ADR-0024). `HostState.property_refusal` latches the

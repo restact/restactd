@@ -351,7 +351,7 @@ pub(crate) fn tools_for(
                             "read": policy_action("Who may read the verb's descriptor, source and history."),
                             "execute": policy_action("Who may invoke the verb."),
                             "write": policy_action("Who may redeploy, roll back and edit the verb."),
-                            "invokerVia": policy_action("The accounts whose runs_as=owner verbs may call this verb for somebody else, so that its caller.invoker() answers there: \"sub:<id>\" only, at most 64. Only the verb's owner may set it. An empty array clears it."),
+                            "invokerVia": policy_action("The accounts whose verbs may call this verb for somebody else, so that its caller.invoker() answers there: \"sub:<id>\" only, at most 64. Only the verb's owner may set it. An empty array clears it."),
                         },
                     }),
                 ),
