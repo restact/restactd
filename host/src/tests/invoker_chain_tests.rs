@@ -21,6 +21,7 @@ use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::test_support::{pw, run_async_cases};
 use crate::wasm_exec::WasmtimeExecutor;
 
+#[path = "invoker_chain_owner_code_tests.rs"]
 mod owner_code;
 
 pub(super) const NO_GRANT: &str = "this verb may not ask who started the call; deploy it with invoker=1";
