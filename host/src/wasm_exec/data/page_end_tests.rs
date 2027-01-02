@@ -61,6 +61,7 @@ fn declare(exec: &WasmtimeExecutor, root: &str, name: &str, read: Subject, defau
         scope: PropScope::Instance,
         final_: false,
         ty: None,
+        max_bytes: None,
         inherit: default.is_some(),
         default,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },

@@ -2621,7 +2621,7 @@ fn gone_update() -> InvokeError {
 ///
 /// Returns `Err` when a buffered write lies outside the write scope or under the connector prefix, when a bound
 /// delete's checks refuse, when a declared property's rule, as read at this commit,
-/// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`) or keeps its value in another record than the one
+/// refuses a buffered write (`PropertyForbidden`, `PropertyFinal`, `PropertyTooLarge`) or keeps its value in another record than the one
 /// it was buffered for (`Busy`), when a value's declaration was removed since the frame loaded the object (`Busy`),
 /// when no definition declares a written shared value any more (`Busy`), when a shared value the frame read has
 /// changed (`Refused`, `conflict`), when the ancestor-creation guard or the owner's object-count cap refused
@@ -2920,13 +2920,13 @@ fn judge_names(
         if !open && !rule(name).is_some_and(PropertyRule::is_shared) {
             continue;
         }
-        let (removal, named) = (!writes.values.contains_key(name), (name.as_str(), rule(name)));
-        moved |= judge_at_commit(principal, writes.path, named, removal, writes.path, row, records)?;
+        let (value, named) = (writes.values.get(name), (name.as_str(), rule(name)));
+        moved |= judge_at_commit(principal, writes.path, named, value, writes.path, row, records)?;
     }
     if let Some((wrote, values, held_in)) = writes.shared {
         for name in sorted_names(wrote) {
-            let (removal, named) = (!values.contains_key(name), (name.as_str(), rule(name)));
-            moved |= judge_at_commit(principal, writes.path, named, removal, held_in, row, records)?;
+            let (value, named) = (values.get(name), (name.as_str(), rule(name)));
+            moved |= judge_at_commit(principal, writes.path, named, value, held_in, row, records)?;
         }
     }
     Ok(moved)
@@ -3059,7 +3059,7 @@ fn judge_at_commit(
     principal: &Principal,
     path: &str,
     (name, rule): (&str, Option<&PropertyRule>),
-    removal: bool,
+    value: Option<&serde_json::Value>,
     held_in: &str,
     (row, naming): (&crate::store::Attrs, &std::cell::OnceCell<crate::store::Attrs>),
     records: &BTreeMap<&str, crate::store::Attrs>,
@@ -3073,6 +3073,7 @@ fn judge_at_commit(
     // `None`: the rule names a record that is not locked, so it is not read.
     let kept = record(home);
     // A removal of nothing stored has no effect, and so nothing to refuse.
+    let removal = value.is_none();
     if removal && !record(held_in).is_some_and(|r| r.contains_key(name)) && kept.is_some_and(|r| !r.contains_key(name))
     {
         return Ok(false);
@@ -3085,12 +3086,8 @@ fn judge_at_commit(
         data::acl_owner_of(row, created.then(|| principal.label()))
     };
     let naming = naming.get_or_init(|| crate::policy::naming(principal, row.iter()));
-    if !rule.admits_write(principal, &owner, naming) {
-        return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
-    }
-    if rule.is_final() && kept.is_some_and(|r| r.contains_key(name)) {
-        return Err(InvokeError::PropertyFinal(format!("property '{name}' is final (write-once) and already set")));
-    }
+    rule.check_write(principal, &owner, naming, kept.is_some_and(|r| r.contains_key(name)), value)
+        .map_err(|r| InvokeError::refused_property(r, name))?;
     Ok(home != held_in)
 }
 
@@ -3676,7 +3673,7 @@ fn atomic_write_rules(
         effective.require_resolved()?;
     }
     data::check_object_write(&ctx.registry, op, principal, current, &authz, &effective, data::WriteFlags::default())?;
-    // ADR-0042: judged again on the fresh row. A `final` refusal is the caller's answer and stays.
+    // ADR-0042: judged again on the fresh row. A `final` or size refusal is the caller's answer and stays.
     member_list::check_all(current, written.iter().copied(), values)?;
     Ok(gate)
 }
@@ -3862,9 +3859,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     None => records.get(path),
                 };
                 let empty = crate::store::Attrs::new();
-                let (removal, named) = (!p.src.contains_key(name), (name.as_str(), rule.as_ref()));
+                let (value, named) = (p.src.get(name), (name.as_str(), rule.as_ref()));
                 let row = (row.unwrap_or(&empty), &naming);
-                moved |= judge_at_commit(principal, path, named, removal, &p.key, row, &records)?;
+                moved |= judge_at_commit(principal, path, named, value, &p.key, row, &records)?;
                 if p.object_path.is_none() {
                     written.push(name);
                 }
@@ -3935,7 +3932,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     })
                 {
                     // A declared property's refusal is the caller's answer.
-                    if matches!(&e, InvokeError::PropertyForbidden(_) | InvokeError::PropertyFinal(_)) {
+                    if e.is_property_rule_refusal() {
                         return Err(e);
                     }
                     if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) {
@@ -5010,6 +5007,7 @@ impl HostState {
                     &d.def_path,
                     &this.principal,
                     &name,
+                    Some(&value),
                     d.pending_create,
                 );
                 decided.map(|shared| if shared { BoundDecision::Shared } else { BoundDecision::Object })
@@ -5021,6 +5019,7 @@ impl HostState {
                     &d.def_path,
                     &this.principal,
                     &name,
+                    Some(&value),
                     d.pending_create,
                 )
             })
@@ -5033,15 +5032,23 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        // ADR-0042: after the write's authority and before `final`. A `final` refusal of the object's own
-        // value means the authority passed.
+        // ADR-0042: after the write's authority and before `final` and the size. Either refusal of the object's own
+        // member means the authority passed.
         let authorized = match &decision {
             Ok(BoundDecision::Object) => true,
-            Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+            Err(e) if e.passed_property_lists() => {
+                !self.ctx.registry.resolve_property(&d.object_path, &name).is_some_and(|r| r.is_shared())
+            }
             _ => false,
         };
         if authorized {
             member_list::check(&d.stored_instance, &name, Some(&value)).map_err(invoke_error_to_ie)?;
+        }
+        // `final` comes before the size, for a value this invocation holds as for a stored one.
+        if matches!(decision, Err(Deny::PropertyTooLarge(_))) {
+            if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                decision = Err(Deny::PropertyFinal(m));
+            }
         }
         if hidden_existing {
             decision = decision.map_err(as_absent);
@@ -5108,6 +5115,7 @@ impl HostState {
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
             Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
             Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
+            Err(Deny::PropertyTooLarge(m)) => Err(self.write_error(InvokeError::PropertyTooLarge(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -5765,18 +5773,17 @@ impl HostState {
                     })
                 })
         };
-        // ADR-0042: after the write's authority and before `final`.
+        // ADR-0042: after the write's authority and before `final` and the size.
         let authorized = match authorized {
-            a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
-                member_list::check(&buf.stored, &name, Some(&value)).and(a)
-            }
-            a => a,
+            Err(e) if !e.passed_property_lists() => Err(e),
+            a => member_list::check(&buf.stored, &name, Some(&value)).and(a),
         };
-        let checked = authorized
-            .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
-                Some(m) => Err(InvokeError::PropertyFinal(m)),
-                None => Ok(()),
-            })
+        // `final` comes before the size, for a value this invocation holds as for a stored one.
+        let checked = match (authorized, ctx.overlay_final_violation(&path, &name, &buf.attrs)) {
+            (Ok(()) | Err(InvokeError::PropertyTooLarge(_)), Some(m)) => Err(InvokeError::PropertyFinal(m)),
+            (a, _) => a,
+        };
+        let checked = checked
             // At the call, after the authorization gates; sized with the `$owner` a create stamps (restact#295).
             .and_then(|()| {
                 let mut write = Creation {
@@ -5874,10 +5881,8 @@ impl HostState {
                 .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
             // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
             let checked = match checked {
-                a @ (Ok(()) | Err(InvokeError::PropertyFinal(_))) => {
-                    member_list::check(&buf.stored, &name, None).and(a)
-                }
-                a => a,
+                Err(e) if !e.passed_property_lists() => Err(e),
+                a => member_list::check(&buf.stored, &name, None).and(a),
             };
             if let Err(e) = checked {
                 return Err(self.write_error(e));
@@ -5957,10 +5962,10 @@ fn removal_after_delete_refusal() -> InvocationError {
 }
 
 /// A refusal of a write that never creates, for a caller who may not read the object. A store fault is not a
-/// hidden object and stays visible, and `property-final` is reached only by a caller who may write.
+/// hidden object and stays visible, and `final` and the size are reached only by a caller who may write.
 fn as_absent(e: Deny) -> Deny {
     match e {
-        Deny::PropertyFinal(_) => e,
+        _ if e.passed_property_lists() => e,
         Deny::Refused { ref code, .. } if code == "unavailable" => e,
         _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
     }
@@ -6428,6 +6433,7 @@ impl rest_act::plugin::object::Host for HostState {
                     &d.def_path,
                     &this.principal,
                     &name,
+                    None,
                     d.pending_create,
                 )
             } else {
@@ -6444,7 +6450,7 @@ impl rest_act::plugin::object::Host for HostState {
             // ADR-0042: after the removal's authority and before `final`, told to a non-reader too.
             let authorized = match &decided {
                 Ok(shared) => !shared,
-                Err(Deny::PropertyFinal(_)) => d.stored_instance.contains_key(&name),
+                Err(e) if e.passed_property_lists() => d.stored_instance.contains_key(&name),
                 Err(_) => false,
             };
             if authorized {
@@ -6486,6 +6492,7 @@ impl rest_act::plugin::object::Host for HostState {
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
             Err(Deny::PropertyForbidden(m)) => Err(self.write_error(InvokeError::PropertyForbidden(m))),
             Err(Deny::PropertyFinal(m)) => Err(self.write_error(InvokeError::PropertyFinal(m))),
+            Err(Deny::PropertyTooLarge(m)) => Err(self.write_error(InvokeError::PropertyTooLarge(m))),
             Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
@@ -7492,7 +7499,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // (ADR-0061) — the retry signal for its read-modify-write loop.
         InvokeError::PreconditionFailed(m) => ie("precondition-failed", m),
         InvokeError::Quota(hit) => ie("quota", hit.detail()),
-        InvokeError::TooLarge(m) => ie("object-too-large", m),
+        InvokeError::TooLarge(m) | InvokeError::PropertyTooLarge(m) => ie("object-too-large", m),
         InvokeError::FunctionSideEffect(m) => ie("forbidden-side-effect", m),
         // A worker only runs a single request tree in its own process; a remote
         // error never appears on an in-process sub-invocation, but the match
@@ -9698,7 +9705,7 @@ fn invoke_native(
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => ie("forbidden", m),
                         InvokeError::PropertyFinal(m) => ie("property-final", m),
-                        InvokeError::TooLarge(m) => ie("object-too-large", m),
+                        InvokeError::TooLarge(m) | InvokeError::PropertyTooLarge(m) => ie("object-too-large", m),
                         InvokeError::Busy { detail, retry_after_secs } => {
                             let g = ie("unavailable", detail.clone());
                             store_fault = Some(InvokeError::Busy { detail, retry_after_secs });

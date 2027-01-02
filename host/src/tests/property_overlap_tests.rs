@@ -18,6 +18,9 @@ use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::grants_tests::{backends, token, uniq, Backend, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
+#[path = "property_max_bytes_overlap_tests.rs"]
+mod max_bytes;
+
 const HI: &str = "hi-owner-q7";
 const LO: &str = "lo-owner-q7";
 const THIRD: &str = "third-owner-q7";
@@ -1003,6 +1006,7 @@ fn worlds_with_native(n: &str) -> Vec<W> {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
             }];

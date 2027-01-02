@@ -680,6 +680,8 @@ pub struct PropertyDefRecord {
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,
+    #[serde(default, rename = "maxBytes", skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<std::num::NonZeroU32>,
     /// Value inheritance (ADR-0031). Absent in older manifests → false, so
     /// behavior is unchanged unless the declaration opts in.
     #[serde(default)]
@@ -707,6 +709,7 @@ impl PropertyDefRecord {
             final_: self.final_,
             ty: self.ty.clone(),
             default: self.default.clone(),
+            max_bytes: self.max_bytes,
             inherit: self.inherit,
             acl,
         }
@@ -733,6 +736,7 @@ impl PropertyDefRecord {
             final_: d.final_,
             ty: d.ty.clone(),
             default: None,
+            max_bytes: d.max_bytes,
             inherit: d.inherit,
             acl: AclRecord { read: render_subjects(&d.acl.read), write: render_subjects(&d.acl.write) },
         }
@@ -10405,6 +10409,7 @@ mod tests {
                 final_: true,
                 ty: Some("string".to_string()),
                 default: Some(serde_json::json!("d")),
+                max_bytes: None,
                 inherit: true,
                 acl: AclRecord {
                     read: vec!["public".to_string()],
@@ -10428,6 +10433,7 @@ mod tests {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: AclRecord::default(),
             };

@@ -604,6 +604,7 @@ function propRowHtml(def) {
     `<td class="c-flag ctr"><input type="checkbox" class="p-final" aria-label="final (write-once)"${d.final ? " checked" : ""}></td>` +
     `<td class="c-type"><input type="text" class="p-type" value="${v(d.type)}" placeholder="string" aria-label="type" spellcheck="false" autocapitalize="off"></td>` +
     `<td class="c-default"><input type="text" class="p-default" value="${v(d.default)}" aria-label="default value" spellcheck="false" autocapitalize="off"></td>` +
+    `<td class="c-max"><input type="text" inputmode="numeric" class="p-max" value="${v(d.maxBytes)}" aria-label="largest value in bytes" spellcheck="false" autocapitalize="off"></td>` +
     `<td class="c-flag ctr"><input type="checkbox" class="p-inherit" aria-label="inherit (instance scope only)"${d.inherit ? " checked" : ""}></td>` +
     `<td><input type="text" class="p-read" value="${v((acl.read || []).join(", "))}" placeholder="public" aria-label="read ACL tokens" spellcheck="false" autocapitalize="off"></td>` +
     `<td><input type="text" class="p-write" value="${v((acl.write || []).join(", "))}" placeholder="owner" aria-label="write ACL tokens" spellcheck="false" autocapitalize="off"></td>` +
@@ -651,6 +652,24 @@ function aclFrom(read, write) {
   return acl;
 }
 
+// One grid row as a declaration. The host checks the values, maxBytes too.
+function declFromRow(tr) {
+  const rec = {
+    name: tr.querySelector(".p-name").value.trim(),
+    scope: tr.querySelector(".p-scope").value,
+    final: tr.querySelector(".p-final").checked,
+    inherit: tr.querySelector(".p-inherit").checked,
+    acl: aclFrom(tr.querySelector(".p-read").value, tr.querySelector(".p-write").value),
+  };
+  const ty = tr.querySelector(".p-type").value.trim();
+  const dflt = tr.querySelector(".p-default").value;
+  const max = tr.querySelector(".p-max").value.trim();
+  if (ty) rec.type = ty;
+  if (dflt !== "") rec.default = dflt;
+  if (max) rec.maxBytes = Number(max);
+  return rec;
+}
+
 // Replace a verb's data-property declarations with the grid's contents
 // (PUT /act/<verb>/props). The PUT is a whole-set replace, so removing a row and
 // saving deletes that property; blank-named rows are skipped.
@@ -660,28 +679,15 @@ async function saveProps() {
   if (!route) { out.innerHTML = `<span class="bad">enter a verb route</span>`; return; }
   const props = [];
   for (const tr of $("p-rows").querySelectorAll("tr[data-prop-row]")) {
-    const name = tr.querySelector(".p-name").value.trim();
-    if (!name) continue; // skip blank rows
-    const scope = tr.querySelector(".p-scope").value;
-    const inherit = tr.querySelector(".p-inherit").checked;
+    const rec = declFromRow(tr);
+    if (!rec.name) continue; // skip blank rows
     // inherit is value inheritance up the object ancestry — instance scope only
     // (a shared property has a single value on its definition object). The host
     // 400s this combination; catch it here with a friendlier message.
-    if (inherit && scope === "shared") {
-      out.innerHTML = `<span class="bad">property "${esc(name)}": inherit applies only to instance scope</span>`;
+    if (rec.inherit && rec.scope === "shared") {
+      out.innerHTML = `<span class="bad">property "${esc(rec.name)}": inherit applies only to instance scope</span>`;
       return;
     }
-    const rec = {
-      name,
-      scope,
-      final: tr.querySelector(".p-final").checked,
-      inherit,
-      acl: aclFrom(tr.querySelector(".p-read").value, tr.querySelector(".p-write").value),
-    };
-    const ty = tr.querySelector(".p-type").value.trim();
-    const dflt = tr.querySelector(".p-default").value;
-    if (ty) rec.type = ty;
-    if (dflt !== "") rec.default = dflt;
     props.push(rec);
   }
   out.textContent = "saving…";

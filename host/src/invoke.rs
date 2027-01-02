@@ -802,7 +802,7 @@ const ENVELOPE_REFUSAL: u8 = 5;
 /// The codes a stored refusal may hold. No status is stored: the code names it, so a worker cannot (ADR-0147).
 const REFUSAL_CODES: [&str; 2] = ["forbidden", "property-final"];
 
-/// `None` for an error that is no property refusal, in process or as a worker reported it.
+/// `None` for an error that is no refusal by a property's `acl` or `final`, in process or as a worker reported it.
 fn encode_refusal_replay(e: &InvokeError) -> Option<Vec<u8>> {
     let (code, detail) = match e {
         InvokeError::Forbidden(m) => ("forbidden", m.as_str()),
@@ -924,8 +924,8 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run records no result, so the key is released and a retry can run. A declared property's refusal
-        // is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
+        // A failed run records no result, so the key is released and a retry can run. A refusal by a declared
+        // property's `acl` or `final` is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
         let refusal = match &res {
             Err(e) if reqctx2.property_refused() => encode_refusal_replay(e),
             _ => None,

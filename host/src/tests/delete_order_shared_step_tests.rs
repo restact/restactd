@@ -463,6 +463,7 @@ async fn the_step_keeps_values_the_delete_does_not_own() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         }];
@@ -641,6 +642,7 @@ async fn a_commit_of_a_shared_value_waits_for_a_holder_of_the_shared_lock() {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
             }];

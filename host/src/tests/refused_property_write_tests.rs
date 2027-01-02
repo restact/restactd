@@ -36,6 +36,7 @@ fn def(name: &str, scope: PropScope, final_: bool, write: Subject) -> PropertyDe
         final_,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![write] },
     }

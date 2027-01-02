@@ -72,6 +72,7 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "differs", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "write_bound", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec.rs",
         function: "try_load_frame_snapshot",

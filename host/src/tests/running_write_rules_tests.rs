@@ -28,6 +28,8 @@ const LEVELS: [bool; 2] = [false, true];
 mod cas;
 #[path = "running_write_rules_isolation_tests.rs"]
 mod isolation;
+#[path = "property_max_bytes_commit_tests.rs"]
+mod max_bytes;
 #[path = "running_write_rules_more_tests.rs"]
 mod more;
 #[path = "running_write_rules_shared_tests.rs"]
@@ -98,6 +100,7 @@ pub(super) fn native_prop(scope: PropScope) -> PropertyDef {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Owner], write: vec![Subject::Public] },
     }
@@ -111,6 +114,7 @@ pub(super) fn record(scope: &str, read: &[&str], write: &[&str]) -> PropertyDefR
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: AclRecord { read: strings(read), write: strings(write) },
     }

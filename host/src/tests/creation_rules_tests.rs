@@ -387,6 +387,7 @@ async fn world(c: &Capped, setup: Setup, wasm: Option<&[u8]>) -> World {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Sub("nobody".into())] },
         };

@@ -77,6 +77,7 @@ fn declare_with(
             final_,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit,
             acl: PropAcl { read: vec![read], write: vec![write] },
         }

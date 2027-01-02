@@ -210,7 +210,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
         PreconditionFailed(m) => (StatusCode::PRECONDITION_FAILED, "precondition-failed".into(), m),
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
-        TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
+        TooLarge(m) | PropertyTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         BadRequest(m) | BadParameter { detail: m, .. } => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).

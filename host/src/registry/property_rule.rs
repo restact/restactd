@@ -1,12 +1,32 @@
 //! Every declaration that applies to one property of one object, as one rule (ADR-0220). The fields are private and
 //! no method hands out a list or one declaration's access list, so no caller can check one and miss the others.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use super::{rank, render_path, Seg};
 use crate::auth::Principal;
 use crate::policy::{PropScope, PropertyDef, Subject};
-use crate::store::Attrs;
+use crate::store::{value_size, Attrs};
+
+/// What a rule refuses a write for, in the order it asks (ADR-0238).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    List,
+    Final,
+    Size(NonZeroU32),
+}
+
+impl Refused {
+    /// The refusal's words: the property and its limit, never the size of the value or whose declaration it is.
+    pub(crate) fn detail(self, name: &str) -> String {
+        match self {
+            Refused::List => format!("may not write property '{name}'"),
+            Refused::Final => format!("property '{name}' is final (write-once) and already set"),
+            Refused::Size(max) => format!("property '{name}' takes at most {max} bytes"),
+        }
+    }
+}
 
 /// The rule in effect for one property name at one object: the declarations at the nearest level that declares it.
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -16,6 +36,8 @@ pub(crate) struct PropertyRule {
     /// The rest of the level, both scopes.
     others: Vec<Arc<PropertyDef>>,
     final_: bool,
+    /// The smallest `maxBytes` of the level.
+    max_bytes: Option<NonZeroU32>,
     /// `None` = instance scope.
     shared: Option<Box<SharedHome>>,
 }
@@ -63,9 +85,26 @@ impl PropertyRule {
         self.every(object_owner, |d, owner| d.acl.allows_read_ctx(p, owner, Some(attrs)))
     }
 
-    /// [`Self::admits_read`] for the write lists.
-    pub(crate) fn admits_write(&self, p: &Principal, object_owner: &str, attrs: &Attrs) -> bool {
-        self.every(object_owner, |d, owner| d.acl.allows_write_ctx(p, owner, Some(attrs)))
+    /// The whole rule for one write, so no write path asks for one part and misses another: every write list, then
+    /// `final`, then the size. `set` says a value is already stored; `value` is `None` for a removal.
+    pub(crate) fn check_write(
+        &self,
+        p: &Principal,
+        object_owner: &str,
+        attrs: &Attrs,
+        set: bool,
+        value: Option<&serde_json::Value>,
+    ) -> Result<(), Refused> {
+        if !self.every(object_owner, |d, owner| d.acl.allows_write_ctx(p, owner, Some(attrs))) {
+            return Err(Refused::List);
+        }
+        if self.final_ && set {
+            return Err(Refused::Final);
+        }
+        match self.max_bytes.zip(value) {
+            Some((max, v)) if value_size(v) > max.get() as usize => Err(Refused::Size(max)),
+            _ => Ok(()),
+        }
     }
 
     /// Whether a stored member is part of the object's representation for `p`: `shared` state never is.
@@ -181,6 +220,7 @@ impl<'a> Level<'a> {
         });
         Some(PropertyRule {
             final_: chosen.def.final_ || rest.iter().any(|c| c.def.final_),
+            max_bytes: std::iter::once(&chosen).chain(&rest).filter_map(|c| c.def.max_bytes).min(),
             chosen: chosen.def.clone(),
             others: rest.iter().map(|c| c.def.clone()).collect(),
             shared,
@@ -200,6 +240,7 @@ mod tests {
             final_: false,
             ty: None,
             default: Some(default.into()),
+            max_bytes: None,
             inherit: false,
             acl: PropAcl {
                 read: read.iter().map(|s| Subject::parse(s)).collect(),
@@ -246,6 +287,47 @@ mod tests {
     }
 
     #[test]
+    fn the_smallest_limit_of_a_level_counts_after_the_lists_and_final() {
+        let limited = |max: u32, final_: bool| {
+            let mut d = (*def(PropScope::Instance, "a", &["sub:alice"])).clone();
+            (d.max_bytes, d.final_) = (NonZeroU32::new(max), final_);
+            Arc::new(d)
+        };
+        let (plain, three, five, fin) =
+            (def(PropScope::Instance, "a", &["public"]), limited(3, false), limited(5, false), limited(9, true));
+        let path = [lit("a")];
+        let of = |defs: &[&Arc<PropertyDef>]| {
+            rule(defs.iter().zip(["a", "b", "c"]).map(|(d, verb)| at(d, &path, verb, "o")).collect())
+        };
+        let attrs = Attrs::new();
+        let write = |r: &PropertyRule, who_: &str, set, v: Option<&str>| {
+            r.check_write(&who(who_), "o", &attrs, set, v.map(serde_json::Value::from).as_ref())
+        };
+        let max = NonZeroU32::new(3).expect("three");
+        assert_eq!(write(&of(&[&plain]), "alice", false, Some("abcdefgh")), Ok(()));
+        let r = of(&[&five, &plain, &three]);
+        assert_eq!(write(&r, "alice", false, Some("abc")), Ok(()));
+        assert_eq!(write(&r, "alice", false, Some("abcd")), Err(Refused::Size(max)));
+        assert_eq!(write(&r, "alice", true, None), Ok(()), "a removal has no size");
+        assert_eq!(write(&r, "bob", false, Some("abcd")), Err(Refused::List));
+        assert_eq!(write(&of(&[&three, &fin]), "alice", true, Some("abcd")), Err(Refused::Final));
+    }
+
+    #[test]
+    fn a_nearer_level_replaces_a_further_limit() {
+        let with = |max| {
+            let mut d = (*def(PropScope::Instance, "a", &["public"])).clone();
+            d.max_bytes = NonZeroU32::new(max);
+            Arc::new(d)
+        };
+        let (far, near) = (with(2), with(9));
+        let (short, long) = ([lit("a")], [lit("a"), lit("b")]);
+        let r = rule(vec![at(&far, &short, "f", "o"), at(&near, &long, "n", "o")]);
+        let v = serde_json::Value::from("abcdefgh");
+        assert_eq!(r.check_write(&who("alice"), "o", &Attrs::new(), false, Some(&v)), Ok(()));
+    }
+
+    #[test]
     fn each_shared_list_names_its_own_verb_owner() {
         // `owner` in one list and a named subject in the other: each caller passes only its own.
         let owners = def(PropScope::Shared, "a", &["owner"]);
@@ -255,7 +337,8 @@ mod tests {
         let r = rule(vec![at(&named, &wild, "n", "carol"), at(&owners, &literal, "o", "alice")]);
         let attrs = Attrs::new();
         assert_eq!(r.shared_path(), Some("a/b"));
-        assert!(r.admits_read(&who("alice"), "bob", &attrs) && r.admits_write(&who("alice"), "bob", &attrs));
+        assert!(r.admits_read(&who("alice"), "bob", &attrs));
+        assert_eq!(r.check_write(&who("alice"), "bob", &attrs, false, None), Ok(()));
         assert!(!r.admits_read(&who("bob"), "bob", &attrs), "the object's owner is not a shared list's owner");
         assert!(!r.admits_member_read(&who("alice"), "alice", &attrs), "shared state is no member");
     }

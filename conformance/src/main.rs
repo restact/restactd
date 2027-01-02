@@ -14603,6 +14603,81 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             Ok(())
         });
     }
+    // A declaration's `maxBytes` limits every value written to the property; of two the smallest counts. A value stored
+    // before the limit stays readable, and a removal is never refused.
+    {
+        let removes = r.features.contains("put-null-removes");
+        r.run("OPT/DATAPROP-MAXBYTES-01", Level::Optional("property-max-bytes"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let owner = [("authorization", ah.as_str())];
+            let ns = format!("cmaxb{}", run_uid());
+            // A pattern and the object's own route are one level, so both declarations apply.
+            let (a, b) = (format!("{ns}/%7Bid%7D:a"), format!("{ns}/1:b"));
+            let (props, object) = (format!("/act/{a}/props"), format!("/act/{ns}/1"));
+            let limit = |n: u64| format!(r#"{{"dataProperties":[{{"name":"title","maxBytes":{n}}}]}}"#).into_bytes();
+            let write =
+                |title: &str| c.send("PUT", &object, &h_json, Some(format!(r#"{{"title":"{title}"}}"#).as_bytes()));
+            let holds = |title: &str| {
+                let got = c.send("GET", &object, &owner, None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, &format!(r#""title":"{title}""#)))
+            };
+            let too_large = |r: Resp| {
+                status(&r, 413)?;
+                match problem_code(&r) == "object-too-large" {
+                    true => Ok(()),
+                    false => Err(format!("restact_code must be object-too-large: {}", truncate(&r.body))),
+                }
+            };
+            stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+            let deploy = |route: &str| {
+                status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)
+            };
+            deploy(&a)?;
+            props_exposed_as(c, &ah, &a, &["PUT"])?;
+            stored(&write("stored before")?)?;
+            succeeded(&c.send("PUT", &props, &h_json, Some(&limit(8)))?)
+                .map_err(|e| format!("declaring maxBytes: {e}"))?;
+            holds("stored before").map_err(|e| format!("an older, longer value stays readable: {e}"))?;
+            too_large(write("stored before")?).map_err(|e| format!("writing the older value again: {e}"))?;
+            too_large(write("abcdefghi")?).map_err(|e| format!("a value over the limit: {e}"))?;
+            holds("stored before").map_err(|e| format!("a refused write changes nothing: {e}"))?;
+            stored(&write("abcdefgh")?).map_err(|e| format!("a value at the limit: {e}"))?;
+            holds("abcdefgh")?;
+            let zero = c.send("PUT", &props, &h_json, Some(&limit(0)))?;
+            status(&zero, 400).map_err(|e| format!("a limit of 0: {e}"))?;
+            if problem_code(&zero) != "invalid-input" {
+                return Err(format!("a limit of 0 must be invalid-input: {}", truncate(&zero.body)));
+            }
+            let declared = c.send("GET", &props, &owner, None)?;
+            status(&declared, 200).and_then(|_| contains(&declared.body, r#""maxBytes":8"#))?;
+            deploy(&b)?;
+            let second = c.send("PUT", &format!("/act/{b}/props"), &h_json, Some(&limit(4)))?;
+            if second.status == 409 {
+                return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
+            }
+            succeeded(&second)?;
+            too_large(write("abcde")?).map_err(|e| format!("over the smaller of two limits: {e}"))?;
+            stored(&write("abcd")?).map_err(|e| format!("at the smaller of two limits: {e}"))?;
+            holds("abcd")?;
+            if removes {
+                succeeded(&c.send("PUT", &props, &h_json, Some(&limit(1)))?)?;
+                succeeded(&c.send("PUT", &format!("/act/{b}/props"), &h_json, Some(&limit(1)))?)?;
+                stored(&c.send("PUT", &object, &h_json, Some(br#"{"title":null}"#))?)
+                    .map_err(|e| format!("removing a value over the limit: {e}"))?;
+                let got = c.send("GET", &object, &owner, None)?;
+                status(&got, 200)?;
+                if got.body.contains("title") {
+                    return Err(format!("the removed property is still served: {}", truncate(&got.body)));
+                }
+            }
+            for path in [format!("/act/{a}/code"), format!("/act/{b}/code"), object, format!("/act/{ns}")] {
+                let _ = c.send("DELETE", &path, &owner, None);
+            }
+            Ok(())
+        });
+    }
     // The same rule on an object `DELETE` that would take the verb with the object (strict binding).
     if gate(r, "OPT/OBJBIND-KEPT-RULE", "object-binding") && gate(r, "OPT/OBJBIND-KEPT-RULE", "data-properties") {
         r.run("OPT/OBJBIND-KEPT-RULE", Level::Optional("object-binding"), |c| {

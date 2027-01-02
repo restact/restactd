@@ -374,6 +374,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-policy",
         "object-policy-read",
         "property-inheritance",
+        // A declaration's `maxBytes` (ADR-0238). Always on: a host that could turn it off would not keep a limit it took.
+        "property-max-bytes",
         "caller-identity",
         // `identity.groups()` — added to the identity interface later
         // (ADR-0027 addendum). A separate token because a component importing
@@ -1129,6 +1131,7 @@ mod tests {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
             }

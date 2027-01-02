@@ -6,7 +6,7 @@ auth-test.sh 360 5
 binary-test.sh 491 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
-cas-test.sh 1330 12
+cas-test.sh 1370 12
 check-verb-types-test.sh 127 0
 checkpoint-test.sh 152 4
 cli-test.sh 1375 1
@@ -26,7 +26,7 @@ object-delete-test.sh 167 8
 oidc-test.sh 47 0
 pairwise-identity-test.sh 337 1
 parent-dumpable-test.sh 91 4
-postgres-test.sh 820 9
+postgres-test.sh 832 9
 publish-policy-test.sh 351 2
 py-parity-test.sh 348 2
 query-test.sh 364 5
@@ -41,7 +41,7 @@ sdk-http-world-test.sh 6 0
 seed-test.sh 150 5
 source-validate-test.sh 82 7
 transport-test.sh 117 4
-verb-contract-test.sh 924 13
+verb-contract-test.sh 941 14
 webhook-test.sh 221 1
 worker-env-test.sh 19 1
-spike-smoke.sh 852 0
+spike-smoke.sh 854 0

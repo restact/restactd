@@ -973,6 +973,8 @@ pub struct PropertyDef {
     /// Optional default value (any JSON value but null, ADR-0136 D7). When `inherit` is set this is the
     /// base-case fallback if no ancestor holds a value (ADR-0031).
     pub default: Option<serde_json::Value>,
+    /// The largest size in bytes of a value written to the property (ADR-0238); `None` sets no limit.
+    pub max_bytes: Option<std::num::NonZeroU32>,
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the
@@ -1547,6 +1549,7 @@ mod tests {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
         };

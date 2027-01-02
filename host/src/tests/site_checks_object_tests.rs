@@ -271,6 +271,7 @@ fn declared(name: &str, scope: PropScope, inherit: bool, read: Subject) -> Prope
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     }

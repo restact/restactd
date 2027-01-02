@@ -27,6 +27,7 @@ fn prop(name: &str, scope: PropScope, read: Subject, default: Option<&str>) -> P
         final_: false,
         ty: None,
         default: default.map(Value::from),
+        max_bytes: None,
         inherit: default.is_some(),
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     }

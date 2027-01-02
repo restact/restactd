@@ -21993,6 +21993,7 @@ async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::tests::fault_store
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -22043,6 +22044,7 @@ async fn inherited_value_walk_fault_cases() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         }];
