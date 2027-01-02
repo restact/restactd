@@ -252,7 +252,7 @@ pub struct DeployedVerb {
     /// is refused in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
-    /// The accounts the verb's owner lets call it in another's name (`invokerVia`, ADR-0084 rule 7).
+    /// The accounts whose calls pass the originator on to this verb (`invokerVia`, ADR-0084 rule 7, ADR-0241).
     pub invoker_via: Vec<String>,
     /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
     /// delegation under which this verb was last written while running as its
@@ -267,8 +267,8 @@ pub struct DeployedVerb {
     /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
     /// lent-authority check never reads.
     pub code_writer: CodeWriter,
-    /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry takes it as
-    /// the owner's (ADR-0223 D3). The lent-authority check never reads this.
+    /// Anonymous owns it and no named principal replaced its code, so a `code:` publish entry (ADR-0223 D3) and
+    /// `invoker()` below it (ADR-0241 D3) take it as the owner's. The lent-authority check never reads this.
     pub anonymous_code: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).

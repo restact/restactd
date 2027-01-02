@@ -134,6 +134,29 @@ async fn a_later_step_does_not_repair_a_strangers_caller_run_verb() {
     w.reads(&w.call(Some("bob"), &mid, "").await, "site", "bob", "listed at the first step");
 }
 
+async fn an_allowed_owner_does_not_stand_in_for_the_principal() {
+    let Some(w) = world() else { return };
+    let reader = w.js("carol", "reader", RAO, ASK).await;
+    let relay = w.link("carol", "relay", "", &reader).await;
+    w.allow_via("carol", &relay, &["sub:site"]).await;
+    let front = w.link("site", "front", "&runs_as=owner", &relay).await;
+    w.reads(&w.call(Some("bob"), &relay, "").await, "carol", "bob", "control: the relay directly");
+    refused_as(&w, &w.call(Some("bob"), &front, "").await, CHAIN, "site is not listed at the reader");
+    w.allow_via("carol", &reader, &["sub:site"]).await;
+    w.reads(&w.call(Some("bob"), &front, "").await, "carol", "bob", "site listed at both steps");
+}
+
+async fn an_account_that_is_not_allowed_is_named_before_unsaved_code() {
+    let Some(w) = world() else { return };
+    let reader = w.js("site", "reader", RAO, ASK).await;
+    let mid = w.link("mallory", "mid", "", &reader).await;
+    w.share_write("mallory", &mid, "carol").await;
+    w.put_code(&token("carol"), &mid, &pass(&reader)).await;
+    refused_as(&w, &w.call(Some("bob"), &mid, "").await, CHAIN, "neither the account nor the code counts");
+    w.allow_via("site", &reader, &["sub:mallory"]).await;
+    refused_as(&w, &w.call(Some("bob"), &mid, "").await, UNSAVED, "the account listed");
+}
+
 // ---- who saved the code -----------------------------------------------------------------------------
 
 async fn code_saved_by_a_write_grantee_is_not_the_owners() {
@@ -235,6 +258,33 @@ async fn anonymous_code_passes_the_name_on_only_where_it_is_listed() {
     w.reads(&w.call(Some("bob"), &front, "").await, "site", "bob", "listed as sub:anonymous");
 }
 
+async fn anonymous_code_that_runs_as_its_owner_follows_the_same_list() {
+    let Some(w) = world() else { return };
+    let reader = w.js("site", "reader", RAO, ASK).await;
+    let front = w.r("front");
+    w.open().put_unauthenticated(&front, &format!("&runs_as=owner&calls={reader}"), &pass(&reader)).await;
+    refused_as(&w, &w.call(Some("bob"), &front, "").await, CHAIN, "owner-run anonymous code, unlisted");
+    w.allow_via("site", &reader, &["sub:anonymous"]).await;
+    w.reads(&w.call(Some("bob"), &front, "").await, "site", "bob", "owner-run, listed as sub:anonymous");
+}
+
+async fn anonymous_owned_code_saved_by_a_named_account_is_not_anonymous_code() {
+    let Some(w) = world() else { return };
+    let reader = w.js("site", "reader", RAO, ASK).await;
+    let front = w.r("front");
+    let open = w.open();
+    open.put_unauthenticated(&front, &format!("&calls={reader}"), &pass(&reader)).await;
+    let share = json!({ "write": ["owner", "sub:mallory"] }).to_string();
+    let r = send(&open.st, "PUT", &format!("/act/{}/policy", enc(&front)), None, JSON_TYPE, &share).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "share {front} with mallory: {}", r.text);
+    w.allow_via("site", &reader, &["sub:anonymous"]).await;
+    w.reads(&w.call(Some("bob"), &front, "").await, "site", "bob", "control: before the save");
+    w.put_code(&token("mallory"), &front, &pass(&reader)).await;
+    refused_as(&w, &w.call(Some("bob"), &front, "").await, UNSAVED, "saved by a named account");
+    w.allow_via("site", &reader, &["sub:anonymous", "sub:mallory"]).await;
+    refused_as(&w, &w.call(Some("bob"), &front, "").await, UNSAVED, "the writer listed too");
+}
+
 async fn a_host_without_authentication_refuses_nothing() {
     let Some(w) = world() else { return };
     let reader = w.r("reader");
@@ -274,7 +324,7 @@ async fn a_hook_root_follows_the_same_rule() {
     };
     fire(1).await;
     let got = logged(&w, &log, "hook").await;
-    assert!(got.starts_with("ERR ") && got.contains("forbidden"), "unlisted: {got}");
+    assert!(got.starts_with("ERR ") && got.contains("forbidden") && got.contains(CHAIN), "unlisted: {got}");
     w.allow_via("alice", &reader, &["sub:mallory"]).await;
     fire(2).await;
     let got = logged(&w, &log, "hook").await;
@@ -314,11 +364,15 @@ async fn invoker_chain_owner_code() {
     run_async_cases!(
         a_strangers_verb_between_answers_only_when_it_is_listed,
         a_later_step_does_not_repair_a_strangers_caller_run_verb,
+        an_allowed_owner_does_not_stand_in_for_the_principal,
+        an_account_that_is_not_allowed_is_named_before_unsaved_code,
         code_saved_by_a_write_grantee_is_not_the_owners,
         a_rollback_by_a_write_grantee_is_not_the_owners,
         an_agents_save_counts_on_the_callers_own_verb_only,
         a_reowned_verb_is_nobodys_until_the_new_owner_saves_it,
         anonymous_code_passes_the_name_on_only_where_it_is_listed,
+        anonymous_code_that_runs_as_its_owner_follows_the_same_list,
+        anonymous_owned_code_saved_by_a_named_account_is_not_anonymous_code,
         a_host_without_authentication_refuses_nothing,
         an_async_operation_follows_the_same_rule,
         a_hook_root_follows_the_same_rule,

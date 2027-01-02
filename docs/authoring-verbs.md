@@ -462,12 +462,14 @@ that can end your verb.
 - No value means that nobody is signed in, and nothing else. A verb that keeps a list of blocked people
   has to decide what it does then.
 - `caller.invoker()` answers only if every verb on the way to yours belongs to the person who started the call,
-  to you, or to an account you listed in `invokerVia` in your verb's policy, and runs code its owner saved.
-  Otherwise the call ends with `403`. This holds for a verb that runs as its caller as much as for one that runs
+  to the owner of the verb it calls, or to an account listed in `invokerVia` in that verb's policy, and runs code
+  its owner saved. Otherwise the call ends with `403`. For the verb that calls yours, that owner is you and the list
+  is your verb's. This holds for a verb that runs as its caller as much as for one that runs
   as its owner: where somebody else's code chose the call, the person who started it may not know about yours.
 
 Each step on the way is judged by the policy of the verb it calls, both for the account the calling verb runs as
-and for the account that owns it, and a refused step holds for everything below it. A server's native verb counts
+and for the account that owns it, and a refused step holds for everything below it. An account you list decides
+with its own lists which other accounts may call its verbs, so you accept those too. A server's native verb counts
 by the account it runs as alone.
 
 An owner counts only for code saved with their own full credential:

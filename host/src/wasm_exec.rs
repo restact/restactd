@@ -35,9 +35,11 @@ use crate::failure::{ChildFailures, Failure, FailureKind, Language};
 use crate::frames::site::HookCaller;
 use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
-use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
+use crate::policy::{render_subjects, Action, CallingVerb, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
-use crate::registry::{rule_named, CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
+use crate::registry::{
+    rule_named, CodeFault, CodeWriter, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo,
+};
 use crate::site_checks::asking::Asking;
 use crate::site_checks::judge::Judge;
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
@@ -1940,7 +1942,7 @@ struct HostState {
     /// once in `run_tree` and threaded UNCHANGED through every descendant frame,
     /// including through a nested `runs_as_owner` switch. In a tree with no
     /// authority switch this is always identical to `principal`. Read through
-    /// `identity.invoker()`, gated by `invoker_granted` and `invoker_known` below.
+    /// `identity.invoker()`, gated by `invoker_granted` and `invoker_chain` below.
     invoker: Principal,
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
@@ -1964,9 +1966,11 @@ struct HostState {
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
     /// `identity.invoker()` is refused unless this is true.
     invoker_granted: bool,
-    /// Whether every call from the root down to this frame passes the originator on (ADR-0084 rule 6); the host
-    /// computes it per frame, never from anything a verb controls.
-    invoker_known: bool,
+    /// Whether every call from the root down to this frame passes the originator on (ADR-0084 rule 6, ADR-0241); the
+    /// host computes it per frame, never from anything a verb controls.
+    invoker_chain: InvokerChain,
+    /// The definition this frame runs, as the verbs it composes judge it (ADR-0241).
+    definition: CallingVerb,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
     /// The verb's own granted set, before the caller's narrows it: a refusal says which deployment withheld.
@@ -1997,16 +2001,8 @@ struct HostState {
     http: Option<crate::http_verb::frame::HttpFrame>,
     /// The first such refusal; every later write, compose and publish of the frame answers with it.
     property_refusal: Option<PropertyRefusal>,
-    /// What a publish list judges of the running definition.
-    publisher: PublisherFacts,
-}
-
-/// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
-#[derive(Default)]
-struct PublisherFacts {
-    /// The definition's owner wrote its current code. False for a native verb.
-    owner_written: bool,
-    built: Option<Arc<crate::policy::Publishing>>,
+    /// The publisher this frame presents to a publish list (ADR-0223 D3), built at its first publish.
+    publisher: Option<Arc<crate::policy::Publishing>>,
 }
 
 /// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
@@ -2023,11 +2019,11 @@ impl HostState {
 
     /// This frame as a publish list sees it.
     fn publishing(&mut self) -> Arc<crate::policy::Publishing> {
-        let built = self.publisher.built.get_or_insert_with(|| {
+        let built = self.publisher.get_or_insert_with(|| {
             Arc::new(crate::policy::Publishing {
                 principal: self.principal.clone(),
                 verb_owner: self.owner.clone(),
-                owner_written: self.publisher.owner_written,
+                owner_written: self.definition.owner_saved_in_full(),
                 route: crate::registry::canonical_route(&self.route_pattern),
             })
         });
@@ -4459,10 +4455,12 @@ impl HostState {
     fn invoker_refusal(&self) -> Option<InvokeError> {
         let detail = if !self.invoker_granted {
             INVOKER_NOT_GRANTED_DETAIL
-        } else if !self.invoker_known {
-            INVOKER_CHAIN_DETAIL
         } else {
-            return None;
+            match self.invoker_chain {
+                InvokerChain::Known => return None,
+                InvokerChain::Account => INVOKER_CHAIN_DETAIL,
+                InvokerChain::UnsavedCode => INVOKER_UNSAVED_DETAIL,
+            }
         };
         Some(InvokeError::Refused { code: "forbidden".to_string(), detail: detail.to_string() })
     }
@@ -4734,7 +4732,8 @@ impl HostState {
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
                 owner_chain: self.owner_chain,
-                invoker_known: self.invoker_known,
+                invoker_chain: self.invoker_chain,
+                calling_verb: Some(self.definition.clone()),
                 lent: self.lent,
                 hook_root: false,
                 // Only an exact edge was resolved at the caller's write; a `*:` pattern pins no owner.
@@ -8290,8 +8289,10 @@ struct CallerCtx {
     under_http: bool,
     /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
-    /// The calling frame's `invoker_known` bit; ignored at a root (ADR-0084 rule 6).
-    invoker_known: bool,
+    /// The calling frame's `invoker_chain`; ignored at a root (ADR-0084 rule 6).
+    invoker_chain: InvokerChain,
+    /// The definition that runs in the calling frame, native or not; `None` at every root.
+    calling_verb: Option<CallingVerb>,
     /// The calling frame's `lent` bit, or at a root whether its tree is a firing of a real registrant (ADR-0196 D1).
     lent: bool,
     /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
@@ -8325,14 +8326,52 @@ enum TreeOrigin {
 /// The refusals of `identity.invoker()` (ADR-0084). Fixed sentences, with no route and no principal.
 const INVOKER_NOT_GRANTED_DETAIL: &str = "this verb may not ask who started the call; deploy it with invoker=1";
 const INVOKER_CHAIN_DETAIL: &str = "this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy";
+const INVOKER_UNSAVED_DETAIL: &str = "this verb may not ask who started this call, because a verb on the way here runs code that its owner did not save with their own credential; this lasts until that owner saves the code again";
 
-/// One call step of ADR-0084 rule 6: whether a frame running as `caller` passes the originator on to `callee`.
-/// Two anonymous principals are the same one; the anonymous owner is nobody's account.
-fn passes_invoker(caller: &Principal, invoker: &Principal, callee: &DeployedVerb) -> bool {
-    caller.subject == invoker.subject
-        || caller.subject.as_deref().is_some_and(|s| {
-            (s == callee.policy.owner && s != "anonymous") || crate::policy::invoker_via_names(&callee.invoker_via, s)
-        })
+/// Whether a frame's calls pass the originator on (ADR-0084 rule 6, ADR-0241), and why the first step that did not
+/// failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvokerChain {
+    Known,
+    /// An account on the way is not one the called verb lets ask.
+    Account,
+    /// The accounts are, but a calling verb runs code its owner did not save.
+    UnsavedCode,
+}
+
+impl InvokerChain {
+    /// The state below one more call: `caller` is the principal the calling frame runs as, `calling` its definition.
+    fn below(self, caller: &Principal, calling: &CallingVerb, invoker: &Principal, callee: &DeployedVerb) -> Self {
+        if self != Self::Known {
+            return self;
+        }
+        // Two anonymous principals are the same one. Below a named originator one is listed as `sub:anonymous`.
+        if caller.subject != invoker.subject && !lets_ask(callee, caller.label()) {
+            return Self::Account;
+        }
+        // A native verb is host code: its principal alone is judged (ADR-0241 D3).
+        if calling.native {
+            return Self::Known;
+        }
+        // Its owner chose the call, so it is judged too (ADR-0241 D1). An anonymous originator's label is `anonymous`.
+        let originator_owns = invoker.label() == calling.owner;
+        if !originator_owns && !lets_ask(callee, &calling.owner) {
+            return Self::Account;
+        }
+        // An owner speaks only through saved code; an agent's save counts on the originator's own verb (ADR-0241 D2).
+        if calling.owner_saved_in_full() || (originator_owns && calling.code_writer == CodeWriter::OwnerDelegated) {
+            Self::Known
+        } else {
+            Self::UnsavedCode
+        }
+    }
+}
+
+/// Is `account` one whose call `callee` lets pass the originator on: its owner, never `anonymous`, or one its
+/// `invokerVia` lists?
+fn lets_ask(callee: &DeployedVerb, account: &str) -> bool {
+    (account == callee.policy.owner && account != "anonymous")
+        || crate::policy::invoker_via_names(&callee.invoker_via, account)
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
@@ -8481,7 +8520,7 @@ fn invoke_core_resolved(
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
     // `run_tree` and passed down UNCHANGED across every hop and every
-    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_known`.
+    // `runs_as=owner` switch. Whether a frame may read it is `CallerCtx::invoker_chain`.
     invoker: &Principal,
     // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
     // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,
@@ -8651,8 +8690,11 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(crate::policy::accessor_choice_detail(route)));
     }
 
-    // ADR-0084 rule 6, decided on the principal the calling frame runs as, so before this verb's own switch below.
-    let invoker_known = is_root || (caller.invoker_known && passes_invoker(principal, invoker, &dv));
+    // ADR-0084 rule 6 and ADR-0241, judged on the calling frame, so before this verb's own switch below.
+    let invoker_chain = match &caller.calling_verb {
+        Some(calling) => caller.invoker_chain.below(principal, calling, invoker, &dv),
+        None => InvokerChain::Known,
+    };
 
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
@@ -8771,7 +8813,7 @@ fn invoke_core_resolved(
             &frame_actor,
             write_scope,
             owner_chain,
-            invoker_known,
+            invoker_chain,
             lent,
             effective,
             native_fn,
@@ -8941,7 +8983,8 @@ fn invoke_core_resolved(
                 actor: frame_actor.clone(),
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
-                invoker_known,
+                invoker_chain,
+                definition: CallingVerb::of(&dv.author_facts()),
                 effective,
                 own,
                 fan_out: 0,
@@ -8952,10 +8995,7 @@ fn invoke_core_resolved(
                 page_divisor: frame::page_divisor(&dv.source_media_type),
                 http: Some(http_frame),
                 property_refusal: None,
-                publisher: PublisherFacts {
-                    owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
-                    built: None,
-                },
+                publisher: None,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -9513,7 +9553,7 @@ fn invoke_native(
     actor: &Option<String>,
     write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
-    invoker_known: bool,
+    invoker_chain: InvokerChain,
     lent: bool,
     effective: CapSet,
     native_fn: NativeHandler,
@@ -9594,7 +9634,8 @@ fn invoke_native(
         actor: actor.clone(),
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
-        invoker_known,
+        invoker_chain,
+        definition: CallingVerb::of(&dv.author_facts()),
         effective,
         own: effective,
         fan_out: 0,
@@ -10717,7 +10758,8 @@ fn run_tree(
         edge: None,
         under_http: false,
         owner_chain: false,
-        invoker_known: true,
+        invoker_chain: InvokerChain::Known,
+        calling_verb: None,
         // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
         lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
         hook_root: origin == TreeOrigin::Hook,
@@ -11463,7 +11505,8 @@ mod llm_call_site_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
-            invoker_known: true,
+            invoker_chain: InvokerChain::Known,
+            definition: Default::default(),
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -11746,7 +11789,8 @@ mod script_blob_read_tests {
             actor: None,
             write_scope: None,
             invoker_granted: false,
-            invoker_known: true,
+            invoker_chain: InvokerChain::Known,
+            definition: Default::default(),
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,

@@ -767,6 +767,32 @@ pub(crate) struct AuthorFacts<'a> {
     pub(crate) verifies: bool,
 }
 
+/// The definition that runs in a calling frame, as the verbs it composes see it (ADR-0241 D2, D3).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CallingVerb {
+    pub(crate) owner: String,
+    pub(crate) code_writer: CodeWriter,
+    pub(crate) anonymous_code: bool,
+    pub(crate) native: bool,
+}
+
+impl CallingVerb {
+    pub(crate) fn of(verb: &AuthorFacts<'_>) -> Self {
+        Self {
+            owner: verb.owner.to_string(),
+            code_writer: verb.code_writer,
+            anonymous_code: verb.anonymous_code,
+            native: verb.native,
+        }
+    }
+
+    /// Did its owner save the current code with full authority? `anonymous`'s code that no named account replaced
+    /// counts as its own (ADR-0223 D3). A native verb has no saved code.
+    pub(crate) fn owner_saved_in_full(&self) -> bool {
+        !self.native && (self.code_writer == CodeWriter::OwnerFull || self.anonymous_code)
+    }
+}
+
 impl TrustedAuthors {
     /// Does `verb` run as a signed-in principal who does not own it?
     pub(crate) fn runs_for_others(&self, verb: &AuthorFacts<'_>) -> bool {

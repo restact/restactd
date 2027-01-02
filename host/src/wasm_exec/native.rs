@@ -351,8 +351,9 @@ impl NativeCtx {
     }
     /// The frame originator (ADR-0084) as [`Self::subject`] reads it; `Ok(None)` when it is anonymous. The read
     /// is refused `forbidden` without `invoker_grant` (`NativeVerbSpec`), or when a call on the way down did not
-    /// pass the originator on; the invocation then fails with that refusal even if the handler ignores it. For the
-    /// real originator see [`Self::real_invoker`].
+    /// pass the originator on: an account the called verb does not let ask, or code its owner did not save
+    /// (ADR-0241). The invocation then fails with that refusal even if the handler ignores it. For the real
+    /// originator see [`Self::real_invoker`].
     pub fn invoker(&self) -> Result<Option<String>, InvocationError> {
         self.admit_invoker()?;
         self.inner.visible_invoker().map_err(|_| self.keyless())
@@ -675,8 +676,8 @@ pub struct NativeVerbSpec {
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).
     pub invoker_grant: bool,
-    /// The accounts allowed to call this verb in another's name, each a `sub:<id>` matcher (ADR-0084 rule 7).
-    /// Default empty. A list the policy endpoint would refuse keeps the server from starting.
+    /// The accounts whose calls pass the originator on to this verb, each a `sub:<id>` matcher (ADR-0084 rule 7,
+    /// ADR-0241). Default empty. A list the policy endpoint would refuse keeps the server from starting.
     pub invoker_via: Vec<String>,
     /// Whether an upload may shadow this verb with a more specific definition. Default [`Shadow::Deny`].
     pub shadow: Shadow,

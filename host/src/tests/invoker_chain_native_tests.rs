@@ -129,7 +129,7 @@ async fn a_native_verb_between_is_judged_by_its_principal_alone() {
     relay.granted_compose = true;
     relay.allowed_calls = [who.clone()].into_iter().collect();
     let to = who.clone();
-    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| Ok(ctx.compose(&to, Vec::new())?));
+    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| ctx.compose(&to, Vec::new()));
     exec.register_native_verb(&format!("{p}:relay"), relay, handler);
     let Some(w) = world_with(store, exec, p) else { return };
     let relay = w.r("relay");
