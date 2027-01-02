@@ -587,7 +587,7 @@ chain_matrix() {
   # 9: a seeded verb's code is anonymous's; it passes the name on only where sub:anonymous is listed.
   local seeds; seeds="$(mktemp -d "$RUN_DIR/seed.XXXXXX")"
   printf '%s' 'function invoke(i){ return compose("chn:sread", i); }' >"$seeds/front.js"
-  printf '%s' '{"restact_seed":1,"entries":[{"verb":"chnseed:front","module":"front.js","kind":"action","exec":"public","calls":["chn:sread"],"wall_ms":30000}]}' >"$seeds/restact-seed.json"
+  printf '%s' '{"restact_seed":1,"entries":[{"verb":"chnseed:front","module":"front.js","kind":"action","exec":"public","compose":"allow","calls":["chn:sread"],"wall_ms":30000}]}' >"$seeds/restact-seed.json"
   runs "[$LABEL] a restart seeds a composing verb" "$W" RESTACT_SEED_DIRS="$seeds" ${disclose:+RESTACT_IDENTITY_DISCLOSE_REAL=1} || return 1
   refused_403 "a seeded verb over the site's reader is refused" chnseed:front
   code "[$LABEL] the site lists sub:anonymous" 204 -X PUT -H "$JA" -H "Authorization: Bearer $SITE" --data-binary '{"invokerVia":["sub:anonymous"]}' "$B/act/chn:sread/policy"
