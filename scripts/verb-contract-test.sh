@@ -271,7 +271,7 @@ expose_lists_registry() {
   feats="$(curl -gsf -m 5 "$B/.well-known/restact")" && case "$feats" in *'"features"'*) ;; *) false ;; esac ||
     { bad "$d — no discovery document, so the bound rows cannot be checked"; return; }
   want="etag location retry-after link allow www-authenticate content-disposition"
-  for row in restact-write-scope:invocation-write-scope restact-read-set:targeted-invalidation \
+  for row in restact-compute-units:invocation-compute-units restact-write-scope:invocation-write-scope restact-read-set:targeted-invalidation \
     restact-read-set-coarse:targeted-invalidation restact-webhook-replay:webhook-verification; do
     case "$feats" in *"\"${row#*:}\""*) want="$want ${row%:*}" ;; esac
   done

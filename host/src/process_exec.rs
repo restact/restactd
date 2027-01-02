@@ -477,6 +477,10 @@ pub struct WireResponse {
     pub detail: Option<String>,
     #[serde(default)]
     pub consumed_fuel: u64,
+    /// Present only for a measured tree. The worker saw the actual definitions, including composed
+    /// calls the parent never resolves. Missing evidence never authorizes a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fuel_audience: Option<crate::request::FuelAudience>,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
     /// ADR-0030). Each is `(topic, name, data, by_verb, read_set)`; the parent assigns the seq. `by_verb` is set by
@@ -563,6 +567,7 @@ impl WireResponse {
             code: None,
             detail: None,
             consumed_fuel: 0,
+            fuel_audience: None,
             events: Vec::new(),
             pending_marks: Vec::new(),
             outcome: None,
@@ -961,6 +966,8 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, l
         .saturating_add(lifecycle_bytes / 28)
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
         .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
+        // ADR-0235: up to 64 KiB of routes and hashes, JSON escaped, plus 256 pairs of delimiters.
+        .saturating_add(64 * 1024 * 6 + 256 * 6)
         .saturating_add(1024 * 1024)
 }
 
@@ -2148,6 +2155,9 @@ impl ProcessExecutor {
                 None,
             )
         } else if let Some(body) = ok_body {
+            if let (Some(audience), Some(ctx)) = (resp.fuel_audience, crate::request::current()) {
+                let _ = ctx.measured_fuel.set(crate::request::MeasuredFuel { units: consumed, audience });
+            }
             (Ok(body), consumed, WorkerExit::Ok, None)
         } else {
             // The worker's OWN native classification, decoded from its typed
@@ -5944,6 +5954,27 @@ mod tests {
         assert_eq!(ran_produces_of(&pe, "any:thing"), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_fuel_charge_alone_is_not_a_measurement() {
+        let caller = Principal { subject: Some("alice".into()), ..Principal::anonymous() };
+        for owned in [None, Some("OperatorOnly"), Some("Owner")] {
+            let mut reply = serde_json::json!({"ok": true, "output_b64": "", "consumed_fuel": 17});
+            if let Some(value) = owned {
+                reply["fuel_audience"] = value.into();
+            }
+            let (pe, _dir) = stub_worker(&reply.to_string());
+            let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+            crate::request::with_request(ctx.clone(), || {
+                pe.invoke("any:thing", Some(VerbKind::Action), &caller, Vec::new()).expect("successful reply");
+            });
+            assert_eq!(
+                ctx.measured_fuel.get().map(|m| (m.units, format!("{:?}", m.audience))),
+                owned.map(|o| (17, o.to_owned()))
+            );
+        }
+    }
+
     #[test]
     fn a_real_worker_reports_the_produces_of_the_definition_it_ran() {
         let Some(demo) = demo_bytes() else {
@@ -5990,6 +6021,7 @@ mod tests {
             code: Some(code.into()),
             detail: Some(format!("detail {R14_MARK}")),
             consumed_fuel: 1,
+            fuel_audience: None,
             events: Vec::new(),
             pending_marks: Vec::new(),
             outcome: None,
@@ -8175,6 +8207,7 @@ mod tests {
             code: None,
             detail: None,
             consumed_fuel: u64::MAX,
+            fuel_audience: None,
             events,
             pending_marks: Vec::new(),
             outcome: None,
@@ -8269,6 +8302,7 @@ mod tests {
             code: None,
             detail: None,
             consumed_fuel: u64::MAX,
+            fuel_audience: None,
             events,
             pending_marks: (0..50).map(|i| format!("marked/{i}")).collect(),
             outcome: None,
@@ -8893,6 +8927,7 @@ mod tests {
                 code: Some("\u{1}".repeat(WORKER_CODE_MAX_BYTES)),
                 detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
                 consumed_fuel: u64::MAX,
+                fuel_audience: None,
                 events: Vec::new(),
                 pending_marks: Vec::new(),
                 outcome: None,
@@ -8935,8 +8970,11 @@ mod tests {
                 owner: worst(crate::failure::OWNER_MAX_BYTES),
                 log_text: worst(TEXT_MAX_BYTES),
             };
+            // Charge the largest compute evidence too, so neither part borrows the other's allowance.
+            let definitions = (0..256).map(|i| (format!("{i:03}{}", worst(189)), worst(64))).collect();
+            let audience = crate::request::FuelAudience::Delegated(definitions);
             let reply = serde_json::json!({
-                "code": worst(WORKER_CODE_MAX_BYTES), "detail": worst(WORKER_DETAIL_MAX_BYTES), "failure": failure,
+                "code": worst(WORKER_CODE_MAX_BYTES), "detail": worst(WORKER_DETAIL_MAX_BYTES), "failure": failure, "fuel_audience": audience,
             });
             let wire = serde_json::to_vec(&reply).unwrap().len();
             let (allowance, punctuation) = (1024 * 1024, 16 * 1024);

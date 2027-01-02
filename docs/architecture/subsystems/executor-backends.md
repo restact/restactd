@@ -165,6 +165,11 @@ implementations must give clients the same observable behavior.
   over-limit error. The parent's own compiles draw from its `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4;
   `compile_cache/{instance,slots}.rs`), which no worker touches.
 
+  `WireResponse.fuel_audience` accompanies the worker's fuel total only for a measured request
+  tree. It tells the parent whether the original caller owned every resolved frame. Without that field
+  the parent uses the total for accounting alone. A delegated report also needs the defining routes
+  and code hashes from the worker, so the parent can apply ADR-0214 to each one (ADR-0235).
+
   **The end of a call.** Once the parent has the reply it waits for the worker to exit, since that exit proves the
   worker's store writes are complete (ADR-0077), up to the deadline. `child_wait.rs` holds the wait: `pidfd_open` and
   `poll` on Linux, so it ends as the worker does, and where those are refused or missing a `try_wait` after pauses of

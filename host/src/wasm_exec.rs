@@ -7695,6 +7695,9 @@ fn frame_outcome(
 }
 
 fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
+    // A host call can stop the guest with an exact fuel counter. Even then, a parent
+    // catching the trap cannot report the tree. Only stale counters incur a forfeit.
+    store.data().call_stack.withhold_fuel.store(true, Ordering::Relaxed);
     classify_trap_inner(store.data().oom, err)
 }
 
@@ -8514,6 +8517,18 @@ fn invoke_core_resolved(
     let (object_path, _verb) = split_route(route);
     let (dv, def_path, route_pattern) = resolved;
 
+    // Use the definition selected at this hop and the original caller, even across runs-as-owner.
+    if invoker.subject.as_deref() != Some(&dv.policy.owner) {
+        call_stack.foreign_owner.store(true, Ordering::Relaxed);
+    }
+    if let Some(definitions) = &call_stack.delegated_definitions {
+        let route = route_pattern.trim_start_matches('/');
+        let sha = dv.source_sha256.as_deref().unwrap_or(&dv.sha256);
+        if dv.runs_as_owner || caller.lent || dv.native.is_some() || !definitions.lock_safe().record(route, sha) {
+            call_stack.withhold_fuel.store(true, Ordering::Relaxed);
+        }
+    }
+
     // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
     // representation; a composed sub-verb gets `None`.
@@ -8857,6 +8872,8 @@ fn invoke_core_resolved(
         Err(e) => Err(e),
         Ok((pre, replaced, prepared)) => {
             if replaced.is_some() {
+                // Fuel can reveal a site's private choice of input (ADR-0235).
+                call_stack.withhold_fuel.store(true, Ordering::Relaxed);
                 if let Some(request) = crate::request::current() {
                     request.mark_prepared_input();
                 }
@@ -10585,6 +10602,9 @@ impl WasmtimeExecutor {
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
         if let Some(o) = outer {
+            if let Some(m) = ctx.measured_fuel.get() {
+                let _ = o.measured_fuel.set(m.clone());
+            }
             if ctx.unknown_outcome() {
                 o.mark_unknown_outcome();
             }
@@ -10697,7 +10717,7 @@ fn run_tree(
     // A hook counts against the ledgers of the tree that fired it; the rest of its stack is its own.
     let fired_by = (origin == TreeOrigin::Hook).then(|| CURRENT_LEDGER.with(|c| c.borrow().clone())).flatten();
     let call_stack = Arc::new(
-        CallStack::new()
+        CallStack { delegated_definitions: actor.is_some().then(Default::default), ..CallStack::new() }
             .sharing(fired_by)
             .in_hook((origin == TreeOrigin::Hook).then(|| route.trim_start_matches('/').to_string()))
             .billed_to(entry.and_then(|e| e.account().cloned()))
@@ -10754,6 +10774,23 @@ fn run_tree(
     let consumed = budget
         .saturating_sub(pool.load(Ordering::Relaxed))
         .saturating_add(call_stack.forfeited.load(Ordering::Acquire));
+    if origin == TreeOrigin::Request
+        && result.is_ok()
+        && !principal.is_anonymous()
+        && !call_stack.withhold_fuel.load(Ordering::Relaxed)
+    {
+        if let Some(ctx) = crate::request::current() {
+            use crate::request::FuelAudience;
+            let audience = if call_stack.foreign_owner.load(Ordering::Relaxed) {
+                FuelAudience::OperatorOnly
+            } else if let Some(definitions) = &call_stack.delegated_definitions {
+                FuelAudience::Delegated(std::mem::take(&mut definitions.lock_safe().routes))
+            } else {
+                FuelAudience::Owner
+            };
+            let _ = ctx.measured_fuel.set(crate::request::MeasuredFuel { units: consumed, audience });
+        }
+    }
     (result, consumed)
 }
 
@@ -10781,6 +10818,9 @@ pub(crate) struct CallStack {
     hook_route: Option<String>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
+    delegated_definitions: Option<Mutex<MeasuredDefinitions>>,
+    foreign_owner: std::sync::atomic::AtomicBool,
+    withhold_fuel: std::sync::atomic::AtomicBool,
     /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
     /// before the reply that carries the sum. Outside a worker the send is a no-op.
     report_forfeits: bool,
@@ -10965,6 +11005,36 @@ impl Drop for HeldPending {
     }
 }
 
+/// Bound both the worker reply and the number of ADR-0214 checks. A route that ran two versions
+/// cannot pass a single current-code check.
+#[derive(Default)]
+struct MeasuredDefinitions {
+    routes: BTreeMap<String, String>,
+    bytes: usize,
+}
+
+impl MeasuredDefinitions {
+    fn record(&mut self, route: &str, sha: &str) -> bool {
+        if let Some(previous) = self.routes.get(route) {
+            return previous == sha;
+        }
+        if self.routes.len() >= 256
+            || route.is_empty()
+            || route.len() > crate::failure::ROUTE_MAX_BYTES
+            || sha.is_empty()
+            || sha.len() > crate::failure::CODE_SHA_MAX_BYTES
+        {
+            return false;
+        }
+        self.bytes += route.len() + sha.len();
+        if self.bytes > 64 * 1024 {
+            return false;
+        }
+        self.routes.insert(route.to_owned(), sha.to_owned());
+        true
+    }
+}
+
 impl CallStack {
     pub(crate) fn new() -> Self {
         Self {
@@ -10978,6 +11048,9 @@ impl CallStack {
             sender: None,
             hook_route: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
+            delegated_definitions: None,
+            foreign_owner: Default::default(),
+            withhold_fuel: Default::default(),
             report_forfeits: false,
         }
     }

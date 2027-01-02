@@ -28060,7 +28060,7 @@ async fn openapi_size_cases() {
 
 type AfterRunHook = Box<dyn FnOnce() + Send>;
 
-fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
+pub(super) fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
     static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> = std::sync::OnceLock::new();
     H.get_or_init(Default::default)
 }

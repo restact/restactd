@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const ORIGIN: &str = "http://app.example";
 const SECRET: &str = "cors-registry-test-secret-0123456789abcdef";
 
-/// `registries/cors-header-fields.md` response rows at restact/restact commit 366b36c60.
+/// `registries/cors-header-fields.md` response rows at 366b36c60 plus restact/restact#450.
 const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
     ("location", None),
@@ -20,6 +20,7 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("allow", None),
     ("www-authenticate", None),
     ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-compute-units", Some("invocation-compute-units")),
     ("restact-read-set", Some("targeted-invalidation")),
     ("restact-read-set-coarse", Some("targeted-invalidation")),
     ("content-disposition", Some("verb-http-handler")),

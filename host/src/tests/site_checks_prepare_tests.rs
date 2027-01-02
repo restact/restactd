@@ -1041,11 +1041,12 @@ async fn a_tree_that_took_a_prepared_input_sends_no_read_set() {
         store.put_attrs("pub/1", &[("k".to_string(), json!("v"))].into_iter().collect()).expect("seed");
         let site = host_on(ran.on(b.register_native_verb("zz:view", s, view)), store);
         js(&site, PLAN, ECHOES, JS_ECHO).await;
-        let r = get(&site, "zz:view").await;
+        let r = req(&site, "GET", "/act/zz:view", &[("prefer", "restact-compute-units")], None).await;
         assert_eq!(r.status, StatusCode::OK, "{row}: {}", r.text);
         assert_eq!(ran.ran(), 1, "{row}: the composed function ran");
         let field = r.headers.get("restact-read-set").and_then(|v| v.to_str().ok());
         assert_eq!(field, sent.then_some("pub/1"), "{row}");
         assert!(r.headers.get("restact-read-set-coarse").is_none(), "{row}");
+        assert_eq!(r.headers.contains_key("restact-compute-units"), sent, "{row}");
     }
 }

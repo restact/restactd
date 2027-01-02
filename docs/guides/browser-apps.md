@@ -26,6 +26,9 @@ CORS limits which headers your script can use across origins.
   `WWW-Authenticate` even on error responses. You can use the entity tag to
   make a conditional write or wait the requested time before retrying a
   `429` or `503`.
+- When the host advertises `invocation-compute-units`, a script can send
+  `Prefer: restact-compute-units` and read [`Restact-Compute-Units`](../http-api.md#compute-per-call)
+  if the host returns it.
 
 Headers tied to a feature are available only while the host advertises it.
 See [Configuration](../configuration.md#core) for the full lists. An HTTP
