@@ -339,6 +339,48 @@ elevated_delete_gate() {
   stop_host
 }
 
+# creator_gate <label> [extra KEY=VAL env...]: `creator` is a right over an object's data, none over a verb on it
+# (ADR-0232 D7). mia is the author, mo a moderator on `write`; their verbs are bound while the host is implicit.
+creator_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  local AH OH MH W='Content-Type: application/wasm' name who verb
+  start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
+  AH="Authorization: Bearer $(mint alice)"; MH="Authorization: Bearer $(mint mia)"; OH="Authorization: Bearer $(mint mo)"
+  code "[$L] alice creates the board" 201 -H "$AH" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:mia","sub:mo"],"create":["sub:mia","sub:mo"],"write":["owner","sub:mo","creator"],"delete":["owner","sub:mo","creator"]}}' "$B/act/board"
+  for name in bare hers theirs fresh; do
+    code "[$L] mia adds board/$name" 201 -H "$MH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/board/$name"
+  done
+  code "[$L] mo adds board/mods" 201 -H "$OH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/board/mods"
+
+  KEEP_DATA=1 start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
+  code "[$L] mia's verb on board/hers" 201 -H "$MH" -X POST -H "$W" --data-binary @"$DEMO" "$B/act/modules?verb=board/hers:v&kind=action&$WALL"
+  code "[$L] mo's verb on mia's board/theirs" 201 -H "$OH" -X POST -H "$W" --data-binary @"$DEMO" "$B/act/modules?verb=board/theirs:v&kind=action&$WALL"
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
+
+  code "[$L] premise: mia changes her post" 204 -H "$MH" -X PUT -H "$JA" -d '{"k":"w"}' "$B/act/board/fresh"
+  code "[$L] mia binds no verb to her post" 403 -H "$MH" -X POST -H "$W" --data-binary @"$DEMO" "$B/act/modules?verb=board/fresh:v&kind=action&$WALL"
+  code "[$L] ... and nothing was registered" 404 -H "$MH" "$B/act/board/fresh:v/meta"
+  for name in hers theirs; do
+    verb="board/$name:v"
+    code "[$L] mia does not replace the verb on board/$name" 403 -H "$MH" -X POST -H "$W" --data-binary @"$DEMO" "$B/act/modules?verb=$verb&kind=action&$WALL"
+    code "[$L] ... nor by a code write" 403 -H "$MH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/$verb/code"
+    code "[$L] ... nor removes it" 403 -H "$MH" -X DELETE "$B/act/$verb/code"
+    code "[$L] mia does not delete board/$name with its verb" 403 -H "$MH" -X DELETE "$B/act/board/$name"
+    code "[$L] ... and the object is kept" 200 -H "$MH" "$B/act/board/$name"
+  done
+  code "[$L] control: mia's verb is kept" 200 -H "$MH" "$B/act/board/hers:v/code"
+  code "[$L] control: mo's verb is kept" 200 -H "$OH" "$B/act/board/theirs:v/code"
+  code "[$L] control: mia deletes her post with no verb" 204 -H "$MH" -X DELETE "$B/act/board/bare"
+  # A moderator keeps the answer of any writer: a verb on an object it owns, none on another's.
+  for who in "mods:201" "fresh:403"; do
+    IFS=: read -r name verb <<<"$who"
+    code "[$L] mo binds a verb on board/$name" "$verb" -H "$OH" -X POST -H "$W" --data-binary @"$DEMO" "$B/act/modules?verb=board/$name:m&kind=action&$WALL"
+  done
+  code "[$L] mo deletes its post with its verb" 204 -H "$OH" -X DELETE "$B/act/board/mods"
+  stop_host
+}
+
 # store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
 # object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
 # for the owner and a stranger alike, under strict, and registers and creates nothing.
@@ -948,6 +990,10 @@ cascade_manage_gate "cascade-manage"
 say "Object-delete cascade over elevated verbs, both executors (ADR-0217)"
 elevated_delete_gate "elevated"
 elevated_delete_gate "elevated/iso" RESTACT_ISOLATION=process
+
+say "The creator of an object below a folder binds no verb to it, both executors (ADR-0232)"
+creator_gate "creator"
+creator_gate "creator/iso" RESTACT_ISOLATION=process
 
 say "Parity: verb-execution legs under process isolation (ADR-0019)"
 for mode in implicit strict; do

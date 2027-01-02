@@ -3193,7 +3193,7 @@ fn decide_instance_gates(
     // Governed-tree creation admission (ADR-0062 rule 5, extended by
     // ADR-0085): if this bound `set` is creating the object under a
     // marked anchor, the runs-as-caller must be admitted by the
-    // anchor's `write` policy; with no anchor and the ADR-0085 gate
+    // anchor (`creation_gate_anchor`); with no anchor and the ADR-0085 gate
     // on, a verb can never self-anchor (verbs never write `$policy`,
     // R2) so the create refuses. The call itself refused such a
     // write already (`creation_gate_at_call`); this recheck under
@@ -3222,8 +3222,8 @@ fn decide_instance_gates(
     if let Some(s) = &stored {
         s.require_resolved()?;
     }
-    let object_vetoed =
-        !data::decided_as_creation(principal, fresh) && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+    let object_vetoed = !data::decided_as_creation(principal, fresh)
+        && stored.as_ref().is_some_and(|s| !s.allows_data_write(principal));
     Ok(if object_vetoed { Err(GateClosed::Vetoed) } else { Ok((anchor, missing)) })
 }
 
@@ -3899,7 +3899,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
                 // Creation-admission for a governed tree (ADR-0062 rule 5, extended
                 // by ADR-0085): a verb's foreign first write under a marked anchor
-                // needs the anchor's `write` policy to admit the runs-as-caller;
+                // needs the anchor to admit the runs-as-caller (`creation_gate_anchor`);
                 // with no anchor and the ADR-0085 gate on, a verb can never self-
                 // anchor (verbs never write `$policy`, set-at rejects reserved
                 // names) so `incoming.contains_key("$policy")` is always false

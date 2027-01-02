@@ -79,6 +79,7 @@ owner-only, `403` for others).
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `object-read-inheritance` | `$policy` with `"inherit": ["read"]`: its readers read objects below that have no `$policy` |
 | `object-list-policy` | `$policy` accepts `list`: who finds the object in listings, apart from `read` |
+| `object-create-policy` / `creator-matcher` | in an object `$policy` with `"inherit": true`: `create`, who may create below / `creator` in `write`/`delete`, the owner of the object changed |
 | `inherited-matcher` | `inherited` in an object `$policy` `read` list: adds the readers from above |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |

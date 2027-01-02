@@ -125,7 +125,7 @@ the exact rule and examples.
 
 [Access control](access-control.md) shows the whole model on one page, with recipes. This section has the matchers and the details.
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and optionally [`list`](#who-finds-an-object) and [`inherit`](#share-what-is-below-a-folder). A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`, and `invokerVia`, which admits nobody (see [What a verb can learn](#what-a-verb-can-learn)); managing a verb is always owner-only. An object `$policy` takes `read`, `write`, `delete` and `publish`, and optionally [`list`](#who-finds-an-object), [`inherit`](#share-what-is-below-a-folder) and [`create`](#who-may-create-below-a-folder). A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -138,6 +138,7 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `claim:<k>=<v>` | principals whose token has that claim value |
 | `prop:<name>` | each subject the named property of the object names: one name, or a list of names (object policies and property ACLs; admits no one on an object with no data) |
 | `inherited` | whoever a folder above lets read it ([only in an object policy's `read` list](#share-what-is-below-a-folder)) |
+| `creator` | the owner of the object that is written or deleted ([only in `write` and `delete` of a folder's policy](#who-may-create-below-a-folder)) |
 | `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share
@@ -197,17 +198,29 @@ A verb's `obj.query` and `obj.shape`, and a `?scope=subtree` stream, show only w
 
 ## Who owns a new object
 
-The first principal to write an object at a path where nothing exists owns it. Ownership attaches to the path being created, not to its neighbours: a principal that creates `ws/notes` beneath someone else's `ws` owns `ws/notes`, as long as the policy that applies at that path lets it write there. The default policy on a path with no governing policy admits any authenticated principal. A parent does not hand out a separate right to create beneath it, and the owner of `ws` has no say over who creates `ws/notes` unless `ws` is an anchor.
+The first principal to write an object at a path where nothing exists owns it. Ownership attaches to the path being created, not to its neighbours: a principal that creates `ws/notes` beneath someone else's `ws` owns `ws/notes`, as long as the policy that applies at that path lets it create there. The default policy on a path with no governing policy admits any authenticated principal. Only an anchor says who may create beneath it: the owner of `ws` has no say over who creates `ws/notes` unless `ws` is one.
 
 On a host shared by several tenants this means a child path under another principal's object can be taken by whoever writes first. To keep that in your hands:
 
 - Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
-- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy, or the readers `inherited` stands for, from it: delete those objects, give each a `$policy` of its own without `inherited`, or remove the `inherit` marker first.
+- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's [`create` list](#who-may-create-below-a-folder), or its `write` list where it has none, admits the writer, so an anchor with `"write": ["owner"]` and no `create` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy, or the readers `inherited` stands for, from it: delete those objects, give each a `$policy` of its own without `inherited`, or remove the `inherit` marker first.
 - Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
-- Set `RESTACT_CREATION_ALLOW` to limit which accounts may create an object where no anchor governs, for example `role:editor,sub:ops-1`. Below an anchor the anchor's `write` policy decides instead, and with `RESTACT_POLICY_INHERITANCE` off the list decides every creation. A verb that runs as its caller is judged as the caller, and a delegated agent as the person it acts for. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry only a subject, so a role, group, scope or claim entry does not admit them: list the owner with `sub:` (or use `public`). Startup seeds and the usage rows of an llm budget are exempt.
+- Set `RESTACT_CREATION_ALLOW` to limit which accounts may create an object where no anchor governs, for example `role:editor,sub:ops-1`. Below an anchor the anchor's `create` or `write` list decides instead, and with `RESTACT_POLICY_INHERITANCE` off the list decides every creation. A verb that runs as its caller is judged as the caller, and a delegated agent as the person it acts for. A `runs_as=owner` verb, a lifecycle hook and a schedule or subscription firing carry only a subject, so a role, group, scope or claim entry does not admit them: list the owner with `sub:` (or use `public`). Startup seeds and the usage rows of an llm budget are exempt.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
 
-The project plans to let object owners grant a separate permission to create child objects. Until then, use the settings above to control who can create objects at each path. See [Configuration](../configuration.md) for details.
+See [Configuration](../configuration.md) for the settings.
+
+### Who may create below a folder
+
+The `write` list of a folder decides who creates below it, and also who changes what is below it and the folder itself. Where these are different people, the folder's `$policy` names the first in `create`, and lets each author keep their own objects with `creator`. Both exist only in a `$policy` with `"inherit": true`, and only on a server with `RESTACT_POLICY_INHERITANCE` on, which is off by default. Check that discovery advertises `object-create-policy` or `creator-matcher` before you send the word.
+
+- Without `create`, `write` decides who creates. With it, `create` decides creation alone, and it is exact: the folder's owner creates nothing below when left out. It takes the same entries as `write`, without `inherited`, `readers:` and `creator`, and `owner` in it is the folder's owner.
+- A creation is a write where nothing is stored. Every later change needs `write` or `delete`, also from the person who made the object.
+- `creator` stands only in `write` and `delete`. It admits the recorded owner of the object written or deleted, never an anonymous one. `owner` stays the folder's owner. Ownership itself does not change.
+- `creator` gives rights over data only: none to define or remove a verb on the object, and none to set a `$policy`.
+- The right lasts while the list names `creator`. A person who has lost the right to create below the folder keeps their own objects.
+
+[A forum](access-control.md#run-a-forum) shows both words together.
 
 ## Anonymous callers
 
@@ -220,6 +233,7 @@ With no authentication configured, the deployment is open on purpose: every call
 With [strict binding](verbs-and-objects.md#binding-modes), creating a verb on an object
 or replacing its code requires **both ownership of the object and permission to write it**.
 For a route such as `books/{id}:review`, the host checks the object at `books`.
+[`creator`](#who-may-create-below-a-folder) in the `write` list does not count for this.
 Implicit binding skips these object checks.
 
 Replacing code with `POST /act/modules` at an existing route, or `PUT …/code` on a

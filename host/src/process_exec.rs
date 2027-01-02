@@ -2716,12 +2716,12 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable_checked(object_path, principal)
     }
-    fn object_write_allowed_checked(
+    fn object_verb_write_allowed_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        self.inner.object_write_allowed_checked(object_path, principal)
+        self.inner.object_verb_write_allowed_checked(object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)

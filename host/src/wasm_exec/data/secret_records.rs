@@ -250,7 +250,7 @@ impl ExecCtx {
             policy.require_resolved()?;
             Ok(Some(ObjectAccess {
                 read: true,
-                write: policy.allows_write(principal),
+                write: policy.allows_data_write(principal),
                 delete: policy.allows_delete(principal),
                 manage: owns(principal, &record),
             }))

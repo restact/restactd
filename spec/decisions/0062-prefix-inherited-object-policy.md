@@ -4,7 +4,7 @@ amends: [31]
 summary: >-
   Behind RESTACT_POLICY_INHERITANCE=1 (feature object-policy-inheritance), an object without its
   own $policy is governed by the nearest ancestor whose $policy carries inherit:true, absolutely;
-  creation under an anchor is gated by its write policy, and descendant $policy writes need the
+  its create list, else write, gates creation below it, and descendant $policy writes need the
   anchor's owner. The matcher inherited in an own read list adds the readers from above. Verbs stay
   policy-blind.
 ---
@@ -100,9 +100,9 @@ the `read` list of an object's `$policy` adds the readers from above:
   never stands for the default.
 - **Cannot tell: refused.** A store error or a malformed `$policy` on a record the walk visits answers
   `503` to every caller, as for a governed object, whatever the other entries say.
-- **Only `read`.** In `write`, in `delete`, in a per-property ACL and in verb policy it is a `400`. A
-  `write` list decides who may create below an anchor and who may become an owner there, and a `delete`
-  list decides who may remove data, so an object that wants either says whom.
+- **Only `read`.** In `write`, in `delete`, in `create`, in a per-property ACL and in verb policy it is a `400`.
+  The `write` and `create` lists decide who may create below an anchor and who may become an owner there, and a
+  `delete` list decides who may remove data, so an object that wants either says whom.
 - The object is otherwise governed by its own `$policy`: `?meta=policy` answers `source: "self"` and shows
   `inherited` as an entry, and writing that `$policy` needs the anchor's owner like any other below an
   anchor.
@@ -116,19 +116,23 @@ the `read` list of an object's `$policy` adds the readers from above:
 ### Full governance (α)
 
 An inherited policy governs descendants **absolutely**; a descendant's own `$owner` gets no
-exemption. **Revoke means revoke**: removing a subject from the root policy removes their access to
-everything under it, including objects they authored. The rejected alternative (β, owner override:
+exemption of its own. An anchor can admit that owner with `creator` in `write` or `delete`
+([ADR-0232](0232-create-right-below-a-folder.md)). Taking the word out ends that right.
+**Revoke means revoke**: removing a subject from the root policy removes their access to
+everything under it, including objects they authored, unless `creator` admits them. The rejected alternative (β, owner override:
 an inherited policy never denies an object's own owner) breaks revocation and weakens the
 workspace owner's authority.
 
 ### Creation gate (rule 5)
 
 A first write that would **create** an object under a governing anchor MUST be admitted by the
-anchor's `write` policy, evaluated **before** first-writer-owns assigns `$owner` (the creator still
-becomes `$owner` of the new object). Otherwise strangers could plant objects inside a private tree.
-The denial is **absent-indistinguishable from the read side**: a writer the anchor also denies READ
-gets 404; a writer who may read but not write gets a truthful 403. An inherited `write` grant never
-confers ownership; ownership is fixed (ADR-0111). Extended by ADR-0085 (governed creation).
+anchor's `create` list, or by its `write` policy where it has none
+([ADR-0232](0232-create-right-below-a-folder.md)), evaluated **before** first-writer-owns assigns
+`$owner` (the creator still becomes `$owner` of the new object). Otherwise strangers could plant
+objects inside a private tree. The denial is **absent-indistinguishable from the read side**: a writer
+the anchor also denies READ gets 404; a writer who may read but not create gets a truthful 403. An
+inherited `write` grant never confers ownership; ownership is fixed (ADR-0111). Extended by ADR-0085
+(governed creation).
 
 ### Manage-tightening (Q3)
 
