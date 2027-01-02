@@ -130,6 +130,8 @@ fn only_an_order_value_that_is_a_property_has_the_limit() {
         ("obj.querySelect", path, "", path),
         ("obj.query", "", "orderBy: 'e',", ""),
         ("obj.querySelect", "", "orderBy: 'e',", ""),
+        ("obj.query", "", "orderBy: '',", ""),
+        ("obj.querySelect", "", "orderBy: '',", ""),
     ] {
         set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
         let properties = if source == "obj.query" { "" } else { "properties: []," };
@@ -238,6 +240,44 @@ fn get_and_get_at_refuse_an_options_object() {
     assert_refused("obj.getAt('p', 'n', {maxBytes: 5})", &["getAt", "getManyAt"]);
     assert_refused("obj.get('n', {})", &["get", "getManyAt"]);
     assert_refused("obj.get('n', {maxBytes: 5})", &["get", "getManyAt"]);
+}
+
+/// A name is repeated in the message only when it is a short token.
+#[test]
+fn an_unknown_member_with_a_long_or_unprintable_name_is_refused_without_the_name() {
+    let _host = arm();
+    // An escape, a line feed, a bidi override and a lone surrogate.
+    for code in ["0x1b", "0x0a", "0x202e", "0xd800"] {
+        let source = format!("obj.query({{['a' + String.fromCharCode({code})]: 1}})");
+        assert_refused(&source, &["query", "`(unprintable name)`"]);
+    }
+    for name in ["''", "'x'.repeat(65)"] {
+        assert_refused(&format!("obj.query({{[{name}]: 1}})"), &["query", "`(unprintable name)`"]);
+    }
+    assert_refused("obj.query({['x'.repeat(64)]: 1})", &[&"x".repeat(64)]);
+}
+
+/// A getter that removes itself has still named a limit.
+#[test]
+fn a_limit_whose_getter_removes_it_is_refused() {
+    let _host = arm();
+    for function in FUNCTIONS {
+        let extra = "get maxBytes() { delete this.maxBytes; return undefined; }";
+        assert_refused(&call(function, extra), &[function, "maxBytes"]);
+    }
+}
+
+#[test]
+fn a_setter_on_the_object_prototype_does_not_take_too_large() {
+    let _host = arm();
+    let hook = "Object.defineProperty(Object.prototype, 'tooLarge', {set: function () {}, configurable: true});";
+    set_many(pairs(&[("a", text("abcde"))]));
+    set_page(vec![row("t/1", &[("a", text("abcde"))], text("t/1"))], None);
+    for function in FUNCTIONS {
+        let row = if function == "getManyAt" { "" } else { ".objects[0]" };
+        let got = returned(&format!("{hook} return ({}){row}.tooLarge;", call(function, "maxBytes: 4")));
+        assert_eq!(got, r#"["a"]"#, "{function}");
+    }
 }
 
 #[test]

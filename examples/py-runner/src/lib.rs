@@ -4204,6 +4204,8 @@ mod max_bytes_tests {
             ("obj.query_select('', [], ", path, path),
             ("obj.query(order_by='e', ", "", ""),
             ("obj.query_select('', [], order_by='e', ", "", ""),
+            ("obj.query(order_by='', ", "", ""),
+            ("obj.query_select('', [], order_by='', ", "", ""),
         ] {
             set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
             let got = returned(&format!(
