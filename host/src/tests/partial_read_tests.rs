@@ -42,6 +42,7 @@ fn declared(name: &str, read: &[Subject], inherit: bool, default: Option<Value>)
         final_: false,
         ty: None,
         default,
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: read.to_vec(), write: vec![Subject::Owner] },
     }

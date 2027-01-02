@@ -11,7 +11,8 @@ use crate::codes::{DISALLOWED_IMPORT, INVALID_COMPONENT};
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
+pub const HOST_INTERFACES: &[&str] =
+    &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// The two interfaces only an HTTP frame (mode 0x03) links, matched without the version.
 #[cfg_attr(feature = "compiler", allow(dead_code))]
@@ -61,7 +62,10 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
                         continue;
                     }
                     let name = imp.name;
-                    imports.push(Import { name: name.full_name().into_owned(), implements: name.full_implements().map(|c| c.into_owned()) });
+                    imports.push(Import {
+                        name: name.full_name().into_owned(),
+                        implements: name.full_implements().map(|c| c.into_owned()),
+                    });
                 }
             }
             _ => {}
@@ -99,7 +103,11 @@ fn host_interface_undefined(name: &str) -> bool {
 /// name against the interfaces the host defines. The first offending name is the one reported. A
 /// label that implements an interface is held to the same rules as the interface it implements.
 pub fn check_imports(imports: &[Import]) -> Result<(), Failure> {
-    let names = || imports.iter().flat_map(|i| std::iter::once((&i.name, &i.name)).chain(i.implements.iter().map(|m| (&i.name, m))));
+    let names = || {
+        imports
+            .iter()
+            .flat_map(|i| std::iter::once((&i.name, &i.name)).chain(i.implements.iter().map(|m| (&i.name, m))))
+    };
     if let Some((declared, _)) = names().find(|(_, n)| !prefix_allowed(n)) {
         return Err(forbidden(declared));
     }
@@ -136,7 +144,12 @@ mod tests {
 
     #[test]
     fn the_http_interfaces_are_accepted_with_and_without_a_version() {
-        for n in ["rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.1.0", "rest-act:plugin/request", "rest-act:plugin/response"] {
+        for n in [
+            "rest-act:plugin/request@0.1.0",
+            "rest-act:plugin/response@0.1.0",
+            "rest-act:plugin/request",
+            "rest-act:plugin/response",
+        ] {
             assert!(check_imports(&[imp(n)]).is_ok(), "{n}");
         }
     }
@@ -154,7 +167,13 @@ mod tests {
         ] {
             assert!(is_http_interface(n), "{n}");
         }
-        for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/host@0.1.0", "other:plugin/request@0.1.0", "request"] {
+        for n in [
+            "rest-act:plugin/requests@0.1.0",
+            "rest-act:plugin/responsex",
+            "rest-act:plugin/host@0.1.0",
+            "other:plugin/request@0.1.0",
+            "request",
+        ] {
             assert!(!is_http_interface(n), "{n}");
         }
     }
@@ -172,7 +191,11 @@ mod tests {
     fn a_look_alike_of_an_http_interface_is_an_undefined_interface() {
         for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex@0.1.0", "rest-act:plugin/requests"] {
             let e = check_imports(&[imp(n)]).unwrap_err();
-            assert_eq!((e.code.as_str(), e.message.as_str()), (DISALLOWED_IMPORT, format!("module imports forbidden interface '{n}'").as_str()), "{n}");
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                (DISALLOWED_IMPORT, format!("module imports forbidden interface '{n}'").as_str()),
+                "{n}"
+            );
         }
     }
 
@@ -202,7 +225,10 @@ mod tests {
 
     #[test]
     fn a_bare_type_import_is_not_an_interface_import() {
-        let c = wat::parse_str(r#"(component (import "payload" (type (sub resource))) (import "wasi:cli/exit@0.2.6" (instance)))"#).unwrap();
+        let c = wat::parse_str(
+            r#"(component (import "payload" (type (sub resource))) (import "wasi:cli/exit@0.2.6" (instance)))"#,
+        )
+        .unwrap();
         let names: Vec<_> = walk(&c).unwrap().imports.into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["wasi:cli/exit@0.2.6"]);
     }

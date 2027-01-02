@@ -24,6 +24,7 @@ use std::time::Duration;
 mod checkdocs;
 mod client;
 mod compose_limits;
+mod compute;
 mod failure_detail;
 mod guest_contract;
 mod secrets;
@@ -2781,7 +2782,7 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
-/// bff40dbe7): (field, binding token; `None` is every server).
+/// bff40dbe7) plus the compute response field (restact/restact#450). A missing token binds every server.
 const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -2801,6 +2802,7 @@ const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("allow", None),
     ("www-authenticate", None),
     ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-compute-units", Some("invocation-compute-units")),
     ("restact-read-set", Some("targeted-invalidation")),
     ("restact-read-set-coarse", Some("targeted-invalidation")),
     ("content-disposition", Some("verb-http-handler")),
@@ -8164,6 +8166,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    compute::checks(r, disc, alice.as_deref(), bob.as_deref());
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
@@ -11391,6 +11394,295 @@ fn object_list_checks(r: &mut Runner, ah: &str, bh: &str) {
     });
 }
 
+/// Who may create below a folder (feature `object-create-policy`), and what the creator of an object may do
+/// to it (feature `creator-matcher`). Both stand in the `$policy` of a governing anchor.
+fn create_right_checks(r: &mut Runner, ah: &str, bh: &str) {
+    const CREATE: &str = "object-create-policy";
+    const CREATOR: &str = "creator-matcher";
+    let reads_back = r.features.contains("object-policy-read");
+    let create_right = r.features.contains(CREATE);
+    let list_policy = r.features.contains("object-list-policy");
+    let publish_policy = r.features.contains("event-publish-policy");
+    let code_mgmt = r.features.contains("code-management");
+    let prop_matchers = r.features.contains("prop-matchers");
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let bj = [("authorization", bh), ("content-type", "application/json")];
+    let (a_only, b_only) = ([("authorization", ah)], [("authorization", bh)]);
+
+    // A refused `$policy`: `400` `invalid-input`, and nothing stored at the path.
+    let refused = |c: &Client, path: &str, what: &str, body: &str| -> Result<(), String> {
+        let got = c.send("PUT", path, &aj, Some(body.as_bytes()))?;
+        status(&got, 400).map_err(|e| format!("{what}: {e}"))?;
+        if problem_code(&got) != "invalid-input" {
+            return Err(format!("{what}: restact_code must be invalid-input: {}", truncate(&got.body)));
+        }
+        status(&c.send("GET", path, &a_only, None)?, 404).map_err(|e| format!("{what}: stored: {e}"))
+    };
+    // Alice reads the object and finds the member `k` as `want`.
+    let holds = |c: &Client, path: &str, want: &str| -> Result<(), String> {
+        let got = c.send("GET", path, &a_only, None)?;
+        status(&got, 200)?;
+        match json_of(&got)["k"] == want {
+            true => Ok(()),
+            false => Err(format!("{path} must hold k = {want}: {}", truncate(&got.body))),
+        }
+    };
+    let policy_of = |c: &Client, path: &str| -> Result<serde_json::Value, String> {
+        let back = c.send("GET", &format!("{path}?meta=policy"), &a_only, None)?;
+        status(&back, 200)?;
+        serde_json::from_str(&back.body).map_err(|e| e.to_string())
+    };
+
+    // Objects draft §Creating apart from writing: on `create` alone a caller adds objects and changes none.
+    r.run("AUTHZ/CREATE-RIGHT-ONLY", Level::Optional(CREATE), |c| {
+        let folder = format!("/act/confcr{}", run_uid());
+        let rule = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"create":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &folder, &aj, Some(rule))?)?;
+        let post = format!("{folder}/post");
+        stored(&c.send("PUT", &post, &bj, Some(br#"{"k":"first"}"#))?)
+            .map_err(|e| format!("a caller on create adds an object: {e}"))?;
+        let deep = format!("{folder}/a/b");
+        stored(&c.send("PUT", &deep, &bj, Some(br#"{"k":"deep"}"#))?)
+            .map_err(|e| format!("create holds at any depth: {e}"))?;
+        status(&c.send("PUT", &post, &bj, Some(br#"{"k":"second"}"#))?, 403)
+            .map_err(|e| format!("the creator changes it without write: {e}"))?;
+        status(&c.send("DELETE", &post, &b_only, None)?, 403)
+            .map_err(|e| format!("the creator removes it without delete: {e}"))?;
+        status(&c.send("PUT", &folder, &bj, Some(br#"{"k":"bob"}"#))?, 403)
+            .map_err(|e| format!("create gives no right over the folder: {e}"))?;
+        holds(c, &post, "first")?;
+        if reads_back {
+            let back = policy_of(c, &folder)?;
+            if back["create"] != serde_json::json!(["sub:bob"]) {
+                return Err(format!("?meta=policy must return create: {back}"));
+            }
+        }
+        stored(&c.send("PUT", &post, &aj, Some(br#"{"k":"third"}"#))?)
+            .map_err(|e| format!("control: a caller on write changes it: {e}"))?;
+        succeeded(&c.send("DELETE", &post, &a_only, None)?)
+            .map_err(|e| format!("control: a caller on delete removes it: {e}"))
+    });
+
+    r.run("AUTHZ/CREATE-EXACT", Level::Optional(CREATE), |c| {
+        let folder = format!("/act/confcrx{}", run_uid());
+        let rule = |create: &str| {
+            format!(
+                r#"{{"$policy":{{"inherit":true,"read":["owner","sub:bob"],"create":{create},"write":["owner","sub:bob"],"delete":["owner"]}}}}"#
+            )
+        };
+        stored(&c.send("PUT", &folder, &aj, Some(rule(r#"["sub:nobody-here"]"#).as_bytes()))?)?;
+        for (who, h, name) in [("the folder's owner", &aj, "a"), ("a writer", &bj, "b")] {
+            let path = format!("{folder}/{name}");
+            let got = c.send("PUT", &path, h, Some(br#"{"k":"v"}"#))?;
+            status(&got, 403).map_err(|e| format!("{who}, not on create, adds an object: {e}"))?;
+            status(&c.send("GET", &path, &a_only, None)?, 404).map_err(|e| format!("{who}: stored: {e}"))?;
+        }
+        stored(&c.send("PUT", &folder, &bj, Some(br#"{"k":"bob"}"#))?)
+            .map_err(|e| format!("control: create decides nothing about the folder itself: {e}"))?;
+        stored(&c.send("PUT", &folder, &aj, Some(rule(r#"["owner","sub:bob"]"#).as_bytes()))?)?;
+        stored(&c.send("PUT", &format!("{folder}/a"), &aj, Some(br#"{"k":"v"}"#))?)
+            .map_err(|e| format!("control: the owner once on create: {e}"))?;
+        stored(&c.send("PUT", &format!("{folder}/b"), &bj, Some(br#"{"k":"v"}"#))?)
+            .map_err(|e| format!("control: the writer once on create: {e}"))?;
+        if !prop_matchers {
+            return Ok(());
+        }
+        let listed = format!("{folder}l");
+        let by_property = br#"{"members":["bob"],"$policy":{"inherit":true,"read":["owner","sub:bob"],"create":["prop:members"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &listed, &aj, Some(by_property))?)?;
+        stored(&c.send("PUT", &format!("{listed}/m"), &bj, Some(br#"{"k":"v"}"#))?)
+            .map_err(|e| format!("a subject the folder's property names creates: {e}"))?;
+        status(&c.send("PUT", &format!("{listed}/o"), &aj, Some(br#"{"k":"v"}"#))?, 403)
+            .map_err(|e| format!("one it does not name creates: {e}"))
+    });
+
+    r.run("AUTHZ/CREATE-REFUSED-FORMS", Level::Optional(CREATE), |c| {
+        let base = format!("/act/confcrf{}", run_uid());
+        let rule = |more: &str| {
+            format!(r#"{{"k":"v","$policy":{{"read":["owner"],"write":["owner"],"delete":["owner"]{more}}}}}"#)
+        };
+        for (n, (what, more)) in [
+            ("create without inherit", r#","create":["sub:bob"]"#),
+            ("create with inherit false", r#","create":["sub:bob"],"inherit":false"#),
+            ("create with handed-down reading", r#","create":["sub:bob"],"inherit":["read"]"#),
+            ("create as a string", r#","inherit":true,"create":"sub:bob""#),
+            ("the inherited matcher in create", r#","inherit":true,"create":["owner","inherited"]"#),
+            ("a readers matcher in create", r#","inherit":true,"create":["readers:confcrf/x"]"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            refused(c, &format!("{base}/{n}"), what, &rule(more))?;
+        }
+        stored(&c.send(
+            "PUT",
+            &format!("{base}/ok"),
+            &aj,
+            Some(rule(r#","inherit":true,"create":["sub:bob"]"#).as_bytes()),
+        )?)
+        .map_err(|e| format!("control: create beside inherit true: {e}"))
+    });
+
+    // A folder in which bob made `mine` and alice `theirs`, and where bob is now on `write` and `delete`
+    // only through `creator`.
+    let creator_folder = |c: &Client, folder: &str| -> Result<(), String> {
+        let rule = |write: &str| {
+            format!(
+                r#"{{"$policy":{{"inherit":true,"read":["owner","sub:bob"],"write":[{write}],"delete":["owner","creator"]}}}}"#
+            )
+        };
+        stored(&c.send("PUT", folder, &aj, Some(rule(r#""owner","sub:bob","creator""#).as_bytes()))?)?;
+        for name in ["mine", "gone"] {
+            stored(&c.send("PUT", &format!("{folder}/{name}"), &bj, Some(br#"{"k":"first"}"#))?)
+                .map_err(|e| format!("setup: bob adds {name}: {e}"))?;
+        }
+        stored(&c.send("PUT", &format!("{folder}/theirs"), &aj, Some(br#"{"k":"first"}"#))?)?;
+        stored(&c.send("PUT", folder, &aj, Some(rule(r#""owner","creator""#).as_bytes()))?)
+            .map_err(|e| format!("setup: bob is taken off write: {e}"))
+    };
+
+    // Draft §The creator of an object.
+    r.run("AUTHZ/CREATOR-OWN", Level::Optional(CREATOR), |c| {
+        let folder = format!("/act/confown{}", run_uid());
+        creator_folder(c, &folder)?;
+        let mine = format!("{folder}/mine");
+        stored(&c.send("PUT", &mine, &bj, Some(br#"{"k":"second"}"#))?)
+            .map_err(|e| format!("a creator changes their own object: {e}"))?;
+        holds(c, &mine, "second")?;
+        succeeded(&c.send("DELETE", &format!("{folder}/gone"), &b_only, None)?)
+            .map_err(|e| format!("a creator removes their own object: {e}"))?;
+        status(&c.send("GET", &format!("{folder}/gone"), &a_only, None)?, 404)?;
+        stored(&c.send("PUT", &mine, &aj, Some(br#"{"k":"third"}"#))?)
+            .map_err(|e| format!("`owner` stays the folder's owner, who changes what another made: {e}"))?;
+        if reads_back {
+            let back = policy_of(c, &mine)?;
+            if back["write"] != serde_json::json!(["owner", "creator"]) {
+                return Err(format!("?meta=policy must show the word creator: {back}"));
+            }
+        }
+        succeeded(&c.send("DELETE", &mine, &a_only, None)?)
+    });
+
+    r.run("AUTHZ/CREATOR-NOT-OTHERS", Level::Optional(CREATOR), |c| {
+        let folder = format!("/act/confoth{}", run_uid());
+        creator_folder(c, &folder)?;
+        let theirs = format!("{folder}/theirs");
+        status(&c.send("PUT", &theirs, &bj, Some(br#"{"k":"bob"}"#))?, 403)
+            .map_err(|e| format!("a change of another's object: {e}"))?;
+        status(&c.send("DELETE", &theirs, &b_only, None)?, 403)
+            .map_err(|e| format!("a delete of another's object: {e}"))?;
+        holds(c, &theirs, "first")?;
+        status(&c.send("PUT", &folder, &bj, Some(br#"{"k":"bob"}"#))?, 403)
+            .map_err(|e| format!("a change of the folder: {e}"))?;
+        status(&c.send("DELETE", &folder, &b_only, None)?, 403).map_err(|e| format!("a delete of the folder: {e}"))?;
+        status(&c.send("GET", &folder, &a_only, None)?, 200).map_err(|e| format!("the refused delete: {e}"))?;
+        let new = format!("{folder}/new");
+        status(&c.send("PUT", &new, &bj, Some(br#"{"k":"v"}"#))?, 403)
+            .map_err(|e| format!("`creator` admits nobody to an object that does not exist: {e}"))?;
+        status(&c.send("GET", &new, &a_only, None)?, 404)?;
+        stored(&c.send("PUT", &format!("{folder}/mine"), &bj, Some(br#"{"k":"second"}"#))?)
+            .map_err(|e| format!("control: bob's own object: {e}"))
+    });
+
+    r.run("AUTHZ/CREATOR-REFUSED-FORMS", Level::Optional(CREATOR), |c| {
+        let base = format!("/act/confcrr{}", run_uid());
+        let rule = |more: &str| format!(r#"{{"k":"v","$policy":{{{more}}}}}"#);
+        let mut forms = vec![
+            ("creator in read", r#""inherit":true,"read":["creator"],"write":["owner"],"delete":["owner"]"#),
+            ("creator in write without inherit", r#""read":["owner"],"write":["creator"],"delete":["owner"]"#),
+            ("creator in delete without inherit", r#""read":["owner"],"write":["owner"],"delete":["creator"]"#),
+            (
+                "creator with handed-down reading",
+                r#""inherit":["read"],"read":["owner"],"write":["creator"],"delete":["owner"]"#,
+            ),
+        ];
+        if list_policy {
+            forms.push((
+                "creator in list",
+                r#""inherit":true,"read":["owner"],"list":["creator"],"write":["owner"],"delete":["owner"]"#,
+            ));
+        }
+        if publish_policy {
+            forms.push((
+                "creator in publish",
+                r#""inherit":true,"read":["owner"],"publish":["creator"],"write":["owner"],"delete":["owner"]"#,
+            ));
+        }
+        if create_right {
+            forms.push((
+                "creator in create",
+                r#""inherit":true,"read":["owner"],"create":["creator"],"write":["owner"],"delete":["owner"]"#,
+            ));
+        }
+        for (n, (what, more)) in forms.into_iter().enumerate() {
+            refused(c, &format!("{base}/{n}"), what, &rule(more))?;
+        }
+        let ok = rule(r#""inherit":true,"read":["owner"],"write":["owner","creator"],"delete":["owner","creator"]"#);
+        stored(&c.send("PUT", &format!("{base}/ok"), &aj, Some(ok.as_bytes()))?)
+            .map_err(|e| format!("control: creator in write and delete beside inherit true: {e}"))?;
+        // Verb policy.
+        if code_mgmt {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let aw = [("authorization", ah), ("content-type", "application/wasm")];
+            let verb = format!("{base}/ok:v");
+            deploy_replaced(&c.send(
+                "POST",
+                &format!("/act/modules?verb={}&kind=action", &verb[5..]),
+                &aw,
+                Some(&demo),
+            )?)?;
+            let got = c.send("PUT", &format!("{verb}/policy"), &aj, Some(br#"{"execute":["creator"]}"#))?;
+            status(&got, 400).map_err(|e| format!("creator in a verb's policy: {e}"))?;
+        }
+        Ok(())
+    });
+
+    // Under strict binding `creator` is a right over data only.
+    if gate(r, "AUTHZ/CREATOR-NO-VERB", CREATOR) && gate(r, "AUTHZ/CREATOR-NO-VERB", "object-binding") {
+        r.run("AUTHZ/CREATOR-NO-VERB", Level::Optional(CREATOR), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let bw = [("authorization", bh), ("content-type", "application/wasm")];
+            let name = format!("confnv{}", run_uid());
+            let folder = format!("/act/{name}");
+            let rule = |write: &str| {
+                format!(
+                    r#"{{"$policy":{{"inherit":true,"read":["owner","sub:bob"],"write":[{write}],"delete":["owner","creator"]}}}}"#
+                )
+            };
+            stored(&c.send("PUT", &folder, &aj, Some(rule(r#""owner","sub:bob""#).as_bytes()))?)?;
+            let post = format!("{folder}/post");
+            for path in [&post, &format!("{folder}/bare")] {
+                stored(&c.send("PUT", path, &bj, Some(br#"{"k":"v"}"#))?)?;
+            }
+            let deploy = |verb: &str| {
+                c.send("POST", &format!("/act/modules?verb={name}/post:{verb}&kind=action"), &bw, Some(&demo))
+            };
+            deploy_replaced(&deploy("a")?).map_err(|e| format!("control: a writer who owns the object binds: {e}"))?;
+            stored(&c.send("PUT", &folder, &aj, Some(rule(r#""owner","creator""#).as_bytes()))?)?;
+            stored(&c.send("PUT", &post, &bj, Some(br#"{"k":"w"}"#))?)
+                .map_err(|e| format!("control: the creator changes the object's data: {e}"))?;
+            status(&deploy("b")?, 403).map_err(|e| format!("a new verb: {e}"))?;
+            status(&c.send("GET", &format!("{post}:b/meta"), &b_only, None)?, 404)
+                .map_err(|e| format!("the refused definition registered nothing: {e}"))?;
+            status(&deploy("a")?, 403).map_err(|e| format!("replacing a verb: {e}"))?;
+            if code_mgmt {
+                status(&c.send("DELETE", &format!("{post}:a/code"), &b_only, None)?, 403)
+                    .map_err(|e| format!("removing a verb: {e}"))?;
+            }
+            let shut = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            status(&c.send("PUT", &post, &bj, Some(shut))?, 403)
+                .map_err(|e| format!("the creator sets a `$policy`: {e}"))?;
+            let del = c.send("DELETE", &post, &b_only, None)?;
+            status(&del, 403).map_err(|e| format!("a delete that would remove a verb with the object: {e}"))?;
+            holds(c, &post, "w")?;
+            status(&c.send("GET", &format!("{post}:a/meta"), &b_only, None)?, 200)
+                .map_err(|e| format!("the verb after the refused delete: {e}"))?;
+            succeeded(&c.send("DELETE", &format!("{folder}/bare"), &b_only, None)?)
+                .map_err(|e| format!("control: the creator removes an object with no verb: {e}"))
+        });
+    }
+}
+
 /// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
 fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
     const TOK: &str = "object-access-read";
@@ -14313,6 +14605,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     });
     private_object_checks(r, &ah, &bh);
     object_list_checks(r, &ah, &bh);
+    create_right_checks(r, &ah, &bh);
     // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
     // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
     // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the
@@ -14816,6 +15109,81 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&got, 200).and_then(|_| contains(&got.body, "kept"))?;
             for path in [code, object, format!("/act/{ns}")] {
                 let _ = c.send("DELETE", &path, &[("authorization", ah.as_str())], None);
+            }
+            Ok(())
+        });
+    }
+    // A declaration's `maxBytes` limits every value written to the property; of two the smallest counts. A value stored
+    // before the limit stays readable, and a removal is never refused.
+    {
+        let removes = r.features.contains("put-null-removes");
+        r.run("OPT/DATAPROP-MAXBYTES-01", Level::Optional("property-max-bytes"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let owner = [("authorization", ah.as_str())];
+            let ns = format!("cmaxb{}", run_uid());
+            // A pattern and the object's own route are one level, so both declarations apply.
+            let (a, b) = (format!("{ns}/%7Bid%7D:a"), format!("{ns}/1:b"));
+            let (props, object) = (format!("/act/{a}/props"), format!("/act/{ns}/1"));
+            let limit = |n: u64| format!(r#"{{"dataProperties":[{{"name":"title","maxBytes":{n}}}]}}"#).into_bytes();
+            let write =
+                |title: &str| c.send("PUT", &object, &h_json, Some(format!(r#"{{"title":"{title}"}}"#).as_bytes()));
+            let holds = |title: &str| {
+                let got = c.send("GET", &object, &owner, None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, &format!(r#""title":"{title}""#)))
+            };
+            let too_large = |r: Resp| {
+                status(&r, 413)?;
+                match problem_code(&r) == "object-too-large" {
+                    true => Ok(()),
+                    false => Err(format!("restact_code must be object-too-large: {}", truncate(&r.body))),
+                }
+            };
+            stored(&c.send("PUT", &format!("/act/{ns}"), &h_json, Some(br#"{"seed":"0"}"#))?)?;
+            let deploy = |route: &str| {
+                status(&c.send("POST", &format!("/act/modules?verb={route}&kind=action"), &h_wasm, Some(&demo))?, 201)
+            };
+            deploy(&a)?;
+            props_exposed_as(c, &ah, &a, &["PUT"])?;
+            stored(&write("stored before")?)?;
+            succeeded(&c.send("PUT", &props, &h_json, Some(&limit(8)))?)
+                .map_err(|e| format!("declaring maxBytes: {e}"))?;
+            holds("stored before").map_err(|e| format!("an older, longer value stays readable: {e}"))?;
+            too_large(write("stored before")?).map_err(|e| format!("writing the older value again: {e}"))?;
+            too_large(write("abcdefghi")?).map_err(|e| format!("a value over the limit: {e}"))?;
+            holds("stored before").map_err(|e| format!("a refused write changes nothing: {e}"))?;
+            stored(&write("abcdefgh")?).map_err(|e| format!("a value at the limit: {e}"))?;
+            holds("abcdefgh")?;
+            let zero = c.send("PUT", &props, &h_json, Some(&limit(0)))?;
+            status(&zero, 400).map_err(|e| format!("a limit of 0: {e}"))?;
+            if problem_code(&zero) != "invalid-input" {
+                return Err(format!("a limit of 0 must be invalid-input: {}", truncate(&zero.body)));
+            }
+            let declared = c.send("GET", &props, &owner, None)?;
+            status(&declared, 200).and_then(|_| contains(&declared.body, r#""maxBytes":8"#))?;
+            deploy(&b)?;
+            let second = c.send("PUT", &format!("/act/{b}/props"), &h_json, Some(&limit(4)))?;
+            if second.status == 409 {
+                return Err(format!("{UNAVAILABLE}the server does not accept a second declaration of a name here"));
+            }
+            succeeded(&second)?;
+            too_large(write("abcde")?).map_err(|e| format!("over the smaller of two limits: {e}"))?;
+            stored(&write("abcd")?).map_err(|e| format!("at the smaller of two limits: {e}"))?;
+            holds("abcd")?;
+            if removes {
+                succeeded(&c.send("PUT", &props, &h_json, Some(&limit(1)))?)?;
+                succeeded(&c.send("PUT", &format!("/act/{b}/props"), &h_json, Some(&limit(1)))?)?;
+                stored(&c.send("PUT", &object, &h_json, Some(br#"{"title":null}"#))?)
+                    .map_err(|e| format!("removing a value over the limit: {e}"))?;
+                let got = c.send("GET", &object, &owner, None)?;
+                status(&got, 200)?;
+                if got.body.contains("title") {
+                    return Err(format!("the removed property is still served: {}", truncate(&got.body)));
+                }
+            }
+            for path in [format!("/act/{a}/code"), format!("/act/{b}/code"), object, format!("/act/{ns}")] {
+                let _ = c.send("DELETE", &path, &owner, None);
             }
             Ok(())
         });

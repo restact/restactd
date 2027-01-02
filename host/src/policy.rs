@@ -286,6 +286,9 @@ pub enum Subject {
     /// The readers an object would have from above without a `$policy` (ADR-0062). Only the `read` list of an object's
     /// own `$policy` holds it (`parse_read_list`); it matches nobody itself, and the resolver adds those readers.
     Inherited,
+    /// The recorded owner of the object written or deleted. Only `write` and `delete` of a `$policy` with
+    /// `inherit: true` hold it (`parse_change_list`); it matches nobody itself, as it needs that object's row.
+    Creator,
 }
 
 /// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
@@ -447,6 +450,7 @@ impl Subject {
             Subject::Readers(path) => format!("readers:{path}"),
             Subject::Never(_) => "never".to_string(),
             Subject::Inherited => "inherited".to_string(),
+            Subject::Creator => "creator".to_string(),
         }
     }
 
@@ -492,7 +496,7 @@ impl Subject {
             },
             // `readers:` is evaluated only by `matches_verb` (verb policy,
             // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
-            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited | Subject::Creator => false,
         }
     }
 }
@@ -569,6 +573,11 @@ fn distinct(parsed: impl Iterator<Item = Subject>) -> Vec<Subject> {
 /// [`parse_subjects`] for the `read` list of an object `$policy`, which alone takes `inherited` (ADR-0062).
 pub(crate) fn parse_read_list(tokens: &[String]) -> Vec<Subject> {
     distinct(tokens.iter().map(|t| if t.trim() == "inherited" { Subject::Inherited } else { Subject::parse(t) }))
+}
+
+/// [`parse_subjects`] for `write` and `delete` of a `$policy` with `inherit: true`, which alone take `creator`.
+pub(crate) fn parse_change_list(tokens: &[String]) -> Vec<Subject> {
+    distinct(tokens.iter().map(|t| if is_creator_word(t) { Subject::Creator } else { Subject::parse(t) }))
 }
 
 /// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
@@ -703,7 +712,12 @@ pub(crate) fn parse_allow_list(
             Subject::Sub(id) => named(id) && id != "anonymous",
             Subject::Role(v) | Subject::Group(v) | Subject::Scope(v) => named(v),
             Subject::Claim(k, v) => named(k) && named(v),
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Owner
+            | Subject::Prop(_)
+            | Subject::Readers(_)
+            | Subject::Never(_)
+            | Subject::Inherited
+            | Subject::Creator => false,
         };
         if !usable {
             return Err(format!(
@@ -913,7 +927,12 @@ impl PropAcl {
     /// never counts, so a `true` here holds for every object the property could sit on.
     pub fn statically_admits_read(&self, principal: &Principal) -> bool {
         self.read.iter().any(|s| match s {
-            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => false,
+            Subject::Owner
+            | Subject::Prop(_)
+            | Subject::Readers(_)
+            | Subject::Never(_)
+            | Subject::Inherited
+            | Subject::Creator => false,
             other => other.matches_ctx(principal, "", None),
         })
     }
@@ -954,6 +973,8 @@ pub struct PropertyDef {
     /// Optional default value (any JSON value but null, ADR-0136 D7). When `inherit` is set this is the
     /// base-case fallback if no ancestor holds a value (ADR-0031).
     pub default: Option<serde_json::Value>,
+    /// The largest size in bytes of a value written to the property (ADR-0238); `None` sets no limit.
+    pub max_bytes: Option<std::num::NonZeroU32>,
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the
@@ -1050,8 +1071,8 @@ pub(crate) fn closed_by_seeding(p: &Principal, attrs: &crate::store::Attrs) -> b
     p.is_anonymous() && !p.is_seeder() && attrs.contains_key(SEEDED_ATTR)
 }
 
-/// Whether a `write` or `delete` list of the record `attrs` admits `p`.
-fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
+/// Whether a `create`, `write` or `delete` list of the record `attrs` admits `p`.
+pub(crate) fn changes_admit(list: &[Subject], p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
     let closed = attrs.is_some_and(|a| closed_by_seeding(p, a));
     list.iter().any(|s| !(closed && matches!(s, Subject::Owner)) && s.matches_ctx(p, owner, attrs))
 }
@@ -1220,8 +1241,16 @@ fn bounded(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+/// Whether `word` is `creator`, which only [`parse_change_list`] takes: anywhere else the refusal says to use `owner`.
+pub(crate) fn is_creator_word(word: &str) -> bool {
+    word.trim() == "creator"
+}
+
 /// A matcher as `write` reads it, refusing one that names nobody.
 fn publish_principal(text: &str) -> Result<Subject, String> {
+    if is_creator_word(text) {
+        return Err("'creator' is not taken here; use 'owner'".to_string());
+    }
     match Subject::parse(text) {
         Subject::Never(_) => Err(format!("'{}' is not a subject matcher", quoted(text))),
         subject if subject.has_blank_name() => Err(format!("'{}' has no name", quoted(text))),
@@ -1319,7 +1348,7 @@ pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate
                 atoms.extend(named.filter(|v| seen.insert(*v)).map(|v| ReadAtom::Sub(v.to_string())));
                 None
             }
-            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited => None,
+            Subject::Readers(_) | Subject::Never(_) | Subject::Inherited | Subject::Creator => None,
         };
         atoms.extend(one);
     }
@@ -1520,6 +1549,7 @@ mod tests {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
         };

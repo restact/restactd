@@ -24,6 +24,7 @@ async fn a_final_property_set_by_another_writer_is_reported_and_nothing_is_store
         final_,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     };

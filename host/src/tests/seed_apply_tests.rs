@@ -31,6 +31,9 @@ use crate::tests::wasi_wall_tests::wait_opts;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 use crate::write_rules::WriteRules;
 
+#[path = "property_max_bytes_seed_tests.rs"]
+mod max_bytes;
+
 // ------------------------------------------------------------------------------------------ rig
 
 pub(super) type Stop = Mutex<Option<Box<dyn FnOnce() + Send>>>;
@@ -487,8 +490,8 @@ impl Executor for SpyExec {
     fn hook_reader_gap(&self, route: &str, owner: &str) -> bool {
         self.inner.hook_reader_gap(route, owner)
     }
-    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
-        self.inner.object_write_allowed_checked(p, who)
+    fn object_verb_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
+        self.inner.object_verb_write_allowed_checked(p, who)
     }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)

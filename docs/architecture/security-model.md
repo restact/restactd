@@ -154,6 +154,8 @@ On a fresh authenticated host, the first user to create an ungoverned collection
 
 An operator can limit who creates. `RESTACT_CREATION_ALLOW` lists the accounts that may create an object where no governing anchor reaches the path, and `RESTACT_REGISTRATION_ALLOW` those that may create a schedule or a subscription. Both only refuse. A verb that runs as its caller is judged as the caller, so an unlisted account cannot create through another owner's public verb; a `runs_as=owner` verb of a listed owner can create for others. A role, group, scope or claim entry does not admit a `runs_as=owner` verb, a lifecycle hook or a firing. The startup seeds and the usage rows of an llm budget are exempt. Removing an account from the registration list does not stop its existing schedules and subscriptions.
 
+Below a governing anchor (`inherit: true`), the anchor's `create` list, or its `write` list where it has none, says who may create. `creator` in its `write` or `delete` gives the owner of an object rights over that object's data, and none to bind a verb to it or to set a `$policy`, so an author cannot attach code that runs for a later reader or shut a moderator out. See [Who may create below a folder](../concepts/identity-and-authority.md#who-may-create-below-a-folder).
+
 One limit stays: an unlisted account that owns a stored object no anchor governs can mark it `inherit: true` and create below it. It needs an object made before the list was set, or one made for it.
 
 ## Operator responsibilities

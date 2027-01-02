@@ -833,7 +833,7 @@ run_verb_admin_round() {
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
       and ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.items
-            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","name","scope","type"])
+            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","maxBytes","name","scope","type"])
               and (.properties.default | has("type") | not) and (.properties.acl.additionalProperties == false)] == [true])
       and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
       and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | all)
@@ -1063,6 +1063,22 @@ run_verb_admin_round() {
   # --- a route no discovery lists is an error, nothing is created ---
   call set_verb_policy '{"object":"demo","verb":"ghost","policy":{"execute":["owner"]}}'
   if refused_as params "unknown route 'demo:ghost'"; then ok "set_verb_policy on an unknown verb fails"; else bad "unknown verb should fail: $BODY"; fi
+
+  # --- a folder's `create` and the `creator` matcher pass through both tools (ADR-0232) ---
+  mcp_stop
+  stop_host
+  start_host "$HOSTENV" RESTACT_POLICY_INHERITANCE=1 || { bad "start_host failed to start"; return 0; }
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+  local RULES='{"inherit":true,"read":["public"],"create":["public"],"write":["owner","creator"]}'
+  call put_object "$(jq -nc --argjson r "$RULES" '{path:"board",value:{"$policy":$r}}')"
+  local PUT_BODY="$BODY"
+  call get_policy '{"path":"board"}'
+  if tool_ok && printf '%s' "$BODY" | jq -e '[.result.structuredContent | .. | objects | select(has("create"))]
+       | length > 0 and (.[0] | ([.create] | flatten) == ["public"] and ([.write] | flatten | index("creator")) != null)' >/dev/null 2>&1; then
+    ok "a \$policy with create and creator goes through put_object and comes back from get_policy"
+  else
+    bad "get_policy should return create and creator: $PUT_BODY / $BODY"
+  fi
 
   mcp_stop
   stop_host
@@ -1593,5 +1609,5 @@ run_deploys_off_delete_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_override_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
-MCP_EXPECT_ROWS=187
+MCP_EXPECT_ROWS=188
 summary

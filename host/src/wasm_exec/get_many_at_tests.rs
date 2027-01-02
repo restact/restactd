@@ -65,6 +65,7 @@ fn prop(name: &str, scope: PropScope, inherit: bool, read: Subject, default: Opt
         final_: false,
         ty: None,
         default,
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: vec![read], write: vec![Subject::Public] },
     }
@@ -2244,6 +2245,141 @@ fn a_written_name_redeclared_twice_answers_with_the_calls_value(stores: Stores) 
     });
 }
 
+// ---- a limit on the size of a value ----
+
+fn limited(max: u32, of: PropertyDef) -> PropertyDef {
+    PropertyDef { max_bytes: std::num::NonZeroU32::new(max), ..of }
+}
+
+const LIMITED: [&str; 3] = ["inh", "own", "sh"];
+
+/// An inherited, an own and a `shared` property of four bytes at most, and two objects that show `value` for each.
+fn limited_rig(stores: Stores, atomic: bool, value: &str) -> (Rig, [String; 2]) {
+    let props = vec![
+        limited(4, inherited("inh", Subject::Public)),
+        limited(4, prop("own", PropScope::Instance, false, Subject::Public, None)),
+        limited(4, shared("sh")),
+    ];
+    let r = rig_at(stores(), props, atomic);
+    let paths = [format!("{}/other", r.root), format!("{}/bound", r.root)];
+    r.public(&r.root, &[("inh", json!(value))]);
+    for path in &paths {
+        r.public(path, &[("own", json!(value))]);
+    }
+    r.put(&r.shared_record(&paths[0], "sh"), &Attrs::from([("sh".to_string(), json!(value))]));
+    (r, paths)
+}
+
+fn each_limited(value: &str) -> Vec<(String, Value)> {
+    LIMITED.iter().map(|n| (n.to_string(), json!(value))).collect()
+}
+
+/// A value stored before the limit is given as it is.
+fn a_stored_value_over_the_limit_answers_as_in_get_at(stores: Stores) {
+    for atomic in [false, true] {
+        let (r, paths) = limited_rig(stores, atomic, "long-value");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (n, asked) = (ran.clone(), paths.clone());
+        r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Function, vec![], &[], move |ctx| {
+            for path in &asked {
+                let got = ctx.get_many_at(path, &LIMITED)?;
+                assert_eq!(got, each_limited("long-value"), "{path}, atomic {atomic}");
+                assert_eq!(got, native_one_by_one(ctx, path, &LIMITED)?, "{path}, atomic {atomic}");
+                n.fetch_add(1, SeqCst);
+            }
+            Ok(())
+        });
+        r.call(&format!("{}:go", paths[1]), &principal("bob")).unwrap_or_else(|e| panic!("atomic {atomic}: {e:?}"));
+        assert_eq!(ran.load(SeqCst), paths.len(), "both objects were read");
+    }
+}
+
+/// A write refused for its size leaves what the call reads as it was, and one within the limit shows.
+fn a_write_refused_for_its_size_does_not_show(stores: Stores) {
+    for atomic in [false, true] {
+        let (r, paths) = limited_rig(stores, atomic, "old");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (n, asked) = (ran.clone(), paths.clone());
+        // Only a verb of the declaring definition writes a `shared` property, and only with `set`.
+        let declared = vec![limited(4, shared("sh"))];
+        r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, declared, &[], move |ctx| {
+            let refused = ctx.set("sh", "abcde").expect_err("a value over the limit");
+            assert_eq!(refused.code, "object-too-large", "sh, atomic {atomic}");
+            for path in &asked {
+                for name in ["inh", "own"] {
+                    let refused = ctx.set_at(path, name, "abcde").expect_err("a value over the limit");
+                    assert_eq!(refused.code, "object-too-large", "{path} {name}, atomic {atomic}");
+                }
+                let got = ctx.get_many_at(path, &LIMITED)?;
+                assert_eq!(got, each_limited("old"), "{path}, atomic {atomic}");
+                assert_eq!(got, native_one_by_one(ctx, path, &LIMITED)?, "{path}, atomic {atomic}");
+                ctx.set_at(path, "own", "new")?;
+                let got = ctx.get_many_at(path, &LIMITED)?;
+                assert!(got.contains(&("own".to_string(), json!("new"))), "{path}, atomic {atomic}: {got:?}");
+                assert_eq!(got, native_one_by_one(ctx, path, &LIMITED)?, "{path}, atomic {atomic}");
+                n.fetch_add(1, SeqCst);
+            }
+            Ok(())
+        });
+        let record = r.shared_record(&paths[1], "sh");
+        r.put(&record, &Attrs::from([("sh".to_string(), json!("old"))]));
+        r.call(&format!("{}:go", paths[1]), &principal("bob")).unwrap_or_else(|e| panic!("atomic {atomic}: {e:?}"));
+        assert_eq!(ran.load(SeqCst), paths.len(), "both objects were written");
+        for path in &paths {
+            let row = r.exec.ctx.store.get_attrs(path).expect("row");
+            assert_eq!(row.get("own"), Some(&json!("new")), "{path}, atomic {atomic}");
+            assert!(!row.contains_key("inh"), "{path}, atomic {atomic}: {row:?}");
+        }
+        let row = r.exec.ctx.store.get_attrs(&record).expect("row");
+        assert_eq!(row.get("sh"), Some(&json!("old")), "atomic {atomic}");
+    }
+}
+
+/// The call wrote the name a `prop:` read list compares, and a limit declared after it refuses that write at the
+/// commit: who may read is judged by the stored value, where `get-at` does.
+fn a_reader_written_over_a_new_limit_is_not_the_reader(stores: Stores) {
+    for (held, limit) in [(false, None), (false, Some(2)), (true, None), (true, Some(2))] {
+        let n = format!("held {held}, limit {limit:?}");
+        let props = move |limit: Option<u32>| {
+            let editor = prop("editor", PropScope::Instance, false, Subject::Public, None);
+            let editor = limit.map_or(editor.clone(), |max| limited(max, editor));
+            vec![editor, by_editor("secret", held)]
+        };
+        let r = rig_at(stores(), props(None), true);
+        let target = if held { r.root.clone() } else { format!("{}/x", r.root) };
+        let path = if held { format!("{}/a/leaf", r.root) } else { target.clone() };
+        if held {
+            r.public(&path, &[]);
+        }
+        r.public(&target, &[("editor", json!("carol")), ("secret", json!("s"))]);
+        let bound = format!("{}/w", r.root);
+        r.public(&bound, &[]);
+        let ran = Arc::new(AtomicBool::new(false));
+        let (done, exec, route, t, what) =
+            (ran.clone(), Arc::downgrade(&r.exec), format!("{}:decl", r.root), target.clone(), n.clone());
+        r.verb(&format!("{bound}:go"), VerbKind::Action, vec![], &[], move |ctx| {
+            // Weak: a handler that held its own executor would keep the store's connections for good.
+            let exec = exec.upgrade().expect("executor");
+            assert!(ctx.get_many_at(&path, &["secret"])?.is_empty(), "{what}: not the reader yet");
+            ctx.set_at(&t, "editor", "bob")?;
+            if limit.is_some() {
+                redeclare(&exec, &route, props(limit));
+            }
+            let got = ctx.get_many_at(&path, &["secret"])?;
+            assert_eq!(got.len(), usize::from(limit.is_none()), "{what}: {got:?}");
+            assert_eq!(got, native_one_by_one(ctx, &path, &["secret"])?, "{what}");
+            done.store(true, SeqCst);
+            Ok(())
+        });
+        let ended = r.call(&format!("{bound}:go"), &principal("bob")).map_err(|e| served(e).1);
+        assert!(ran.load(SeqCst), "{n}: the verb ran to its end: {ended:?}");
+        let want = if limit.is_some() { Err("object-too-large".to_string()) } else { Ok(()) };
+        assert_eq!(ended, want, "{n}");
+        let editor = r.exec.ctx.store.get_attrs(&target).expect("row").get("editor").cloned();
+        assert_eq!(editor, Some(json!(if limit.is_some() { "carol" } else { "bob" })), "{n}");
+    }
+}
+
 /// Runs each cell over the memory and the filesystem store.
 macro_rules! local {
     ($($cell:ident => $mem:ident, $fs:ident;)*) => {$(
@@ -2368,6 +2504,12 @@ local! {
         a_name_redeclared_twice_answers_with_its_neighbour_mem, a_name_redeclared_twice_answers_with_its_neighbour_fs;
     a_written_name_redeclared_twice_answers_with_the_calls_value =>
         a_written_name_redeclared_twice_answers_with_the_calls_value_mem, a_written_name_redeclared_twice_answers_with_the_calls_value_fs;
+    a_stored_value_over_the_limit_answers_as_in_get_at =>
+        a_stored_value_over_the_limit_answers_as_in_get_at_mem, a_stored_value_over_the_limit_answers_as_in_get_at_fs;
+    a_write_refused_for_its_size_does_not_show =>
+        a_write_refused_for_its_size_does_not_show_mem, a_write_refused_for_its_size_does_not_show_fs;
+    a_reader_written_over_a_new_limit_is_not_the_reader =>
+        a_reader_written_over_a_new_limit_is_not_the_reader_mem, a_reader_written_over_a_new_limit_is_not_the_reader_fs;
 }
 
 #[cfg(feature = "postgres")]
@@ -2487,6 +2629,14 @@ mod pg {
         the_wall_ends_the_walk_of_the_bound_object(&store);
         a_written_object_is_compared_once_for_all_names(&store);
         a_written_holder_is_compared_once_for_all_names(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_and_a_limit_on_the_size_of_a_value() {
+        let Some(store) = pg_stores() else { return };
+        a_stored_value_over_the_limit_answers_as_in_get_at(&store);
+        a_write_refused_for_its_size_does_not_show(&store);
+        a_reader_written_over_a_new_limit_is_not_the_reader(&store);
     }
 
     #[test]

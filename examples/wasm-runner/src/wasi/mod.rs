@@ -77,7 +77,10 @@ impl InertWasi {
 }
 
 impl InertWasi {
-    pub(crate) fn subscribe_stream<T: 'static>(&mut self, stream: &wasmtime::component::Resource<T>) -> wasmtime::Result<wasmtime::component::Resource<Pollable>> {
+    pub(crate) fn subscribe_stream<T: 'static>(
+        &mut self,
+        stream: &wasmtime::component::Resource<T>,
+    ) -> wasmtime::Result<wasmtime::component::Resource<Pollable>> {
         Ok(self.table.push_child(Pollable::Ready { parent: stream.rep() }, stream)?)
     }
 
@@ -115,12 +118,36 @@ mod tests {
 
     /// The vendored WIT is `wasmtime-wasi 52.0.1`'s `src/p2/wit/deps`, byte for byte.
     const PINNED: &[(&str, &str, &str)] = &[
-        ("cli", include_str!("../../wit-wasi/deps/cli.wit"), "fb6ac5d23fcaf3d231142a3c2f9bb1e9bc1fe5af6f1f329f6b1a5555ce0d3873"),
-        ("clocks", include_str!("../../wit-wasi/deps/clocks.wit"), "6ed8aa65bb8cbe224a0b2cbac9fc1b3bd25bdb17eda5ae0d23c983ed31c447cc"),
-        ("filesystem", include_str!("../../wit-wasi/deps/filesystem.wit"), "e675f261017bf9b4fa7df5b9701023fe0249ede71021ac1bf978748e62edcda8"),
-        ("io", include_str!("../../wit-wasi/deps/io.wit"), "96e206d00076fa0480df32c5bcf255a3fa4862805ac2f6b8537a781cce54f433"),
-        ("random", include_str!("../../wit-wasi/deps/random.wit"), "48578c40213d5cab6650980905fa146a0be8c39c4433ee5e7e00637b87dbe08f"),
-        ("sockets", include_str!("../../wit-wasi/deps/sockets.wit"), "ad38dbf3b0bbdf34c0f2b608edcbfee04d71b443a63faff1f5e0053c3f84b377"),
+        (
+            "cli",
+            include_str!("../../wit-wasi/deps/cli.wit"),
+            "fb6ac5d23fcaf3d231142a3c2f9bb1e9bc1fe5af6f1f329f6b1a5555ce0d3873",
+        ),
+        (
+            "clocks",
+            include_str!("../../wit-wasi/deps/clocks.wit"),
+            "6ed8aa65bb8cbe224a0b2cbac9fc1b3bd25bdb17eda5ae0d23c983ed31c447cc",
+        ),
+        (
+            "filesystem",
+            include_str!("../../wit-wasi/deps/filesystem.wit"),
+            "e675f261017bf9b4fa7df5b9701023fe0249ede71021ac1bf978748e62edcda8",
+        ),
+        (
+            "io",
+            include_str!("../../wit-wasi/deps/io.wit"),
+            "96e206d00076fa0480df32c5bcf255a3fa4862805ac2f6b8537a781cce54f433",
+        ),
+        (
+            "random",
+            include_str!("../../wit-wasi/deps/random.wit"),
+            "48578c40213d5cab6650980905fa146a0be8c39c4433ee5e7e00637b87dbe08f",
+        ),
+        (
+            "sockets",
+            include_str!("../../wit-wasi/deps/sockets.wit"),
+            "ad38dbf3b0bbdf34c0f2b608edcbfee04d71b443a63faff1f5e0053c3f84b377",
+        ),
     ];
 
     #[test]

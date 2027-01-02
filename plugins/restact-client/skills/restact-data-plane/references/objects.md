@@ -15,7 +15,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
   data is `404`.
 - A plain `GET`, `PUT` or `DELETE` takes no query parameter (`DELETE` takes `_cascade`, see below): `?zz=1` is `400` once the caller is authorized, so a
   link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
-- Per-property write ACLs and `final` (write-once) are honored per field.
+- Per-property write ACLs and `final` (write-once) are honored per field, and so is a declared `maxBytes` (feature `property-max-bytes`; UTF-8 bytes of a string, canonical JSON otherwise): a larger value is `413` `object-too-large`. A stored value over a new limit stays readable and may be removed.
 - Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
@@ -41,6 +41,11 @@ itself a policy anchor. Other callers get `403` if they can read the object
 and `404` if they cannot. On an object somebody else owns, that anchor owner
 names `read`, `write` and `delete` (a list left out is `400`): `owner` there is
 the object's owner, so add your own `sub:` to the lists you want to stay in.
+
+A `$policy` with `"inherit": true` (needs `RESTACT_POLICY_INHERITANCE`) may also say who creates below it with
+`create` (feature `object-create-policy`; without it `write` decides, and with it `create` alone does) and may
+name `creator` (feature `creator-matcher`) in `write`/`delete`, the owner of the object changed. A refused
+creation is `404` to a non-reader, else `403`. The rules are in `restact-auth-tokens`.
 
 `prop:<name>` (feature `prop-matchers`) admits whom the object's `<name>` property names: one name, or each text element
 of a list. Whoever may write the property decides who gets in. No verb changes a list that the object's own `$policy`

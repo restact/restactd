@@ -56,6 +56,7 @@ pub(super) fn declare(exec: &WasmtimeExecutor, root: &str, verb: &str, name: &st
         scope: PropScope::Instance,
         final_: false,
         ty: None,
+        max_bytes: None,
         inherit,
         default: None,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },

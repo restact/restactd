@@ -3,11 +3,11 @@
 //! Every method refuses; `get-directories` is empty and `filesystem-error-code` has no code to give.
 use wasmtime::component::Resource;
 
-use super::bindings::wasi::filesystem::{preopens, types};
 use super::bindings::wasi::filesystem::types::{
-    Advice, DescriptorFlags, DescriptorStat, DescriptorType, DirectoryEntry, ErrorCode, MetadataHashValue, NewTimestamp,
-    OpenFlags, PathFlags,
+    Advice, DescriptorFlags, DescriptorStat, DescriptorType, DirectoryEntry, ErrorCode, MetadataHashValue,
+    NewTimestamp, OpenFlags, PathFlags,
 };
+use super::bindings::wasi::filesystem::{preopens, types};
 use super::{refused, Descriptor, DirectoryEntryStream, InertWasi, InputStream, IoError, OutputStream};
 
 const NONE: &str = "there is no filesystem";
@@ -25,7 +25,10 @@ impl types::Host for InertWasi {
 }
 
 impl types::HostDirectoryEntryStream for InertWasi {
-    fn read_directory_entry(&mut self, _: Resource<DirectoryEntryStream>) -> wasmtime::Result<Result<Option<DirectoryEntry>, ErrorCode>> {
+    fn read_directory_entry(
+        &mut self,
+        _: Resource<DirectoryEntryStream>,
+    ) -> wasmtime::Result<Result<Option<DirectoryEntry>, ErrorCode>> {
         refused(NONE)
     }
     fn drop(&mut self, rep: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {

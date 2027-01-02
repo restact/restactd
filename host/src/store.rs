@@ -680,6 +680,8 @@ pub struct PropertyDefRecord {
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,
+    #[serde(default, rename = "maxBytes", skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<std::num::NonZeroU32>,
     /// Value inheritance (ADR-0031). Absent in older manifests → false, so
     /// behavior is unchanged unless the declaration opts in.
     #[serde(default)]
@@ -707,6 +709,7 @@ impl PropertyDefRecord {
             final_: self.final_,
             ty: self.ty.clone(),
             default: self.default.clone(),
+            max_bytes: self.max_bytes,
             inherit: self.inherit,
             acl,
         }
@@ -733,6 +736,7 @@ impl PropertyDefRecord {
             final_: d.final_,
             ty: d.ty.clone(),
             default: None,
+            max_bytes: d.max_bytes,
             inherit: d.inherit,
             acl: AclRecord { read: render_subjects(&d.acl.read), write: render_subjects(&d.acl.write) },
         }
@@ -837,9 +841,12 @@ pub struct ObjectPolicyRecord {
     /// Who is shown the object in a listing (ADR-0228), `None` where it follows `read`.
     #[serde(default, deserialize_with = "present_list", skip_serializing_if = "Option::is_none")]
     pub list: Option<Vec<String>>,
+    /// Who may create an object below a folder, `None` where its `write` list decides that too.
+    #[serde(default, deserialize_with = "present_list", skip_serializing_if = "Option::is_none")]
+    pub create: Option<Vec<String>>,
 }
 
-/// As [`present_publish_list`], for `list`.
+/// As [`present_publish_list`], for `list` and `create`.
 fn present_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
     Vec::<String>::deserialize(d).map(Some)
 }
@@ -850,7 +857,7 @@ fn present_publish_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
 }
 
 /// The top-level members an [`ObjectPolicyRecord`] accepts.
-const POLICY_MEMBERS: [&str; 6] = ["read", "write", "delete", "inherit", "publish", "list"];
+const POLICY_MEMBERS: [&str; 7] = ["read", "write", "delete", "inherit", "publish", "list", "create"];
 
 /// The first top-level member of a `$policy` value that [`ObjectPolicyRecord`]
 /// does not know, rendered safe for an error detail (ASCII-escaped, so no control
@@ -868,7 +875,12 @@ impl ObjectPolicyRecord {
     pub fn to_policy(&self) -> ObjectPolicy {
         let closed = |list: &[String]| if list.is_empty() { vec![Subject::Owner] } else { parse_subjects(list) };
         let read = if self.read.is_empty() { vec![Subject::Owner] } else { crate::policy::parse_read_list(&self.read) };
-        ObjectPolicy { read, write: closed(&self.write), delete: closed(&self.delete) }
+        // A folder's rule alone takes `creator`; stored anywhere else the word admits nobody.
+        let changes = |list: &[String]| match self.inherit {
+            Inherit::Folder if !list.is_empty() => crate::policy::parse_change_list(list),
+            _ => closed(list),
+        };
+        ObjectPolicy { read, write: changes(&self.write), delete: changes(&self.delete) }
     }
 
     /// The parsed `list`, exact: the owner is on it only when it says so. `None` where it follows `read`.
@@ -876,11 +888,17 @@ impl ObjectPolicyRecord {
         self.list.as_deref().map(parse_subjects)
     }
 
+    /// The parsed `create`, exact as `list` is. `None` where `write` decides a creation.
+    pub(crate) fn create_subjects(&self) -> Option<Vec<Subject>> {
+        self.create.as_deref().map(parse_subjects)
+    }
+
     /// The properties the `prop:` matchers of its lists name, every list counted.
     pub(crate) fn named_properties(&self) -> std::collections::BTreeSet<String> {
         let policy = self.to_policy();
         let list = self.list_subjects().unwrap_or_default();
-        let lists = [&policy.read, &policy.write, &policy.delete, &list];
+        let create = self.create_subjects().unwrap_or_default();
+        let lists = [&policy.read, &policy.write, &policy.delete, &list, &create];
         let named = lists.into_iter().flatten().filter_map(|s| match s {
             Subject::Prop(name) => Some(name.clone()),
             _ => None,
@@ -909,6 +927,7 @@ impl ObjectPolicyRecord {
             // Not part of [`ObjectPolicy`]: the read-back adds the governing lists itself.
             publish: None,
             list: None,
+            create: None,
         }
     }
 }
@@ -10393,6 +10412,7 @@ mod tests {
                 final_: true,
                 ty: Some("string".to_string()),
                 default: Some(serde_json::json!("d")),
+                max_bytes: None,
                 inherit: true,
                 acl: AclRecord {
                     read: vec!["public".to_string()],
@@ -10416,6 +10436,7 @@ mod tests {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: AclRecord::default(),
             };

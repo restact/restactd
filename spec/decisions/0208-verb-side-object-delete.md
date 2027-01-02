@@ -90,10 +90,11 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     tombstones are recorded before the batch; hooks fire after it (the alternative, refusal with
     `unsupported-consistency` in atomic frames, was rejected).
   - At commit the deletes are decided again first, and a refused one answers with its own code. A property write or
-    removal that a declared `final` or `acl` refuses answers `409 property-final` or `403 forbidden`, and one whose
+    removal that a declared `final` or `acl` refuses answers `409 property-final` or `403 forbidden`, a value over its
+    declared `maxBytes` answers `413 object-too-large` (ADR-0238), and one whose
     property moved between `instance` and `shared` during the call answers `503 unavailable` (ADR-0046). In each case
     nothing commits.
-  - Any other refusal of a write in the set (`$policy`, a size cap, the creation gate) answers with that write's code
+  - Any other refusal of a write in the set (`$policy`, an object's own size cap, the creation gate) answers with that write's code
     (ADR-0046): nothing commits, the object remains, and no `onDelete` fires.
 - **D6. Reads after a delete.**
   - After the frame's own delete of a path, `get`, `get-at`, `get-bytes` and `get-bytes-at` answer as for a free

@@ -1931,7 +1931,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 23] = [
+const PROPS_WRITERS: [(&str, &str, bool); 24] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1945,6 +1945,7 @@ const PROPS_WRITERS: [(&str, &str, bool); 23] = [
     ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
     ("OPT/DATAPROP-KEPT-01", "ckept*/{id}:op", true),
     ("OPT/OBJBIND-KEPT-RULE", "ckeptb*/{id}:op", true),
+    ("OPT/DATAPROP-MAXBYTES-01", "cmaxb*/{id}:a", true),
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
@@ -1957,8 +1958,9 @@ const PROPS_WRITERS: [(&str, &str, bool); 23] = [
     ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
 
-const PROPS_WRITER_FEATURES: [&str; 14] = [
+const PROPS_WRITER_FEATURES: [&str; 15] = [
     "data-properties",
+    "property-max-bytes",
     "object-cas",
     "object-update",
     "object-binding",
@@ -2818,4 +2820,49 @@ fn a_grant_that_stays_throttled_fails_after_a_bounded_wait() {
     let (rep, _) = throttled_grant(u32::MAX, "3600");
     assert_eq!(rep.tag("AUTHZ/DELEG-REGISTRATION"), "FAIL", "{}", rep.dump());
     assert!(started.elapsed() < std::time::Duration::from_secs(90), "{:?}", started.elapsed());
+}
+
+/// A server can measure scripts without measuring Wasm (restact-js#1148). Zero is a valid count.
+#[test]
+fn compute_uses_the_measurable_tier_and_accepts_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.extend([
+        ("RESTACT_TOKEN_ALICE", "alice"),
+        ("RESTACT_TOKEN_BOB", "bob"),
+        ("RESTACT_CONFORMANCE_ONLY", "OPT/COMPUTE"),
+    ]);
+    for js in [true, false] {
+        let mut doc = discovery_doc(json!([]));
+        doc["service"]["features"] = json!(["source-languages", "composition", "invocation-compute-units"]);
+        doc["service"]["acceptedSourceLanguages"] =
+            if js { json!(["text/javascript"]) } else { json!(["text/x-python"]) };
+        let srv = serve(move |req| {
+            match req.path() {
+                "/.well-known/restact" => return Reply::json(200, doc.clone()),
+                "/act/modules" => {
+                    let ty = if js { "text/javascript" } else { "application/wasm" };
+                    return Reply::empty(if req.header("content-type") == Some(ty) { 201 } else { 415 });
+                }
+                path if path.starts_with("/act/meter") => {}
+                _ => return Reply::empty(404),
+            }
+            if req.header("if-match").is_some() {
+                return Reply::empty(412);
+            }
+            let code = if req.header("if-none-match").is_some() { 304 } else { 200 };
+            let reply = Reply::json(code, json!("other")).with_header("etag", "\"tag\"");
+            let asks = matches!(req.header("prefer"), Some("restact-compute-units" | "wait=1, RESTACT-COMPUTE-UNITS"));
+            if asks && req.header("authorization") == Some("Bearer alice") && !req.body.ends_with(b"other") {
+                reply.with_header("restact-compute-units", "0").with_header("cache-control", "no-store")
+            } else {
+                reply
+            }
+        });
+        let report = run_conformance(&srv.base, &env);
+        for id in ["OPT/COMPUTE", "OPT/COMPUTE-TREE"] {
+            assert_eq!(report.tag(id), "PASS", "js={js} {id}: {}", report.dump());
+        }
+    }
 }

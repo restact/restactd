@@ -116,6 +116,7 @@ pub(super) fn pdef(
         final_,
         ty: None,
         default: default.map(serde_json::Value::from),
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: vec![Subject::Public], write: vec![write] },
     }

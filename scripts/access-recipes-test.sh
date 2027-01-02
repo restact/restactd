@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The requests of docs/concepts/access-control.md, run as the page prints them: share with one person, change a rule
-# with If-Match, share with a group somebody else looks after, block a sender. In-process and under process isolation.
+# with If-Match, share with a group somebody else looks after, block a sender, run a forum. In-process and under process isolation.
 # Needs the JS runner and target/debug/restact.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
@@ -46,6 +46,71 @@ send() {
   [ "$got" = "$2" ] && ok "[$LABEL] $1 ($2)" || bad "[$LABEL] $1: wanted $2, got $got"
 }
 
+# as WHAT CODE TOKEN METHOD PATH [BODY]
+as() {
+  local got; got=$(curl -s -o /dev/null -w '%{http_code}' -X "$4" -H "Authorization: Bearer $3" \
+    ${6:+-H 'Content-Type: application/json' --data "$6"} "$RESTACT_URL/act/$5")
+  [ "$got" = "$2" ] && ok "[$LABEL] $1 ($2)" || bad "[$LABEL] $1: wanted $2, got $got"
+}
+
+# The board of "Run a forum": its policy as the page prints it, then every cell of its table.
+forum() {
+  local policy P MIA MAX MO MOM OWN OWNM who tok want n
+  policy=$(awk '
+    !in_code && /^#/ { t = $0; sub(/^#+ /, "", t); here = (t == "Run a forum") }
+    here && /^```json$/ { in_code = 1; next }
+    in_code && /^```$/ { exit }
+    in_code' "$PAGE")
+  [ -n "$policy" ] || { bad "[$LABEL] the page has no policy under 'Run a forum'"; return; }
+  MIA=$(restactd token mint --sub mia --role member) MAX=$(restactd token mint --sub max --role member)
+  MO=$(restactd token mint --sub mo --role moderator) MOM=$(restactd token mint --sub mona --role moderator --role member)
+  OWN=$(restactd token mint --sub olive) OWNM=$(restactd token mint --sub olive --role member)
+  P='{"title":"hello"}'
+  as "the owner stores the board's policy" 201 "$OWN" PUT board "$policy"
+
+  # add a post
+  as "a member adds a post" 201 "$MIA" PUT board/p1 "$P"
+  as "a moderator who is no member adds none" 404 "$MO" PUT board/mo1 "$P"
+  as "a moderator who is a member adds one" 201 "$MOM" PUT board/mona1 "$P"
+  as "the owner, no member, adds none" 404 "$OWN" PUT board/own1 "$P"
+  as "the owner as a member adds one" 201 "$OWNM" PUT board/own2 "$P"
+  for n in mo1 own1; do as "nothing is stored at $n" 404 "$MIA" GET "board/$n"; done
+
+  # change or remove the post
+  as "a member changes another's post" 403 "$MAX" PUT board/p1 '{"title":"max"}'
+  as "a member removes another's post" 403 "$MAX" DELETE board/p1
+  as "the author changes the post" 204 "$MIA" PUT board/p1 '{"title":"edited"}'
+  as "a moderator changes the post" 204 "$MO" PUT board/p1 '{"title":"moderated"}'
+  as "the owner changes the post" 204 "$OWN" PUT board/p1 '{"title":"owner"}'
+  for n in p2 p3 p4; do as "a member adds $n" 201 "$MIA" PUT "board/$n" "$P"; done
+  as "the author removes the post" 204 "$MIA" DELETE board/p2
+  as "a moderator removes the post" 204 "$MO" DELETE board/p3
+  as "the owner removes the post" 204 "$OWN" DELETE board/p4
+
+  # change the board
+  for who in "a member:$MAX:403" "the author:$MIA:403" "a moderator:$MO:204" "the owner:$OWN:204"; do
+    IFS=: read -r who tok want <<<"$who"
+    as "$who changes the board" "$want" "$tok" PUT board '{"title":"Board"}'
+  done
+
+  # set a $policy on the board or a post
+  local open='{"$policy":{"read":["public"]}}' before
+  before=$(curl -s -H "Authorization: Bearer $OWNM" "$RESTACT_URL/act/board?meta=policy")
+  for who in "a member:$MAX" "the author:$MIA" "a moderator:$MOM"; do
+    IFS=: read -r who tok <<<"$who"
+    as "$who sets a policy on the post" 403 "$tok" PUT board/p1 "$open"
+    as "$who sets a policy on the board" 403 "$tok" PUT board "$open"
+  done
+  # A moderator who cannot read gets the answer of somebody who sees no object there.
+  as "a moderator who is no member sets none on the post" 404 "$MO" PUT board/p1 "$open"
+  n=$(curl -s -w ' %{http_code}' -X PUT -H "Authorization: Bearer $MO" -H 'Content-Type: application/json' --data "$open" "$RESTACT_URL/act/board")
+  case "$n" in *'"restact_code":"ancestor-claim"'*' 409') ok "[$LABEL] a moderator who is no member sets none on the board" ;; *) bad "[$LABEL] a moderator who is no member, setting a policy on the board: $n" ;; esac
+  [ -n "$before" ] && [ "$before" = "$(curl -s -H "Authorization: Bearer $OWNM" "$RESTACT_URL/act/board?meta=policy")" ] \
+    && ok "[$LABEL] the refused writes left the board's policy" || bad "[$LABEL] the board's policy changed"
+  as "the owner sets a policy on the post" 204 "$OWN" PUT board/p1 "$policy"
+  as "the owner sets a policy on the board" 204 "$OWN" PUT board "$policy"
+}
+
 recipes() { # LABEL [ISOLATION]
   LABEL=$1; say "$LABEL"
   env RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT" RESTACT_POLICY_INHERITANCE=1 ${2:+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$RUN_DIR/data"} "$BIN" > "$LOG" 2>&1 &
@@ -80,6 +145,8 @@ recipes() { # LABEL [ISOLATION]
   local got; got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' \
     --data '{"message":"past the verb"}' "$RESTACT_URL/act/inbox/ann/m4")
   case $got in 403|404) ok "[$LABEL] a direct write into the inbox is refused ($got)" ;; *) bad "[$LABEL] a direct write into the inbox got $got" ;; esac
+
+  forum
   stop_host; test_host_kill_port
 }
 

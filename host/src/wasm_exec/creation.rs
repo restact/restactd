@@ -299,6 +299,10 @@ impl ExecCtx {
         let mut c = Creation { creates: true, hidden: true, sized: Some(sized), blob, ..c };
         match self.admit(c.authority, &mut c) {
             Ok(_) => self.hidden_admission(c),
+            // As [`ExecCtx::buffered_set_check`] words it: the absent path's size answer passed no list of what is stored.
+            Err(InvokeError::PropertyTooLarge(detail)) => {
+                InvokeError::Refused { code: "object-too-large".into(), detail }
+            }
             Err(e) => e,
         }
     }

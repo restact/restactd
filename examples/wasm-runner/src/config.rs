@@ -122,8 +122,12 @@ mod tests {
     #[test]
     fn the_proposal_table_equals_wasm_runner_json() {
         let j = json();
-        let got: Vec<(String, bool)> =
-            j["engine"]["proposals"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap())).collect();
+        let got: Vec<(String, bool)> = j["engine"]["proposals"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_bool().unwrap()))
+            .collect();
         let mut want: Vec<(String, bool)> = PROPOSALS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         let mut got = got;
         got.sort();
@@ -158,7 +162,10 @@ mod tests {
     #[test]
     fn each_build_declares_its_memory_maximum_in_wasm_runner_json() {
         let l = &json()["limits"];
-        assert_eq!(l["compiler_max_memory"], 1_073_741_824u64, "the compiler build's maximum is restactd's compile ceiling");
+        assert_eq!(
+            l["compiler_max_memory"], 1_073_741_824u64,
+            "the compiler build's maximum is restactd's compile ceiling"
+        );
         assert_eq!(l["runner_max_memory"], 2_214_592_512u64);
     }
 
@@ -175,7 +182,9 @@ mod tests {
         assert_eq!(t["markers"], serde_json::json!(["memory allocation of ", "out of memory", "capacity overflow"]));
         let mib = j["limits"]["compiler_max_memory"].as_u64().expect("compiler_max_memory") / (1024 * 1024);
         let oom = &t["out_of_memory"];
-        let text = format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mib})");
+        let text = format!(
+            "compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mib})"
+        );
         assert_eq!(oom["code"], "invalid-component");
         assert_eq!(oom["status"], 400);
         assert_eq!(oom["message"], text.as_str());
@@ -244,14 +253,16 @@ mod tests {
         assert_eq!(dep["default-features"].as_bool(), Some(false));
         let want_version = format!("={}", json()["wasmtime"].as_str().unwrap());
         assert_eq!(dep["version"].as_str(), Some(want_version.as_str()));
-        let mut runner: Vec<String> = dep["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+        let mut runner: Vec<String> =
+            dep["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
         assert_eq!(manifest["features"]["compiler"].as_array().unwrap()[0].as_str(), Some("wasmtime/cranelift"));
         let mut compiler = runner.clone();
         compiler.push("cranelift".to_string());
         runner.sort();
         compiler.sort();
         let list = |k: &str| -> Vec<String> {
-            let mut v: Vec<String> = json()["features"][k].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+            let mut v: Vec<String> =
+                json()["features"][k].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
             v.sort();
             v
         };
@@ -292,7 +303,10 @@ mod tests {
                 "(type $t (func)) (func $f (type $t)) (table 1 (ref null $t)) (elem declare func $f)",
             ),
             ("exceptions", "(tag $e) (func (block $b (try_table (catch_all $b) (throw $e))))"),
-            ("wide arithmetic", "(func (result i32) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128 drop drop i32.const 0)"),
+            (
+                "wide arithmetic",
+                "(func (result i32) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128 drop drop i32.const 0)",
+            ),
             ("threads: shared memory", "(memory 1 1 shared)"),
             ("threads: atomics", "(memory 1) (func (result i32) (i32.atomic.load (i32.const 0)))"),
         ];

@@ -12,31 +12,31 @@
 //! script segments are in `frame.rs`.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+#[cfg(not(feature = "compiler"))]
+mod artifact;
+mod codes;
 #[cfg(feature = "compiler")]
 mod compile;
 // One source for restactd's compiled-unit count, so the runner refuses what restactd refuses.
 #[cfg(feature = "compiler")]
 #[path = "../../../host/src/wasm_exec/component_count.rs"]
 mod component_count;
-mod codes;
 mod config;
+#[cfg(not(feature = "compiler"))]
+mod forward;
 mod frame;
+#[cfg(not(feature = "compiler"))]
+mod fuel;
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 mod limits;
 mod policy;
 #[cfg(all(test, feature = "compiler"))]
 mod pool_shapes;
 #[cfg(not(feature = "compiler"))]
-mod artifact;
-#[cfg(not(feature = "compiler"))]
 mod run;
 #[cfg(feature = "compiler")]
 mod stub_host;
 mod wasi;
-#[cfg(not(feature = "compiler"))]
-mod forward;
-#[cfg(not(feature = "compiler"))]
-mod fuel;
 
 /// The inner side: Wasmtime's bindings over the superset world restactd binds, with every import
 /// fallible so a stub or a forwarder can trap.
@@ -110,7 +110,11 @@ mod tests {
     fn the_script_runners_option_bit_is_an_unknown_mode_on_both_builds() {
         for mode in [0x81u8, 0x83] {
             let e = dispatch(frame_of(mode)).unwrap_err();
-            assert_eq!((e.code.as_str(), e.message.as_str()), ("internal", "unsupported frame mode"), "mode {mode:#04x}");
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("internal", "unsupported frame mode"),
+                "mode {mode:#04x}"
+            );
         }
     }
 

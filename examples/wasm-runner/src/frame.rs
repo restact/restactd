@@ -100,7 +100,12 @@ pub fn parse_run_header(script: &[u8]) -> Result<RunHeader<'_>, Failure> {
 /// `u16 LE len | name` per entry. The artifact is taken by value and the head spliced in front, so the
 /// compile peak holds it once.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub fn envelope(sha256: &[u8; 32], imports: &[String], functions: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
+pub fn envelope(
+    sha256: &[u8; 32],
+    imports: &[String],
+    functions: &[String],
+    mut artifact: Vec<u8>,
+) -> Result<Vec<u8>, Failure> {
     let list_len = |names: &[String]| 4 + names.iter().map(|n| n.len() + 2).sum::<usize>();
     let mut head = Vec::with_capacity(1 + 32 + list_len(imports) + list_len(functions));
     head.push(ENVELOPE_VERSION);
@@ -113,7 +118,9 @@ pub fn envelope(sha256: &[u8; 32], imports: &[String], functions: &[String], mut
 
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 fn push_list(head: &mut Vec<u8>, names: &[String], what: &str, one: &str) -> Result<(), Failure> {
-    head.extend_from_slice(&u32::try_from(names.len()).map_err(|_| err(INTERNAL, format!("too many {what}")))?.to_le_bytes());
+    head.extend_from_slice(
+        &u32::try_from(names.len()).map_err(|_| err(INTERNAL, format!("too many {what}")))?.to_le_bytes(),
+    );
     for name in names {
         let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, format!("{one} is too long")))?;
         head.extend_from_slice(&len.to_le_bytes());

@@ -88,6 +88,7 @@ fn declare(
             final_: false,
             ty: None,
             default: default.map(serde_json::Value::from),
+            max_bytes: None,
             inherit,
             acl: crate::policy::PropAcl { read: read.clone(), write: vec![crate::policy::Subject::Owner] },
         })

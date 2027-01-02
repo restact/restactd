@@ -440,7 +440,7 @@ pub(crate) async fn invoke_op(
                         r.headers_mut()
                             .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
                         r.headers_mut().insert(axum::http::header::VARY, vary);
-                        return r;
+                        return measured_response(&reqctx, r);
                     }
                 }
                 let mut resp = produced_response_with_read_set(bytes, chosen.clone(), read_set);
@@ -456,9 +456,9 @@ pub(crate) async fn invoke_op(
                 resp.headers_mut()
                     .insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
                 resp.headers_mut().insert(axum::http::header::VARY, vary);
-                return resp;
+                return measured_response(&reqctx, resp);
             }
-            produced_response_with_read_set(bytes, chosen, read_set)
+            measured_response(&reqctx, produced_response_with_read_set(bytes, chosen, read_set))
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
@@ -467,6 +467,14 @@ pub(crate) async fn invoke_op(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
+}
+
+/// Only a fresh execution carries a measurement to the HTTP edge. A replay has no request tree.
+fn measured_response(ctx: &crate::request::RequestContext, mut resp: Response) -> Response {
+    if let Some(m) = ctx.measured_fuel.get() {
+        resp.extensions_mut().insert(m.clone());
+    }
+    resp
 }
 
 /// RAII claim on an in-flight Idempotency-Key. Inserting `Pending` reserves the key for
@@ -802,7 +810,7 @@ const ENVELOPE_REFUSAL: u8 = 5;
 /// The codes a stored refusal may hold. No status is stored: the code names it, so a worker cannot (ADR-0147).
 const REFUSAL_CODES: [&str; 2] = ["forbidden", "property-final"];
 
-/// `None` for an error that is no property refusal, in process or as a worker reported it.
+/// `None` for an error that is no refusal by a property's `acl` or `final`, in process or as a worker reported it.
 fn encode_refusal_replay(e: &InvokeError) -> Option<Vec<u8>> {
     let (code, detail) = match e {
         InvokeError::Forbidden(m) => ("forbidden", m.as_str()),
@@ -924,8 +932,8 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run records no result, so the key is released and a retry can run. A declared property's refusal
-        // is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
+        // A failed run records no result, so the key is released and a retry can run. A refusal by a declared
+        // property's `acl` or `final` is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
         let refusal = match &res {
             Err(e) if reqctx2.property_refused() => encode_refusal_replay(e),
             _ => None,
@@ -972,7 +980,9 @@ pub(crate) async fn invoke_action(
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
-        Ok(Ok((bytes, read_set))) => produced_response_with_read_set(bytes, chosen, read_set),
+        Ok(Ok((bytes, read_set))) => {
+            measured_response(&reqctx, produced_response_with_read_set(bytes, chosen, read_set))
+        }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
@@ -1401,7 +1411,8 @@ fn http_run_response(
     match run {
         Ok(Ok(o)) => {
             let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
-            http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, read_set, pre, route)
+            let resp = http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, read_set, pre, route);
+            measured_response(reqctx, resp)
         }
         Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {

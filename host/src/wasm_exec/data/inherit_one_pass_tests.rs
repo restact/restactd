@@ -49,6 +49,7 @@ fn prop(name: &str, read: Subject, default: Option<Value>) -> PropertyDef {
         final_: false,
         ty: None,
         default,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     }

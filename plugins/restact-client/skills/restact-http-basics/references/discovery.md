@@ -81,8 +81,10 @@ owner-only, `403` for others).
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `object-read-inheritance` | `$policy` with `"inherit": ["read"]`: its readers read objects below that have no `$policy` |
 | `object-list-policy` | `$policy` accepts `list`: who finds the object in listings, apart from `read` |
+| `object-create-policy` / `creator-matcher` | in an object `$policy` with `"inherit": true`: `create`, who may create below / `creator` in `write`/`delete`, the owner of the object changed |
 | `inherited-matcher` | `inherited` in an object `$policy` `read` list: adds the readers from above |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
+| `property-max-bytes` | a data-property declaration may carry `maxBytes` (1 to 1,048,576); a larger write is `413` `object-too-large` |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy`: one name, or a list of names |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
@@ -122,6 +124,7 @@ owner-only, `403` for others).
 | `verb-relative-location` | An HTTP verb's `Location` may be a relative reference, which the host resolves against the request URL and sends as a path. Offered with `verb-http-handler` |
 | `host-api-root` | Every verb reads the API root's path (`apiRoot()` in JavaScript, `api_root()` in Python; `/act` on restactd). Always advertised on the reference host |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
+| `invocation-compute-units` | On hosts with authentication, request the cost of a call tree with `Prefer: restact-compute-units`. See `http-cheatsheet.md` for the disclosure rules. |
 | `invocation-write-scope` | a request may send `Restact-Write-Scope` (a list of object path prefixes, or `none`) to bound every write its call tree makes as the caller; a write outside it is `403 forbidden`, and the host echoes the applied scope. Send the field only when the token is present; see `http-cheatsheet.md` |
 
 A host may omit any of these. An optional feature that is not advertised is not

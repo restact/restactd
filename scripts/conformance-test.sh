@@ -155,7 +155,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_HTTP_QUERY="$HTTP_QUERY" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,composition-limits,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,event-publish-policy,ephemeral-events,verb-conditional-deployment,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,composition-limits,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,${ALICE:+invocation-compute-units,}event-publish-policy,ephemeral-events,verb-conditional-deployment,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -372,15 +372,18 @@ fi
 # restamp, the three grantee checks). A check that skips by design under a coupled mode is not a failure. The in-process
 # run also holds RESTACT_CONSISTENCY=atomic-invocation, so CONS/ATOMIC-DISCARD runs under a strict host, where its
 # probe's object already exists. It runs a second time on that host, where the first run's writes are still stored.
-strict_leg() {
-  local label="$1" iso="$2" atomic="$3" out data run
-  say "Strict binding, full setup ($label)"
+# With RULES the host has folder rules too, and runs only the checks that need both (AUTHZ/CREATOR-NO-VERB).
+strict_leg() { # LABEL ISO ATOMIC [RULES]
+  local label="$1" iso="$2" atomic="$3" rules="${4:-}" out data run
+  local runs="core ${atomic:+atomic-again} http-verbs read-tier coupled-authz object-delete"
+  [ -z "$rules" ] || runs=create-right
+  say "Strict binding, full setup${rules:+, folder rules} ($label)"
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-strict.XXXXXX")"
   start_host "strict $label" \
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
-    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
+    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${rules:+RESTACT_POLICY_INHERITANCE=1} ${iso:+RESTACT_ISOLATION=process} \
     ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
-  for run in core ${atomic:+atomic-again} http-verbs read-tier coupled-authz object-delete; do
+  for run in $runs; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
       core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
@@ -390,6 +393,8 @@ strict_leg() {
       coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP,AUTHZ/REDEPLOY-NONGRANTEE-403,AUTHZ/REDEPLOY-NONREADER-409,AUTHZ/REDEPLOY-GRANTEE,AUTHZ/REDEPLOY-MANAGE-403,OPT/VERB-OWNED-04' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
       object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      create-right) RESTACT_CONFORMANCE_ONLY='AUTHZ/CREATE-,AUTHZ/CREATOR' CONF_REQUIRE=object-create-policy,creator-matcher,object-binding \
+        conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     grep -E '^ +FAIL ' "$out"
@@ -408,6 +413,16 @@ strict_leg() {
         for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP AUTHZ/REDEPLOY-NONGRANTEE-403 AUTHZ/REDEPLOY-NONREADER-409 AUTHZ/REDEPLOY-GRANTEE AUTHZ/REDEPLOY-MANAGE-403 OPT/VERB-OWNED-04; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }
         done ;;
+      create-right)
+        for id in AUTHZ/CREATE-RIGHT-ONLY \
+            AUTHZ/CREATE-EXACT \
+            AUTHZ/CREATE-REFUSED-FORMS \
+            AUTHZ/CREATOR-OWN \
+            AUTHZ/CREATOR-NOT-OTHERS \
+            AUTHZ/CREATOR-REFUSED-FORMS \
+            AUTHZ/CREATOR-NO-VERB; do
+          grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS"; RC=1; }
+        done ;;
     esac
     grep -E '^(fatal|error)' "$out" || true
     rm -f "$out"
@@ -418,6 +433,8 @@ strict_leg() {
 if [ -n "$ALICE" ] && leg strict; then
   strict_leg "in-process executor" "" 1
   strict_leg "process-isolation worker" 1 ""
+  strict_leg "in-process executor" "" "" 1
+  strict_leg "process-isolation worker" 1 "" 1
 fi
 
 # Webhook verification (HTTP Verbs extension) and the secrets at /secrets. The other legs boot no secrets backend, so these

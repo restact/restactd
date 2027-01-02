@@ -240,6 +240,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/READ-UNLISTED" Objects "A separate list permission";
     "AUTHZ/LIST-HANDDOWN" Objects "A separate list permission";
     "AUTHZ/LIST-REFUSED-FORMS" Objects "A separate list permission";
+    "AUTHZ/CREATE-RIGHT-ONLY" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-EXACT" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-OWN" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NOT-OTHERS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NO-VERB" Objects "Prefix-inherited object policy";
     "AUTHZ/VERB-ACCESS" Core "Verb properties (the program itself)";
     "AUTHZ/READ-INHERITED" Objects "Prefix-inherited object policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
@@ -291,6 +298,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/DISC-04" Core "Discovery";
     "CORE/ERR-01" Core "Errors";
     "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
+    "OPT/COMPUTE" Core "Resource Limits";
+    "OPT/COMPUTE-TREE" Core "Resource Limits";
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
@@ -428,6 +437,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-KEPT-01" Restactd "data-properties";
+    "OPT/DATAPROP-MAXBYTES-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";

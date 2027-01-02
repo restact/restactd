@@ -423,6 +423,13 @@ rm -f "$HOSTILE_WASM"
 say "Routing & method taxonomy (function=GET, action=POST)"
 check_code "upload text:wc2 (function)" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/modules?verb=text:wc2&kind=function&$WALL"
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/act/text:wc2"
+check_json "anonymous-only hosts omit per-call compute" "'invocation-compute-units' not in d['service']['features']" "$B/.well-known/restact"
+if curl -gfsS -D - -o /dev/null -H 'Prefer: restact-compute-units' "$B/act/text:wc2?input=count%20a" >"$RUN_DIR/compute.headers" &&
+   ! grep -qi '^restact-compute-units:' "$RUN_DIR/compute.headers"; then
+  ok "the anonymous caller gets no compute report"
+else
+  bad "the anonymous call failed or disclosed compute"
+fi
 # GET functions are cacheable: carry an ETag, and a matching If-None-Match -> 304 (M-perf3).
 check_header "GET function carries ETag" "etag" -X GET --data-binary 'count a b c' "$B/act/text:wc2"
 ETAG="$(curl -gs -o /dev/null -D - -X GET --data-binary 'count a b c' "$B/act/text:wc2" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
@@ -1274,6 +1281,7 @@ check_code "deploy x:create as function -> 400" 400 -X POST -H 'Content-Type: ap
 # --- Discovery advertises the new features ------------------------------------
 check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
+check_body "discovery advertises property-max-bytes" '"property-max-bytes"' "$B/.well-known/restact"
 check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
 check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
 check_json "discovery advertises idempotency-key" "'idempotency-key' in d['service']['features']" "$B/.well-known/restact"
@@ -1480,6 +1488,15 @@ else
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H "Content-Type: application/json" --data-binary "{}" "$DB/act/pwspike"   # the default binding mode deploys onto an existing object
     check_code "deploy who:me for the authenticated identity probe" 201 -X POST -H "Authorization: Bearer $DA" \
       -H 'Content-Type: application/wasm' --data-binary @"$IDP" "$DB/act/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
+    check_body "advertises per-call compute" '"invocation-compute-units"' "$DB/.well-known/restact"
+    if curl -gfsS -D - -o /dev/null -X POST -H "Authorization: Bearer $DA" -H 'Prefer: restact-compute-units' \
+         --data-binary whoami "$DB/act/pwspike:me" >"$RUN_DIR/compute.headers" &&
+       grep -Eqi '^restact-compute-units: [0-9]+[[:space:]]*$' "$RUN_DIR/compute.headers" &&
+       grep -Eqi '^cache-control: no-store[[:space:]]*$' "$RUN_DIR/compute.headers"; then
+      ok "the owner gets the measured units with no-store"
+    else
+      bad "the owner did not get the compute report"
+    fi
     PW_A="$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/act/pwspike:me")"
     PW_B="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary whoami "$DB/act/pwspike:me")"
     printf '%s' "$PW_A" | grep -Eq '^[A-Za-z0-9_-]{43}$' && ok "authenticated subject is 43 characters of base64url" \

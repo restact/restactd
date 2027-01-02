@@ -33,7 +33,10 @@ impl wall_clock::Host for InertWasi {
         let total = u128::from(secs) * 1_000_000_000 + u128::from(nanos);
         let floored = (total / u128::from(GRANULARITY_NANOS) * u128::from(GRANULARITY_NANOS)).min(u128::from(u64::MAX));
         let floored = u64::try_from(floored).unwrap_or(u64::MAX);
-        Ok(wall_clock::Datetime { seconds: floored / 1_000_000_000, nanoseconds: u32::try_from(floored % 1_000_000_000).unwrap_or(0) })
+        Ok(wall_clock::Datetime {
+            seconds: floored / 1_000_000_000,
+            nanoseconds: u32::try_from(floored % 1_000_000_000).unwrap_or(0),
+        })
     }
     fn resolution(&mut self) -> wasmtime::Result<wall_clock::Datetime> {
         Ok(wall_clock::Datetime { seconds: 0, nanoseconds: 1_000_000 })

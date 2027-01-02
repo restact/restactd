@@ -129,6 +129,7 @@ fn with_diary(b: HostBuilder) -> Site {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Owner], write: vec![Subject::Owner] },
     };
@@ -184,6 +185,7 @@ fn with_inherited(b: HostBuilder, value: &str) -> Site {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Owner] },
     };

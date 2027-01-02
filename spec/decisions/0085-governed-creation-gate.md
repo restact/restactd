@@ -39,8 +39,9 @@ object with neither `$owner` nor a `$policy` of its own, decided under the objec
 rule:
 
 1. **Governed:** a marked anchor governs the path (`nearest_marked_anchor`) → ADR-0062 rule 5
-   applies **byte-identically** (the anchor's `write` policy admits, or the existing 403/404
-   oracle-avoidance denial).
+   applies **byte-identically** (the anchor's `write` policy, or its `create` list where it has one and
+   nothing is stored at the path ([ADR-0232](0232-create-right-below-a-folder.md)), admits, or the
+   existing 403/404 oracle-avoidance denial).
 2. **Self-anchoring:** no anchor governs the path, and the creating write itself establishes an
    explicit `$policy` (its incoming attrs contain the `$policy` key) → admitted; first-writer-owns
    stamps `$owner`; the object self-governs from birth (ADR-0062 resolution step 1: own policy
@@ -142,8 +143,8 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
 `RESTACT_GOVERNED_CREATION` nor policy inheritance. Unset, D1 alone decides.
 
 When it is set, a write that would create an object at a path **no governing anchor reaches** is
-admitted only if the list admits the principal the write runs as. Where an anchor governs, its `write`
-policy decides as in D1 and the list is not asked: a listed principal makes the anchor, and the
+admitted only if the list admits the principal the write runs as. Where an anchor governs, its `create` list or
+its `write` policy decides as in D1 and the list is not asked: a listed principal makes the anchor, and the
 anchor's policy says who creates below it. With policy inheritance off no anchor governs, so the list
 decides every creation; the host says so in one line at boot.
 

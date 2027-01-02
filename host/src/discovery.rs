@@ -376,6 +376,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-policy",
         "object-policy-read",
         "property-inheritance",
+        // A declaration's `maxBytes` (ADR-0238). Always on: a host that could turn it off would not keep a limit it took.
+        "property-max-bytes",
         "caller-identity",
         // `identity.groups()` — added to the identity interface later
         // (ADR-0027 addendum). A separate token because a component importing
@@ -456,6 +458,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // parameter can only refuse.
         "delete-refuse-cascade",
     ];
+    if state.auth_configured() {
+        features.push("invocation-compute-units");
+    }
     if !langs.is_empty() {
         features.push("source-languages");
     }
@@ -551,6 +556,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // resolver uses, so the advert can't drift from the behavior.
     if state.policy_inheritance {
         features.push("object-policy-inheritance");
+        // `$policy.create`: who may create below a folder, apart from who may write.
+        features.push("object-create-policy");
+        // The matcher `creator` in a folder's `write` and `delete`: the owner of the object changed.
+        features.push("creator-matcher");
     }
     // Reading handed down by a folder's `inherit: ["read"]` (ADR-0226).
     features.push("object-read-inheritance");
@@ -1131,6 +1140,7 @@ mod tests {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
             }

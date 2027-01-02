@@ -349,7 +349,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 
 A [data property](http-api.md#verb-properties) may be `instance`-scoped (one value per concrete
 object, the default) or `shared` (one value on the definition ancestor). A declaration can also
-set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
+set `final` to make a property write-once, limit the size of its values with
+[`maxBytes`](http-api.md#property-size-limits) and restrict reads and writes with an ACL. When another verb declares the
 same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 A declaration that is `shared` or not readable by `public` cannot be left out, or removed with its verb, while objects it
 may cover are stored ([Keeping a closed data property](http-api.md#keeping-a-closed-data-property)).
@@ -381,7 +382,8 @@ whether it is still declared.
 ### A refused write of a declared property ends the call
 
 A write or removal that a declared property's `acl` (`forbidden`) or `final` (`property-final`) refuses ends
-the verb's call, on every tier and also when the verb catches the error:
+the verb's call, on every tier and also when the verb catches the error. A value over the property's
+[`maxBytes`](http-api.md#property-size-limits) is not such a refusal: a verb may catch it and go on.
 
 - The verb still receives the error and may finish, but the call answers with that refusal, whatever the
   verb returns or throws. The first such refusal is the answer.
@@ -631,7 +633,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `composeLimited(verb, input, {fuel?, wallMs?})` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Throws `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wallMs` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's `create` or `write` list, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
@@ -822,7 +824,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `compose_limited(verb, input="", fuel=None, wall_ms=None)` | `compose.invoke-limited` | `compose` with a [limit on this call](guides/composition.md#limit-one-call): at least one, none zero, else `invalid-input`. Raises `call-limit` when the call passes one; passed on, it becomes `cpu-budget` or `timeout`, and what the callee committed stays. Set `wall_ms` as well as `fuel` for a verb you do not trust. Feature `composition-limits` |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's `create` or `write` list, the governed-creation gate) or any write under the host's connector prefix; on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property with the verb's effective permissions |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |

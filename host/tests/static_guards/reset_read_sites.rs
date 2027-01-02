@@ -86,6 +86,7 @@ const REVIEWED: &[Reviewed] = &[
         why: VERB,
     },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "write_bound", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec.rs",
         function: "try_load_frame_snapshot",
@@ -349,7 +350,7 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed {
         file: "wasm_exec/data.rs",
-        function: "object_write_allowed_over",
+        function: "object_verb_write_allowed_over",
         calls: &["write_policy_checked"],
         why: "decides a write authority (deploy, cascade delete): answers no stored value",
     },

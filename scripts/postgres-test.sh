@@ -851,6 +851,33 @@ done
   || bad "D/props: $props_bad of 10 objects did not get exactly one 204 and one 409"
 rm -rf "$RACE_DIR"
 
+# ADR-0238: a maxBytes declared on A is refused there, and on B once B has loaded the declaration.
+mb_put() { # mb_put <node label> <base>
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"title":"abcde"}' "$2/act/xmb/o"
+  case "$HRC $HCODE $HBODY" in
+    "0 413 "*'"restact_code":"object-too-large"'*) ok "D/maxBytes: node $1 refuses a value over the limit (413 object-too-large)" ;;
+    *) bad "D/maxBytes: node $1: wanted 413 object-too-large, got curl=$HRC HTTP $HCODE body='$(printf '%s' "$HBODY" | tr '\n\r' '  ' | cut -c1-300)'" ;;
+  esac
+  hreq -H "Authorization: Bearer $ALICE" "$2/act/xmb/o"
+  case "$HBODY" in *'"title":"old"'*) ok "D/maxBytes: node $1 still holds the old value" ;; *) bad "D/maxBytes: node $1 does not hold the old value (HTTP $HCODE)" ;; esac
+}
+b_sees_limit() { curl -s -m $REQ_MAX -H "Authorization: Bearer $ALICE" "$B/act/xmb/%7Bid%7D:write/props" | grep -q '"maxBytes":4' && echo yes; }
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){return "p";}' "$A/act/modules?verb=xmb/%7Bid%7D:write&kind=action&lang=text/javascript&$WALL"
+if setup_ok "D/maxBytes setup: deploy xmb/{id}:write"; then
+  poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/act/xmb/%7Bid%7D:write/code" || bad "D/maxBytes: xmb/{id}:write did not propagate to B"
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"title":"old"}' "$A/act/xmb/o"
+  setup_ok "D/maxBytes setup: seed xmb/o"
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d '{"dataProperties":[{"name":"title","maxBytes":4}]}' "$A/act/xmb/%7Bid%7D:write/props"
+  if setup_ok "D/maxBytes: node A accepts the declaration"; then
+    ok "D/maxBytes: node A accepts the declaration (HTTP $HCODE)"
+    mb_put A "$A"
+    # Polled on the declaration, not with writes: a node that has not loaded it would store the value.
+    if poll_eq yes b_sees_limit; then mb_put B "$B"; else bad "D/maxBytes: node B never showed the declared limit"; fi
+  fi
+fi
+
 # ============================================================================
 # Phase E: atomic-invocation over PG (review TEST-C1 — the C1 fix's only coverage).
 # Under RESTACT_CONSISTENCY=atomic-invocation a verb's whole write set (its bound object

@@ -21994,6 +21994,7 @@ async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::tests::fault_store
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -22044,6 +22045,7 @@ async fn inherited_value_walk_fault_cases() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         }];
@@ -28059,7 +28061,7 @@ async fn openapi_size_cases() {
 
 type AfterRunHook = Box<dyn FnOnce() + Send>;
 
-fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
+pub(super) fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
     static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> = std::sync::OnceLock::new();
     H.get_or_init(Default::default)
 }

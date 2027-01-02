@@ -1084,6 +1084,7 @@ async fn a_natives_declaration_adds_up_with_an_uploaded_one() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: crate::policy::PropAcl { read: list(), write: list() },
         }];
@@ -1172,6 +1173,7 @@ async fn two_shared_declarations_keep_each_lists_owner() {
                 final_,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: PropAcl { read: list.clone(), write: list },
             })

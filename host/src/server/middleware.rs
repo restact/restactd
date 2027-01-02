@@ -223,6 +223,7 @@ const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("allow", CorsList::Expose, None),
     ("www-authenticate", CorsList::Expose, None),
     (crate::write_scope::FIELD, CorsList::Expose, Some("invocation-write-scope")),
+    ("restact-compute-units", CorsList::Expose, Some("invocation-compute-units")),
     ("restact-read-set", CorsList::Expose, Some("targeted-invalidation")),
     ("restact-read-set-coarse", CorsList::Expose, Some("targeted-invalidation")),
     ("content-disposition", CorsList::Expose, None),

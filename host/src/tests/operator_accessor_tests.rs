@@ -1108,3 +1108,147 @@ async fn a_verb_another_owns_is_asked_about_after_the_operator_wrote_its_code() 
         untouched(&st, &o, n);
     }
 }
+
+/// Use the original credential for each definition, including on accessor dispatch.
+async fn compute_cases(mut state: Arc<AppState>) {
+    // Only the direct credential can replace a service-root definition (ADR-0214).
+    Arc::get_mut(&mut state).expect("unshared state").reset_policy =
+        Some(vec![crate::policy::Subject::Sub("alice".into())]);
+    let st = &state;
+    use tower::ServiceExt;
+    const ASK: (&str, &str) = ("prefer", "restact-compute-units");
+    const USED: &str = "restact-compute-units";
+    let (t, owner, op) = (tag(), token("alice"), token("op"));
+    let send = async |method: &str, path: &str, who: &str, fields: &[(&str, &str)]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(format!("/act/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {who}"));
+        for (k, v) in fields {
+            b = b.header(*k, *v);
+        }
+        let resp = crate::grants::test_router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let (parts, _) = resp.into_parts();
+        parts
+    };
+    let agent = delegated(st, "alice", false);
+    for (name, extra, allowed) in [("own", "", true), ("lent", "&runs_as=owner", false), ("foreign", "", false)] {
+        let child = format!("{t}/{name}/child:get");
+        let root = format!("{t}/{name}/root:get");
+        let author = if name == "foreign" { token("bob") } else { owner.clone() };
+        deploy(st, Some(&author), &child, ANSWER, extra).await;
+        let src = format!(r#"function invoke(i){{ return compose("{child}", "{{}}"); }}"#);
+        deploy(st, Some(&owner), &root, &src, &format!("&calls={}", enc(&child))).await;
+        for (who, show) in [(&agent, allowed), (&owner, name != "foreign"), (&op, true)] {
+            let r = send("GET", &root, who, &[ASK]).await;
+            assert_eq!(r.status, 200, "{name}");
+            assert_eq!(r.headers.contains_key(USED), show, "{name}");
+        }
+    }
+    // The store can name a different code version by the time the delegate check reads it.
+    let changed = format!("{t}/changed:get");
+    deploy(st, Some(&owner), &changed, ANSWER, "").await;
+    let ordinary = send("GET", &changed, &agent, &[]).await;
+    assert!(send("GET", &changed, &agent, &[ASK]).await.headers.contains_key(USED));
+    let mut record = st.store.deployment(&changed).unwrap().unwrap();
+    record.source_sha256 = Some("0".repeat(64));
+    let store = st.store.clone();
+    crate::tests::http_tests::after_run_hooks()
+        .lock()
+        .unwrap()
+        .push((changed.clone(), Box::new(move || store.put_deployment(&record).unwrap())));
+    let stale = send("GET", &changed, &agent, &[ASK]).await;
+    assert_eq!(stale.status, 200);
+    assert!(!stale.headers.contains_key(USED));
+    assert_eq!(stale.headers[header::CACHE_CONTROL], ordinary.headers[header::CACHE_CONTROL]);
+    assert_eq!(stale.headers[header::ETAG], ordinary.headers[header::ETAG]);
+
+    let parent = format!("{t}/caller:run");
+    deploy(st, Some(&owner), ":global", ANSWER, "").await;
+    deploy(st, Some(&owner), &parent, r#"function invoke(i){ return compose(":global", "{}"); }"#, "&calls=%3Aglobal")
+        .await;
+    for (who, show) in [(&agent, false), (&owner, true)] {
+        let r = send("POST", &parent, who, &[ASK]).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.headers.contains_key(USED), show, "root-scope child");
+    }
+    for (kind, _, extra) in KINDS {
+        let path = format!("{t}/{kind}");
+        let route = format!("{path}:get");
+        deploy(st, Some(&owner), &route, ANSWER, extra).await;
+        let plain = send("GET", &route, &owner, &[]).await;
+        assert_eq!(plain.status, 200);
+        assert!(!plain.headers.contains_key(USED));
+        let tag = plain.headers[header::ETAG].to_str().unwrap();
+        for (method, target, who, fields, expected) in [
+            ("GET", &path, &owner, vec![ASK], 200),
+            ("GET", &path, &agent, vec![ASK], 200),
+            ("GET", &route, &agent, vec![("prefer", "wait=5, RESTACT-COMPUTE-UNITS")], 200),
+            ("GET", &route, &owner, vec![("prefer", "wait=5"), ASK], 200),
+            ("HEAD", &route, &op, vec![ASK], 200),
+            ("GET", &route, &owner, vec![ASK, ("if-none-match", tag)], 304),
+        ] {
+            let r = send(method, target, who, &fields).await;
+            assert_eq!(r.status, expected, "{method} {target}");
+            assert!(r.headers[USED].to_str().unwrap().parse::<u64>().unwrap() > 0);
+            assert_eq!(r.headers.get_all(header::CACHE_CONTROL).iter().count(), 1);
+            assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(r.headers[header::ETAG], tag);
+        }
+        for who in [token("bob"), delegated(st, "op", false), delegated(st, "alice", true)] {
+            let r = send("GET", &route, &who, &[ASK]).await;
+            assert_eq!(r.status, 200);
+            assert!(!r.headers.contains_key(USED));
+            assert_eq!(r.headers[header::CACHE_CONTROL], plain.headers[header::CACHE_CONTROL]);
+        }
+        // ADR-0092 restricts a sub-token to bare object reads. Opting in cannot change the refusal.
+        let refused = send("GET", &route, &sub_scoped(&t), &[ASK]).await;
+        assert_eq!(refused.status, 403);
+        assert!(!refused.headers.contains_key(USED));
+        for fields in [
+            vec![(ASK.0, "restact-compute-units=1")],
+            vec![(ASK.0, "restact-compute-units;foo")],
+            vec![(ASK.0, r#"example="a, restact-compute-units, b""#)],
+            vec![(ASK.0, r#"example="a\", restact-compute-units, b""#)],
+        ] {
+            assert!(!send("GET", &route, &owner, &fields).await.headers.contains_key(USED));
+        }
+        let action = format!("{path}:act");
+        deploy(st, Some(&owner), &action, ANSWER, extra).await;
+        if extra.is_empty() {
+            let accepted = send("POST", &action, &owner, &[ASK, ("prefer", "respond-async; foo=bar")]).await;
+            assert_eq!(accepted.status, 202);
+            assert!(!accepted.headers.contains_key(USED));
+        } else {
+            let route = format!("{path}:missing");
+            let source = "function handle(i){ response.setStatus(404); return {body: 'missing'}; }";
+            deploy(st, Some(&owner), &route, source, extra).await;
+            let error = send("POST", &route, &owner, &[ASK]).await;
+            assert_eq!(error.status, 404);
+            assert!(!error.headers.contains_key(USED));
+            let route = format!("{path}:redirect");
+            let source = "function handle(i){ return {status: 303, headers: {Location: 'x'}}; }";
+            deploy(st, Some(&owner), &route, source, "&http=true&redirects=same-origin").await;
+            let redirect = send("POST", &route, &owner, &[ASK]).await;
+            assert_eq!(redirect.status, 303);
+            assert!(redirect.headers.contains_key(USED));
+            assert_eq!(redirect.headers[header::CACHE_CONTROL], "no-store");
+        }
+        let fields = [ASK, ("idempotency-key", kind)];
+        for first in [true, false] {
+            let r = send("POST", &action, &owner, &fields).await;
+            assert_eq!(r.status, 200);
+            assert_eq!(r.headers.contains_key(USED), first);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_reports_follow_the_callers_own_authority_and_never_replay() {
+    let Some(runner) = have_runner() else { return };
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    compute_cases(host(&store, &runner, HOST)).await;
+    if let Some((_dir, st)) = isolated_host(&runner) {
+        compute_cases(st).await;
+    }
+}

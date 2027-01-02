@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 
 use crate::policy::Policy;
+use crate::registry::Refused;
 
 pub use crate::compile_child::CompileLimit;
 
@@ -995,6 +996,9 @@ pub enum InvokeError {
     PropertyForbidden(String),
     /// A write to a `final` (write-once) data property that is already set → 409.
     PropertyFinal(String),
+    /// A value over a declared property's `maxBytes` → 413 `object-too-large` (ADR-0238). Apart from
+    /// [`Self::TooLarge`], the object's own cap: this one is a declared property's refusal.
+    PropertyTooLarge(String),
     /// An `If-Match` (data plane) or `set-at-if` compare-and-swap (verb tier,
     /// ADR-0061) precondition did not match the object's current committed state →
     /// 412 `precondition-failed`. Evaluated INSIDE the object's write lock, so the
@@ -1067,7 +1071,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
             InvokeError::PreconditionFailed(m) => write!(f, "precondition-failed: {m}"),
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
-            InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
+            InvokeError::TooLarge(m) | InvokeError::PropertyTooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
@@ -1084,6 +1088,26 @@ impl std::fmt::Display for InvokeError {
 }
 
 impl InvokeError {
+    pub(crate) fn refused_property(refused: Refused, name: &str) -> Self {
+        let detail = refused.detail(name);
+        match refused {
+            Refused::List => Self::PropertyForbidden(detail),
+            Refused::Final => Self::PropertyFinal(detail),
+            Refused::Size(_) => Self::PropertyTooLarge(detail),
+        }
+    }
+
+    /// Whether a declared property's own rule refused the write.
+    pub(crate) fn is_property_rule_refusal(&self) -> bool {
+        matches!(self, Self::PropertyForbidden(_) | Self::PropertyFinal(_) | Self::PropertyTooLarge(_))
+    }
+
+    /// Refused after the property's write lists admitted the caller: the member list is still asked before it, and
+    /// a compare-and-swap of a value the caller may not read answers `precondition-failed` instead (ADR-0061).
+    pub(crate) fn passed_property_lists(&self) -> bool {
+        matches!(self, Self::PropertyFinal(_) | Self::PropertyTooLarge(_))
+    }
+
     /// The text for the operator's log, which alone may hold what the runtime said.
     pub(crate) fn log_line(&self) -> String {
         match self {

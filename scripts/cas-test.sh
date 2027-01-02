@@ -234,6 +234,24 @@ hidden_cap_matrix() {
   done
 }
 
+# A failed swap answers alike at an absent and a hidden object, whatever the size of the new value (ADR-0238).
+hidden_swap_matrix() {
+  local p="hs-$1" AH BH size free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  need_js "[$p] a swap at a hidden object" || return 0
+  say "[$p] a swap at a hidden object"
+  code "[$p] deploy the swapper" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var a=i.split(" "); obj.setAtIf(a[1],"title",a[0],"old"); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:swap&kind=action&exec=public&lang=text/javascript&$WALL"
+  deploy_props "$(mint alice)" "$p/%7Bid%7D:keep" action 'function invoke(i){ return "ok"; }' '[{"name":"title","maxBytes":4,"acl":{"read":["public"],"write":["public"]}}]'
+  code "[$p] seed a hidden object" 201 -X PUT -H "$AH" -H "$JA" -d '{"title":"old","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/hidden"
+  for size in abc abcde; do
+    free="$(cap_answer "act/$p-w/1:swap" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$size $p/absent" | sed "s|$p/absent|{p}|g")"
+    want_sub "[$p] a failed swap at the absent path is precondition-failed ($size)" '"restact_code":"precondition-failed"' "$free"
+    got="$(cap_answer "act/$p-w/1:swap" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$size $p/hidden" | sed "s|$p/hidden|{p}|g")"
+    same_val "[$p] a hidden object answers as the absent path ($size)" "$free" "$got"
+  done
+  body "[$p] the hidden object is unchanged" '"title":"old"' -H "$AH" "$B/act/$p/hidden"
+}
+
 # A verb's refused creation answers alike at an absent and a hidden object, wherever the verb runs.
 # The ancestor guard is on under authentication.
 hidden_refusal_matrix() {
@@ -1895,6 +1913,37 @@ policy_inheritance_suite() {
   code "[$m] alice may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/sq-anc"
 }
 
+# create_right_suite &lt;label&gt; &lt;level&gt;: a folder says who may create below it apart from who may change (ADR-0232).
+TWO_SETS='function invoke(i){ obj.setAt(i,"a","1"); obj.setAt(i,"b","2"); return "ok"; }'
+create_right_suite() {
+  local m="$1" lvl="$2" t o AH BH CH p
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  CH=(-H "Authorization: Bearer $(mint carol)")
+  p="cr-$lvl"
+  say "[$m/$lvl] who may create below a folder (ADR-0232)"
+  for t in object-create-policy creator-matcher; do
+    body "[$m/$lvl] feature token $t present" "\"$t\"" "$B/.well-known/restact"
+  done
+  o='{"$policy":{"inherit":true,"read":["owner","sub:bob","sub:carol"],"write":["owner","sub:bob"],"delete":["owner"]}}'
+  code "[$m/$lvl] alice creates a folder without create" 201 -X PUT "${AH[@]}" -H "$JA" -d "$o" "$B/act/$p-w"
+  code "[$m/$lvl] without create, a writer creates" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/$p-w/x"
+  code "[$m/$lvl] without create, another may not" 403 -X PUT "${CH[@]}" -H "$JA" -d '{"k":"v"}' "$B/act/$p-w/y"
+  need_js "[$m/$lvl] set-at by a caller on create alone" || return 0
+  o='{"$policy":{"inherit":true,"read":["owner","sub:bob"],"create":["sub:bob"],"write":["owner"],"delete":["owner"]}}'
+  code "[$m/$lvl] alice creates a folder with create" 201 -X PUT "${AH[@]}" -H "$JA" -d "$o" "$B/act/$p"
+  code "[$m/$lvl] deploy $p-v:two" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TWO_SETS" "$B/act/modules?verb=$p-v:two&kind=action&exec=public&lang=text/javascript&$WALL"
+  if [ "$lvl" = conditional ]; then
+    code "[$m/$lvl] the second set-at is a change, which create does not give" 403 -X POST "${BH[@]}" --data "$p/post" "$B/act/$p-v:two"
+    body "[$m/$lvl] the first set-at created the object" '"a":"1"' "${AH[@]}" "$B/act/$p/post"
+    nbody "[$m/$lvl] the second stored nothing" '"b"' "${AH[@]}" "$B/act/$p/post"
+  else
+    code "[$m/$lvl] both set-at are the one creation" 200 -X POST "${BH[@]}" --data "$p/post" "$B/act/$p-v:two"
+    body "[$m/$lvl] the first is stored" '"a":"1"' "${AH[@]}" "$B/act/$p/post"
+    body "[$m/$lvl] the second is stored" '"b":"2"' "${AH[@]}" "$B/act/$p/post"
+  fi
+}
+
 # A nested marked anchor with another owner: its `$policy` is managed by the anchor above it alone (ADR-0200).
 nested_anchor_suite() {
   local m="$1" AH BH CH
@@ -2630,6 +2679,31 @@ tokens() {
   CAROL_H=(-H "Authorization: Bearer $(mint carol)")
 }
 
+# ADR-0238: a declared maxBytes refuses a larger value, and still does after a restart.
+mb_refused() { # mb_refused <label> <path>
+  local got; got="$(curl -gs -w ' %{http_code}' -X PUT -H "$JA" --data '{"title":"abcde"}' "$B/act/$2")"
+  case "$got" in
+    *'"restact_code":"object-too-large"'*' 413') ok "[$1] a value over maxBytes is 413 object-too-large" ;;
+    *) bad "[$1] a value over maxBytes — wanted 413 object-too-large, got '$got'" ;;
+  esac
+  body "[$1] and the old value is still stored" '"title":"old"' "$B/act/$2"
+}
+max_bytes_cells() {
+  local p="mb-$1" got
+  need_js "[$p] maxBytes" || return 0
+  code "[$p] deploy $p/{id}:keep" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/act/modules?verb=$p/%7Bid%7D:keep&kind=action&lang=text/javascript&$WALL"
+  code "[$p] seed $p/o" 201 -X PUT -H "$JA" --data '{"title":"old"}' "$B/act/$p/o"
+  got="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" --data '{"dataProperties":[{"name":"title","maxBytes":4,"acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/%7Bid%7D:keep/props")"
+  # Without the declaration the rows below would test nothing.
+  [ "$got" = 204 ] || { bad "[$p] declare maxBytes — wanted 204, got $got"; return 0; }
+  ok "[$p] declare maxBytes (HTTP 204)"
+  mb_refused "$p" "$p/o"
+  restart_host || return 1
+  mb_refused "$p after a restart" "$p/o"
+  code "[$p] a value that fits is accepted after the restart" 204 -X PUT -H "$JA" --data '{"title":"abcd"}' "$B/act/$p/o"
+  body "[$p] and stored" '"title":"abcd"' "$B/act/$p/o"
+}
+
 group_1() { # open conditional host: CAS + self-path
   if start_host RESTACT_OBJECT_BINDING=implicit; then
     body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
@@ -2639,12 +2713,14 @@ group_1() { # open conditional host: CAS + self-path
     cas_and_self_path_matrix "inproc"
     refused_write_matrix inproc conditional
     rootless_write_matrix inproc conditional
+    max_bytes_cells inproc
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
     body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
     cas_and_self_path_matrix "isolation"
     refused_write_matrix isolation conditional
     rootless_write_matrix isolation conditional
+    max_bytes_cells isolation
   fi
 }
 
@@ -2705,6 +2781,12 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
     # policy inheritance off: the data plane stays inert (pure data plane, in-process only)
     nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
+    nbody "[flag-off] ... object-create-policy absent" "object-create-policy" "$B/.well-known/restact"
+    nbody "[flag-off] ... creator-matcher absent" "creator-matcher" "$B/.well-known/restact"
+    local cr_off='{"$policy":{"inherit":true,"read":["owner"],"create":["sub:bob"],"write":["owner"],"delete":["owner"]}}'
+    code "[flag-off] create is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$cr_off" "$B/act/cr-off"
+    body "[flag-off] ... naming the switch" 'RESTACT_POLICY_INHERITANCE' -X PUT "${ALICE_H[@]}" -H "$JA" -d "$cr_off" "$B/act/cr-off"
+    code "[flag-off] ... and stores nothing" 404 "${ALICE_H[@]}" "$B/act/cr-off"
     code "[flag-off] a folder mark is refused" 400 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/act/piws"
     code "[flag-off] ... and stores nothing" 404 "${ALICE_H[@]}" "$B/act/piws"
     code "[flag-off] alice creates the folder with the same lists" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/act/piws"
@@ -2733,6 +2815,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     keyed_refusal_matrix "inproc-conditional"
     object_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
+    hidden_swap_matrix "inproc"
     member_list_suite "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
@@ -2751,6 +2834,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
     keyed_refusal_matrix "isolation-conditional"
     object_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
+    hidden_swap_matrix "isolation"
     member_list_suite "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi
@@ -2779,6 +2863,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   tokens
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     policy_inheritance_suite "in-process"
+    create_right_suite "in-process" conditional
     nested_anchor_suite "in-process"
     foreign_policy_suite "in-process"
     access_facet_suite "inproc"
@@ -2792,6 +2877,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
     hidden_refusal_matrix "inproc"
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    create_right_suite "isolation" conditional
     nested_anchor_suite "isolation"
     foreign_policy_suite "isolation"
     live_create_delete_suite "isolation"
@@ -2810,10 +2896,12 @@ group_6() { # HS256 + governed creation: governed-creation + unreadable-write, b
       [ "$lvl" = conditional ] && governed_creation_suite "in-process"
       [ "$lvl" = conditional ] && object_query_governed "in-process"
       atomic_write_leg "inproc+$lvl"
+      [ "$lvl" = atomic-invocation ] && create_right_suite "in-process" "$lvl"
     fi
     if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" RESTACT_ISOLATION=process; then
       [ "$lvl" = conditional ] && object_query_governed "isolation"
       atomic_write_leg "isolation+$lvl"
+      [ "$lvl" = atomic-invocation ] && create_right_suite "isolation" "$lvl"
     fi
   done
 }
