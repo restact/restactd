@@ -4204,14 +4204,20 @@ mod max_bytes_tests {
             ("obj.query_select('', [], ", path, path),
             ("obj.query(order_by='e', ", "", ""),
             ("obj.query_select('', [], order_by='e', ", "", ""),
-            ("obj.query(order_by='', ", "", ""),
-            ("obj.query_select('', [], order_by='', ", "", ""),
         ] {
             set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
             let got = returned(&format!(
                 "p = {source}max_bytes=4)\n    r = p.objects[0]\n    return [r.path, r.order_value, r.too_large, p.cursor.order_value]"
             ));
             assert_eq!(got, format!(r#"["{path}","{want}",[],"{long}"]"#), "{source}");
+        }
+        // An empty `order_by` names the property `""`.
+        set_page(vec![row(path, &[], text(long))], None);
+        for source in ["obj.query(", "obj.query_select('', [], "] {
+            let got = returned(&format!(
+                "r = {source}order_by='', max_bytes=4).objects[0]\n    return [r.order_value is None, r.too_large]"
+            ));
+            assert_eq!(got, r#"[true,[""]]"#, "{source}");
         }
         // The host is asked for the same page with and without the option.
         take_calls();

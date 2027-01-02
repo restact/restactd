@@ -700,10 +700,13 @@ fn bad_max_bytes(ctx: &Ctx, function: &str) -> rquickjs::Error {
 /// `maxBytes` of an options object or its prototypes. One that is there and is not an integer of at least 1,
 /// `undefined` included, is refused: a limit the script asked for is never dropped (ADR-0240 D5).
 fn js_max_bytes<'js>(ctx: &Ctx<'js>, options: &Object<'js>, function: &str) -> rquickjs::Result<Option<u64>> {
-    if !options.contains_key("maxBytes")? {
+    // Both are asked: a getter can remove itself, and a Proxy can answer only the read.
+    let named = options.contains_key("maxBytes")?;
+    let v: Value = options.get("maxBytes")?;
+    if !named && v.is_undefined() {
         return Ok(None);
     }
-    match options.get::<_, Value>("maxBytes")?.as_number() {
+    match v.as_number() {
         Some(n) if n >= 1.0 && n.fract() == 0.0 => Ok(Some(n as u64)),
         _ => Err(bad_max_bytes(ctx, function)),
     }

@@ -130,8 +130,6 @@ fn only_an_order_value_that_is_a_property_has_the_limit() {
         ("obj.querySelect", path, "", path),
         ("obj.query", "", "orderBy: 'e',", ""),
         ("obj.querySelect", "", "orderBy: 'e',", ""),
-        ("obj.query", "", "orderBy: '',", ""),
-        ("obj.querySelect", "", "orderBy: '',", ""),
     ] {
         set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
         let properties = if source == "obj.query" { "" } else { "properties: []," };
@@ -140,6 +138,14 @@ fn only_an_order_value_that_is_a_property_has_the_limit() {
              return [r.path, r.orderValue, r.tooLarge, p.cursor.orderValue];"
         ));
         assert_eq!(got, format!(r#"["{path}","{want}",[],"{long}"]"#), "{source} {order_by}");
+    }
+    // An empty `orderBy` names the property `""`.
+    set_page(vec![row(path, &[], text(long))], None);
+    for source in ["obj.query({", "obj.querySelect({properties: [],"] {
+        let got = returned(&format!(
+            "var r = {source} orderBy: '', maxBytes: 4}}).objects[0]; return [r.orderValue === undefined, r.tooLarge];"
+        ));
+        assert_eq!(got, r#"[true,[""]]"#, "{source}");
     }
     // The host is asked for the same page with and without the option.
     take_calls();
@@ -264,6 +270,24 @@ fn a_limit_whose_getter_removes_it_is_refused() {
     for function in FUNCTIONS {
         let extra = "get maxBytes() { delete this.maxBytes; return undefined; }";
         assert_refused(&call(function, extra), &[function, "maxBytes"]);
+    }
+}
+
+/// A Proxy that only answers reads still gives a limit.
+#[test]
+fn a_limit_that_only_a_read_finds_applies() {
+    let _host = arm();
+    let values = [("a", text("abcd")), ("over", text("abcde"))];
+    set_many(pairs(&values));
+    set_page(vec![row("t/1", &values, text("t/1"))], None);
+    let options = "new Proxy({}, {get: function (t, k) { return {maxBytes: 4, properties: ['a']}[k]; }})";
+    for source in [
+        format!("obj.getManyAt('p', ['a'], {options})"),
+        format!("obj.query({options}).objects[0]"),
+        format!("obj.querySelect({options}).objects[0]"),
+    ] {
+        let got = returned(&format!("var a = {source}; return [a.properties, a.tooLarge];"));
+        assert_eq!(got, r#"[{"a":"abcd"},["over"]]"#, "{source}");
     }
 }
 
