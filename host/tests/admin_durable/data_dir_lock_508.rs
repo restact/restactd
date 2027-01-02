@@ -687,10 +687,15 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
 /// C1 on the panic path: the stdout reader is gone (`restactd | tee log`, then Ctrl-C), so the
 /// `println!("shutdown complete")` in `serve` panics with EPIPE. Unwinding must drop the runtime,
 /// which waits for the still-running verb, before it drops the lock.
+///
+/// The host's stdout is a socket, not a pipe: a process that another test is starting holds copies of this
+/// process's descriptors until its exec, and a copy of a pipe's read end lets the `println!` succeed. Shutting
+/// the socket down closes it for every copy.
 fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     use std::io::BufRead;
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
+    let (our_end, host_end) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", d.path())
@@ -699,12 +704,13 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ISOLATION")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(host_end)))
         .stderr(Stdio::piped());
     let first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn_owned().expect("spawn restactd");
+    drop(cmd); // it holds the host's end, and the read below must see the host exit
     let (stderr, _stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
-    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut out = std::io::BufReader::new(our_end);
     let mut base = String::new();
     let mut line = String::new();
     while base.is_empty() {
@@ -726,10 +732,14 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     let (code, _) = a.post("/act/spin/1:burn", "x");
     assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
-    drop(out); // the reader is gone: the host's next println! panics
+    // The reader is gone: the host's next println! panics.
+    out.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+    drop(out);
     a.sigterm();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !a.stderr().contains("panicked") {
+        let exited = a.child.try_wait().unwrap();
+        assert!(exited.is_none(), "host exited ({exited:?}) without a panic; stderr:\n{}", a.stderr());
         assert!(Instant::now() < deadline, "host never panicked on the closed stdout; stderr:\n{}", a.stderr());
         std::thread::sleep(Duration::from_millis(20));
     }
