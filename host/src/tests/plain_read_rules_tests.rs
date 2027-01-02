@@ -247,6 +247,7 @@ async fn apply(s: &Set, change: Change) {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: AclRecord { read: vec!["owner".to_string()], write: vec!["owner".to_string()] },
             };

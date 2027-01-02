@@ -63,7 +63,7 @@ pub(crate) fn shown(e: &InvokeError) -> Option<(&str, Cow<'_, str>)> {
         E::PropertyFinal(m) => ("property-final", m.into()),
         E::PreconditionFailed(m) => ("precondition-failed", m.into()),
         E::Quota(hit) => ("quota", hit.detail().into()),
-        E::TooLarge(m) => ("object-too-large", m.into()),
+        E::TooLarge(m) | E::PropertyTooLarge(m) => ("object-too-large", m.into()),
         E::BadRequest(m) | E::BadParameter { detail: m, .. } => ("invalid-input", m.into()),
         E::NotFound => ("not-found", "not found".into()),
         E::VerbNotDeployed => ("verb-not-deployed", "no verb deployed".into()),

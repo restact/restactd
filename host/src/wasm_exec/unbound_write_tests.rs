@@ -99,6 +99,7 @@ fn a_native_root_verb_stores_its_shared_name_and_no_object() {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
             }];

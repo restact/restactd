@@ -21,7 +21,7 @@ access rules, though, and the two verbs can have different owners, so the rules 
 
 ## Decision
 
-Property rules add up. All declarations of one name that match at the level where resolution stops apply together, whoever wrote them: every read and write list must admit the caller, and one `final` is enough. `instance` beats `shared`, and `owner` then means the object's owner in every list; `inherit`, `default` and `type` come from the most specific declaration of that scope. A `props` write is refused with `409`, changing nothing, if it declares a name that an overlapping declaration of a higher owner covers, or a `shared` name that any other declaration covers. Nobody is exempt from a restriction, because every exemption we examined opened a field.
+Property rules add up. All declarations of one name that match at the level where resolution stops apply together, whoever wrote them: every read and write list must admit the caller, one `final` is enough, and the smallest `maxBytes` applies ([ADR-0238](0238-a-declaration-limits-the-size-of-a-value.md)). `instance` beats `shared`, and `owner` then means the object's owner in every list; `inherit`, `default` and `type` come from the most specific declaration of that scope. A `props` write is refused with `409`, changing nothing, if it declares a name that an overlapping declaration of a higher owner covers, or a `shared` name that any other declaration covers. Nobody is exempt from a restriction, because every exemption we examined opened a field.
 
 ## What is in force now
 

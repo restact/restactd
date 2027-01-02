@@ -84,6 +84,7 @@ owner-only, `403` for others).
 | `object-create-policy` / `creator-matcher` | in an object `$policy` with `"inherit": true`: `create`, who may create below / `creator` in `write`/`delete`, the owner of the object changed |
 | `inherited-matcher` | `inherited` in an object `$policy` `read` list: adds the readers from above |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
+| `property-max-bytes` | a data-property declaration may carry `maxBytes` (1 to 1,048,576); a larger write is `413` `object-too-large` |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy`: one name, or a list of names |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |

@@ -65,6 +65,7 @@ fn prop(name: &str, scope: PropScope, inherit: bool, read: Subject, default: Opt
         final_: false,
         ty: None,
         default,
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: vec![read], write: vec![Subject::Public] },
     }

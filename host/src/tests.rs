@@ -288,6 +288,8 @@ pub(crate) mod payload_too_large_tests;
 /// A verb reads back what it is creating.
 #[cfg(test)]
 mod pending_read_back_tests;
+#[cfg(test)]
+mod property_max_bytes_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 pub(crate) mod publish_integrity_tests;

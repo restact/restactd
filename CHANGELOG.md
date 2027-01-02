@@ -11,6 +11,7 @@ Fifth public release candidate of restactd, v0.1.0-rc.5: the reference host for 
 
 This is what changed for users, operators and embedding programs since that candidate.
 
+- A declared property may carry `maxBytes`, the largest size in bytes of a value that a write stores in it (feature `property-max-bytes`). A larger value is refused `413` `object-too-large`, and stored values stay readable. The bridge's `set_verb_props` takes the member. A program that builds a `PropertyDef` adds the field `max_bytes` ([HTTP API](docs/http-api.md#property-size-limits)).
 - A folder's `$policy` with `"inherit": true` can say who may create an object below it, with `create`, apart from who may change what is there (feature `object-create-policy`). Without `create`, `write` decides as before. It needs `RESTACT_POLICY_INHERITANCE`.
 - The matcher `creator` in the `write` and `delete` lists of such a policy lets the owner of an object change and delete it, without a right over the folder, its verbs or its `$policy` (feature `creator-matcher`). It needs `RESTACT_POLICY_INHERITANCE`.
 - With `RESTACT_ISOLATION=process` the server checks again that an event from a worker is on an object path, and drops it with a warning if it is not.

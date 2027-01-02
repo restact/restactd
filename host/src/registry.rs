@@ -20,7 +20,7 @@ mod change_marks;
 mod property_rule;
 mod removal_trail;
 use change_marks::Marks;
-pub(crate) use property_rule::{rule_named, PropertyRule};
+pub(crate) use property_rule::{rule_named, PropertyRule, Refused};
 use property_rule::{Candidate, Level};
 use removal_trail::Trail;
 pub(crate) use removal_trail::TrailMark;
@@ -2245,6 +2245,7 @@ mod tests {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: crate::policy::PropAcl::default_acl(),
         }

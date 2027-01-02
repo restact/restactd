@@ -30,6 +30,9 @@ use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, StoreRole, Verb
 
 use ObjectBinding::{Implicit, Strict};
 
+#[path = "property_max_bytes_opening_tests.rs"]
+mod max_bytes;
+
 const PROP: &str = "phone";
 const BLOCKING: &str = "restact_blocking_verbs";
 /// The two verb forms over an object `o`: a pattern below it, and a verb on it (whose rules hold below too).

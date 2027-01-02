@@ -387,6 +387,7 @@ pub(crate) fn tools_for(
                                 "final": {"type": "boolean"},
                                 "type": {"type": "string", "description": "At most 256 bytes."},
                                 "default": {"not": {"type": "null"}, "description": "Any JSON value except null, at most 64 KiB."},
+                                "maxBytes": {"type": "integer", "minimum": 1, "maximum": 1_048_576, "description": "The most bytes a written value may take: a string's UTF-8 length, any other value's length as canonical JSON. Needs the host feature property-max-bytes; a host without it refuses the member."},
                                 "inherit": {"type": "boolean", "description": "Inherit the value up the object's ancestry; instance scope only."},
                                 "acl": {
                                     "type": "object",

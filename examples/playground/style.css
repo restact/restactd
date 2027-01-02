@@ -297,7 +297,7 @@ table.verbs-table { width: 100%; border-collapse: collapse; font-size: 13.5px; m
    shrink to fit the cell (overriding the full-width default), and scope is a
    native <select>/checkbox (themed via `color-scheme: dark`), not the custom
    .select widget — dynamic rows shouldn't each spin up a DOM menu. */
-/* The grid has nine columns, so on a narrow viewport it scrolls horizontally
+/* The grid has ten columns, so on a narrow viewport it scrolls horizontally
    inside this wrapper rather than crushing every input to a few characters. */
 .prop-scroll { overflow-x: auto; margin-top: 12px; }
 table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
@@ -322,6 +322,7 @@ table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
 .prop-table th.c-name, .prop-table td.c-name { width: 17%; }
 .prop-table th.c-type, .prop-table td.c-type,
 .prop-table th.c-default, .prop-table td.c-default { width: 12%; }
+.prop-table th.c-max, .prop-table td.c-max { width: 9%; }
 .prop-table th.c-flag, .prop-table td.c-flag,
 .prop-table th.c-rm, .prop-table td.c-rm { width: 6%; }
 
