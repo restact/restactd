@@ -23,7 +23,7 @@
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `composeLimited(verb, input, {fuel, wallMs})`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant) and `publishEphemeral(…)`,
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`/`obj.getManyAt(path, names)`,
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`/`obj.getManyAt(path, names, {maxBytes}?)`,
 //! `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
 //! `obj.query(opts)`/`obj.querySelect(opts)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`/`obj.removeAtIf(…)`, `obj.delete()`/`obj.deleteAt(path)`,
@@ -632,6 +632,7 @@ fn js_call_limits<'js>(ctx: &Ctx<'js>, limits: Option<Value<'js>>) -> rquickjs::
     let Some(limits) = limits.as_ref().and_then(Value::as_object) else {
         return Err(throw(ctx, "invalid-input", "`limits` must be an object {fuel?, wallMs?}"));
     };
+    known_members(ctx, limits, "composeLimited", CALL_LIMITS)?;
     let fuel = js_limit(ctx, limits, "fuel", MAX_SAFE_INTEGER)?;
     let wall_ms = js_limit(ctx, limits, "wallMs", u64::from(u32::MAX))?.map(|n| n as u32);
     Ok(compose::CallLimits { fuel, wall_ms })
@@ -663,13 +664,125 @@ fn js_strings<'js>(ctx: &Ctx<'js>, v: Option<&Value<'js>>, max: usize, message: 
 /// One past the host's limit on `getManyAt`'s names, as `PROPERTY_NAMES_READ_MAX` is for `querySelect`.
 const GET_MANY_NAMES_READ_MAX: usize = 2049;
 
+/// The members of each options or request object.
+const GET_MANY_OPTIONS: &[&str] = &["maxBytes"];
+const QUERY_OPTIONS: &[&str] = &["prefix", "orderBy", "descending", "predicate", "limit", "cursor", "maxBytes"];
+const QUERY_SELECT_OPTIONS: &[&str] =
+    &["properties", "prefix", "orderBy", "descending", "predicate", "limit", "cursor", "maxBytes"];
+const CALL_LIMITS: &[&str] = &["fuel", "wallMs"];
+const COMPLETION_REQUEST: &[&str] = &["connector", "system", "messages", "model", "maxOutputTokens", "temperature"];
+
+/// The most characters of an unknown member's name that an error repeats.
+const MEMBER_NAME_CHARS: usize = 64;
+
+/// Refuses an own enumerable member that is not in `known`: a misspelled option must not be a call without it (ADR-0240).
+fn known_members<'js>(ctx: &Ctx<'js>, object: &Object<'js>, function: &str, known: &[&str]) -> rquickjs::Result<()> {
+    for key in object.own_keys::<Value>(Filter::new().string().symbol().enum_only()) {
+        let key = key?;
+        let Some(name) = key.as_string() else {
+            return Err(throw(ctx, "invalid-input", &format!("`{function}` has no option with a symbol key")));
+        };
+        let name = match name.to_string() {
+            Ok(name) => name,
+            Err(e @ rquickjs::Error::Exception) => return Err(e),
+            // A name that is not UTF-8 is not a declared one.
+            Err(_) => char::REPLACEMENT_CHARACTER.to_string(),
+        };
+        if !known.contains(&name.as_str()) {
+            let name: String = name.chars().take(MEMBER_NAME_CHARS).collect();
+            return Err(throw(ctx, "invalid-input", &format!("`{function}` has no option `{name}`")));
+        }
+    }
+    Ok(())
+}
+
+fn bad_max_bytes(ctx: &Ctx, function: &str) -> rquickjs::Error {
+    throw(ctx, "invalid-input", &format!("`{function}`: `maxBytes` must be an integer of at least 1"))
+}
+
+/// `maxBytes` of an options object or its prototypes. One that is there and is not an integer of at least 1,
+/// `undefined` included, is refused: a limit the script asked for is never dropped (ADR-0240 D5).
+fn js_max_bytes<'js>(ctx: &Ctx<'js>, options: &Object<'js>, function: &str) -> rquickjs::Result<Option<u64>> {
+    let v: Value = options.get("maxBytes")?;
+    if v.is_undefined() && !options.contains_key("maxBytes")? {
+        return Ok(None);
+    }
+    match v.as_number() {
+        Some(n) if n >= 1.0 && n.fract() == 0.0 => Ok(Some(n as u64)),
+        _ => Err(bad_max_bytes(ctx, function)),
+    }
+}
+
+/// The third argument of `getManyAt`, which is there to give `maxBytes`: one without it is refused.
+fn js_get_many_limit<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> rquickjs::Result<u64> {
+    let Some(options) = options.as_object() else {
+        return Err(bad_max_bytes(ctx, "getManyAt"));
+    };
+    known_members(ctx, options, "getManyAt", GET_MANY_OPTIONS)?;
+    js_max_bytes(ctx, options, "getManyAt")?.ok_or_else(|| bad_max_bytes(ctx, "getManyAt"))
+}
+
+/// `get` and `getAt` take no options, so an object after their last argument is refused and not ignored (ADR-0240 D7).
+fn no_options(ctx: &Ctx, extra: Option<&Value>, function: &str) -> rquickjs::Result<()> {
+    if extra.is_some_and(|v| v.is_object() && !v.is_array()) {
+        let message = format!("`{function}` takes no options; use `getManyAt` with `maxBytes`");
+        return Err(throw(ctx, "invalid-input", &message));
+    }
+    Ok(())
+}
+
+/// Whether the text of `v`, as the host hands it over, is longer than a limit.
+fn exceeds(v: &object::PropertyValue, max_bytes: Option<u64>) -> bool {
+    let (object::PropertyValue::Text(text) | object::PropertyValue::Json(text)) = v;
+    max_bytes.is_some_and(|max| text.len() as u64 > max)
+}
+
+/// Puts each pair on `target` as a property of its own. A value of more than `max_bytes` is dropped unparsed and its
+/// name kept in `too_large`.
+fn define_pairs<'js>(
+    ctx: &Ctx<'js>,
+    target: &Object<'js>,
+    pairs: Vec<(String, object::PropertyValue)>,
+    max_bytes: Option<u64>,
+    too_large: &mut Vec<String>,
+) -> rquickjs::Result<()> {
+    for (name, v) in pairs {
+        if exceeds(&v, max_bytes) {
+            too_large.push(name);
+            continue;
+        }
+        // Defined, not assigned: an assignment to `__proto__` creates no property.
+        target.prop(name, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
+    }
+    Ok(())
+}
+
+/// `tooLarge`: each name once, in byte order.
+fn too_large_to_js<'js>(ctx: &Ctx<'js>, mut names: Vec<String>) -> rquickjs::Result<Value<'js>> {
+    names.sort_unstable();
+    names.dedup();
+    names.into_js(ctx)
+}
+
 /// `getManyAt`'s answer: one property for each pair, on an object without a prototype.
 fn pairs_to_js<'js>(ctx: &Ctx<'js>, pairs: Vec<(String, object::PropertyValue)>) -> rquickjs::Result<Value<'js>> {
     let answer = Object::new_proto(ctx.clone(), None)?;
-    for (name, v) in pairs {
-        // Defined, not assigned, as a row of `query` is.
-        answer.prop(name, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
-    }
+    define_pairs(ctx, &answer, pairs, None, &mut Vec::new())?;
+    Ok(answer.into_value())
+}
+
+/// `getManyAt`'s answer with `maxBytes`: `{ properties, tooLarge }`.
+fn limited_pairs_to_js<'js>(
+    ctx: &Ctx<'js>,
+    pairs: Vec<(String, object::PropertyValue)>,
+    max_bytes: u64,
+) -> rquickjs::Result<Value<'js>> {
+    let properties = Object::new_proto(ctx.clone(), None)?;
+    let mut too_large = Vec::new();
+    define_pairs(ctx, &properties, pairs, Some(max_bytes), &mut too_large)?;
+    let answer = Object::new(ctx.clone())?;
+    answer.set("properties", properties)?;
+    answer.set("tooLarge", too_large_to_js(ctx, too_large)?)?;
     Ok(answer.into_value())
 }
 
@@ -697,24 +810,49 @@ impl<'js> IntoJs<'js> for JsShape {
 /// so `JSON.stringify` round-trips a page and `while (page.cursor)` reads naturally.
 struct JsQueryPage(object::QueryPage);
 
+/// A page under a `maxBytes`, or none. With one each row also has `tooLarge`.
+struct JsLimitedPage(JsQueryPage, Option<RowLimit>);
+
+/// What `maxBytes` limits in a page. `order_by` names the property that `orderValue` is the value of; without one
+/// it is the path.
+struct RowLimit {
+    max_bytes: u64,
+    order_by: Option<String>,
+}
+
 impl<'js> IntoJs<'js> for JsQueryPage {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        JsLimitedPage(self, None).into_js(ctx)
+    }
+}
+
+impl<'js> IntoJs<'js> for JsLimitedPage {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        let JsLimitedPage(JsQueryPage(found), limit) = self;
         let objects = Array::new(ctx.clone())?;
-        for (i, row) in self.0.objects.into_iter().enumerate() {
+        let max_bytes = limit.as_ref().map(|l| l.max_bytes);
+        for (i, row) in found.objects.into_iter().enumerate() {
             let props = Object::new(ctx.clone())?;
-            for (k, v) in row.properties {
-                // Defined, not assigned: an assignment to `__proto__` creates no property.
-                props.prop(k, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
-            }
+            let mut too_large = Vec::new();
+            define_pairs(ctx, &props, row.properties, max_bytes, &mut too_large)?;
             let o = Object::new(ctx.clone())?;
             o.set("path", row.path)?;
             o.set("properties", props)?;
-            o.set("orderValue", pv_to_js(ctx, row.order_value)?)?;
+            match limit.as_ref().and_then(|l| l.order_by.as_ref()) {
+                Some(order_by) if exceeds(&row.order_value, max_bytes) => {
+                    too_large.push(order_by.clone());
+                    o.set("orderValue", Value::new_undefined(ctx.clone()))?;
+                }
+                _ => o.set("orderValue", pv_to_js(ctx, row.order_value)?)?,
+            }
+            if max_bytes.is_some() {
+                o.set("tooLarge", too_large_to_js(ctx, too_large)?)?;
+            }
             objects.set(i, o)?;
         }
         let page = Object::new(ctx.clone())?;
         page.set("objects", objects)?;
-        match self.0.cursor {
+        match found.cursor {
             Some(c) => {
                 let cur = Object::new(ctx.clone())?;
                 cur.set("orderValue", c.order_value)?;
@@ -780,6 +918,7 @@ impl<'js> IntoJs<'js> for JsCompletion {
 /// rquickjs conversion error (`Error converting from js 'X' into type 'Y'`)
 /// instead.
 fn read_completion_request<'js>(ctx: &Ctx<'js>, req: &Object<'js>) -> rquickjs::Result<llm::CompletionRequest> {
+    known_members(ctx, req, "llm.complete", COMPLETION_REQUEST)?;
     let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
     // A read that failed with a pending exception ran guest code (a getter, a `toString`), and the exception may be
     // the uncatchable overflow or interrupt: it stays as raised. Only a value of the wrong type is `invalid-input`
@@ -1103,18 +1242,26 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     member(
         &obj,
         "get",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
-            live(&ctx)?;
-            opt_pv_to_js(&ctx, object::get(&key))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, key: String, extra: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                no_options(&ctx, extra.0.as_ref(), "get")?;
+                live(&ctx)?;
+                opt_pv_to_js(&ctx, object::get(&key))
+            },
+        )?,
     )?;
     member(
         &obj,
         "getAt",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| -> rquickjs::Result<Value<'js>> {
-            live(&ctx)?;
-            opt_pv_to_js(&ctx, object::get_at(&path, &key))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, path: String, key: String, extra: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                no_options(&ctx, extra.0.as_ref(), "getAt")?;
+                live(&ctx)?;
+                opt_pv_to_js(&ctx, object::get_at(&path, &key))
+            },
+        )?,
     )?;
     // obj.getManyAt → feature `object-get-many`. `names` is optional to the binding so a left-out one is
     // `invalid-input`; the function's `length` still counts it.
@@ -1123,11 +1270,20 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         "getManyAt",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, path: String, names: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            |ctx: Ctx<'js>,
+             path: String,
+             names: Opt<Value<'js>>,
+             options: Opt<Value<'js>>|
+             -> rquickjs::Result<Value<'js>> {
                 let message = "`names` must be an array of strings";
                 let names = js_strings(&ctx, names.0.as_ref(), GET_MANY_NAMES_READ_MAX, message)?;
+                let max_bytes = options.0.map(|v| js_get_many_limit(&ctx, &v)).transpose()?;
                 live(&ctx)?;
-                pairs_to_js(&ctx, object::get_many_at(&path, &names))
+                let pairs = object::get_many_at(&path, &names);
+                match max_bytes {
+                    Some(max_bytes) => limited_pairs_to_js(&ctx, pairs, max_bytes),
+                    None => pairs_to_js(&ctx, pairs),
+                }
             },
         )?
         .with_length(2)?,
@@ -1354,11 +1510,19 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     member(
         &obj,
         "query",
-        Function::new(ctx.clone(), |ctx: Ctx, opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, opts: Opt<Object<'js>>| -> rquickjs::Result<JsLimitedPage> {
+            let max_bytes = match &opts.0 {
+                Some(o) => {
+                    known_members(&ctx, o, "query", QUERY_OPTIONS)?;
+                    js_max_bytes(&ctx, o, "query")?
+                }
+                None => None,
+            };
             let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(opts)?;
             live(&ctx)?;
             let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
-            Ok(JsQueryPage(object::query(&prefix, order_by.as_deref(), descending, pred, limit, cursor.as_ref())))
+            let page = object::query(&prefix, order_by.as_deref(), descending, pred, limit, cursor.as_ref());
+            Ok(JsLimitedPage(JsQueryPage(page), max_bytes.map(|max_bytes| RowLimit { max_bytes, order_by })))
         })?,
     )?;
     // obj.querySelect(opts) → obj.query returning only `opts.properties` of each row (feature
@@ -1366,17 +1530,19 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     member(
         &obj,
         "querySelect",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> rquickjs::Result<JsQueryPage> {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> rquickjs::Result<JsLimitedPage> {
             let Some(opts) = opts.0.and_then(Value::into_object) else {
                 return Err(throw(&ctx, "invalid-input", "querySelect takes an object with `properties`"));
             };
+            known_members(&ctx, &opts, "querySelect", QUERY_SELECT_OPTIONS)?;
+            let max_bytes = js_max_bytes(&ctx, &opts, "querySelect")?;
             let properties = js_property_names(&ctx, &opts)?;
             let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(Opt(Some(opts)))?;
             live(&ctx)?;
             let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
-            let order_by = order_by.as_deref();
-            let page = object::query_select(&prefix, order_by, descending, pred, limit, cursor.as_ref(), &properties);
-            Ok(JsQueryPage(page))
+            let by = order_by.as_deref();
+            let page = object::query_select(&prefix, by, descending, pred, limit, cursor.as_ref(), &properties);
+            Ok(JsLimitedPage(JsQueryPage(page), max_bytes.map(|max_bytes| RowLimit { max_bytes, order_by })))
         })?,
     )?;
     member(&obj, "shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
