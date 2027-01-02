@@ -68,6 +68,8 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "operator log line only (tracing), never returned",
     ),
+    ("wasm_exec.rs", "", "!lets_ask(callee, caller.label())", 1, "comparison with an invokerVia list, never returned"),
+    ("wasm_exec.rs", "", "let originator_owns = invoker.label() == calling.owner;", 1, "ownership comparison"),
     ("wasm_exec/ancestry.rs", "", "owner_object_count(principal.label())", 1, "quota lookup key"),
     (
         "wasm_exec/creation.rs",
