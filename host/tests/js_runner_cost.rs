@@ -255,11 +255,12 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     ]
 }
 
-/// The unused names put before a control, a `json_parse` or a `fast_slice` row, one script for each count: 0, 32, 64 ... 992. Names
+/// The unused names put before a control, a `json_parse` or a `fast_slice` row, one script for each count: 0, 31, 62 ... 961. Names
 /// made earlier shift the engine's atom numbers and its heap, which moves these rows by up to 2.4% on one runner with no
-/// change to the code they run (ADR-0182, Consequences). Neighbouring counts mostly cost the same, so they are spread out.
+/// change to the code they run (ADR-0182, Consequences). The step is odd, so that odd and even
+/// counts are measured: a runner can reach a control's higher figure at only one of the two.
 fn name_counts() -> impl Iterator<Item = usize> {
-    (0..32).map(|i| i * 32)
+    (0..32).map(|i| i * 31)
 }
 
 /// `count` unused names, declared in a function that is never called.
