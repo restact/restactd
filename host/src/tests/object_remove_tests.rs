@@ -14,6 +14,10 @@
 //! `remove_at`. That is the red state for the native tests; the `vrw_` tests then fail because
 //! the probe component cannot be built against a `wit/object.wit` without the two functions.
 //!
+//! `remove-at-if` (feature `object-remove-if`, ADR-0127 D9) is at the end of the file; its script lines are
+//! `rmif path name expected compare`, `rmifj` (a JSON `expected`) and `updif path name value expected
+//! compare`, with `-` for none.
+//!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests that count lifecycle hooks need the JS runner and print a
 //! SKIP without it. Process isolation is covered black-box by `scripts/cas-test.sh`.
@@ -157,7 +161,16 @@ fn interpreter() -> NativeHandler {
         for line in input.lines().filter(|l| !l.trim().is_empty()) {
             let w: Vec<&str> = line.split(' ').collect();
             let a = |i: usize| w.get(i).copied().unwrap_or("");
+            let opt = |i: usize| Some(a(i)).filter(|v| !v.is_empty() && *v != "-");
             let res = match w[0] {
+                "rmif" => line_of(ctx.remove_at_if(a(1), a(2), opt(3), opt(4))),
+                "rmifj" => {
+                    let expected = opt(3).map(|v| serde_json::from_str::<Value>(v).expect("a JSON expected"));
+                    line_of(ctx.remove_value_at_if(a(1), a(2), expected.as_ref(), opt(4)))
+                }
+                "updif" => line_of(ctx.update_at_if(a(1), a(2), a(3), opt(4), opt(5))),
+                "del" => line_of(ctx.delete()),
+                "delat" => line_of(ctx.delete_at(a(1))),
                 "set" => line_of(ctx.set(a(1), a(2))),
                 "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "rm" => line_of(ctx.remove(a(1))),
@@ -225,20 +238,20 @@ pub(super) struct Trace {
 
 impl Fx {
     pub(super) async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
-        Fx::build(store, atomic, runner, None, true, false).await
+        Fx::build(store, atomic, runner, None, true, false, None).await
     }
     /// A second state over the same store that serves the first fixture's routes.
     async fn sharing_root(store: Arc<dyn Store>, first: &Fx) -> Fx {
-        Fx::build(store, false, None, Some(first.root.clone()), true, false).await
+        Fx::build(store, false, None, Some(first.root.clone()), true, false, None).await
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
     pub(super) async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, false, false).await
+        Fx::build(store, atomic, None, None, false, false, None).await
     }
     /// A fixture with the governed-creation gate on.
     async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, true, true).await
+        Fx::build(store, atomic, None, None, true, true, None).await
     }
     async fn build(
         store: Arc<dyn Store>,
@@ -247,10 +260,18 @@ impl Fx {
         root: Option<String>,
         native_props: bool,
         governed: bool,
+        coordinator: Option<Arc<dyn crate::coordinator::Coordinator>>,
     ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
-        let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
+        let mut exec = match coordinator {
+            Some(c) => {
+                let quotas = Arc::new(crate::quota::Quotas::from_env());
+                WasmtimeExecutor::with_backends(dynstore.clone(), c, quotas, crate::wasm_exec::StoreRole::Worker)
+            }
+            None => WasmtimeExecutor::new(dynstore.clone()),
+        }
+        .expect("executor");
         exec.set_atomic_invocation(atomic);
         exec.set_governed_creation(governed);
         let tag: String = uniq("vr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
@@ -1976,8 +1997,8 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     }
 }
 
-/// `set-at-if` compares `expected` with what `get-at` returns, so after a removal `expected = none` succeeds
-/// and an `expected` holding the removed value is a precondition failure.
+/// `set-at-if` compares `expected` with what `get-at` returns when the call holds no writes, so after a committed
+/// removal `expected = none` succeeds and an `expected` holding the removed value is a precondition failure.
 async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -3008,6 +3029,636 @@ async fn removed_name_text_is_bounded_and_an_unstorable_name_is_not_held() {
                 assert!(out[4].len() < 300, "[{n}] the refusal does not quote the name");
             }
             assert!(!fx.stored(&o).expect("stored").contains_key("a"), "[{n}]");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// remove-at-if (ADR-0127 D9)
+// ---------------------------------------------------------------------------------------------
+
+/// `secret` and `sealed` are writable by anyone and readable by alice alone; `sealed` is `final`.
+fn lease_props(child: bool) -> Vec<PropertyDef> {
+    let mut v = declared(child);
+    for (name, final_) in [("secret", false), ("sealed", true)] {
+        let mut p = pdef(name, PropScope::Instance, final_, false, None, Subject::Public);
+        p.acl.read = vec![Subject::Sub("alice".into())];
+        v.push(p);
+    }
+    v
+}
+
+/// [`Fx::new`] with the verbs declaring [`lease_props`].
+async fn lease_fx(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+    let fx = Fx::new(store, atomic, runner).await;
+    install_lease_verbs(&fx);
+    fx
+}
+
+fn install_lease_verbs(fx: &Fx) {
+    for (pattern, child) in [(format!("{}/{{id}}", fx.root), false), (format!("{}/{{p}}/{{c}}", fx.root), true)] {
+        for (verb, kind, data) in
+            [("run", VerbKind::Action, true), ("frun", VerbKind::Function, true), ("nogrant", VerbKind::Action, false)]
+        {
+            let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
+            s.granted_data = data;
+            s.limits.wall_clock_ms = 60_000;
+            s.data_properties = lease_props(child);
+            fx.exec.register_native_verb(&format!("{pattern}:{verb}"), s, interpreter());
+        }
+    }
+}
+
+fn codes(out: &[String]) -> Vec<&str> {
+    out.iter().map(|l| if l.starts_with("ERR:") { code(l) } else { l.as_str() }).collect()
+}
+
+async fn assert_absent(fx: &Fx, path: &str, n: &str) {
+    assert!(fx.stored(path).is_none(), "[{n}] {path} has no stored record");
+    let r = fx.get(Some(&fx.alice), path).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {path} was not created: {}", r.body);
+}
+
+/// Advertised exactly where `object-cas` is; the atomic half is black-box, where the level is the host's.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_is_advertised_where_object_cas_is() {
+    for b in backends() {
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let req = Request::builder().method("GET").uri("/.well-known/restact").body(Body::empty()).unwrap();
+        let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).expect("discovery json");
+        let features: Vec<&str> =
+            doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
+        assert!(features.contains(&"object-cas"), "[{}] control: {features:?}", b.name);
+        assert!(features.contains(&"object-remove-if"), "[{}] {features:?}", b.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_removes_on_a_match_and_keeps_the_value_on_a_difference() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, o, own) = (fx.p("rf-home"), fx.p("rf-obj"), fx.p("rf-own"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (at, target) in [(&home, &o), (&own, &own)] {
+            fx.seed(target, json!({"lease":"me","note":"n","holder":"me"})).await;
+            let out = fx.run(
+                "bob",
+                "run",
+                at,
+                &format!(
+                    "rmif {target} lease other -\nrmif {target} lease - -\nrmif {target} note other holder\n\
+                     rmif {target} note - holder\nrmif {target} lease me -\nrmif {target} lease me -\n\
+                     rmif {target} note me holder\nrmif {target} note me holder"
+                ),
+            );
+            assert_eq!(
+                codes(&out),
+                [
+                    "precondition-failed",
+                    "precondition-failed",
+                    "precondition-failed",
+                    "precondition-failed",
+                    "ok",
+                    // The removed value no longer compares; a compared property that still holds does.
+                    "precondition-failed",
+                    "ok",
+                    "ok",
+                ],
+                "[{n}] {target}: {out:?}"
+            );
+            assert_eq!(fx.members(target).await, json!({"holder":"me"}), "[{n}] {target}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_typed_values_and_expected_none() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, o) = (fx.p("ty-home"), fx.p("ty-obj"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&o, json!({"n":1,"flag":true,"keep":"k"})).await;
+        let out = fx.run("bob", "run", &home, &format!("rmif {o} n 1 -\nrmif {o} n - -\nrmifj {o} flag 1 -"));
+        assert_eq!(codes(&out), ["precondition-failed"; 3], "[{n}] {out:?}");
+        assert_eq!(fx.members(&o).await, json!({"n":1,"flag":true,"keep":"k"}), "[{n}]");
+        let out = fx.run("bob", "run", &home, &format!("rmifj {o} n 1 -\nrmif {o} gone - -\nrmif {o} keep - gone"));
+        assert_eq!(out, ["ok", "ok", "ok"], "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({"flag":true}), "[{n}]");
+    }
+}
+
+/// An absent object, and one the caller may not read, give one answer whatever `expected` is.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_answers_a_non_reader_as_an_absent_path() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, readable, hidden, free) = (fx.p("nr-home"), fx.p("nr-seen"), fx.p("nr-hidn"), fx.p("nr-free"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed_with_policy(&readable, json!({"a":"1","b":"1"}), PUBLIC_READ).await;
+        fx.seed_with_policy(&hidden, json!({"a":"1","b":"1"}), OWNER_ONLY).await;
+        let norm = |l: &str, p: &str| l.replace(p, "<P>");
+        for op in ["rmif {p} a 1 -", "rmif {p} a 2 -", "rmif {p} a - -", "rmif {p} a 1 b", "rmif {p} once x -"] {
+            for own in [false, true] {
+                let ask = |p: &str| {
+                    let at = if own { p } else { home.as_str() };
+                    fx.run("bob", "run", at, &op.replace("{p}", p)).remove(0)
+                };
+                let absent = ask(&free);
+                assert_eq!(code(&absent), "not-found", "[{n}] own={own} {op}: absent: {absent}");
+                assert_eq!(code(&ask(&readable)), "forbidden", "[{n}] own={own} {op}: a reader who may not remove");
+                assert_eq!(norm(&ask(&hidden), &hidden), norm(&absent, &free), "[{n}] own={own} {op}");
+            }
+        }
+        assert_eq!(fx.members(&hidden).await, json!({"a":"1","b":"1"}), "[{n}]");
+        assert_eq!(fx.members(&readable).await, json!({"a":"1","b":"1"}), "[{n}]");
+        assert_absent(&fx, &free, n).await;
+    }
+}
+
+/// Without the read of the compared property nothing is compared, the true value included, and a `final` on
+/// the removed one is not named.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_never_compares_a_property_the_caller_may_not_read() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, o) = (fx.p("cp-home"), fx.p("cp-obj"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&o, json!({"secret":"s","sealed":"v","name":"n"})).await;
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "rmif {o} name s secret\nrmif {o} name wrong secret\nrmif {o} name - secret\n\
+                 rmif {o} secret s -\nrmif {o} sealed v -\nrmif {o} sealed wrong -\nrmif {o} sealed s secret"
+            ),
+        );
+        assert_eq!(codes(&out), ["precondition-failed"; 7], "[{n}] {out:?}");
+        assert_eq!(fx.members(&o).await, json!({"secret":"s","sealed":"v","name":"n"}), "[{n}]");
+        // Comparing a readable property, the caller may remove one it cannot read.
+        assert_eq!(fx.run("bob", "run", &home, &format!("rmif {o} secret n name")), ["ok"], "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({"sealed":"v","name":"n"}), "[{n}]");
+    }
+}
+
+/// A set `final` property is named before the values are compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_checks_authority_and_final_before_the_value() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, o) = (fx.p("fi-home"), fx.p("fi-obj"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed_raw_policy(&o, json!({"once":"v","locked":"x","a":"1"}), OPEN);
+        for op in ["rmif {p} once v -", "rmif {p} once other -", "rmif {p} once 1 a", "rmif {p} once other a"] {
+            for at in [&home, &o] {
+                fx.refused(at, &op.replace("{p}", &o), StatusCode::CONFLICT, "property-final").await;
+            }
+        }
+        for op in ["rmif {p} locked x -", "rmif {p} locked other -"] {
+            for at in [&home, &o] {
+                fx.refused(at, &op.replace("{p}", &o), StatusCode::FORBIDDEN, "forbidden").await;
+            }
+        }
+        assert_eq!(fx.members(&o).await, json!({"once":"v","locked":"x","a":"1"}), "[{n}]");
+        // Not set: nothing is final yet, so the call succeeds and changes nothing.
+        let free = fx.p("fi-unset");
+        fx.seed(&free, json!({"a":"1"})).await;
+        assert_eq!(fx.run("bob", "run", &home, &format!("rmif {free} once 1 a")), ["ok"], "[{n}]");
+        assert_eq!(fx.members(&free).await, json!({"a":"1"}), "[{n}]");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_refuses_what_remove_at_refuses() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (o, far, free) = (fx.p("rv-own"), fx.p("rv-far"), fx.p("rv-nil"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.seed(&far, json!({"a":"1"})).await;
+        let ops = format!("rmif {o} a 1 -\nrmif {far} a 1 -\nrmif {free} a 1 -\nrmif {o} $owner x -");
+        let out = fx.run("bob", "frun", &o, &ops);
+        assert_eq!(codes(&out), ["forbidden-side-effect"; 4], "[{n}] {out:?}");
+        let out = fx.run("bob", "nogrant", &o, &ops);
+        assert_eq!(codes(&out), ["forbidden"; 4], "[{n}] {out:?}");
+        for target in [&o, &far, &free] {
+            for name in ["$policy", "$owner", "@x"] {
+                let out = fx.run("alice", "run", &o, &format!("rmif {target} {name} v -\nrmif {target} a v {name}"));
+                assert_eq!(codes(&out), ["forbidden"; 2], "[{n}] {target} {name}: {out:?}");
+            }
+        }
+        let out = fx.run("alice", "run", &o, &format!("rmif {far} cnt 1 -\nrmif {far} a 1 cnt"));
+        assert_eq!(codes(&out), ["forbidden"; 2], "[{n}] a shared name is neither removed nor compared: {out:?}");
+        let scope =
+            Some(Arc::new(crate::write_scope::WriteScope::parse_value(&format!("\"{o}\"")).expect("a valid scope")));
+        let out = crate::write_scope::with_invoke_write_scope(scope, || {
+            fx.run("bob", "run", &o, &format!("rmif {far} a 1 -\nrmif {free} a 1 -\nrmif {far} a 9 -"))
+        });
+        for line in &out {
+            assert_eq!(code(line), "forbidden", "[{n}] {out:?}");
+            assert!(line.contains(crate::write_scope::REFUSAL), "[{n}] the scope's sentence: {out:?}");
+        }
+        assert_eq!(fx.members(&far).await, json!({"a":"1"}), "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}]");
+        assert_absent(&fx, &free, n).await;
+    }
+}
+
+/// The consistency level is refused after the grant and the kind, and before anything about the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_is_unsupported_where_writes_commit_together() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), true, None).await;
+        let (o, far, free, hidden) = (fx.p("un-own"), fx.p("un-far"), fx.p("un-nil"), fx.p("un-hid"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.seed(&far, json!({"a":"1"})).await;
+        fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
+        let ops = format!(
+            "rmif {o} a 1 -\nrmif {far} a 1 -\nrmif {far} a 9 -\nrmif {free} a 1 -\nrmif {hidden} a 1 -\nrmif {far} $owner x -"
+        );
+        let out = fx.run("bob", "run", &o, &ops);
+        assert_eq!(codes(&out), ["unsupported-consistency"; 6], "[{n}] {out:?}");
+        assert_eq!(codes(&fx.run("bob", "frun", &o, &ops)), ["forbidden-side-effect"; 6], "[{n}] function first");
+        assert_eq!(codes(&fx.run("bob", "nogrant", &o, &ops)), ["forbidden"; 6], "[{n}] grant first");
+        assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}]");
+        assert_eq!(fx.members(&far).await, json!({"a":"1"}), "[{n}]");
+    }
+}
+
+/// An object created earlier in the call is not committed, and one deleted earlier is absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_judges_existence_on_committed_state_less_this_calls_deletions() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let fresh = fx.p("ex-new");
+        let out = fx.run("bob", "run", &fresh, &format!("set a 1\nrmif {fresh} a 1 -\nget a"));
+        assert_eq!(codes(&out), ["ok", "not-found", "1"], "[{n}] {out:?}");
+        assert_eq!(fx.members(&fresh).await, json!({"a":"1"}), "[{n}]");
+
+        let (home, own, far) = (fx.p("ex-home"), fx.p("ex-own"), fx.p("ex-far"));
+        for p in [&home, &own, &far] {
+            fx.seed(p, json!({"a":"1"})).await;
+        }
+        let out = fx.run("alice", "run", &own, &format!("del\nrmif {own} a 1 -"));
+        assert_eq!(codes(&out), ["ok", "not-found"], "[{n}] own: {out:?}");
+        let out = fx.run("alice", "run", &home, &format!("delat {far}\nrmif {far} a 1 -"));
+        assert_eq!(codes(&out), ["ok", "not-found"], "[{n}] another: {out:?}");
+        assert_absent(&fx, &own, n).await;
+        assert_absent(&fx, &far, n).await;
+    }
+}
+
+/// An inherited value or a default compares as `get-at` returns it; nothing is stored to remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_inherited_and_default_values_without_changing_anything() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, parent) = (fx.p("in-home"), fx.p("in-p"));
+        let (defaulted, inherited) = (fx.p("in-lone/c"), fx.p("in-p/c"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&fx.p("in-lone"), json!({"a":"1"})).await;
+        fx.seed(&parent, json!({"inh":"up"})).await;
+        fx.seed(&defaulted, json!({"a":"1"})).await;
+        fx.seed(&inherited, json!({"a":"1"})).await;
+        for (target, value) in [(&defaulted, "dflt"), (&inherited, "up")] {
+            let before = fx.trace(target).await;
+            let out = fx.run(
+                "bob",
+                "run",
+                &home,
+                &format!("rmif {target} inh other -\nrmif {target} inh - -\nrmif {target} inh {value} -\nrmif {target} inh {value} -"),
+            );
+            assert_eq!(codes(&out), ["precondition-failed", "precondition-failed", "ok", "ok"], "[{n}] {out:?}");
+            assert_eq!(fx.stored(target).expect("stored").get("inh"), None, "[{n}]");
+            let after = fx.trace(target).await;
+            assert_eq!(after.change_events, before.change_events, "[{n}] {target}: no event");
+            assert_eq!(after.etag, before.etag, "[{n}] {target}");
+        }
+        assert_eq!(fx.members(&parent).await, json!({"inh":"up"}), "[{n}] the ancestor keeps its value");
+    }
+}
+
+/// The removal is stored at the call, the verb's own object included, and the loaded copy loses the property.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_commits_at_the_call_for_the_bound_object_too() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let o = fx.p("cm-own");
+        fx.seed(&o, json!({"lease":"me","k":"1"})).await;
+        let out = fx.run("bob", "run", &o, &format!("get lease\nrmif {o} lease me -\nget lease\ngetat {o} lease"));
+        assert_eq!(out, ["me", "ok", "<none>", "<none>"], "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({"k":"1"}), "[{n}]");
+
+        // A held write of the same name goes with it and is not stored on return.
+        fx.seed(&o, json!({"lease":"me"})).await;
+        let out = fx.run("bob", "run", &o, &format!("set lease mine\nrmif {o} lease me -\nget lease"));
+        assert_eq!(out, ["ok", "ok", "<none>"], "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({"k":"1"}), "[{n}]");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_survives_a_trap_and_fires_once_per_effective_removal() {
+    let runner = have_runner();
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, runner.as_deref()).await;
+        if runner.is_some() {
+            fx.hooks().await;
+        }
+        let (home, o) = (fx.p("tr-home"), fx.p("tr-obj"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        for (at, target) in [(&home, &o), (&o, &o)] {
+            fx.seed(target, json!({"lease":"me","k":"1"})).await;
+            let before = fx.trace(target).await;
+            let err = fx.try_run("bob", "run", at, &format!("rmif {target} lease me -\nfail"));
+            assert!(err.is_err(), "[{n}] {err:?}");
+            assert_eq!(fx.members(target).await, json!({"k":"1"}), "[{n}] the removal stays");
+            let after = fx.trace(target).await;
+            assert_eq!(after.change_events, before.change_events + 1, "[{n}] one onChange");
+            assert_eq!(after.create_events, before.create_events, "[{n}]");
+            if runner.is_some() {
+                assert_eq!(after.change_hooks, before.change_hooks + 1, "[{n}] one hook");
+            }
+            assert_eq!(after.updated["subject"], "bob", "[{n}] {:?}", after.updated);
+            // Nothing is stored under the name, so a matching comparison elsewhere changes nothing.
+            let out = fx.run("bob", "run", at, &format!("rmif {target} lease 1 k"));
+            assert_eq!(out, ["ok"], "[{n}]");
+            let last = fx.trace(target).await;
+            assert_eq!((last.change_events, last.change_hooks), (after.change_events, after.change_hooks), "[{n}]");
+            assert_eq!(last.etag, after.etag, "[{n}]");
+        }
+    }
+}
+
+/// A removal that finds the property unset stores nothing, so what the frame holds for that name is still
+/// committed when it returns: a held write, and a held removal that then meets another request's value.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_that_removes_nothing_keeps_the_held_write_of_the_name() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let o = fx.p("hw-set");
+        fx.seed(&o, json!({"k":"1"})).await;
+        let before = fx.trace(&o).await;
+        // The comparison holds on the unset name itself, then on another property.
+        let ops = format!("set x v\nrmif {o} x - -\nget x\nset y w\nrmif {o} y 1 k\nget y");
+        assert_eq!(fx.run("bob", "run", &o, &ops), ["ok", "ok", "v", "ok", "ok", "w"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!((row.get("x"), row.get("y")), (Some(&json!("v")), Some(&json!("w"))), "[{n}] both are stored");
+        assert_eq!(row.get("k"), Some(&json!("1")), "[{n}]");
+        assert_eq!(fx.trace(&o).await.change_events, before.change_events + 1, "[{n}] the commit alone is a change");
+
+        let o = fx.p("hw-rm");
+        fx.seed(&o, json!({"k":"1"})).await;
+        let ops = format!("rm x\nrmif {o} x - -\n{}", fx.gate_line());
+        let (res, _) = fx
+            .held("bob", &o, &ops, || async {
+                fx.must_put(&fx.alice, &o, r#"{"x":"late"}"#).await;
+                assert_eq!(fx.stored(&o).expect("stored").get("x"), Some(&json!("late")), "[{n}] control");
+            })
+            .await;
+        assert_eq!(res.unwrap_or_else(|e| panic!("[{n}] {e:?}")), ["ok", "ok", "1"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!((row.get("x"), row.get("k")), (None, Some(&json!("1"))), "[{n}] the held removal is committed");
+    }
+}
+
+/// A shared name is refused from the path and the name alone: on the verb's own object, whose shared state it
+/// is, and on a free path, where it is not answered as an absent object.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_refuses_a_shared_name_on_the_bound_object_and_on_a_free_path() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (o, free) = (fx.p("sn-own"), fx.p("sn-nil"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        assert_eq!(fx.run("alice", "run", &o, "set cnt 7"), ["ok"], "[{n}] control: the verb's own shared state");
+        let before = fx.trace(&o).await;
+        for target in [&o, &free] {
+            for args in ["cnt 7 -", "cnt - -", "cnt 1 a", "a 7 cnt", "a - cnt"] {
+                let out = fx.run("alice", "run", &o, &format!("rmif {target} {args}"));
+                assert_eq!(codes(&out), ["forbidden"], "[{n}] {target} {args}: {out:?}");
+            }
+        }
+        assert_eq!(fx.run("alice", "run", &o, "get cnt"), ["7"], "[{n}] the shared value stays");
+        assert_eq!(fx.stored(&o).expect("stored").get("a"), Some(&json!("1")), "[{n}]");
+        assert_eq!(fx.trace(&o).await, before, "[{n}] no stamp, event or ETag change");
+        assert_absent(&fx, &free, n).await;
+    }
+}
+
+/// The bound object is absent when the frame loads it, and another request creates it during the call. The removal
+/// finds it, the frame then sees the stored object under its own held write, and it is no longer its creator.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_takes_over_a_bound_object_created_during_the_call() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let o = fx.p("ac-own");
+        let ops = format!("get k\nset note mine\n{}\nrmif {o} lease me -\nget k\nget lease\nget note", fx.gate_line());
+        let (res, _) = fx
+            .held("bob", &o, &ops, || async {
+                assert!(fx.stored(&o).is_none(), "[{n}] control: absent until the other request");
+                fx.seed(&o, json!({"lease":"me","k":"1","note":"theirs"})).await;
+            })
+            .await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(out, ["<none>", "ok", "1", "ok", "1", "<none>", "mine"], "[{n}]");
+        let row = fx.stored(&o).expect("stored");
+        assert_eq!(row.get("$owner"), Some(&json!("alice")), "[{n}] the creator owns it");
+        assert_eq!(
+            (row.get("lease"), row.get("k"), row.get("note")),
+            (None, Some(&json!("1")), Some(&json!("mine"))),
+            "[{n}]"
+        );
+        let t = fx.trace(&o).await;
+        assert_eq!((t.create_events, t.change_events), (1, 2), "[{n}] the other's creation, the removal, the commit");
+    }
+}
+
+/// An inherited value the frame has read is not answered again once the frame removed the property where it was
+/// held, nor once it removed the object's own value over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_drops_the_inherited_value_the_frame_has_read() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (holder, child) = (fx.p("iv-p"), fx.p("iv-p/c"));
+        fx.seed(&holder, json!({"inh":"up","a":"1"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let ops = format!("get inh\nrmif {holder} inh up -\nget inh\ngetat {child} inh");
+        assert_eq!(fx.run("bob", "run", &child, &ops), ["up", "ok", "dflt", "dflt"], "[{n}] removed at the holder");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), None, "[{n}]");
+
+        // The holder's value changes while the child's own one lies over the value read before.
+        fx.seed(&holder, json!({"inh":"up"})).await;
+        let ops = format!(
+            "get inh\n{}\nupdif {child} inh mine 1 a\nget inh\nrmif {child} inh mine -\nget inh",
+            fx.gate_line()
+        );
+        let (res, _) =
+            fx.held("bob", &child, &ops, || async { fx.must_put(&fx.alice, &holder, r#"{"inh":"new"}"#).await }).await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(out, ["up", "1", "ok", "mine", "ok", "new"], "[{n}] removed on the child");
+        assert_eq!(fx.stored(&child).expect("stored").get("inh"), None, "[{n}]");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), Some(&json!("new")), "[{n}]");
+    }
+}
+
+/// The comparison reads the value inherited now, not the one the frame read before another request removed it at
+/// the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_the_inherited_value_after_another_request_removed_it() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (holder, child) = (fx.p("ir-p"), fx.p("ir-p/c"));
+        fx.seed(&holder, json!({"inh":"up","a":"1"})).await;
+        fx.seed(&child, json!({"a":"1"})).await;
+        let before = fx.trace(&child).await;
+        let ops = format!("get inh\n{}\nrmif {child} inh up -\nrmif {child} inh dflt -", fx.gate_line());
+        let (res, _) =
+            fx.held("bob", &child, &ops, || async { fx.must_put(&fx.alice, &holder, r#"{"inh":null}"#).await }).await;
+        let out = res.unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(codes(&out), ["up", "1", "precondition-failed", "ok"], "[{n}] {out:?}");
+        assert_eq!(fx.stored(&holder).expect("stored").get("inh"), None, "[{n}] control: removed at the holder");
+        assert_eq!(fx.stored(&child).expect("stored").get("a"), Some(&json!("1")), "[{n}]");
+        let after = fx.trace(&child).await;
+        assert_eq!((after.change_events, after.updated), (before.change_events, before.updated), "[{n}] no change");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lease race
+// ---------------------------------------------------------------------------------------------
+
+/// A slow holder does not clear the lease another one has taken since.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_leaves_a_lease_another_holder_took() {
+    for b in backends() {
+        let n = b.name;
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        let (home, o) = (fx.p("ls-home"), fx.p("ls-obj"));
+        fx.seed(&home, json!({"a":"1"})).await;
+        fx.seed(&o, json!({"lease":"a"})).await;
+        assert_eq!(fx.run("bob", "run", &home, &format!("updif {o} lease b a -")), ["ok"], "[{n}] b takes it");
+        let out = fx.run("bob", "run", &home, &format!("rmif {o} lease a -"));
+        assert_eq!(codes(&out), ["precondition-failed"], "[{n}] {out:?}");
+        assert_eq!(fx.members(&o).await, json!({"lease":"b"}), "[{n}]");
+        assert_eq!(fx.run("bob", "run", &home, &format!("rmif {o} lease b -")), ["ok"], "[{n}]");
+        assert_eq!(fx.members(&o).await, json!({}), "[{n}]");
+    }
+}
+
+/// Two calls started together: the take and the release of holder `a`, each on `fx` of its own side.
+fn take_and_release(taker: &Fx, releaser: &Fx, home: &str, o: &str) -> (String, String) {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let run = |fx: &Fx, op: String| {
+        let (exec, route, barrier) = (fx.exec.clone(), format!("{home}:run"), barrier.clone());
+        std::thread::spawn(move || {
+            barrier.wait();
+            let out = exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), op.into_bytes());
+            String::from_utf8_lossy(&out.expect("invoke")).into_owned()
+        })
+    };
+    let take = run(taker, format!("updif {o} lease b a -"));
+    let release = run(releaser, format!("rmif {o} lease a -"));
+    (take.join().expect("take"), release.join().expect("release"))
+}
+
+/// Exactly one of the two succeeds, and the lease is what that one left.
+async fn lease_race(taker: &Fx, releaser: &Fx, n: &str) {
+    let home = taker.p("rc-home");
+    taker.seed(&home, json!({"a":"1"})).await;
+    for i in 0..200 {
+        let o = taker.p(&format!("rc-{i}"));
+        taker.seed(&o, json!({"lease":"a","k":"1"})).await;
+        let (take, release) = take_and_release(taker, releaser, &home, &o);
+        match (take.as_str(), release.as_str()) {
+            ("ok", lost) if code(lost) == "precondition-failed" => {
+                assert_eq!(taker.members(&o).await, json!({"lease":"b","k":"1"}), "[{n}] round {i}");
+            }
+            (lost, "ok") if code(lost) == "precondition-failed" => {
+                assert_eq!(taker.members(&o).await, json!({"k":"1"}), "[{n}] round {i}");
+            }
+            other => panic!("[{n}] round {i}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_and_removes_in_one_step() {
+    for b in backends() {
+        let fx = lease_fx(b.store.clone(), false, None).await;
+        lease_race(&fx, &fx, b.name).await;
+    }
+}
+
+/// The two calls on two hosts over one PostgreSQL database, each with its own node's coordinator, so the
+/// lock that holds them apart is the cross-node one.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_at_if_compares_and_removes_in_one_step_across_two_hosts() {
+    use crate::pg::test_support as ts;
+    let (backends, mut spare) = crate::tests::grants_tests::backends_with_spare(2);
+    for _guard in backends.into_iter().filter(|b| b.name == "postgres") {
+        let url = std::env::var("RESTACT_DATABASE_URL").expect("the PostgreSQL URL");
+        let mut budget = spare.take().expect("two spare node budgets");
+        let first = ts::connect_in(budget.split(ts::POOLS_WEIGHT), &url).expect("node one");
+        let second = ts::connect_in(budget, &url).expect("node two");
+        let one = Fx::build(first.store.clone(), false, None, None, true, false, Some(first.coordinator.clone())).await;
+        let root = Some(one.root.clone());
+        let two =
+            Fx::build(second.store.clone(), false, None, root, true, false, Some(second.coordinator.clone())).await;
+        install_lease_verbs(&one);
+        install_lease_verbs(&two);
+        lease_race(&one, &two, "two hosts").await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The WIT import `remove-at-if`
+// ---------------------------------------------------------------------------------------------
+
+/// The probe importing the function deploys at both levels; the call answers per level, and a removal stays
+/// after a trap.
+#[tokio::test(flavor = "multi_thread")]
+async fn vrw_a_wasm_verb_removes_conditionally_through_the_wit_import() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::for_probe(b.store.clone(), atomic).await;
+            fx.deploy_probe(&wasm, "wrun", "action", None).await;
+            let (home, far) = (fx.p("wc-home"), fx.p("wc-far"));
+            fx.seed(&home, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"lease":"me","note":"x","k":"1"})).await;
+            let ops = format!(
+                "rmatif {far} lease you -\nrmatif {far} lease - -\nrmatif {far} note me lease\nrmatif {far} lease me -"
+            );
+            let out = fx.probe("bob", "wrun", VerbKind::Action, &home, &ops).expect("invoke");
+            if atomic {
+                assert_eq!(codes(&out), ["unsupported-consistency"; 4], "[{n}] {out:?}");
+                assert_eq!(fx.members(&far).await, json!({"lease":"me","note":"x","k":"1"}), "[{n}]");
+                continue;
+            }
+            assert_eq!(codes(&out), ["precondition-failed", "precondition-failed", "ok", "ok"], "[{n}] {out:?}");
+            assert_eq!(fx.members(&far).await, json!({"k":"1"}), "[{n}]");
+            let err = fx.probe("bob", "wrun", VerbKind::Action, &home, &format!("rmatif {home} a 1 -\ntrap"));
+            assert!(err.is_err(), "[{n}] the component traps");
+            assert_eq!(fx.members(&home).await, json!({}), "[{n}] the removal stays");
         }
     }
 }

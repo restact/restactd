@@ -1,6 +1,9 @@
 use wasmtime::component::Resource;
 
-use super::bindings::wasi::cli::{environment, exit, stderr, stdin, stdout, terminal_input, terminal_output, terminal_stderr, terminal_stdin, terminal_stdout};
+use super::bindings::wasi::cli::{
+    environment, exit, stderr, stdin, stdout, terminal_input, terminal_output, terminal_stderr, terminal_stdin,
+    terminal_stdout,
+};
 use super::{InertWasi, InputStream, OutputStream, Terminal};
 
 impl environment::Host for InertWasi {

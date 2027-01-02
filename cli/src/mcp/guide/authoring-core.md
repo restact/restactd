@@ -43,12 +43,13 @@ shape listing (see the language-specific section below for the one-segment-deep
 gotcha in your source tier's own terms). Learn the landscape from the resources
 above first; don't write a verb that assumes it can discover a path on its own.
 
-One more trap this same blind spot causes: every data-plane property value the host
-hands back — via `obj.get`/`obj.getAt`, or a plain `resources/read` — is a **string**,
-regardless of what it looks like. A `pages` property holding the number 100 arrives
-as `"100"`; an aggregation must coerce it explicitly (`Number(...)` in JavaScript)
-before doing arithmetic with it, or it silently concatenates strings instead of
-adding numbers.
+A property value keeps the type it was stored with. `obj.get` and the other property
+reads give a stored number, boolean, array or object back as that value in JavaScript
+and Python, and as `PropertyValue::Json` in Rust; a stored string stays a string. A
+`pages` property stored as `100` reads as the number 100, and one stored as `"100"`
+as that string. An aggregation over objects that others wrote checks or converts each
+value first (`Number(...)` in JavaScript), because adding a string to a number in
+JavaScript joins them as text.
 
 ## Input delivery: how your MCP arguments reach the verb
 

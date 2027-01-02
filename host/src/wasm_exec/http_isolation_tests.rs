@@ -651,6 +651,26 @@ fn update_at_is_held_and_never_creates_under_isolation() {
     }
 }
 
+/// Kills: a worker that removes beneath an HTTP frame, in the root or in a function it composes.
+#[test]
+fn remove_at_if_is_refused_beneath_an_http_frame_under_isolation() {
+    for be in backends() {
+        for level in LEVELS {
+            let r = Rig::new(be, level);
+            r.put("cm/fun:peek", "function", None, &[]);
+            r.seed("cm/fun", None);
+            let w = world(&r, Some(decl()), &["cm/fun:peek"]);
+            let op = json!({"op": "remove-at-if", "path": w.foreign, "name": "value", "expected": "v0"});
+            let t = text(&r.http(&w.route, std::slice::from_ref(&op), "POST").expect("runs"));
+            assert!(t.starts_with("ERR:unsupported-consistency:"), "[{be:?}/{level}] {t}");
+            let child = serde_json::to_string(&[op]).unwrap();
+            let t = text(&r.http(&w.route, &[compose("cm/fun:peek", &child)], "POST").expect("runs"));
+            assert!(t.starts_with("ERR:forbidden-side-effect:"), "[{be:?}/{level}] composed: {t}");
+            assert_eq!(r.value(&w.foreign).as_deref(), Some("v0"), "[{be:?}/{level}] nothing removed");
+        }
+    }
+}
+
 /// An object deleted after the parent resolved the call and before the worker ran it is not made again.
 #[test]
 fn an_object_deleted_before_the_worker_starts_is_not_found_to_update_at() {
@@ -1375,6 +1395,7 @@ fn the_worker_is_handed_only_the_declared_query_pairs() {
     );
 }
 
+mod ephemeral;
 mod webhook_account;
 
 /// A policy that names each of two `readers:` objects in several entries costs the parent one read of each

@@ -442,6 +442,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-SHAPE-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-SHAPE-02" Objects "Declared Data Properties";
     "OPT/EVENT-BINARY" Objects "Binary values";
+    "OPT/EVENT-EPHEMERAL-01" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-EPHEMERAL-02" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-EPHEMERAL-03" Events "Publishing events";
+    "OPT/EVENT-EPHEMERAL-04" Events "Verb subscriptions";
+    "OPT/EVENT-EPHEMERAL-05" Events "Publishing events";
+    "OPT/EVENT-EPHEMERAL-UNKNOWN" Core "HTTP Method Semantics";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";
@@ -528,6 +534,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-UPDATEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVE" Core "Invocation write scope";
     "OPT/WSCOPE-REMOVEAT" Core "Invocation write scope";
+    "OPT/WSCOPE-REMOVEATIF" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTES" Core "Invocation write scope";
     "OPT/WSCOPE-SETBYTESAT" Core "Invocation write scope";
     "OPT/WSCOPE-SETSUBJECT" Core "Invocation write scope";
@@ -672,6 +679,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
+    "OPT/OBJGETMANY-01" Objects "Object Data Access";
     "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
@@ -692,6 +700,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJREMOVEBYTES-01" Objects "Object Data Access";
     "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";
     "OPT/OBJUPDATE-01" Objects "Object Data Access";
+    "OPT/OBJREMOVEIF-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";

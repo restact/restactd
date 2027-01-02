@@ -36,7 +36,7 @@ for need in openssl jq; do
   command -v "$need" >/dev/null 2>&1 || { echo "FAIL: this suite needs $need" >&2; exit 2; }
 done
 # The number of rows a full run prints; a case that stops early fails the run.
-WANT_ROWS=649
+WANT_ROWS=687
 PASS=0; FAIL=0; HOST=; DATA=; AUTH=1; STREAM=; run_dir_init publish-policy; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/resp.hdr"; BODYF="$RUN_DIR/resp.body"; MARKS="$RUN_DIR/marks"; mkdir -p "$MARKS"
 SECRET="publish-policy-test-secret-$$-padding-to-32-bytes"
@@ -464,8 +464,8 @@ just_created() { # P composed|- : at atomic-invocation a composed frame shares t
   admit "[$p] a verb that creates its own object" "$MIA" "$p-mk/b1:make" "$p-mk/b1"
   admit "[$p] a verb that creates another object" "$MIA" "$p-mk/b1:makeat" "$p-made/1"
   admit "[$p] an HTTP verb that creates another object" "$MIA" "$p-mk/b1:makehttp" "$p-made/2"
-  # A buffered set is saved when the frame ends, after the event; at atomic-invocation setAt is buffered too.
-  forget "$p-mk/b1"; [ "$2" = composed ] || forget "$p-made/1"
+  # At the default level a buffered set is saved when the frame ends, after the event. At atomic-invocation the event waits.
+  [ "$2" = composed ] && forget "$p-mk/b1"
   for t in "$p-mk/b1" "$p-made/1" "$p-made/2"; do
     refuse "[$p] $t: someone else's verb right after" "$NOA" "$p-noa:other" "$t"
     admit  "[$p] $t: its owner, once it is saved" "$MIA" "$p-rooms/1:say" "$t"
@@ -582,6 +582,60 @@ chat() {
   trace "[$p] the room" "$NOA" "$room" "$MIA" "$p-rooms/1:say"
 }
 
+# ---- events for the open streams only (ADR-0233) --------------------------------------------------
+EPH='function invoke(i){ var a = JSON.parse(i); publishEphemeral(a.t, a.n, a.d); return "ok"; }'
+EPHHTTP='function handle(i){ var a = JSON.parse(i); publishEphemeral(a.t, a.n, a.d); return {status: 200, body: "ok"}; }'
+EPHJS="$WHY"' function invoke(i){ var a = JSON.parse(i); try { publishEphemeral(a.t, a.n, a.d); } catch (e) { return "caught:" + why(e); } return "ok"; }'
+EPHPY="$(printf '%s' "$PYCATCH" | sed 's/publish(/publish_ephemeral(/')"$'\n'
+frame_of() { awk -v m="$1" 'BEGIN{RS=""} index($0,m){print; exit}' "$RUN_DIR/live"; } # MARK: its frame on the live stream
+ephemeral() { # the live stream is the only witness: a refused event is shown absent by a later one that arrives
+  local p="$1" t lang who tok up=0 refs='' got='' e f k out
+  say "[$p] an ephemeral event meets the same publish list"
+  t="$p-e1"; topic "$OPS" "$t" '["code:owner"]'
+  dep "$OPS" "$p-rooms/{id}:type" "" "$EPH"; dep "$MIA" "$p-mia:type" "" "$EPH"; dep "$MIA" "$p-mia:typehttp" "http=true" "$EPHHTTP"
+  for who in ops mia; do
+    tok="$OPS"; [ "$who" = mia ] && tok="$MIA"
+    dep "$tok" "$p-$who:ejs" "" "$EPHJS"
+    req -H "$(auth "$tok")" -X POST -H "$PYC" --data-binary "$EPHPY" \
+      "$B/act/modules?verb=$p-$who:epy&lang=text/x-python&$WALL&exec=public&kind=action&event=allow"
+    [ "$ST" = 201 ] || broken "deploy $p-$who:epy -> $ST ${BODY:0:200}"
+  done
+  : >"$RUN_DIR/live"
+  curl -gsN --max-time 120 -H "$(auth "$NOA")" -H 'Accept: text/event-stream' "$B/act/$t?ephemeral=1" >"$RUN_DIR/live" 2>/dev/null &
+  STREAM=$!
+  for _ in $(seq 1 20); do
+    pubas "$MIA" "$p-rooms/1:type" "$t" warm.
+    for _ in 1 2 3 4 5; do grep -q 'warm\.' "$RUN_DIR/live" && { up=1; break 2; }; sleep 0.1; done
+  done
+  eq "[$p] the stream that asked hears the owner's verb" 1 "$up"
+  refuse "[$p] ephemeral: a member's verb" "$MIA" "$p-mia:type" "$t"; refs="$refs $MK"
+  refuse "[$p] ephemeral: the owner through a member's verb" "$OPS" "$p-mia:type" "$t"; refs="$refs $MK"
+  refuse "[$p] ephemeral: a member's verb run without sign-in" "" "$p-mia:type" "$t"; refs="$refs $MK"
+  refuse "[$p] ephemeral: a member's HTTP verb" "$MIA" "$p-mia:typehttp" "$t"; refs="$refs $MK"
+  for lang in js py; do
+    mark ref "$t" "$lang"; refs="$refs $MK"; pubas "$MIA" "$p-mia:e$lang" "$t" "$MK"
+    eq "[$p] ephemeral: a $lang verb can catch the refusal" "200 caught:forbidden" "$ST $BODY"
+  done
+  for lang in js py; do
+    mark adm "$t" "$lang"; e="$MK"; pubas "$NOA" "$p-ops:e$lang" "$t" "$MK"
+    eq "[$p] ephemeral: the owner's $lang verb run by another" "200 ok" "$ST $BODY"
+    live_has "$e" && ok "[$p] ephemeral: the $lang event arrives" || bad "[$p] ephemeral: the $lang event did not arrive"
+  done
+  admit "[$p] ephemeral: the owner's verb run without sign-in" "" "$p-rooms/1:type" "$t"
+  live_has "$MK" && ok "[$p] ephemeral: and it arrives last" || bad "[$p] ephemeral: the closing event did not arrive"
+  for f in $refs; do grep -qF "$f" "$RUN_DIR/live" && got="$got $f"; done
+  live_has "$MK" && eq "[$p] ephemeral: no refused event reached the stream" "" "$got" || bad "[$p] ephemeral: no later event, so the absence shows nothing"
+  f="$(frame_of "$e")"
+  case "$f" in 'id:'*|*$'\nid:'*|'') bad "[$p] ephemeral: wanted a frame without an id, got '$f'" ;; *) ok "[$p] ephemeral: the frame has no id" ;; esac
+  case "$f" in *'"$publisher":{"kind":"verb","verb":"'"$p-ops:epy"'"}'*) ok "[$p] ephemeral: the frame names its publisher" ;; *) bad "[$p] ephemeral: no publisher in '$f'" ;; esac
+  stop_stream; forget "$t"
+  admit "[$p] a kept event behind them" "$MIA" "$p-rooms/1:say" "$t"; k="$MK"
+  out="$(sse "$OPS" "$t?ephemeral=1" "$k")"
+  case "$out" in *"$k"*) ok "[$p] the kept event replays" ;; *) bad "[$p] the kept event does not replay" ;; esac
+  case "$out" in *warm.*|*"$e"*) bad "[$p] an ephemeral event was replayed" ;; *"$k"*) ok "[$p] no ephemeral event does" ;; *) bad "[$p] nothing replayed, so the absence shows nothing" ;; esac
+  forget "$t"
+}
+
 # ---- the host's default --------------------------------------------------------------------------
 default_author() { # P: RESTACT_EVENT_PUBLISH_DEFAULT=code:sub:ops and an 8 KiB event budget for one call
   local p="$1" t
@@ -676,7 +730,7 @@ main_leg() { # P in-process|isolated [KEY=VAL...]
     "$(curl -gs "$B/.well-known/restact" | jq '[.. | strings] | index("event-publish-policy") != null' 2>/dev/null)"
   app "$p"
   no_list "$p"; attempts "$p"; authorship "$p"; ownership_moves "$p"; named_entries "$p"; native_and_seeded "$p"
-  nothing_stored "$p"; just_created "$p" composed; no_trace "$p" "$mode"; answers "$p"; chat "$p"
+  nothing_stored "$p"; just_created "$p" composed; no_trace "$p" "$mode"; answers "$p"; chat "$p"; ephemeral "$p"
 }
 small_legs() { # P [KEY=VAL...]
   local p="$1"; shift

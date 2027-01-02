@@ -23,6 +23,9 @@ pub(crate) enum Point {
     /// Between the read of an object's row and the read of a `shared` value judged by it (`name` is empty where
     /// a call loads both).
     BetweenRowAndShared,
+    /// In a read of several names, after the bound object's own steps and before the names they handed on are read
+    /// from the store (`name` is empty).
+    BeforeStoreRead,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -124,9 +127,123 @@ pub(crate) fn loaded_and_peak() -> (usize, usize) {
     (LOADED.get(), PEAK.get())
 }
 
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
+    static HELD_PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The parsed size of one record, or of the values kept of one, that `get-many-at` holds decoded. It is counted
+/// from its making to its drop, so it lives exactly as long as what it measures: the object's row, each `shared`
+/// record, and whatever is kept of either.
+pub(crate) struct HeldRecord(usize);
+
+impl HeldRecord {
+    pub(crate) fn of(attrs: &crate::store::Attrs) -> Self {
+        let bytes = attrs.iter().map(|(k, v)| k.len() + crate::strict_json::parsed_size(v)).sum();
+        HELD.set(HELD.get() + bytes);
+        HELD_PEAK.set(HELD_PEAK.get().max(HELD.get()));
+        HeldRecord(bytes)
+    }
+}
+
+impl Drop for HeldRecord {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - self.0);
+    }
+}
+
+thread_local! {
+    static INHERITED_NOW: Cell<usize> = const { Cell::new(0) };
+    static SHARED_NOW: Cell<usize> = const { Cell::new(0) };
+    static VALUES_PEAK: Cell<usize> = const { Cell::new(0) };
+    static HELD_AT_JUDGEMENT: Cell<usize> = const { Cell::new(0) };
+    static GIVEN_NOW: Cell<usize> = const { Cell::new(0) };
+    static GIVEN_BEFORE_A_VIEW: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "postgres")]
+    static HOLDER_TASKS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn bytes_of<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> usize {
+    values.map(crate::strict_json::parsed_size).sum()
+}
+
+fn note_values(bytes: usize) {
+    VALUES_PEAK.set(VALUES_PEAK.get().max(bytes));
+}
+
+/// The `shared` values a read of several holds kept, as its load takes each record.
+pub(crate) fn shared_kept<'a>(kept: impl Iterator<Item = &'a serde_json::Value>) {
+    let bytes = bytes_of(kept);
+    SHARED_NOW.set(bytes);
+    HELD_PEAK.set(HELD_PEAK.get().max(HELD.get() + bytes));
+    note_values(INHERITED_NOW.get() + bytes);
+}
+
+/// A view of a read of several is about to be judged; `given` are the counted values the views before it gave.
+pub(crate) fn view_begins<'a>(given: impl Iterator<Item = &'a serde_json::Value>) {
+    let bytes = bytes_of(given);
+    GIVEN_NOW.set(bytes);
+    GIVEN_BEFORE_A_VIEW.set(GIVEN_BEFORE_A_VIEW.get().max(bytes));
+    INHERITED_NOW.set(0);
+}
+
+/// The most that was given before a view was judged, since the last `reset_values`.
+pub(crate) fn given_before_a_view() -> usize {
+    GIVEN_BEFORE_A_VIEW.get()
+}
+
+/// The load is done and judgement begins: what is held decoded now, kept values included.
+pub(crate) fn judging<'a>(kept: impl Iterator<Item = &'a serde_json::Value>) {
+    HELD_AT_JUDGEMENT.set(HELD.get() + bytes_of(kept));
+}
+
+/// Judgement is done: the values still kept and the counted ones given.
+pub(crate) fn judged<'a>(values: impl Iterator<Item = &'a serde_json::Value>) {
+    note_values(bytes_of(values));
+}
+
+pub(crate) fn held_at_judgement() -> usize {
+    HELD_AT_JUDGEMENT.get()
+}
+
+/// The most inherited and `shared` values held together since the last `reset_values`.
+pub(crate) fn values_peak() -> usize {
+    VALUES_PEAK.get()
+}
+
+pub(crate) fn reset_values() {
+    INHERITED_NOW.set(0);
+    SHARED_NOW.set(0);
+    VALUES_PEAK.set(0);
+    GIVEN_NOW.set(0);
+    GIVEN_BEFORE_A_VIEW.set(0);
+}
+
+/// A task that takes advisory locks is about to be started by this thread.
+#[cfg(feature = "postgres")]
+pub(crate) fn holder_task() {
+    HOLDER_TASKS.set(HOLDER_TASKS.get() + 1);
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn holder_tasks() -> usize {
+    HOLDER_TASKS.get()
+}
+
+/// The most held at once on this thread since the last `reset_held`.
+pub(crate) fn held_peak() -> usize {
+    HELD_PEAK.get()
+}
+
+pub(crate) fn reset_held() {
+    HELD_PEAK.set(HELD.get());
+}
+
 /// The parsed size of the inherited values the pass holds now.
 pub(crate) fn note_kept(bytes: usize) {
     KEPT.set(KEPT.get().max(bytes));
+    INHERITED_NOW.set(bytes);
+    note_values(bytes + SHARED_NOW.get() + GIVEN_NOW.get());
 }
 
 /// The most inherited values the pass held at once since the last `reset`.

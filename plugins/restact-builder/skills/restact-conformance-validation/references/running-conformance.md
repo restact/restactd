@@ -178,7 +178,8 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   conditional writes. Event and hook integrity: reserved event names (`OPT/EVENT-RESERVED-NAMES`), the
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
-  `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
+  `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), ephemeral
+  events (`OPT/EVENT-EPHEMERAL-*`), and the lifecycle hook read
   gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, `conformance/src/checkdocs.rs` maps each to its document, and a run prints each check it
   runs or skips with its outcome.
 

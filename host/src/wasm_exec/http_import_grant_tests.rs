@@ -155,8 +155,20 @@ fn a_function_behind_an_advertised_token_deploys() {
             "update-at-if",
             format!(r#"{set_at} (param "expected" (option $value)) (param "compare" (option string)) {written}"#),
         ),
+        (
+            "object",
+            "remove-at-if",
+            format!(
+                r#"(param "path" string) (param "name" string) (param "expected" (option $value)) (param "compare" (option string)) {written}"#
+            ),
+        ),
         ("object", "query-select", format!(r#"{query} (param "properties" (list string)) (result $page)"#)),
         ("compose", "invoke-limited", format!(r#"{invoke} (param "limits" $limits) {answered}"#)),
+        (
+            "object",
+            "get-many-at",
+            r#"(param "path" string) (param "names" (list string)) (result (list (tuple string $value)))"#.to_string(),
+        ),
     ];
     for (interface, function, signature) in cases {
         let name = format!("rest-act:plugin/{interface}@0.1.0");
@@ -245,7 +257,7 @@ fn the_conformance_probe_imports_no_gated_op() {
 }
 
 /// The second fixture carries every op that needs a token of its own, so a host test that exercises
-/// `publish`, `set-at-if`, `update-at`, `remove`, `delete` or `set-bytes-at` deploys it.
+/// `publish`, `publish-ephemeral`, `set-at-if`, `update-at`, `remove`, `delete` or `set-bytes-at` deploys it.
 #[test]
 fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
     let got = plugin_imports(&gated_probe_bytes());
@@ -253,7 +265,7 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
         ("types", &[]),
         ("request", &["method", "header"]),
         ("response", &["set-status", "set-header", "set-content-type"]),
-        ("event", &["publish"]),
+        ("event", &["publish", "publish-ephemeral"]),
         (
             "object",
             &[
@@ -267,6 +279,7 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
                 "update-at-if",
                 "remove",
                 "remove-at",
+                "remove-at-if",
                 "set-bytes-at",
                 "set-subject-at",
                 "delete",

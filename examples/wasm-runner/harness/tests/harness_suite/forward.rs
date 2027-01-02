@@ -35,17 +35,19 @@ fn plain() -> Doubles {
 }
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 19] = [
+const FALLIBLE: [(&str, &str); 21] = [
     ("compose other:verb x", "compose.invoke("),
     ("compose-limited other:verb 5,7 x", "compose.invoke-limited("),
     ("obj-update-at /p k v", "object.update-at("),
     ("obj-update-at-if /p k - - v", "object.update-at-if("),
     ("publish t n d", "event.publish("),
+    ("publish-ephemeral t n d", "event.publish-ephemeral("),
     ("obj-set k v", "object.set("),
     ("obj-set-at /p k v", "object.set-at("),
     ("obj-set-at-if /p k - v", "object.set-at-if("),
     ("obj-remove k", "object.remove("),
     ("obj-remove-at /p k", "object.remove-at("),
+    ("obj-remove-at-if /p k - -", "object.remove-at-if("),
     ("obj-delete", "object.delete("),
     ("obj-delete-at /p", "object.delete-at("),
     ("obj-remove-bytes", "object.remove-bytes("),
@@ -72,6 +74,8 @@ fn forwarded_host_compose_event_llm_and_identity_functions() {
 
     same("publish topic.one name.two {\"k\":\"v ✓\"}", "event.publish(", plain);
     same("publish t n ", "event.publish(", plain);
+    same("publish-ephemeral topic.one name.two {\"k\":\"v ✓\"}", "event.publish-ephemeral(", plain);
+    same("publish-ephemeral t n ", "event.publish-ephemeral(", plain);
 
     let r = same("llm conn-a summarise this", "llm.complete(", plain);
     assert!(String::from_utf8_lossy(r.ok()).contains("summarise this"));
@@ -224,6 +228,42 @@ fn forwarded_update_at_and_update_at_if() {
     let r = same("obj-update-at-if /p n stale - new", "object.update-at-if(", seeded);
     assert_eq!(r.err().code, "precondition-failed");
     let r = same("obj-update-at-if /gone n - - new", "object.update-at-if(", seeded);
+    assert_eq!(r.err().code, "not-found");
+}
+
+#[test]
+fn forwarded_get_many_at() {
+    let seeded = || {
+        let mut d = plain();
+        d.objects.insert("/p#a".into(), PropertyValue::Text("one".into()));
+        d.objects.insert("/p#__proto__".into(), PropertyValue::Json("[2]".into()));
+        d
+    };
+    let r = same("obj-get-many-at /p __proto__,gone,a,__proto__", "object.get-many-at(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.get-many-at("/p", ["__proto__", "gone", "a", "__proto__"])"#]);
+    assert_eq!(String::from_utf8_lossy(r.ok()), "__proto__=json:[2];a=text:one;__proto__=json:[2]");
+    let r = same("obj-get-many-at /p -", "object.get-many-at(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.get-many-at("/p", [])"#]);
+    assert_eq!(r.ok(), b"");
+}
+
+#[test]
+fn forwarded_remove_at_if() {
+    let seeded = || {
+        let mut d = plain();
+        d.objects.insert("/p#n".into(), PropertyValue::Text("old".into()));
+        d.objects.insert("/p#rev".into(), PropertyValue::Json("3".into()));
+        d
+    };
+    let r = same("obj-remove-at-if /p n json:3 rev", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "n", Some("json:3"), Some("rev"))"#]);
+    let r = same("obj-remove-at-if /p n old -", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "n", Some("text:old"), None)"#]);
+    let r = same("obj-remove-at-if /p fresh - -", "object.remove-at-if(", seeded);
+    assert_eq!(r.trace.lines(), [r#"object.remove-at-if("/p", "fresh", None, None)"#]);
+    let r = same("obj-remove-at-if /p n stale -", "object.remove-at-if(", seeded);
+    assert_eq!(r.err().code, "precondition-failed");
+    let r = same("obj-remove-at-if /gone n - -", "object.remove-at-if(", seeded);
     assert_eq!(r.err().code, "not-found");
 }
 

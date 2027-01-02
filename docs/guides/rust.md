@@ -123,7 +123,7 @@ The SDK's features decide which world, and so which host capabilities, the compo
 | `compose` | the above, plus `restact_sdk::compose` and `compose_limited` |
 | `object` | `log`, `api_root`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
 | `compose`, `object` | all of the above |
-| `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
+| `event` | everything in `object`, plus `restact_sdk::publish` and `publish_ephemeral`; implies `object` |
 
 The `json` feature adds no capability. With `object` it gives `TryFrom` conversions between `PropertyValue` and `serde_json::Value`, so a verb can read and write typed values without handling the JSON text itself.
 
@@ -196,8 +196,12 @@ pairwise host, a caller outside the verb owner’s chain needs the
 The `object` module also supports these operations.
 
 - Read and update other objects with `get_at`, `set_at` and `set_at_if`.
+- Read several properties of one object in one call with `get_many_at` (host
+  feature `object-get-many`). It returns pairs of name and value, ordered by name.
 - Write only to an object that exists with `update_at` and `update_at_if`
   (host feature `object-update`).
+- Remove a property only while another value is unchanged with `remove_at_if`
+  (host feature `object-remove-if`).
 - Remove properties with `remove` or `remove_at`, or delete objects with
   `delete` or `delete_at` (host feature `object-delete`).
 - Inspect objects with `shape`, `shape_at`, `query` and `path`. `query_select`

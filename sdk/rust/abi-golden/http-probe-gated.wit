@@ -49,6 +49,8 @@ package rest-act:plugin@0.1.0 {
     use types.{invocation-error};
 
     publish: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
+
+    publish-ephemeral: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
   }
   interface object {
     use types.{invocation-error};
@@ -77,6 +79,8 @@ package rest-act:plugin@0.1.0 {
     remove: func(name: string) -> result<_, invocation-error>;
 
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
+
+    remove-at-if: func(path: string, name: string, expected: option<property-value>, compare: option<string>) -> result<_, invocation-error>;
 
     delete: func() -> result<_, invocation-error>;
 

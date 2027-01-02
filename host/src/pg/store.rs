@@ -194,7 +194,7 @@ pub(super) struct BuiltQuery {
 }
 
 /// The first statement of a load asks for this many records, and each later one for twice the one before.
-const FIRST_STATEMENT: usize = 64;
+const FIRST_STATEMENT: usize = crate::store::ONE_MOMENT_ROWS;
 
 #[cfg(test)]
 thread_local! {

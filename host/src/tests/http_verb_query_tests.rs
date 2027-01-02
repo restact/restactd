@@ -177,7 +177,7 @@ async fn an_accessor_cannot_declare_a_pre_dispatch_name() {
     let obj = uniq("q5");
     let ok = deploy(&st, &format!("verb={obj}/%7Bid%7D:update&kind=action&http=true&request_query=prefix,tag")).await;
     assert_eq!(ok.status, StatusCode::CREATED, "control: a listing name is allowed: {}", ok.text);
-    for name in ["meta", "raw", "scope", "after"] {
+    for name in ["meta", "raw", "scope", "after", "ephemeral"] {
         let r = deploy(&st, &format!("verb={obj}/%7Bid%7D:set&kind=action&http=true&request_query={name}")).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}: {}", r.text);
         let detail = r.json["detail"].as_str().unwrap_or("");
@@ -186,6 +186,30 @@ async fn an_accessor_cannot_declare_a_pre_dispatch_name() {
     // The same names are fine on a verb that is not an accessor.
     let r = deploy(&st, &format!("verb={}:plain&kind=function&http=true&request_query=meta", uniq("q5"))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+}
+
+/// `ephemeral` belongs to an event stream: a verb call refuses it, and so does an accessor called by its name, with
+/// events on and off.
+async fn ephemeral_is_an_unknown_name_on_a_verb_and_on_an_accessor_name() {
+    let mut off = Arc::try_unwrap(on()).unwrap_or_else(|_| panic!("state already shared"));
+    off.events_enabled = false;
+    for (label, st) in [("events on", on()), ("events off", Arc::new(off))] {
+        let obj = uniq("q5e");
+        for verb in ["update", "plain"] {
+            let r = deploy(&st, &format!("verb={obj}/%7Bid%7D:{verb}&kind=action&http=true&request_query=tag")).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{label}] setup {verb}: {}", r.text);
+            let uri = format!("/act/{obj}/1:{verb}");
+            let ok = call(&st, "POST", &format!("{uri}?tag=1"), "application/json", b"{}".to_vec()).await;
+            assert_ne!(ok.status, StatusCode::BAD_REQUEST, "[{label}] control: a declared name on {verb}: {}", ok.text);
+            let r = call(&st, "POST", &format!("{uri}?ephemeral=1"), "application/json", b"{}".to_vec()).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{label}] {verb}: {}", r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{label}] {verb}: {}", r.text);
+            assert_eq!(r.json["errors"][0]["source"]["parameter"], "ephemeral", "[{label}] {verb}: {}", r.text);
+        }
+        let q = format!("verb={obj}/%7Bid%7D:set&kind=action&http=true&request_query=ephemeral");
+        let r = deploy(&st, &q).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{label}] an accessor cannot declare it: {}", r.text);
+    }
 }
 
 /// The advisory for a text/html function whose declaration has no star: a shared link that gains a tracking
@@ -332,6 +356,7 @@ async fn declared_query_parameter_http_cases() {
         a_declaration_is_stored_deduped_in_order_with_the_star_apart,
         each_invalid_declaration_is_refused_with_its_own_detail,
         an_accessor_cannot_declare_a_pre_dispatch_name,
+        ephemeral_is_an_unknown_name_on_a_verb_and_on_an_accessor_name,
         an_html_function_without_the_star_gets_the_advisory,
         with_the_switch_off_the_parameter_is_unknown_but_the_core_refusal_holds,
         discovery_lists_the_declared_names_then_the_star,

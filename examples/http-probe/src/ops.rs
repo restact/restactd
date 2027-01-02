@@ -21,18 +21,20 @@
 //! `http-probe`'s component never imports `event` or those `object` functions.
 //!
 //!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
+//!   {"op":"publish-ephemeral","topic":..,"name":..,"data":<string, default "">} -> event.publish-ephemeral
 //!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
 //!   {"op":"update-at","path":..,"value":<json>}        -> object.update-at(path, "value", ..)
 //!   {"op":"update-at-if","path":..,"value":<json>,"expected":<json, optional>,"compare":<string, optional>} -> object.update-at-if(path, "value", ..)
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"remove-at-if","path":..,"name":..,"expected":<json, optional>,"compare":<string, optional>} -> object.remove-at-if
 //!   {"op":"delete"}                                    -> object.delete
 //!   {"op":"delete-at","path":..}                       -> object.delete-at
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
 //!   {"op":"set-subject-at","path":..,"name":..}        -> object.set-subject-at(path, name)
 //!
 //! Also gated, for the read-your-writes cells: `set`, `set-at`, `set-at-if`, `update-at` and `update-at-if` take an
-//! optional `name` (default "value"), `set-at-if`, `update-at`, `update-at-if` and `get-at` use `object.path()` when `path` is absent, and:
+//! optional `name` (default "value"), `set-at-if`, `update-at`, `update-at-if`, `remove-at-if` and `get-at` use `object.path()` when `path` is absent, and:
 //!
 //!   {"op":"get","name":..}                             -> append get=<value|<none>>;
 //!   {"op":"get-at","path":..,"name":..}                -> append at=<value|<none>>;
@@ -160,6 +162,13 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
                 }
             }
             #[cfg(feature = "gated")]
+            "publish-ephemeral" => {
+                let data = op.get("data").and_then(Value::as_str).unwrap_or("");
+                if let Err(e) = event::publish_ephemeral(text(op, "topic")?, text(op, "name")?, data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
             "set-at-if" => {
                 let expected = op.get("expected").map(property);
                 let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
@@ -206,6 +215,14 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             #[cfg(feature = "gated")]
             "remove-at" => {
                 if let Err(e) = object::remove_at(text(op, "path")?, text(op, "name")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "remove-at-if" => {
+                let expected = op.get("expected").map(property);
+                let compare = op.get("compare").map(|_| text(op, "compare")).transpose()?;
+                if let Err(e) = object::remove_at_if(&target(op)?, member(op), expected.as_ref(), compare) {
                     note(&mut out, &e.code, &e.message);
                 }
             }

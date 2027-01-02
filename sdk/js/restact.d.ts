@@ -88,6 +88,14 @@ declare function composeLimited(verb: string, input: string | undefined, limits:
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
 
+/**
+ * `publish` for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored: no
+ * id, no replay, no verb subscription. The checks and errors of `publish`; `data` may be at most 4096 bytes, with
+ * the `$publisher` member counted. Needs the ephemeral-events feature.
+ */
+declare function publishEphemeral(topic: string, name: string): void;
+declare function publishEphemeral(topic: string, name: string, data: string): void;
+
 /** A property value: a string, or a JSON value. null is allowed inside an array or object, never as the value itself. */
 type RestactValue = string | number | boolean | (RestactValue | null)[] | { [key: string]: RestactValue | null };
 
@@ -160,6 +168,8 @@ interface RestactObj {
   get(name: string): RestactValue | undefined;
   /** Read a property of another object. Returns undefined if it is absent or not readable. */
   getAt(path: string, name: string): RestactValue | undefined;
+  /** Read several properties of one object in one call: an object without a prototype, with a property for each name `getAt` would give a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the call with invalid-input, and values that are too large together end it with memory-limit, so ask for the names you need. Needs the object-get-many feature. */
+  getManyAt(path: string, names: string[]): { [name: string]: RestactValue | undefined };
   /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
   getBytes(): RestactBinaryValue | undefined;
   /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */
@@ -170,6 +180,8 @@ interface RestactObj {
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
+  /** `removeAt` with a comparison: throws precondition-failed when the value differs. `expected` null or left out means "not set yet", and `compare` names the property it is compared with, by default `name`. Needs the object-remove-if feature. */
+  removeAtIf(path: string, name: string, expected?: RestactValue | null, compare?: string | null): void;
   /** Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Throws not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding. */
   delete(): void;
   /** Delete another object by path, as `delete` does. Throws not-found when no object is stored at `path`. */

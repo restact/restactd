@@ -510,7 +510,7 @@ fn named_subjects(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     items.iter().filter_map(serde_json::Value::as_str).filter(|s| *s != "anonymous")
 }
 
-fn names_subject(value: &serde_json::Value, subject: &str) -> bool {
+pub(crate) fn names_subject(value: &serde_json::Value, subject: &str) -> bool {
     #[cfg(test)]
     if value.is_array() {
         LIST_READS.with(|c| c.set(c.get() + 1));

@@ -234,12 +234,17 @@ mod event_to_sse_frame_tests {
 /// tight-policy secret under a shared root is exactly this shape). `false` (the
 /// parameter absent) is byte-identical to pre-ADR-0083 behavior: nothing new is
 /// computed, no extra channel is subscribed.
+///
+/// `ephemeral` (ADR-0233, `?ephemeral=1`) also merges in `topic`'s own ephemeral events, from now on and with no
+/// `id:`. One the gate refuses is left out with no `gap`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sse_subscribe(
     state: &Arc<AppState>,
     topic: &str,
     principal: &crate::auth::Principal,
     after: u64,
     subtree_scope: bool,
+    ephemeral: bool,
     has_precondition: bool,
     is_head: bool,
 ) -> Response {
@@ -530,6 +535,31 @@ pub(crate) async fn sse_subscribe(
     // there (mirrors the read-ACL carve-out above). `false`/absent is the pre-M16
     // path exactly: no extra subscribe, no extra channel, no extra per-event work.
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
+    // The stream's own gate even under `?scope=subtree`: these are the topic's events only (ADR-0233 D4).
+    let ephemeral_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
+        if ephemeral && !is_head && !crate::wasm_exec::is_host_topic(topic) {
+            let (gate, bus) = (gate.clone(), state.event_bus.clone());
+            Box::pin(
+                state
+                    .event_bus
+                    .subscribe_ephemeral(topic)
+                    .into_stream()
+                    .then(move |ev| {
+                        let (gate, bus) = (gate.clone(), bus.clone());
+                        async move {
+                            // Nothing is replayed, so no snapshot head bounds it.
+                            let below_floor = move |ev: &crate::events::Event| bus.live_floor_refusal(ev, 0).is_some();
+                            gate.gate_polled((*ev).clone(), below_floor).await
+                        }
+                    })
+                    .filter_map(|g| match g {
+                        Gated::Event(ev, Ok(())) => event_to_sse_no_id(ev),
+                        _ => None,
+                    }),
+            )
+        } else {
+            Box::pin(futures_util::stream::empty())
+        };
     let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> = if subtree_scope
         && !crate::wasm_exec::is_host_topic(topic)
     {
@@ -589,10 +619,16 @@ pub(crate) async fn sse_subscribe(
     } else {
         Box::pin(futures_util::stream::empty())
     };
+    // The topic's own stream ends the response: a reset closes its channel, but not one subscribed after the clear.
+    let merged = futures_util::stream::select(
+        topic_stream.map(Some).chain(tokio_stream::once(None)),
+        futures_util::stream::select(subtree_live, ephemeral_live).map(Some),
+    )
+    .map_while(|item| item);
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not shadow the in-scope
     // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
-        futures_util::stream::select(topic_stream, subtree_live),
+        merged,
         Box::pin(futures_util::future::select(
             Box::pin(tokio::time::sleep(max)),
             Box::pin(futures_util::future::select(

@@ -17,6 +17,13 @@ test('data with no point stopped at the maximum renders the regions it was bless
   for (const n of REGIONS) assert.equal(regions[n], golden[n], n);
 });
 
+test('runs without the compiler variant are named, and runs with it are not', () => {
+  const without = build({ noVariant: true });
+  assert.ok(without.results.items.translation_cost.first.points.every((p) => p.without_pool_parity === null));
+  assert.match(without.log, /without_pool_parity.*CALIBRATION_VARIANT_DIR/);
+  assert.doesNotMatch(build().log, /CALIBRATION_VARIANT_DIR/);
+});
+
 const P = build({ project: true, crash: true });
 const names = (l) => l.map((x) => x.name ?? x);
 const refused = P.results.items.adversarial_shapes.first.filter((p) => p.refused_at_maximum);

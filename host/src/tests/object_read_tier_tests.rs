@@ -133,6 +133,34 @@ async fn discovery_lists_the_query_select_token_beside_query() {
     }
 }
 
+/// `get-many-at` is listed wherever the read tier is (ADR-0237), under each configuration that changes the advertised
+/// set.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_lists_the_get_many_token_beside_the_read_token() {
+    let cfgs = [
+        Cfg::default(),
+        Cfg { atomic: true, ..Cfg::default() },
+        Cfg { off: true, ..Cfg::default() },
+        Cfg { no_secret: true, ..Cfg::default() },
+        Cfg { mcp: true, ..Cfg::default() },
+    ];
+    for (i, cfg) in cfgs.into_iter().enumerate() {
+        let st = build(Arc::new(crate::store::MemStore::new()), cfg);
+        let f = crate::discovery::advertised_features(&st);
+        assert!(f.contains(READ), "config {i}: control: {f:?}");
+        assert!(f.contains("object-get-many"), "config {i}: the token is missing: {f:?}");
+    }
+}
+
+#[test]
+fn the_x_restact_schema_lists_the_get_many_token() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema parses");
+    let toks = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
+    assert!(toks.iter().any(|t| t == READ), "control: {READ} is listed");
+    assert!(toks.iter().any(|t| t == "object-get-many"), "featureToken enum lacks object-get-many");
+}
+
 /// Every token that implies another is advertised only with it, under each configuration that
 /// changes the advertised set (the Objects draft's read tier).
 #[tokio::test(flavor = "multi_thread")]
@@ -141,6 +169,7 @@ async fn every_implied_token_is_advertised_with_the_token_that_implies_it() {
         ("object-data-access", READ),
         ("object-self-path", READ),
         ("object-binary", READ),
+        ("object-get-many", READ),
         ("verb-object-query", READ),
         ("verb-object-query-select", "verb-object-query"),
         ("object-cas", ACCESS),

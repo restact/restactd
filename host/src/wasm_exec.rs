@@ -19,7 +19,7 @@
 //! faithful to the frozen §Errors table (Milestone 0).
 
 use crate::store::AttrsExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -65,6 +65,8 @@ mod clocks;
 pub(crate) mod component_charge;
 mod creation;
 mod data;
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) use data::inherit_test_hooks::holder_task;
 mod deploy;
 mod governor_hold;
 use creation::{BlobCharge, Creation, SizedRow, ADMISSION, AUTHORITY};
@@ -73,10 +75,8 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
 pub(crate) use manage::{only_opens, owner_only_reasons};
 pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
-mod executor_impl;
-// A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
-#[rustfmt::skip]
 mod component_count;
+mod executor_impl;
 mod lifecycle;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::parse_max_component_functions;
@@ -162,6 +162,7 @@ wasmtime::component::bindgen!({
         // snapshot: a store fault is an unavailable trap, never "no value" / an empty shape.
         "rest-act:plugin/object.get": trappable,
         "rest-act:plugin/object.get-at": trappable,
+        "rest-act:plugin/object.get-many-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
         // The ancestor-creation probe's deadline ends the frame as a trap, so a guest cannot catch it and
@@ -178,9 +179,11 @@ wasmtime::component::bindgen!({
         // A call started past the frame's wall ends the frame as a trap too, so a guest cannot catch the
         // refusal and go on.
         "rest-act:plugin/object.remove-at": trappable,
+        "rest-act:plugin/object.remove-at-if": trappable,
         "rest-act:plugin/object.delete-at": trappable,
         "rest-act:plugin/object.remove-bytes-at": trappable,
         "rest-act:plugin/event.publish": trappable,
+        "rest-act:plugin/event.publish-ephemeral": trappable,
         "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
         // answering the real value (ADR-0173).
@@ -1999,6 +2002,8 @@ struct HostState {
     property_refusal: Option<PropertyRefusal>,
     /// What a publish list judges of the running definition.
     publisher: PublisherFacts,
+    /// The events of a frame that commits its write set together, until that commit.
+    held: frame::HeldEvents,
 }
 
 /// The publisher a frame presents to a publish list (ADR-0223 D3), built at its first publish.
@@ -2193,6 +2198,39 @@ impl ObjData {
 /// A value from the loaded copy, with the shared value read for it (`Some(None)`: absent).
 type Copied = (Option<serde_json::Value>, Option<Option<serde_json::Value>>);
 
+/// The names of a path that one view judges: the view, whether the call is creating the object, and the names.
+type JudgedView<'n> = (crate::store::Attrs, bool, Vec<&'n str>);
+
+/// The values resolved again from the copy, and the names that are the store's.
+type GotAgain<'n> = (Vec<(&'n str, serde_json::Value)>, Vec<&'n str>);
+
+/// A `shared` value of the verb's own definition that a read was given from, by name; `None`: absent.
+type SharedSeen = (String, Option<serde_json::Value>);
+
+/// The values one attempt of `get-many-at` gave, and the shared values of the verb's own definition it read.
+type ManySeen = (Vec<(String, data::Given)>, Vec<SharedSeen>);
+
+/// The most names one `get-many-at` takes (ADR-0237 D5).
+const MAX_GET_MANY_NAMES: usize = 2048;
+
+/// What a read of several names of the bound object decides once: whether its policy lets the caller read, and the
+/// holder values for the names.
+#[derive(Default)]
+struct BoundRead {
+    admitted: bool,
+    inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// [`LoadedCopy::same`] for the names.
+    looked: std::cell::Cell<bool>,
+}
+
+/// Where `get` of a name the frame's copy does not stand for takes its answer.
+enum AnsweredFrom {
+    Nothing,
+    Store,
+    /// The copy, with what shows in place of a value it does not hold resolved again.
+    Copy,
+}
+
 /// [`Copied`], with what the object's policy said and read.
 #[derive(Default)]
 struct CopiedOf {
@@ -2253,6 +2291,7 @@ impl ObjData {
             compared: &self.compared,
             noted: self.noted,
             bound: Some(self),
+            same: None,
         }
     }
 
@@ -2381,6 +2420,7 @@ impl ForeignBuf {
             compared: &self.compared,
             noted: self.noted,
             bound: None,
+            same: None,
         }
     }
 
@@ -2405,6 +2445,8 @@ struct LoadedCopy<'a> {
     noted: u64,
     /// The bound object, for its swaps and the shared record it loaded.
     bound: Option<&'a ObjData>,
+    /// For a read of several names: set once the stored row was compared, so it is read once for them all.
+    same: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl LoadedCopy<'_> {
@@ -2425,10 +2467,7 @@ impl LoadedCopy<'_> {
         admitted: Option<&Principal>,
         row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<bool, InvokeError> {
-        // What the call wrote, and the own names of an object it deleted, are not the store's to answer.
-        let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
-        let own =
-            !shared && (self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone());
+        let own = !shared && self.own(ctx, name);
         if !own {
             self.compare(ctx, name, by, shared, admitted, row)?;
         } else if self.bound.is_none() {
@@ -2443,9 +2482,45 @@ impl LoadedCopy<'_> {
         Ok(!redeclared && !self.differs(ctx, name))
     }
 
+    /// What the call wrote, and the own names of an object it deleted, are not the store's to answer.
+    fn own(&self, ctx: &ExecCtx, name: &str) -> bool {
+        let gone = || self.deleted && !ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
+        self.wrote_name(name) || self.bound.is_some_and(|d| d.wrote_shared.contains(name)) || gone()
+    }
+
+    /// Whether the rule of `name`, `by` or at the object, reads by `prop:` a name the call wrote, which has the
+    /// stored row compared again.
+    fn reads_written(&self, ctx: &ExecCtx, name: &str, by: Option<&PropertyRule>) -> bool {
+        if !self.written {
+            return false;
+        }
+        let written = |rule: &PropertyRule| rule.read_prop_names().any(|p| self.wrote_name(p));
+        by.is_some_and(written) || ctx.registry.resolve_property(self.path, name).is_some_and(|r| written(&r))
+    }
+
+    /// For a read of several names, before the first is answered: a comparison one of them has made again is made
+    /// for them all, so that they answer from one version. A first comparison needs no call here.
+    fn compare_ahead<'n>(
+        &self,
+        ctx: &ExecCtx,
+        names: impl IntoIterator<Item = (&'n str, Option<&'n PropertyRule>)>,
+    ) -> std::result::Result<(), InvokeError> {
+        if self.compared.get().is_none() {
+            return Ok(());
+        }
+        for (name, by) in names {
+            // A written `shared` value is still compared for.
+            let shared = || ctx.registry.resolve_property(self.path, name).is_some_and(|r| r.is_shared());
+            if (shared() || !self.own(ctx, name)) && self.reads_written(ctx, name, by) && !self.differs(ctx, name) {
+                return self.compare(ctx, name, by, false, None, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the store for the copy: until a comparison is kept, and again where the rule of `name` reads by `prop:`
-    /// a name the call wrote. A bound object the call did not write to is compared only once its policy let the
-    /// caller read, and not where nothing above it has a say.
+    /// a name the call wrote; a read of several names reads the row once. A bound object the call did not write to
+    /// is compared only once its policy let the caller read, and not where nothing above it has a say.
     fn compare(
         &self,
         ctx: &ExecCtx,
@@ -2455,9 +2530,7 @@ impl LoadedCopy<'_> {
         admitted: Option<&Principal>,
         row: Option<std::io::Result<crate::store::Attrs>>,
     ) -> std::result::Result<(), InvokeError> {
-        let here = self.written.then(|| ctx.registry.resolve_property(self.path, name)).flatten();
-        let mut rules = [by, here.as_ref()].into_iter().flatten();
-        let again = self.written && rules.any(|r| r.read_prop_names().any(|p| self.wrote_name(p)));
+        let again = self.reads_written(ctx, name, by);
         let shared_copy = self.bound.filter(|_| shared);
         if self.compared.get().is_some() && shared_copy.is_none_or(|d| d.shared_differs.get().is_some()) && !again {
             return Ok(());
@@ -2470,10 +2543,14 @@ impl LoadedCopy<'_> {
         }
         // A read the object refused keeps a difference it finds, never that all is the same.
         let settles = |now: &Compared| admitted.is_some() || !now.all_same();
-        if self.compared.get().is_none() || (again && !self.differs(ctx, name)) {
+        let looked = self.same.is_some_and(std::cell::Cell::get);
+        if !looked && (self.compared.get().is_none() || (again && !self.differs(ctx, name))) {
             let now = ctx.compare_stored(self.path, self.row, row)?;
             if settles(&now) {
                 Compared::keep(self.compared, now);
+            }
+            if let Some(same) = self.same {
+                same.set(true);
             }
         }
         if let Some(d) = shared_copy {
@@ -4790,29 +4867,59 @@ impl HostState {
     }
 
     fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.get_value_in(name, None)
+    }
+
+    /// [`get_value`](Self::get_value), where a read of several names has already asked the object's policy and
+    /// walked its ancestors.
+    fn get_value_in(
+        &mut self,
+        name: String,
+        several: Option<&BoundRead>,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
             return Ok(None);
         }
+        match self.get_from_copy(&name, several)? {
+            Some((found, seen)) => {
+                self.note_seen(&name, seen);
+                Ok(found)
+            }
+            None => self.get_from_store(&name),
+        }
+    }
+
+    /// What the frame's copy answers `get` of `name` with, and the shared value it gave that from, for the caller to
+    /// keep; `None` where it does not stand for the name.
+    fn get_from_copy(
+        &mut self,
+        name: &str,
+        several: Option<&BoundRead>,
+    ) -> std::result::Result<Option<Copied>, InvokeError> {
         // A shared value that is not in the frame's copy is the store's to answer. A write of one loads the record.
         let from_store = self.data.as_ref().is_some_and(|d| {
-            let rule = self.ctx.registry.resolve_property(&d.object_path, &name);
+            let rule = self.ctx.registry.resolve_property(&d.object_path, name);
             rule.is_some_and(|r| r.shared_path().is_some_and(|home| home != d.def_path || !d.shared_loaded))
         });
         if from_store {
-            return self.get_from_store(&name);
+            return Ok(None);
         }
-        let CopiedOf { found, seen, admitted, row } = self.copy_value(&name, true)?;
+        let CopiedOf { found, seen, admitted, row } = match several {
+            None => self.copy_value(name, true)?,
+            Some(read) if read.admitted => self.read_copy(name, Some(&read.inherited), None)?,
+            Some(_) => CopiedOf::default(),
+        };
         let admitted = admitted.then_some(&self.principal);
         let stands = match &self.data {
-            Some(d) => d.copy().answers(&self.ctx, &name, None, seen.is_some(), admitted, row)?,
+            Some(d) => {
+                let mut copy = d.copy();
+                copy.same = several.map(|read| &read.looked);
+                copy.answers(&self.ctx, name, None, seen.is_some(), admitted, row)?
+            }
             None => true,
         };
-        if !stands {
-            return self.get_from_store(&name);
-        }
-        self.note_seen(&name, seen);
-        Ok(found)
+        Ok(stands.then_some((found, seen)))
     }
 
     /// `get` of a name the frame's copy does not answer for: what the call wrote, and what an object nobody has
@@ -4823,26 +4930,14 @@ impl HostState {
         settle_read(&registry, |turn| {
             let Some(d) = self.data.as_ref() else { return Ok(None) };
             let path = d.object_path.clone();
-            let rule = registry.resolve_property(&path, name);
-            let shared = rule.as_ref().is_some_and(|r| r.is_shared());
-            let wrote = d.wrote_as_kept(name, rule.as_ref()) || !shared && d.swapped.contains(name);
-            // A deleted object's own names read as absent; a `shared` one is not the object's.
-            if d.deleted && !shared && !wrote {
-                return Ok(None);
-            }
-            // Until the object is stored, the copy says what an instance name it never had shows.
-            let creating = !wrote && !shared && !d.deleted && d.pending_create && self.ctx.is_absent(&path)?;
-            let (found, seen) = if !wrote && !creating {
-                self.get_at_seen(&path, name, true, turn)?
-            } else {
-                // What shows in place of a value the call removed, or never had, is resolved again.
-                if !shared && !d.instance_attrs.contains_key(name) {
-                    #[cfg(test)]
-                    data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &path, name);
-                    self.forget_inherited();
+            let (found, seen) = match self.answered_from(name, &mut None)? {
+                AnsweredFrom::Nothing => return Ok(None),
+                AnsweredFrom::Store => self.get_at_seen(&path, name, true, turn)?,
+                AnsweredFrom::Copy => {
+                    self.forget_replaced(&[name]);
+                    let CopiedOf { found, seen, .. } = self.copy_value(name, false)?;
+                    (found, seen)
                 }
-                let CopiedOf { found, seen, .. } = self.copy_value(name, false)?;
-                (found, seen)
             };
             turn.check_read(&path, name);
             if !turn.changed() {
@@ -4850,6 +4945,93 @@ impl HostState {
             }
             Ok(found)
         })
+    }
+
+    /// Where `get` of a name the copy does not stand for takes its answer. `absent` keeps the one look at whether
+    /// the object is stored.
+    fn answered_from(&self, name: &str, absent: &mut Option<bool>) -> std::result::Result<AnsweredFrom, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(AnsweredFrom::Nothing) };
+        let rule = self.ctx.registry.resolve_property(&d.object_path, name);
+        let shared = rule.as_ref().is_some_and(|r| r.is_shared());
+        if d.wrote_as_kept(name, rule.as_ref()) || !shared && d.swapped.contains(name) {
+            return Ok(AnsweredFrom::Copy);
+        }
+        // A deleted object's own names read as absent; a `shared` one is not the object's.
+        if d.deleted && !shared {
+            return Ok(AnsweredFrom::Nothing);
+        }
+        // Until the object is stored, the copy says what an instance name it never had shows.
+        let creating = !shared
+            && !d.deleted
+            && d.pending_create
+            && match *absent {
+                Some(absent) => absent,
+                None => *absent.insert(self.ctx.is_absent(&d.object_path)?),
+            };
+        Ok(if creating { AnsweredFrom::Copy } else { AnsweredFrom::Store })
+    }
+
+    /// What shows in place of a value the call removed, or never had, is resolved again.
+    fn forget_replaced(&mut self, names: &[&str]) {
+        let Some(d) = self.data.as_ref() else { return };
+        let replaced = |name: &&&str| {
+            let shared = || self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared());
+            !d.instance_attrs.contains_key(**name) && !shared()
+        };
+        let replaced: Vec<&str> = names.iter().filter(replaced).copied().collect();
+        if replaced.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        for name in &replaced {
+            data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::RemovedName, &d.object_path, name);
+        }
+        self.forget_inherited();
+    }
+
+    /// [`get_from_store`](Self::get_from_store) for several names the copy answers when resolved again, with one
+    /// resolve for them all, as part of the caller's attempt. Returns the values given, and the names that are the
+    /// store's to answer.
+    fn get_again_from_copy<'n>(
+        &mut self,
+        names: &[&'n str],
+        seen: &mut Vec<SharedSeen>,
+    ) -> std::result::Result<GotAgain<'n>, InvokeError> {
+        // Asked in each attempt: a redeclaration can make a name the store's.
+        let mut absent = None;
+        let (mut here, mut stored) = (Vec::new(), Vec::new());
+        for &name in names {
+            match self.answered_from(name, &mut absent)? {
+                AnsweredFrom::Copy => here.push(name),
+                AnsweredFrom::Store => stored.push(name),
+                AnsweredFrom::Nothing => {}
+            }
+        }
+        let mut out = Vec::new();
+        if !here.is_empty() {
+            self.forget_replaced(&here);
+            let mut read = self.resolve_bound(&here)?;
+            for name in here {
+                if self.wall.expired() {
+                    return Err(InvokeError::Timeout);
+                }
+                let copied = match read.admitted {
+                    true => self.read_copy(name, Some(&read.inherited), None)?,
+                    false => CopiedOf::default(),
+                };
+                // Not held twice.
+                read.inherited.remove(name);
+                seen.extend(copied.seen.map(|value| (name.to_string(), value)));
+                out.extend(copied.found.map(|value| (name, value)));
+            }
+        }
+        Ok((out, stored))
+    }
+
+    /// A name that is not the definition's and that the call neither wrote nor deleted with its object.
+    fn unwritten(&self, path: &str, name: &str) -> bool {
+        let shared = || self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        self.data.as_ref().is_some_and(|d| !d.copy().own(&self.ctx, name)) && !shared()
     }
 
     /// Keeps the shared value an answer was given from, for the commit to compare.
@@ -4910,6 +5092,18 @@ impl HostState {
                 }
             }
         }
+        self.read_copy(name, (!unkept.is_empty()).then_some(&unkept), row)
+    }
+
+    /// What the frame's copy gives for `name`, with the shared value read for it, once the object's policy let the
+    /// caller read. `inherited` stands for the frame's kept holder values where given. `row` is passed on unless
+    /// something was read after it.
+    fn read_copy(
+        &mut self,
+        name: &str,
+        inherited: Option<&BTreeMap<String, (String, serde_json::Value)>>,
+        mut row: Option<std::io::Result<crate::store::Attrs>>,
+    ) -> std::result::Result<CopiedOf, InvokeError> {
         let mut seen: Option<Option<serde_json::Value>> = None;
         let mut read = |this: &Self| {
             let d = this.data.as_ref()?;
@@ -4917,7 +5111,7 @@ impl HostState {
                 &d.object_path,
                 &d.instance_attrs,
                 &d.shared_attrs,
-                if unkept.is_empty() { &d.inherited } else { &unkept },
+                inherited.unwrap_or(&d.inherited),
                 &d.def_path,
                 &this.principal,
                 name,
@@ -4937,6 +5131,125 @@ impl HostState {
             found = read(self);
         }
         Ok(CopiedOf { found, seen, admitted: true, row })
+    }
+
+    /// The object's policy decision and the holder values for `names` of the bound object, asked once for them all
+    /// (ADR-0237 D8) and kept for later gets as `get` keeps them.
+    fn resolve_bound(&mut self, names: &[&str]) -> std::result::Result<BoundRead, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(BoundRead::default()) };
+        let unresolved = |name: &&&str| {
+            let name: &str = name;
+            !d.instance_attrs.contains_key(name) && !d.inherited.contains_key(name) && !d.inherit_checked.contains(name)
+        };
+        let rules: Vec<PropertyRule> = names
+            .iter()
+            .filter(|name| !d.instance_attrs.is_empty() && unresolved(name))
+            .filter_map(|name| self.ctx.registry.resolve_property(&d.object_path, name))
+            .filter(PropertyRule::inherits)
+            .collect();
+        let wanted: Vec<&PropertyRule> = rules.iter().collect();
+        let found = self.ctx.bound_read_inherited(
+            &d.object_path,
+            &d.instance_attrs,
+            &self.principal,
+            d.pending_create,
+            &wanted,
+            d.held(),
+            self.wall.deadline,
+        )?;
+        let Some(found) = found else { return Ok(BoundRead::default()) };
+        let kept = names.iter().filter_map(|name| d.inherited.get(*name).map(|v| (name.to_string(), v.clone())));
+        let mut inherited: BTreeMap<_, _> = kept.collect();
+        // A frame on lent authority remembers none (ADR-0112).
+        if let Some(d) = self.data.as_mut().filter(|_| !self.lent) {
+            for rule in &rules {
+                let value = found.get(rule.name());
+                if value.is_none_or(|v| d.keep_inherited(rule.name().to_string(), v.clone()).is_ok()) {
+                    d.inherit_checked.insert(rule.name().to_string());
+                }
+            }
+        }
+        inherited.extend(found);
+        Ok(BoundRead { admitted: true, inherited, ..BoundRead::default() })
+    }
+
+    /// The names of the bound object that `get` answers, each as it does. Their counted values are bounded as they
+    /// are collected, and the shared values they were given from go to `seen`. Returns what was counted, and the
+    /// names that are the store's to answer.
+    fn get_many_bound<'n>(
+        &mut self,
+        path: &str,
+        names: &[&'n str],
+        given: &mut BTreeMap<String, data::Given>,
+        seen: &mut Vec<SharedSeen>,
+    ) -> std::result::Result<(data::Counted, Vec<&'n str>), InvokeError> {
+        let mut counted = data::Counted::default();
+        let (mut again, mut stored) = (Vec::new(), Vec::new());
+        if names.is_empty() {
+            return Ok((counted, stored));
+        }
+        let read = self.resolve_bound(names)?;
+        if let Some(d) = self.data.as_ref() {
+            let mut copy = d.copy();
+            copy.same = Some(&read.looked);
+            copy.compare_ahead(&self.ctx, names.iter().map(|&name| (name, None)))?;
+        }
+        let mut absent = None;
+        for &name in names {
+            if self.wall.expired() {
+                return Err(InvokeError::Timeout);
+            }
+            match self.get_from_copy(name, Some(&read))? {
+                Some((found, from)) => {
+                    seen.extend(from.map(|value| (name.to_string(), value)));
+                    if let Some(value) = found {
+                        self.give_bound(path, name, value, &mut counted, given)?;
+                    }
+                }
+                None => match self.answered_from(name, &mut absent)? {
+                    AnsweredFrom::Copy => again.push(name),
+                    AnsweredFrom::Store => stored.push(name),
+                    AnsweredFrom::Nothing => {}
+                },
+            }
+        }
+        drop(read);
+        if !again.is_empty() {
+            let (found, turned) = self.get_again_from_copy(&again, seen)?;
+            for (name, value) in found {
+                self.give_bound(path, name, value, &mut counted, given)?;
+            }
+            stored.extend(turned);
+        }
+        // Once a name that is not shared is the store's, every unwritten one is, so that they answer from one version.
+        let shared = |name: &str| self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        if stored.iter().any(|name| !shared(name)) {
+            let there: BTreeSet<&str> = stored.iter().copied().collect();
+            for &name in names.iter().filter(|name| !there.contains(*name) && self.unwritten(path, name)) {
+                given.remove(name);
+                stored.push(name);
+            }
+            counted = data::Counted::default();
+            given.values().try_for_each(|g| counted.add(g))?;
+        }
+        Ok((counted, stored))
+    }
+
+    /// Adds the `value` the frame's copy gave for `name`.
+    fn give_bound(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        counted: &mut data::Counted,
+        given: &mut BTreeMap<String, data::Given>,
+    ) -> std::result::Result<(), InvokeError> {
+        let shared = self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+        let stored_here = self.data.as_ref().is_some_and(|d| d.instance_attrs.contains_key(name));
+        let value = data::Given { value, counted: shared || !stored_here };
+        counted.add(&value)?;
+        given.insert(name.to_string(), value);
+        Ok(())
     }
 
     fn set_value(
@@ -5196,51 +5509,280 @@ impl HostState {
         let mut seen = None;
         let mut note = |home: &str, v: Option<&serde_json::Value>| seen = (home == own).then(|| v.cloned());
         let until = self.wall.deadline;
-        let view = |row: crate::store::Attrs| self.judged_view(path, name, row, own_get);
+        // One name has one view.
+        let view = |row: crate::store::Attrs| {
+            let view = self.judged_views(path, &[name], row, own_get)?.pop();
+            Ok(view.map(|(attrs, creating, _)| (attrs, creating)).unwrap_or_default())
+        };
         let found = self.ctx.object_get_at_noted(path, name, &self.principal, held, &mut note, turn, until, view)?;
         Ok((found, seen))
     }
 
-    /// What a value of `path` read from the store is judged by: the stored `row` with this call's own writes of
+    /// What the values of `path` read from the store are judged by: the stored `row` with this call's own writes of
     /// that object on it, where `row` would still accept them, and whether the call is still creating it
-    /// (ADR-0080).
-    fn judged_view(
+    /// (ADR-0080). Each view comes with the `names` it judges.
+    fn judged_views<'n>(
         &self,
         path: &str,
-        name: &str,
+        names: &[&'n str],
         row: crate::store::Attrs,
         own_get: bool,
-    ) -> std::result::Result<(crate::store::Attrs, bool), InvokeError> {
-        let Some(d) = self.data.as_ref() else { return Ok((row, false)) };
+    ) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError> {
+        let all = |view: crate::store::Attrs, creating: bool| Ok(vec![(view, creating, names.to_vec())]);
+        let Some(d) = self.data.as_ref() else { return all(row, false) };
         let own = SharedRecord::of(&d.def_path);
         let (writes, creating, updated, atomic) = if d.object_path == path {
             // A deleted object is judged as the call holds it while the store has what the call copied.
             if d.deleted && Compared::of(&d.stored_instance, &row).all_same() {
-                return Ok((d.instance_attrs.clone(), d.pending_create));
+                return all(d.instance_attrs.clone(), d.pending_create);
             }
             let creating = d.pending_create && row.is_empty();
             // `get-at` of the bound path reads the stored object, once there is one (ADR-0080).
             if d.deleted || !(own_get || creating) {
-                return Ok((row, false));
+                return all(row, false);
             }
             (OwnWrites::bound(d, &own), creating, d.updated.contains(path), self.atomic())
         } else if let Some(buf) = d.foreign.get(path) {
             let writes = OwnWrites { path, wrote: &buf.wrote, values: &buf.attrs, shared: None };
             (writes, buf.pending_create && row.is_empty(), d.updated.contains(path), true)
         } else {
-            return Ok((row, false));
+            return all(row, false);
         };
         if writes.wrote.is_empty() {
-            return Ok((row, creating));
+            return all(row, creating);
         }
-        let rule = self.ctx.registry.resolve_property(path, name);
-        let rules: Vec<&PropertyRule> = rule.iter().collect();
         // Nothing to judge a creator by but what the call wrote.
-        if !creating && !reads_by_written(&rules, &row, writes.wrote) {
-            return Ok((row, false));
+        let (written, mut plain): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(|name| {
+            let rule = self.ctx.registry.resolve_property(path, name);
+            let rules: Vec<&PropertyRule> = rule.iter().collect();
+            creating || reads_by_written(&rules, &row, writes.wrote)
+        });
+        let mut views = Vec::new();
+        if !written.is_empty() {
+            match accepted_view(&self.ctx, &self.principal, &writes, updated, &row, atomic)? {
+                Some(view) => views.push((view, creating, written)),
+                None => plain.extend(written),
+            }
         }
-        let view = accepted_view(&self.ctx, &self.principal, &writes, updated, &row, atomic)?;
-        Ok((view.unwrap_or(row), creating))
+        if !plain.is_empty() {
+            views.push((row, creating, plain));
+        }
+        Ok(views)
+    }
+
+    /// `get-many-at` (ADR-0237): each of `names` that `get-at` of `path` would give a value for, with it, in byte
+    /// order.
+    fn get_many_at_values(
+        &mut self,
+        path: String,
+        names: Vec<String>,
+    ) -> std::result::Result<Vec<(String, serde_json::Value)>, InvokeError> {
+        if !self.effective.data {
+            return Ok(Vec::new());
+        }
+        // Counted as given (ADR-0237 D5).
+        if names.len() > MAX_GET_MANY_NAMES {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: format!("get-many-at takes at most {MAX_GET_MANY_NAMES} names"),
+            });
+        }
+        // Byte order, each name once.
+        let names: BTreeSet<String> = names.into_iter().filter(|name| !is_reserved_property(name)).collect();
+        if names.is_empty() || !is_addressable_object_path(&path) || self.path_closed(&path) {
+            return Ok(Vec::new());
+        }
+        let registry = self.ctx.registry.clone();
+        // One turn for what the copy answers and what the store does, so a redeclaration between them repeats both.
+        let (given, seen) = settle_read(&registry, |turn| {
+            let read = self.get_many_once(&path, &names, turn);
+            names.iter().for_each(|name| turn.check_read(&path, name));
+            read
+        })?;
+        for (name, value) in seen {
+            self.note_seen(&name, Some(value));
+        }
+        data::check_counted(given.values())?;
+        Ok(given.into_iter().map(|(name, g)| (name, g.value)).collect())
+    }
+
+    /// One attempt of [`get_many_at_values`](Self::get_many_at_values). The shared values it was given from are
+    /// handed back, to keep only if it is the attempt that counts.
+    fn get_many_once(
+        &mut self,
+        path: &str,
+        names: &BTreeSet<String>,
+        turn: &Turn<'_>,
+    ) -> std::result::Result<(BTreeMap<String, data::Given>, Vec<SharedSeen>), InvokeError> {
+        let mut given = BTreeMap::new();
+        let mut seen = Vec::new();
+        let mut stored: Vec<&str> = Vec::new();
+        // The stored names that are read as `get` reads them, and what the copy's values already count.
+        let (mut as_get, mut counted) = (Vec::new(), data::Counted::default());
+        if self.data.as_ref().is_some_and(|d| d.object_path == path) {
+            let mut absent = None;
+            let mut buffered = Vec::new();
+            for name in names {
+                match self.bound_get_answers(path, name, &mut absent)? {
+                    true => buffered.push(name.as_str()),
+                    false => stored.push(name),
+                }
+            }
+            (counted, as_get) = self.get_many_bound(path, &buffered, &mut given, &mut seen)?;
+            stored.extend(&as_get);
+        } else {
+            stored = names.iter().map(String::as_str).collect();
+        }
+        #[cfg(test)]
+        data::inherit_test_hooks::reached(data::inherit_test_hooks::Point::BeforeStoreRead, path, "");
+        if !stored.is_empty() {
+            let (found, from_store) = self.get_many_seen(path, &stored, &as_get, &counted, turn)?;
+            seen.extend(from_store);
+            given.extend(found);
+        }
+        Ok((given, seen))
+    }
+
+    /// [`get_at_seen`](Self::get_at_seen) for several names, as one attempt under the caller's `turn`. `as_get` are
+    /// those of `names` that `get` reads from the store, and `counted` what the call already counts.
+    fn get_many_seen(
+        &self,
+        path: &str,
+        names: &[&str],
+        as_get: &[&str],
+        counted: &data::Counted,
+        turn: &Turn<'_>,
+    ) -> std::result::Result<ManySeen, InvokeError> {
+        let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
+        let own = self.data.as_ref().map_or("", |d| d.def_path.as_str());
+        let until = self.wall.deadline;
+        let mut given = Vec::new();
+        let mut counted = *counted;
+        let mut stored = names.to_vec();
+        // As in `get_at_seen`: an instance name of a buffered path reads through the buffer.
+        if let Some(buf) = held.foreign.get(path) {
+            let shared = |name: &&str| self.ctx.registry.resolve_property(path, name).is_some_and(|r| r.is_shared());
+            let (from_store, mut buffered): (Vec<&str>, Vec<&str>) = names.iter().copied().partition(shared);
+            stored = from_store;
+            if !buffered.is_empty() {
+                let pending = buf.pending_create;
+                let rules = self.ctx.rules_of(path, &buffered);
+                let judge = |names: &[&str]| {
+                    self.ctx.object_get_many_in(
+                        path,
+                        names,
+                        &rules,
+                        &self.principal,
+                        &buf.attrs,
+                        pending,
+                        held,
+                        data::Shared::Records(&[], counted),
+                        &mut |_, _, _| (),
+                        until,
+                    )
+                };
+                let mut found = judge(&buffered);
+                buffered.iter().for_each(|name| turn.check_read(path, name));
+                let (mut answering, mut gate, mut absent) = (Vec::new(), None, None);
+                // Whether an unwritten name is the store's, which makes them all its own.
+                let mut split = false;
+                let looked = std::cell::Cell::new(false);
+                let mut copy = buf.copy(path);
+                copy.same = Some(&looked);
+                copy.compare_ahead(&self.ctx, buffered.iter().map(|&name| (name, None)))?;
+                for (place, name) in buffered.iter().enumerate() {
+                    if self.wall.expired() {
+                        return Err(InvokeError::Timeout);
+                    }
+                    // A written name answers from the buffer whatever is stored, so nothing is asked for it.
+                    let mut admitted = !buf.wrote.contains(*name) && buf.compared.get().is_none();
+                    if admitted && !found.as_ref().is_ok_and(|f| f.get(place).is_some_and(Option::is_some)) {
+                        admitted = match gate {
+                            Some(gate) => gate,
+                            None => {
+                                let judged = data::as_created(&buf.attrs, pending.then(|| self.principal.label()));
+                                *gate.insert(self.ctx.object_read_allowed_checked(path, &judged, &self.principal)?)
+                            }
+                        };
+                    }
+                    let admitted = admitted.then_some(&self.principal);
+                    // Judged first, then asked. A held creation with nothing stored there answers all the same.
+                    let mut answers = copy.answers(&self.ctx, name, None, false, admitted, None)?;
+                    if !answers && pending {
+                        answers = match absent {
+                            Some(absent) => absent,
+                            None => *absent.insert(self.ctx.is_absent(path)?),
+                        };
+                    }
+                    if answers {
+                        answering.push(place);
+                    } else {
+                        split |= !copy.own(&self.ctx, name);
+                        stored.push(name);
+                    }
+                }
+                if split {
+                    answering.retain(|&place| {
+                        let name = buffered[place];
+                        let written = copy.own(&self.ctx, name);
+                        if !written {
+                            stored.push(name);
+                        }
+                        written
+                    });
+                }
+                // What did not fit may be of a name that is the store's now, so those that stay are judged alone.
+                if found.is_err() && !answering.is_empty() && answering.len() < buffered.len() {
+                    buffered = answering.iter().map(|&place| buffered[place]).collect();
+                    answering = (0..buffered.len()).collect();
+                    found = judge(&buffered);
+                }
+                if !answering.is_empty() {
+                    let mut found = found?;
+                    for place in answering {
+                        if let (Some(name), Some(value)) =
+                            (buffered.get(place), found.get_mut(place).and_then(Option::take))
+                        {
+                            counted.add(&value)?;
+                            given.push((name.to_string(), value));
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen = Vec::new();
+        if !stored.is_empty() {
+            let mut note = |name: &str, home: &str, value: Option<&serde_json::Value>| {
+                if home == own {
+                    seen.push((name.to_string(), value.cloned()));
+                }
+            };
+            let as_get: BTreeSet<&str> = as_get.iter().copied().collect();
+            let views = |row: crate::store::Attrs| {
+                let (got, plain): (Vec<&str>, Vec<&str>) = stored.iter().partition(|name| as_get.contains(*name));
+                if got.is_empty() {
+                    return self.judged_views(path, &plain, row, false);
+                }
+                let mut views = self.judged_views(path, &got, row.clone(), true)?;
+                if !plain.is_empty() {
+                    views.extend(self.judged_views(path, &plain, row, false)?);
+                }
+                Ok(views)
+            };
+            let found = self.ctx.object_get_many_noted(
+                path,
+                &stored,
+                &self.principal,
+                held,
+                &mut note,
+                turn,
+                until,
+                counted,
+                views,
+            )?;
+            given.extend(found.into_iter().map(|(name, value)| (name.to_string(), value)));
+        }
+        Ok((given, seen))
     }
 
     /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
@@ -5254,16 +5796,35 @@ impl HostState {
         path: &str,
         name: String,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        let Some(d) = self.data.as_ref() else { return Ok(None) };
-        let rule = self.ctx.registry.resolve_property(path, &name);
-        if d.wrote_as_kept(&name, rule.as_ref()) {
-            return self.get_value(name);
+        if self.data.is_none() {
+            return Ok(None);
         }
-        let shared = rule.is_some_and(|r| r.is_shared());
-        if !shared && d.pending_create && self.ctx.is_absent(path)? {
+        if self.bound_get_answers(path, &name, &mut None)? {
             return self.get_value(name);
         }
         self.get_at_noted(path, &name)
+    }
+
+    /// Whether `get-at` of the bound path answers `name` as `get` does, not from a fresh store read. `absent` keeps
+    /// the one look at whether the object is stored.
+    fn bound_get_answers(
+        &self,
+        path: &str,
+        name: &str,
+        absent: &mut Option<bool>,
+    ) -> std::result::Result<bool, InvokeError> {
+        let Some(d) = self.data.as_ref() else { return Ok(false) };
+        let rule = self.ctx.registry.resolve_property(path, name);
+        if d.wrote_as_kept(name, rule.as_ref()) {
+            return Ok(true);
+        }
+        if rule.is_some_and(|r| r.is_shared()) || !d.pending_create {
+            return Ok(false);
+        }
+        Ok(match *absent {
+            Some(absent) => absent,
+            None => *absent.insert(self.ctx.is_absent(path)?),
+        })
     }
 
     /// Drop everything resolved for inherited members: a write this frame made to another object may have
@@ -5360,15 +5921,14 @@ impl HostState {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
     ) -> std::result::Result<(), InvocationError> {
-        self.swap_at(path, name, value, expected, Swap::Set)
+        self.swap_at(path, name, expected, Swap::Set { value })
     }
 
-    /// `set-at-if` and `update-at-if`: one compare-and-swap, committed at the call.
+    /// `set-at-if`, `update-at-if` and `remove-at-if`: one compare-and-swap, committed at the call.
     fn swap_at(
         &mut self,
         path: String,
         name: String,
-        value: serde_json::Value,
         expected: Option<serde_json::Value>,
         swap: Swap,
     ) -> std::result::Result<(), InvocationError> {
@@ -5383,11 +5943,11 @@ impl HostState {
         if self.kind == VerbKind::Function {
             return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
         }
-        refuse_unstorable(Some(&path), &name, &[&value])?;
+        refuse_unstorable(Some(&path), &name, swap.value().as_slice())?;
         if let Some(e) = &expected {
             refuse_unstorable(None, "", &[e])?;
         }
-        if let Swap::Update { compare: Some(c) } = &swap {
+        if let Swap::Update { compare: Some(c), .. } | Swap::Remove { compare: Some(c) } = &swap {
             refuse_unstorable(None, c, &[])?;
         }
         self.refuse_past_wall()?;
@@ -5418,7 +5978,7 @@ impl HostState {
                 ),
             ));
         }
-        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
+        // ADR-0061: at every OTHER level a swap ALWAYS commits synchronously,
         // even for the verb's OWN bound object — a CAS against committed state is
         // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
         // buffered-`set` reroute: the compare + write happen as one atomic step
@@ -5428,37 +5988,52 @@ impl HostState {
         self.target_refusal(&path)?;
         if self.path_closed(&path) {
             return Err(match swap {
-                Swap::Set => write_after_delete_refusal(),
-                Swap::Update { .. } => removal_after_delete_refusal(),
+                Swap::Set { .. } => write_after_delete_refusal(),
+                Swap::Update { .. } | Swap::Remove { .. } => removal_after_delete_refusal(),
             });
         }
         // The bound object's swap is judged by its load too; another object is loaded now.
         let since = self.data.as_ref().filter(|d| d.object_path == path).map(|d| &d.trail);
         let swapped = match &swap {
-            Swap::Set => {
+            Swap::Set { value } => {
                 let pending = self.call_stack.pending_creations(&self.ctx, &self.principal, self.data.as_ref(), &path);
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let ctx = &self.ctx;
-                ctx.object_set_at_if_since(&path, &name, value.clone(), expected, &self.principal, pending, since)
+                let (ctx, value) = (&self.ctx, value.clone());
+                ctx.object_set_at_if_since(&path, &name, value, expected, &self.principal, pending, since)
             }
-            Swap::Update { compare } => {
+            Swap::Update { value, compare } => {
                 let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
-                let compare = compare.as_deref();
-                self.ctx.object_update_at_if(&path, &name, value.clone(), expected, compare, &self.principal, since)
+                let (compare, value) = (compare.as_deref(), value.clone());
+                self.ctx.object_update_at_if(&path, &name, value, expected, compare, &self.principal, since)
+            }
+            Swap::Remove { compare } => {
+                let _held = self.call_stack.hold_pending(&self.ctx, &self.principal, self.data.as_ref());
+                self.ctx.object_remove_at_if(&path, &name, expected, compare.as_deref(), &self.principal)
             }
         };
         let row = swapped.map_err(|e| self.write_error(e))?;
+        // A removal that found `name` unset stored nothing, so the frame's view and held writes stay (ADR-0127 D9).
+        if matches!(swap, Swap::Remove { .. }) && row.is_none() {
+            return Ok(());
+        }
+        let value = swap.into_value();
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
             Some(d) => {
                 d.wrote_instance.remove(&name);
                 d.swapped.insert(name.clone());
-                match row.filter(|_| d.pending_create) {
-                    Some(row) => d.adopt_created(row),
-                    None => {
+                match (row.filter(|_| d.pending_create), value) {
+                    (Some(row), _) => d.adopt_created(row),
+                    (None, Some(value)) => {
                         d.stored_instance.insert(name.clone(), value.clone());
                         d.instance_attrs.insert(name, value);
+                    }
+                    (None, None) => {
+                        d.stored_instance.remove(&name);
+                        d.instance_attrs.remove(&name);
+                        // The removal may have exposed a farther holder's value, or the default.
+                        d.forget_inherited();
                     }
                 }
             }
@@ -5938,11 +6513,18 @@ impl PropWrite {
     }
 }
 
-/// Which compare-and-swap a verb called.
+/// Which compare-and-swap a verb called, with the value it stores.
 enum Swap {
-    Set,
+    Set {
+        value: serde_json::Value,
+    },
     /// `update-at-if`: never creates, and may compare another property.
     Update {
+        value: serde_json::Value,
+        compare: Option<String>,
+    },
+    /// `remove-at-if`: as `update-at-if`, with a removal in place of the write.
+    Remove {
         compare: Option<String>,
     },
 }
@@ -5950,8 +6532,24 @@ enum Swap {
 impl Swap {
     fn name(&self) -> &'static str {
         match self {
-            Swap::Set => "set-at-if",
+            Swap::Set { .. } => "set-at-if",
             Swap::Update { .. } => "update-at-if",
+            Swap::Remove { .. } => "remove-at-if",
+        }
+    }
+
+    /// The value the swap stores, `None` for a removal.
+    fn value(&self) -> Option<&serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
+        }
+    }
+
+    fn into_value(self) -> Option<serde_json::Value> {
+        match self {
+            Swap::Set { value } | Swap::Update { value, .. } => Some(value),
+            Swap::Remove { .. } => None,
         }
     }
 }
@@ -6329,6 +6927,13 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(v.map(|v| value_out(&v)))
     }
 
+    fn get_many_at(&mut self, path: String, names: Vec<String>) -> wasmtime::Result<Vec<(String, PropertyValue)>> {
+        let given = self
+            .get_many_at_values(strip_leading_slash(path), names)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(given.into_iter().map(|(name, value)| (name, value_out(&value))).collect())
+    }
+
     fn set_at(
         &mut self,
         path: String,
@@ -6389,7 +6994,7 @@ impl rest_act::plugin::object::Host for HostState {
         let r = (|| {
             let value = value_in(value).map_err(invoke_error_to_ie)?;
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-            self.swap_at(path, name, value, expected, Swap::Update { compare })
+            self.swap_at(path, name, expected, Swap::Update { value, compare })
         })();
         trap_on_probe_timeout(r)
     }
@@ -6555,6 +7160,22 @@ impl rest_act::plugin::object::Host for HostState {
             self.forget_inherited();
             Ok(())
         })())
+    }
+
+    fn remove_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        expected: Option<PropertyValue>,
+        compare: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let path = strip_leading_slash(path);
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = (|| {
+            let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+            self.swap_at(path, name, expected, Swap::Remove { compare })
+        })();
+        trap_on_probe_timeout(r)
     }
 
     fn shape(&mut self) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
@@ -6793,6 +7414,28 @@ impl rest_act::plugin::event::Host for HostState {
         name: String,
         data: String,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, false)
+    }
+
+    fn publish_ephemeral(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.publish_event(topic, name, data, true)
+    }
+}
+
+impl HostState {
+    /// Both event publishes: the same checks, in one order, with the same codes (ADR-0233 D1).
+    fn publish_event(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+        ephemeral: bool,
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
@@ -6846,13 +7489,19 @@ impl rest_act::plugin::event::Host for HostState {
                 None
             };
             let publisher = crate::events::verb_publisher(&self.route_pattern);
+            let cap = if ephemeral {
+                crate::events::max_ephemeral_data_bytes()
+            } else {
+                crate::events::max_event_data_bytes()
+            };
             // The payload plus the stamp it will carry is already a floor on the stored size, so an
             // oversized payload is refused before it is parsed or copied.
-            crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
+            crate::events::check_event_data_floor(data.len(), &publisher, cap)
+                .map_err(|m| ie("payload-too-large", m))?;
             let data =
                 crate::events::stamp_publisher(&data, &publisher).map_err(|m| ie("invalid-input", m.to_string()))?;
-            // The cap counts the data as stored, `$publisher` included.
-            crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
+            // The cap counts the data as sent, `$publisher` included.
+            crate::events::check_event_data_len(&data, cap).map_err(|m| ie("payload-too-large", m))?;
             // What one invocation publishes in total is bounded too.
             crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
             // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
@@ -6863,13 +7512,17 @@ impl rest_act::plugin::event::Host for HostState {
             if !self.ctx.events_enabled {
                 return Ok(());
             }
-            // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
-            if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-                h.buffer_event(topic, name, data, second_look);
+            // Where the writes wait for the commit the event does too, so what drops them drops it (ADR-0046,
+            // ADR-0161 D10).
+            if self.atomic() {
+                self.held.events.push(frame::HeldEvent { topic, name, data, second_look, ephemeral });
                 return Ok(());
             }
             match second_look {
-                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, who),
+                Some(who) => self.ctx.event_bus.publish_held(&topic, &name, &data, ephemeral, who),
+                None if ephemeral => {
+                    self.ctx.event_bus.publish_ephemeral(&topic, &name, &data, None);
+                }
                 None => {
                     self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
                 }
@@ -8904,20 +9557,7 @@ fn invoke_core_resolved(
                 call_stack.lock_safe().pop();
                 return Err(InvokeError::BudgetExhausted);
             }
-            // An HTTP frame that can publish dates itself before it reads anything (ADR-0161 D10): the dispatch value is
-            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
-            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
-            if http_frame.is_http()
-                && effective.event
-                && dv.kind != VerbKind::Function
-                && ctx.events_enabled
-                && !ctx.event_bus.is_capturing()
-            {
-                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
-                    deletion: ctx.event_bus.deletion_mark(),
-                    s0: ctx.event_bus.dispatch_mark(),
-                });
-            }
+            let held = ctx.hold_events(frame_atomic(ctx, Some(&http_frame)), effective.event, dv.kind);
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -8980,6 +9620,7 @@ fn invoke_core_resolved(
                     owner_written: dv.code_writer == crate::registry::CodeWriter::OwnerFull || dv.anonymous_code,
                     built: None,
                 },
+                held,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -9098,12 +9739,9 @@ fn invoke_core_resolved(
                 if let Some(d) = store.data().data.as_ref() {
                     call_stack.end_frame(&d.blob_holds);
                 }
-                // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
+                // What the frame held goes out after its commit, and only a successful one (ADR-0046, ADR-0161 D10).
                 if r.is_ok() && !discarded {
-                    if let Some(h) = store.data_mut().http.as_mut() {
-                        let (events, marks) = (h.take_events(), h.marks());
-                        ctx.publish_frame_events(events, marks);
-                    }
+                    ctx.publish_held_events(std::mem::take(&mut store.data_mut().held));
                 }
                 // The one channel the edge reads for a response content type (D8).
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
@@ -9568,6 +10206,7 @@ fn invoke_native(
         return Err(InvokeError::BudgetExhausted);
     }
     call_stack.lock_safe().push(route.to_string());
+    let held = ctx.hold_events(frame_atomic(ctx, None), effective.event, dv.kind);
     let data = if effective.data {
         match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
@@ -9630,6 +10269,7 @@ fn invoke_native(
         http: None,
         property_refusal: None,
         publisher: Default::default(),
+        held,
     };
     let mut state = state;
     state.wall.arm(deadline, ctx.tick_ms);
@@ -9757,6 +10397,9 @@ fn invoke_native(
     if let Some(d) = nctx.committed_data() {
         call_stack.end_frame(&d.blob_holds);
     }
+    if result.is_ok() && store_fault.is_none() {
+        ctx.publish_held_events(nctx.take_held());
+    }
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
@@ -9815,16 +10458,34 @@ impl ExecCtx {
             .collect()
     }
 
-    /// Publish what an HTTP frame buffered, in call order, after its commit (ADR-0161 D10). Each topic gets
+    /// What a frame starts with to hold its events. One that commits its write set together and can publish dates
+    /// itself before it reads anything (ADR-0161 D10): the dispatch value is reserved so no event ever takes it, and
+    /// the deletion mark bounds the topics deleted meanwhile. A capturing bus (an isolation worker) leaves the
+    /// verdicts to the parent, which dated the run, and notes where the frame's own deletes will start.
+    fn hold_events(&self, atomic: bool, may_publish: bool, kind: VerbKind) -> frame::HeldEvents {
+        let dated = atomic
+            && may_publish
+            && kind != VerbKind::Function
+            && self.events_enabled
+            && !self.event_bus.is_capturing();
+        let marks = dated.then(|| frame::FrameMarks {
+            deletion: self.event_bus.deletion_mark(),
+            s0: self.event_bus.dispatch_mark(),
+        });
+        frame::HeldEvents { events: Vec::new(), marks, captured: self.event_bus.captured_len() }
+    }
+
+    /// Publish what a frame held, in call order, after its commit (ADR-0046, ADR-0161 D10). Each topic gets
     /// ADR-0158's late verdict against the marks the frame took at its start: a deleted topic's events are
     /// dropped, a topic whose authorization changed since is dropped with one sequence-0 `gap`, and the rest
-    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) publishes as is.
-    fn publish_frame_events(
-        &self,
-        events: Vec<crate::http_verb::frame::BufferedEvent>,
-        marks: Option<crate::http_verb::frame::FrameMarks>,
-    ) {
+    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) drops only the events of
+    /// a topic deleted since it started, as the verdict above does.
+    fn publish_held_events(&self, held: frame::HeldEvents) {
         use crate::replay_floor::LateVerdict;
+        let frame::HeldEvents { events, marks, captured } = held;
+        if events.is_empty() {
+            return;
+        }
         // An event held for an object that was not stored is judged again on what is stored now (ADR-0223 D9).
         let events: Vec<_> = events
             .into_iter()
@@ -9832,8 +10493,13 @@ impl ExecCtx {
             .collect();
         let bus = &self.event_bus;
         let Some(marks) = marks else {
-            for e in &events {
-                bus.publish_by_verb(&e.topic, &e.name, &e.data);
+            let deleted = bus.captured_deletes(captured);
+            for e in events.iter().filter(|e| !deleted.contains(&e.topic)) {
+                if e.ephemeral {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, None);
+                } else {
+                    bus.publish_by_verb(&e.topic, &e.name, &e.data);
+                }
             }
             return;
         };
@@ -9844,14 +10510,18 @@ impl ExecCtx {
         let mut gapped: HashSet<&str> = HashSet::new();
         for e in &events {
             match verdicts.get(&e.topic) {
+                // The deletion check is decided again where the event takes its seq.
+                Some(LateVerdict::Deliver) if e.ephemeral => {
+                    bus.publish_ephemeral(&e.topic, &e.name, &e.data, Some(marks.deletion));
+                }
                 Some(LateVerdict::Deliver) => {
-                    // The deletion check is decided again where the event takes its seq.
                     bus.publish_unless_deleted_since(&e.topic, &e.name, &e.data, marks.deletion);
                 }
                 Some(LateVerdict::Deleted) => {}
                 // Every topic has a verdict; a missing one withholds rather than delivers.
                 Some(LateVerdict::Withheld) | None => {
-                    if gapped.insert(e.topic.as_str()) {
+                    // A withheld ephemeral event causes no gap (ADR-0233 D6).
+                    if !e.ephemeral && gapped.insert(e.topic.as_str()) {
                         bus.signal_topic_gap(&e.topic);
                     }
                 }
@@ -11555,6 +12225,7 @@ mod llm_call_site_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -11865,6 +12536,7 @@ mod script_blob_read_tests {
             http: None,
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -12241,6 +12913,9 @@ pub(crate) mod http_commit_tests;
 
 #[cfg(test)]
 mod read_your_writes_tests;
+
+#[cfg(test)]
+mod get_many_at_tests;
 
 #[cfg(test)]
 mod http_probe;

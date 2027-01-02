@@ -23,7 +23,8 @@
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
 //!   * `compose_limited(verb, input="", fuel=None, wall_ms=None)` → compose.invoke-limited
-//!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
+//!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant);
+//!     `publish_ephemeral(…)` → event.publish-ephemeral (ADR-0233)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
@@ -32,6 +33,7 @@
 //!     `obj.update_at_if(path, name, value, expected=None, compare=None)` → the same writes,
 //!     never creating the object;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
+//!     `obj.remove_at_if(path, name, expected=None, compare=None)` → `remove_at` that compares first;
 //!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
 //!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
@@ -39,7 +41,8 @@
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
 //!     back as `cursor=`);
 //!     `obj.query_select(prefix, properties, order_by=None, ...)` → the same page with only the
-//!     named properties of each row.
+//!     named properties of each row;
+//!     `obj.get_many_at(path, names)` → a dict of the properties `get_at` would give a value for.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
@@ -862,11 +865,39 @@ const PROPERTY_NAMES_READ_MAX: usize = 1025;
 /// `query_select`'s `properties`: a list or tuple of str, which may be empty.
 fn property_names(v: ObjectRef<'_>) -> Result<Vec<String>, String> {
     let bad = || "`properties` must be a list or tuple of str".to_string();
+    str_list(v, PROPERTY_NAMES_READ_MAX).ok_or_else(bad)
+}
+
+/// A list or tuple of str, of which at most `max` are read.
+fn str_list(v: ObjectRef<'_>, max: usize) -> Option<Vec<String>> {
     if !matches!(unstable::node(v), MontyNode::List(_) | MontyNode::Tuple(_)) {
-        return Err(bad());
+        return None;
     }
-    let items = v.items().ok_or_else(bad)?;
-    items.into_iter().take(PROPERTY_NAMES_READ_MAX).map(|i| i.as_str().map(str::to_string).ok_or_else(bad)).collect()
+    v.items()?.into_iter().take(max).map(|i| i.as_str().map(str::to_string)).collect()
+}
+
+/// One past the host's limit on `get_many_at`'s names, as `PROPERTY_NAMES_READ_MAX` is for `query_select`.
+const GET_MANY_NAMES_READ_MAX: usize = 2049;
+
+/// `obj.get_many_at(path, names)`: a dict with one key for each pair the host answers, in its order.
+fn get_many_at_call(args: &CallArgs) -> ExtFunctionResult {
+    let read = || -> Result<_, String> {
+        check_names("get_many_at", args, &["path", "names"])?;
+        let path = required_str(args, 0, "path")?;
+        let names = arg_or_kw(args, 1, "names")?.ok_or("`names` is required")?;
+        let names = str_list(names, GET_MANY_NAMES_READ_MAX).ok_or("`names` must be a list or tuple of str")?;
+        Ok((path, names))
+    };
+    match read() {
+        Ok((path, names)) => conv_result(
+            object::get_many_at(&path, &names)
+                .into_iter()
+                .map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o)))
+                .collect::<Result<Vec<_>, _>>()
+                .map(MontyObject::dict),
+        ),
+        Err(m) => invalid_input(m),
+    }
 }
 
 /// `query`'s arguments with `prefix` and `properties` required. A `prefix` of `None` is the whole store, as in `query`.
@@ -927,6 +958,12 @@ fn compose_limited_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
+/// A string parameter that must be given and may not be None.
+fn required_str(args: &CallArgs, index: usize, name: &str) -> Result<String, String> {
+    let v = raw_arg(args, index, name)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{name}` is required"))?;
+    v.as_str().map(str::to_string).ok_or_else(|| format!("`{name}` must be a string"))
+}
+
 /// The arguments of `obj.set`, `set_at`, `set_at_if`, `update_at` and `update_at_if`, each given
 /// positionally or by keyword. The string parameters are strict; `value` is any non-None Python
 /// value; `expected` None or left out means the property is absent. A bad one is `invalid-input`
@@ -941,8 +978,7 @@ fn write_args(
     let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
     let mut strs = Vec::with_capacity(n_str);
     for (i, n) in names.iter().enumerate().take(n_str) {
-        let v = get(i)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{n}` is required"))?;
-        strs.push(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?);
+        strs.push(required_str(args, i, n)?);
     }
     let value = monty_to_pv(get(n_str)?.ok_or("`value` is required")?)?;
     let expected = match names.get(n_str + 1) {
@@ -952,9 +988,9 @@ fn write_args(
     Ok((strs, value, expected))
 }
 
-/// `update_at_if`'s `compare`: a str, or None or left out for `name` itself.
-fn compare_arg(args: &CallArgs) -> Result<Option<String>, String> {
-    let v = arg_or_kw(args, 4, "compare")?;
+/// The `compare` of `update_at_if` and `remove_at_if`: a str, or None or left out for `name` itself.
+fn compare_arg(args: &CallArgs, index: usize) -> Result<Option<String>, String> {
+    let v = arg_or_kw(args, index, "compare")?;
     v.map(|v| v.as_str().map(str::to_string).ok_or_else(|| "`compare` must be a string".to_string())).transpose()
 }
 
@@ -966,7 +1002,7 @@ fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
         _ => &["path", "name", "value", "expected", "compare"],
     };
     // `compare` is refused above for every method that does not name it.
-    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args)?))) {
+    match write_args(method, args, names).and_then(|w| Ok((w, compare_arg(args, 4)?))) {
         Ok(((s, v, e), compare)) => unit_result(match method {
             "set" => object::set(&s[0], &v),
             "set_at" => object::set_at(&s[0], &s[1], &v),
@@ -974,6 +1010,23 @@ fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
             "update_at" => object::update_at(&s[0], &s[1], &v),
             _ => object::update_at_if(&s[0], &s[1], &v, e.as_ref(), compare.as_deref()),
         }),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// `obj.remove_at_if(path, name, expected=None, compare=None)`: the arguments of `update_at_if` without a value.
+fn remove_at_if_call(args: &CallArgs) -> ExtFunctionResult {
+    let read = || -> Result<_, String> {
+        check_names("remove_at_if", args, &["path", "name", "expected", "compare"])?;
+        let path = required_str(args, 0, "path")?;
+        let name = required_str(args, 1, "name")?;
+        let expected = raw_arg(args, 2, "expected")?.filter(|v| !is_none(*v)).map(monty_to_pv).transpose()?;
+        Ok((path, name, expected, compare_arg(args, 3)?))
+    };
+    match read() {
+        Ok((path, name, expected, compare)) => {
+            unit_result(object::remove_at_if(&path, &name, expected.as_ref(), compare.as_deref()))
+        }
         Err(m) => invalid_input(m),
     }
 }
@@ -1070,7 +1123,7 @@ fn ret(v: MontyObject) -> ExtFunctionResult {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish"];
+const EXTERNALS: &[&str] = &["log", "api_root", "compose", "compose_limited", "publish", "publish_ephemeral"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
 /// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
@@ -1099,6 +1152,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
             unit_result(event::publish(&t, &n, &d))
         }),
+        // publish_ephemeral(topic, name, data?) → event.publish-ephemeral (feature ephemeral-events).
+        "publish_ephemeral" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
+            unit_result(event::publish_ephemeral(&t, &n, &d))
+        }),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
         "get" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["name"], |[n]| conv_result(opt_pv_to_obj(object::get(&n))))
@@ -1106,6 +1163,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| {
             conv_result(opt_pv_to_obj(object::get_at(&p, &n)))
         }),
+        // obj.get_many_at(...): several properties of one object in one call (feature object-get-many).
+        "get_many_at" if on(OBJ_INSTANCE) => get_many_at_call(args),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p)))
@@ -1116,6 +1175,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "remove_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
         }
+        // obj.remove_at_if(...): remove_at with the comparison of update_at_if (feature object-remove-if).
+        "remove_at_if" if on(OBJ_INSTANCE) => remove_at_if_call(args),
         // obj.delete() / obj.delete_at(path): delete the object (feature object-delete); obj.remove_bytes() /
         // obj.remove_bytes_at(path): remove its binary value only.
         "delete" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| unit_result(object::delete())),
@@ -1774,7 +1835,7 @@ mod tests {
         // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         let mut externals = EXTERNALS.to_vec();
         externals.sort_unstable();
-        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish"]);
+        assert_eq!(externals, ["api_root", "compose", "compose_limited", "log", "publish", "publish_ephemeral"]);
         // restact#558: `llm` resolves as a global, like `obj` and `caller`.
         assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
@@ -1948,6 +2009,7 @@ mod tests {
             "compose",
             "compose_limited",
             "publish",
+            "publish_ephemeral",
             "log",
             "api_root",
             "obj",
@@ -2038,6 +2100,7 @@ mod tests {
             "get_at",
             "get_bytes",
             "get_bytes_at",
+            "get_many_at",
             "groups",
             "header",
             "invoker",
@@ -2050,6 +2113,7 @@ mod tests {
             "query_select",
             "remove",
             "remove_at",
+            "remove_at_if",
             "remove_bytes",
             "remove_bytes_at",
             "roles",
@@ -2101,6 +2165,7 @@ mod tests {
             ("get_at", "on(OBJ_INSTANCE)"),
             ("get_bytes", "on(OBJ_INSTANCE)"),
             ("get_bytes_at", "on(OBJ_INSTANCE)"),
+            ("get_many_at", "on(OBJ_INSTANCE)"),
             ("groups", "on(CALLER_INSTANCE)"),
             ("header", "on(REQUEST_INSTANCE)"),
             ("invoker", "on(CALLER_INSTANCE)"),
@@ -2109,12 +2174,14 @@ mod tests {
             ("method", "on(REQUEST_INSTANCE)"),
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
+            ("publish_ephemeral", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
             ("query", "on(REQUEST_INSTANCE)"),
             ("query_all", "on(REQUEST_INSTANCE)"),
             ("query_select", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_at_if", "on(OBJ_INSTANCE)"),
             ("remove_bytes", "on(OBJ_INSTANCE)"),
             ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
@@ -2157,6 +2224,8 @@ mod tests {
             "def compose_limited",
             "def update_at(",
             "def update_at_if",
+            "def remove_at_if",
+            "def get_many_at",
             "def query_select",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
@@ -2167,7 +2236,7 @@ mod tests {
     }
 
     /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`api_root`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
+    /// `log`/`api_root`/`compose`/`publish`/`publish_ephemeral` and the `obj`/`caller`/`llm` host dataclasses.
     const PINNED_NAMES: &[&str] = &[
         "ArithmeticError",
         "AssertionError",
@@ -2273,6 +2342,7 @@ mod tests {
         "compose",
         "compose_limited",
         "publish",
+        "publish_ephemeral",
         "request",
         "response",
     ];
@@ -2491,6 +2561,21 @@ mod tests {
             ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
             ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
             ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            (
+                "remove_at_if_defaults",
+                "obj.remove_at_if('p', 'n')",
+                call("object::remove_at_if", &["p", "n", "<none>", "<none>"]),
+            ),
+            (
+                "remove_at_if_positional",
+                "obj.remove_at_if('p', 'n', 'old', 'k')",
+                call("object::remove_at_if", &["p", "n", "old", "k"]),
+            ),
+            (
+                "remove_at_if_kwargs",
+                "obj.remove_at_if(compare='k', expected=5, name='n', path='p')",
+                call("object::remove_at_if", &["p", "n", "json:5", "k"]),
+            ),
             ("delete", "obj.delete()", call("object::delete", &[])),
             ("delete_at", "obj.delete_at('p')", call("object::delete_at", &["p"])),
             ("delete_at_kwarg", "obj.delete_at(path='p')", call("object::delete_at", &["p"])),
@@ -2523,6 +2608,16 @@ mod tests {
             ("publish_kwargs", "publish(topic='t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
             ("publish_kwargs_no_data", "publish(topic='t', name='n')", call("event::publish", &["t", "n", ""])),
             ("publish_mixed", "publish('t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
+            (
+                "publish_ephemeral",
+                "publish_ephemeral('t', 'n', 'd')",
+                call("event::publish_ephemeral", &["t", "n", "d"]),
+            ),
+            (
+                "publish_ephemeral_no_data",
+                "publish_ephemeral('t', 'n')",
+                call("event::publish_ephemeral", &["t", "n", ""]),
+            ),
         ];
         for (label, src, want) in valid {
             assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
@@ -2663,6 +2758,11 @@ mod tests {
             ("update_four", "obj.update_at('p', 'n', 'v', 'x')"),
             ("update_unknown_kwarg", "obj.update_at('p', 'n', 'v', expected='x')"),
             ("update_twice", "obj.update_at('p', 'n', 'v', path='q')"),
+            ("remove_if_no_name", "obj.remove_at_if('p')"),
+            ("remove_if_expected_tuple", "obj.remove_at_if('p', 'n', (1,))"),
+            ("remove_if_compare_int", "obj.remove_at_if('p', 'n', 'e', 1)"),
+            ("remove_if_five", "obj.remove_at_if('p', 'n', 'e', 'k', 'x')"),
+            ("remove_if_unknown_kwarg", "obj.remove_at_if('p', 'n', value='v')"),
             ("if_no_value", "obj.update_at_if('p', 'n')"),
             ("if_value_none", "obj.update_at_if('p', 'n', None)"),
             ("if_value_none_kwarg", "obj.update_at_if('p', 'n', value=None, expected='e')"),
@@ -2713,6 +2813,7 @@ mod tests {
             ("compose::invoke_limited", "compose_limited('v', fuel=1)"),
             ("object::update_at", "obj.update_at('p', 'n', 'v')"),
             ("object::update_at_if", "obj.update_at_if('p', 'n', 'v', 'e')"),
+            ("object::remove_at_if", "obj.remove_at_if('p', 'n', 'e')"),
         ];
         for code in ["not-found", "precondition-failed", "call-limit", "unsupported-feature"] {
             set_error(code, "double says no");
@@ -2729,6 +2830,113 @@ mod tests {
                 let out = String::from_utf8(run(caught.as_bytes(), b"").unwrap()).unwrap();
                 assert!(out.starts_with("caught:") && out.contains(code), "{src}: {out}");
             }
+        }
+    }
+
+    /// `obj.get_many_at` hands the host the path and every name as given, repeats included.
+    #[test]
+    fn get_many_at_passes_the_path_and_the_names() {
+        let want = |names: &str| vec![call("object::get_many_at", &["p", names])];
+        for (src, names) in [
+            ("obj.get_many_at('p', ['b', 'a', 'b'])", r#"["b", "a", "b"]"#),
+            ("obj.get_many_at('p', ('b', 'a'))", r#"["b", "a"]"#),
+            ("obj.get_many_at(names=['a'], path='p')", r#"["a"]"#),
+            ("obj.get_many_at('p', names=['__proto__'])", r#"["__proto__"]"#),
+        ] {
+            take_calls();
+            let script = format!("def invoke(i):\n    {src}\n    return 'ok'\n");
+            run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            assert_eq!(take_calls(), want(names), "{src}");
+        }
+    }
+
+    /// The answer is a `dict` with one key per pair, in the host's order, whatever the names are.
+    #[test]
+    fn get_many_at_returns_a_dict() {
+        use super::object::PropertyValue::{Json, Text};
+        use super::test_host::set_many;
+        set_many(vec![
+            ("b".into(), Text("2".into())),
+            ("__proto__".into(), Json(r#"{"a":1}"#.into())),
+            ("constructor".into(), Text("c".into())),
+        ]);
+        let out = run(
+            b"def invoke(i):\n    d = obj.get_many_at('p', ['x'])\n    return [type(d) is dict, list(d), d['b'], d['__proto__']['a'], d['constructor']]\n",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"[true,["b","__proto__","constructor"],"2",1,"c"]"#);
+        set_many(Vec::new());
+        let out = run(b"def invoke(i):\n    return obj.get_many_at('p', [])\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "{}");
+    }
+
+    /// A `json` value the runner cannot parse is `invalid-input`, as from `get_at`.
+    #[test]
+    fn get_many_at_refuses_an_unparsable_json_value() {
+        use super::test_host::set_many;
+        set_many(vec![("k".into(), super::object::PropertyValue::Json("not json".into()))]);
+        let e = run(b"def invoke(i):\n    return obj.get_many_at('p', ['k'])\n", b"").expect_err("converted");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        set_many(Vec::new());
+    }
+
+    /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a str.
+    #[test]
+    fn get_many_at_reads_at_most_one_name_past_the_host_limit() {
+        let passed = |names: &str| {
+            take_calls();
+            let src = format!("def invoke(i):\n    obj.get_many_at('p', {names})\n    return 'ok'\n");
+            let result = run(src.as_bytes(), b"").map(|_| ());
+            (result, take_calls())
+        };
+        let want = |names: Vec<String>| vec![call("object::get_many_at", &["p", &format!("{names:?}")])];
+        for (n, read) in [(2048, 2048), (2049, 2049), (5000, 2049)] {
+            let (result, calls) = passed(&format!("['p' + str(j) for j in range({n})]"));
+            result.unwrap_or_else(|e| panic!("{n} names: {e:?}"));
+            assert_eq!(calls, want((0..read).map(|j| format!("p{j}")).collect()), "{n} names");
+        }
+        let (result, calls) = passed("['x'] * 2048 + [1]");
+        assert_eq!(result.expect_err("the 2049th name is checked").code, "invalid-input");
+        assert_eq!(calls, vec![]);
+        let (result, calls) = passed("['x'] * 2049 + [1]");
+        result.unwrap_or_else(|e| panic!("a name past the bound is not read: {e:?}"));
+        assert_eq!(calls, want(vec!["x".to_string(); 2049]));
+    }
+
+    /// A bad argument is a catchable `invalid-input` raised before any import.
+    #[test]
+    fn get_many_at_refuses_bad_arguments() {
+        let cases: &[&str] = &[
+            "obj.get_many_at()",
+            "obj.get_many_at('p')",
+            "obj.get_many_at(names=['a'])",
+            "obj.get_many_at(None, ['a'])",
+            "obj.get_many_at(1, ['a'])",
+            "obj.get_many_at('p', None)",
+            "obj.get_many_at('p', 'abc')",
+            "obj.get_many_at('p', 5)",
+            "obj.get_many_at('p', {'a': 1})",
+            "obj.get_many_at('p', {'a'})",
+            "obj.get_many_at('p', ['a', 1])",
+            "obj.get_many_at('p', [None])",
+            "obj.get_many_at('p', (b'a',))",
+            "obj.get_many_at('p', ['a'], 'x')",
+            "obj.get_many_at('p', ['a'], bogus=1)",
+            "obj.get_many_at('p', ['a'], path='q')",
+        ];
+        for src in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {src}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
+            let uncaught = format!("def invoke(i):\n    {src}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(src);
+            assert_eq!(e.code, "invalid-input", "{src}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{src}: an import was reached");
         }
     }
 
@@ -2872,7 +3080,10 @@ mod tests {
             ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
             ("caller_update_at", "caller.update_at('p', 'n', 'v')"),
             ("caller_update_at_if", "caller.update_at_if('p', 'n', 'v')"),
+            ("caller_remove_at_if", "caller.remove_at_if('p', 'n', 'v')"),
             ("llm_query_select", "llm.query_select('p', [])"),
+            ("caller_get_many_at", "caller.get_many_at('p', [])"),
+            ("llm_get_many_at", "llm.get_many_at('p', [])"),
             ("obj_compose_limited", "obj.compose_limited('v')"),
             ("caller_get_bytes", "caller.get_bytes()"),
             ("caller_shape", "caller.shape()"),

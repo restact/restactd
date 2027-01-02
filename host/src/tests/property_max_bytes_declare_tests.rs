@@ -104,7 +104,8 @@ async fn the_limit_shows_where_the_declaration_does() {
     assert!(r.status.is_success(), "setup policy: {}", r.text);
     for uri in &surfaces {
         let r = req(&fx, "bob", "GET", uri, JSON, "").await;
-        if r.text.contains("4321") {
+        // Whole words only: a generated name can hold the digits.
+        if r.text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "4321") {
             wrong.push(format!("{uri}: shown to a caller who may not see the verb"));
         }
     }

@@ -181,8 +181,9 @@ row says otherwise.
 | D6 snapshot head | no | no | yes | parent-side on both |
 | D8 republish drop | n/a | yes | yes, plus the database check | process isolation only |
 
-The one deliberate divergence is D8: in-process an event is published when it happens and its order is
-exact, so the in-process executor delivers a post-delete event that process isolation drops.
+The one deliberate divergence is D8: in-process an event that does not wait for its frame's
+commit is published when it happens and its order is exact, so the in-process executor delivers a post-delete
+event that process isolation drops.
 
 ## Alternatives considered
 

@@ -32,6 +32,15 @@ interface event {
     /// a publish that the publish list of the topic's object does not admit is an error too (`forbidden`
     /// or `not-found`).
     publish: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
+
+    /// `publish` for an event that has no value later (feature `ephemeral-events`): the host
+    /// gives it to the streams that are open on `topic` and asked for ephemeral events, and
+    /// keeps it nowhere. It carries no event id, is never replayed and fires no verb
+    /// subscription. A stream that reads too slowly misses it and is not told. The grant, the
+    /// checks, their order and the errors are those of `publish`; the host may allow less
+    /// `data` (`payload-too-large`). Success means that the host accepted the event, not that
+    /// anyone received it.
+    publish-ephemeral: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
 }
 
 /// The minimal `plugin` world plus object data and event publish — a leaf data
@@ -41,11 +50,9 @@ world plugin-object-event {
     import event;
 }
 
-/// The full superset the reference host binds: object data, gated `compose`,
-/// ambient `identity`, and gated `event` publish. Wasmtime links only the
-/// imports a component actually declares, so a verb built against any narrower
-/// world (`plugin`, `plugin-compose`, `plugin-object`, `plugin-object-compose`,
-/// `plugin-object-event`) still instantiates against this superset.
+/// Object data, gated `compose`, ambient `identity`, and gated `event` publish.
+/// A host links only the imports a component actually declares, so a verb built
+/// against a narrower world also runs on a host that binds a wider one.
 world plugin-object-compose-event {
     include plugin-object-compose;
     import event;

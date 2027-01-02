@@ -943,6 +943,21 @@ for mode in "" "RESTACT_ISOLATION=process"; do
   [ "$HBODY" = script-error ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
   tree_reads "$lbl" "the surviving caller's write is committed" tree/caller-kept new
   tree_reads "$lbl" "the failed callee's write is discarded" tree/callee-discarded old
+  # A verb's events go out with its commit: a stream on B has none of the failed call's and both of the good one's.
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"v":"1"}' "$A/act/held/topic"
+  setup_ok "[$lbl] Phase E setup: create held/topic" || exit 2
+  tree_deploy "$lbl" held:run 'function invoke(i){ publish("held/topic", String(i)==="boom" ? "lost" : "first"); obj.setAt("held/row","v",String(i)); publish("held/topic", String(i)==="boom" ? "lost" : "second"); if(String(i)==="boom") throw new Error("abort"); return "ok"; }' '&event=allow'
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/act/held:run"
+  case "$HBODY" in *script-error*) ok "[$lbl] the failing verb reached its error";; *) bad "[$lbl] held:run boom: curl=$HRC HTTP $HCODE body='$HBODY'";; esac
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/held:run"
+  setup_ok "[$lbl] Phase E setup: invoke held:run" || exit 2
+  held=""
+  for _ in 1 2 3; do
+    held=$(curl -sN -m 5 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/held/topic" \
+      | sed -n 's/^event: *//p' | tr -d '\r' | grep -v '^on' | tr '\n' ' ')
+    case "$held" in *second*) break ;; esac
+  done
+  [ "$held" = "first second " ] && ok "[$lbl] only the good verb's events went out, in order" || bad "[$lbl] the topic's events on B are '$held' (want 'first second ')"
 done
 
 # ============================================================================

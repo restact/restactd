@@ -57,6 +57,20 @@ fn update_and_query_select_signatures() {
     let _ = (update_at_fn, update_at_if_fn, query_select_fn);
 }
 
+#[test]
+fn get_many_at_signature() {
+    type GetManyAt = fn(&str, &[&str]) -> Vec<(String, PropertyValue)>;
+    let get_many_at_fn: GetManyAt = object::get_many_at;
+    let _ = get_many_at_fn;
+}
+
+#[test]
+fn remove_at_if_signature() {
+    type RemoveAtIf = fn(&str, &str, Option<PropertyValue>, Option<&str>) -> Result<(), Error>;
+    let remove_at_if_fn: RemoveAtIf = object::remove_at_if;
+    let _ = remove_at_if_fn;
+}
+
 #[cfg(feature = "compose")]
 #[test]
 fn compose_limited_signature() {

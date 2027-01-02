@@ -22,10 +22,11 @@
 //! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `composeLimited(verb, input, {fuel, wallMs})`,
-//! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
+//! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant) and `publishEphemeral(…)`,
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`/`obj.getManyAt(path, names)`,
+//! `obj.updateAt(path, k, v)`/`obj.updateAtIf(…)`,
 //! `obj.query(opts)`/`obj.querySelect(opts)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.remove(k)`/`obj.removeAt(path, k)`/`obj.removeAtIf(…)`, `obj.delete()`/`obj.deleteAt(path)`,
 //! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
@@ -584,6 +585,17 @@ fn js_to_pv<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<object::Prop
     }
 }
 
+/// The `compare` of `updateAtIf` and `removeAtIf`: a string, or `null`, `undefined` or left out for the name itself.
+fn js_to_compare<'js>(ctx: &Ctx<'js>, v: Opt<Value<'js>>) -> rquickjs::Result<Option<String>> {
+    match v.0 {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            let s = v.as_string().ok_or_else(|| throw(ctx, "invalid-input", "`compare` must be a string or null"))?;
+            s.to_string().map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// An `expected` for `setAtIf`: `null`/`undefined` is "iff absent".
 fn js_to_expected<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Option<object::PropertyValue>> {
     if v.is_undefined() || v.is_null() {
@@ -622,16 +634,35 @@ const PROPERTY_NAMES_READ_MAX: usize = 1025;
 
 /// `querySelect`'s `properties`: required, an array of strings, which may be empty.
 fn js_property_names<'js>(ctx: &Ctx<'js>, opts: &Object<'js>) -> rquickjs::Result<Vec<String>> {
-    let bad = || throw(ctx, "invalid-input", "`properties` must be an array of strings");
     let v: Value = opts.get("properties")?;
-    let Some(array) = v.as_array() else {
+    js_strings(ctx, Some(&v), PROPERTY_NAMES_READ_MAX, "`properties` must be an array of strings")
+}
+
+/// An array of strings, of which at most `max` are read, each by index from the array itself. Anything else is
+/// `invalid-input` with `message`.
+fn js_strings<'js>(ctx: &Ctx<'js>, v: Option<&Value<'js>>, max: usize, message: &str) -> rquickjs::Result<Vec<String>> {
+    let bad = || throw(ctx, "invalid-input", message);
+    let Some(array) = v.and_then(Value::as_array) else {
         return Err(bad());
     };
-    let mut names = Vec::new();
-    for item in array.iter::<Value>().take(PROPERTY_NAMES_READ_MAX) {
-        names.push(item?.as_string().ok_or_else(bad)?.to_string()?);
+    let mut strings = Vec::new();
+    for item in array.iter::<Value>().take(max) {
+        strings.push(item?.as_string().ok_or_else(bad)?.to_string()?);
     }
-    Ok(names)
+    Ok(strings)
+}
+
+/// One past the host's limit on `getManyAt`'s names, as `PROPERTY_NAMES_READ_MAX` is for `querySelect`.
+const GET_MANY_NAMES_READ_MAX: usize = 2049;
+
+/// `getManyAt`'s answer: one property for each pair, on an object without a prototype.
+fn pairs_to_js<'js>(ctx: &Ctx<'js>, pairs: Vec<(String, object::PropertyValue)>) -> rquickjs::Result<Value<'js>> {
+    let answer = Object::new_proto(ctx.clone(), None)?;
+    for (name, v) in pairs {
+        // Defined, not assigned, as a row of `query` is.
+        answer.prop(name, Property::from(pv_to_js(ctx, v)?).writable().enumerable().configurable())?;
+    }
+    Ok(answer.into_value())
 }
 
 /// An object-shape (ADR-0033) crossing into JS as a plain object
@@ -915,13 +946,14 @@ fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
 /// The host-capability globals a script may call, in the order it enumerates them. Each is built on its first read, so a call
 /// pays only for those it uses. A build therefore runs after script code: it creates fresh objects and functions and defines
 /// their properties, and consults nothing the script can replace (see [`member`]).
-static HOST_GLOBALS: [Lazy; 11] = [
+static HOST_GLOBALS: [Lazy; 12] = [
     Lazy { name: c"log", init: log_global },
     Lazy { name: c"console", init: console_global },
     Lazy { name: c"apiRoot", init: api_root_global },
     Lazy { name: c"compose", init: compose_global },
     Lazy { name: c"composeLimited", init: compose_limited_global },
     Lazy { name: c"publish", init: publish_global },
+    Lazy { name: c"publishEphemeral", init: publish_ephemeral_global },
     Lazy { name: c"obj", init: obj_global },
     Lazy { name: c"llm", init: llm_global },
     Lazy { name: c"caller", init: caller_global },
@@ -1020,6 +1052,21 @@ fn publish_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     Ok(f.into_value())
 }
 
+/// publishEphemeral(topic, name, data?) → event.publish-ephemeral (feature `ephemeral-events`, ADR-0233).
+fn publish_ephemeral_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let f = Function::new(
+        ctx.clone(),
+        |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            match event::publish_ephemeral(&topic, &name, &data.0.unwrap_or_default()) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        },
+    )?;
+    Ok(f.into_value())
+}
+
 /// obj.get / obj.getAt / obj.set → the object-data capability.
 fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let obj = Object::new(ctx.clone())?;
@@ -1060,6 +1107,22 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
             opt_pv_to_js(&ctx, object::get_at(&path, &key))
         })?,
+    )?;
+    // obj.getManyAt → feature `object-get-many`. `names` is optional to the binding so a left-out one is
+    // `invalid-input`; the function's `length` still counts it.
+    member(
+        &obj,
+        "getManyAt",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, path: String, names: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let message = "`names` must be an array of strings";
+                let names = js_strings(&ctx, names.0.as_ref(), GET_MANY_NAMES_READ_MAX, message)?;
+                live(&ctx)?;
+                pairs_to_js(&ctx, object::get_many_at(&path, &names))
+            },
+        )?
+        .with_length(2)?,
     )?;
     member(
         &obj,
@@ -1102,6 +1165,29 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
             live(&ctx)?;
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
+    )?;
+    // obj.removeAtIf → feature `object-remove-if`: removeAt with the comparison of updateAtIf.
+    member(
+        &obj,
+        "removeAtIf",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             path: String,
+             key: String,
+             expected: Opt<Value<'js>>,
+             compare: Opt<Value<'js>>|
+             -> rquickjs::Result<()> {
+                let expected = match expected.0 {
+                    Some(v) => js_to_expected(&ctx, v)?,
+                    None => None,
+                };
+                let compare = js_to_compare(&ctx, compare)?;
+                live(&ctx)?;
+                object::remove_at_if(&path, &key, expected.as_ref(), compare.as_deref())
+                    .map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
     )?;
     // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
     // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
@@ -1234,14 +1320,7 @@ fn obj_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
                     Some(v) => js_to_expected(&ctx, v)?,
                     None => None,
                 };
-                let compare = match compare.0 {
-                    Some(v) if !v.is_undefined() && !v.is_null() => Some(
-                        v.as_string()
-                            .ok_or_else(|| throw(&ctx, "invalid-input", "`compare` must be a string or null"))?
-                            .to_string()?,
-                    ),
-                    _ => None,
-                };
+                let compare = js_to_compare(&ctx, compare)?;
                 live(&ctx)?;
                 object::update_at_if(&path, &key, &val, expected.as_ref(), compare.as_deref())
                     .map_err(|e| throw(&ctx, &e.code, &e.message))
@@ -2502,11 +2581,11 @@ mod tests {
     #[test]
     fn limited_compose_update_and_select_are_script_functions() {
         let out = run(
-            b"function invoke(){ return [typeof globalThis.composeLimited, typeof obj.updateAt, typeof obj.updateAtIf, typeof obj.querySelect].join(); }",
+            b"function invoke(){ return [typeof globalThis.composeLimited, typeof obj.updateAt, typeof obj.updateAtIf, typeof obj.querySelect, typeof obj.removeAtIf].join(); }",
             b"",
         )
         .expect("the probe script runs");
-        assert_eq!(String::from_utf8(out).unwrap(), "function,function,function,function");
+        assert_eq!(String::from_utf8(out).unwrap(), "function,function,function,function,function");
     }
 
     /// Each row is refused `invalid-input` before any host call: the imports are wasm-only, so a row
@@ -2531,6 +2610,7 @@ mod tests {
             "obj.updateAt('p', 'n', undefined)",
             "obj.updateAtIf('p', 'n', null, 'e')",
             "obj.updateAtIf('p', 'n', undefined)",
+            "obj.removeAtIf('p', 'n', 'e', 1)",
             "obj.querySelect()",
             "obj.querySelect({})",
             "obj.querySelect({prefix: 'a/'})",
@@ -2561,6 +2641,54 @@ mod tests {
             let out = String::from_utf8(out).unwrap();
             assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
         }
+    }
+
+    /// Each row is refused `invalid-input` before any host call (the imports are wasm-only, so a row that reached one
+    /// would abort this test binary). The 2049th name is read: one past the host's limit.
+    #[test]
+    fn get_many_at_refuses_names_that_are_not_an_array_of_strings() {
+        let cases: &[&str] = &[
+            "obj.getManyAt('p')",
+            "obj.getManyAt('p', undefined)",
+            "obj.getManyAt('p', null)",
+            "obj.getManyAt('p', 'x')",
+            "obj.getManyAt('p', 5)",
+            "obj.getManyAt('p', {0: 'x', length: 1})",
+            "obj.getManyAt('p', ['x', 1])",
+            "obj.getManyAt('p', [null])",
+            "obj.getManyAt('p', [undefined])",
+            "obj.getManyAt('p', [{}])",
+            "obj.getManyAt('p', [new String('x')])",
+            "obj.getManyAt('p', ['x', , 'y'])",
+            "obj.getManyAt('p', Array(2048).fill('x').concat([1]))",
+            "obj.getManyAt('p', new Proxy(['x', 1], {}))",
+            "obj.getManyAt('p', Object.defineProperty([], 0, {get: function () { return 1; }}))",
+            // The names are read from the array itself, whatever a script did to the prototype's methods.
+            "Array.prototype[Symbol.iterator] = function () { return {next: function () { return {done: true}; }}; }; obj.getManyAt('p', ['x', 1])",
+            "Array.prototype.every = Array.prototype.map = Array.prototype.filter = function () { return []; }; obj.getManyAt('p', ['x', 1])",
+        ];
+        for src in cases {
+            let script = format!("function invoke(){{ {src}; return 'no-error'; }}");
+            let e = run(script.as_bytes(), b"").expect_err(src);
+            assert_eq!(e.code, "invalid-input", "{src}: {}", e.message);
+            let script = format!(
+                "function invoke(){{ try {{ {src}; return 'no-error'; }} catch (e) {{ return 'caught:' + e.message; }} }}"
+            );
+            let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{src}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{src}: {out}");
+        }
+    }
+
+    /// What a getter of `names` throws is the script's own error, and no host call follows it.
+    #[test]
+    fn get_many_at_hands_a_throwing_name_getter_back_to_the_script() {
+        let out = run(
+            b"function invoke(){ var names = Object.defineProperty([], 0, {get: function () { throw new Error('mine'); }}); try { obj.getManyAt('p', names); return 'no-error'; } catch (e) { return e.message; } }",
+            b"",
+        )
+        .expect("the probe script runs");
+        assert_eq!(String::from_utf8(out).unwrap(), "mine");
     }
 
     /// One name past the host's limit reaches it, so it refuses a longer list; every name read must be a string.
@@ -2608,6 +2736,86 @@ mod tests {
         });
     }
 
+    /// The answer of `getManyAt` holds each pair as its own property and has no prototype.
+    #[test]
+    fn get_many_at_answers_an_object_without_a_prototype() {
+        use crate::object::PropertyValue;
+        let (rt, _, _) = crate::new_runtime(1_000, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            // Setters of the script's own under every key, which the conversion must not run.
+            let setters = "var hits = 0, define = Object.defineProperty;
+                [Object.prototype, Array.prototype].forEach(function (p) {
+                    ['__proto__', 'constructor', 'toString', 'title', '0'].forEach(function (k) {
+                        define(p, k, {configurable: true, get: function () { hits++; }, set: function () { hits++; }});
+                    });
+                });";
+            c.eval::<(), _>(setters).unwrap();
+            let read = "var own = Object.getOwnPropertyNames(many);
+                var flags = own.every(function (k) {
+                    var d = Object.getOwnPropertyDescriptor(many, k);
+                    return d.writable && d.enumerable && d.configurable;
+                });
+                var values = own.every(function (k) { return many[k] === 'text' || many[k].extra === true; });
+                [Object.getPrototypeOf(many) === null, Object.keys(many).join(), own.length, flags, values, hits].join(' ')";
+            let order = ["title", "__proto__", "constructor", "toString"];
+            let mut got = Vec::new();
+            for value in [PropertyValue::Text("text".into()), PropertyValue::Json(r#"{"extra":true}"#.into())] {
+                let pairs = order.iter().map(|n| ((*n).to_string(), value.clone())).collect();
+                c.globals().set("many", crate::pairs_to_js(&c, pairs).unwrap()).unwrap();
+                got.push(c.eval::<String, _>(read).unwrap());
+            }
+            c.globals().set("many", crate::pairs_to_js(&c, Vec::new()).unwrap()).unwrap();
+            got.push(c.eval::<String, _>(read).unwrap());
+            let full = "true title,__proto__,constructor,toString 4 true true 0";
+            assert_eq!(got, [full, full, "true  0 true true 0"], "text values, object values, no pairs");
+        });
+    }
+
+    /// One name past the host's limit is read, so that the host refuses a longer list, and none after it.
+    #[test]
+    fn get_many_at_reads_at_most_one_name_past_the_host_limit() {
+        let (rt, _, _) = crate::new_runtime(1_000, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            let read = |script: &str| {
+                let v: rquickjs::Value = c.eval(script).unwrap();
+                crate::js_strings(&c, Some(&v), crate::GET_MANY_NAMES_READ_MAX, "names").unwrap().len()
+            };
+            for (n, want) in [(2048, 2048), (2049, 2049), (5000, 2049)] {
+                assert_eq!(read(&format!("Array.from({{length: {n}}}, (_, i) => 'p' + i)")), want, "{n} names");
+            }
+            assert_eq!(read("Array(2049).fill('x').concat([1])"), 2049, "a member past the bound is not looked at");
+        });
+    }
+
+    /// A stop that a name getter absorbed ends the call before the import, which would abort this test binary.
+    #[test]
+    fn get_many_at_after_an_absorbed_stop_reaches_no_import() {
+        let script = b"function invoke(){ obj.getManyAt('p', Object.defineProperty([], 0, {get: function () { __absorb(function () { while (true) {} }); return 'k'; }})); return 'ok'; }";
+        let e = crate::run_with_tick_cap(script, b"", 20).expect_err("stopped");
+        assert_eq!(e.code, "cpu-budget");
+    }
+
+    /// The answer is every pair or an error: for a value that does not convert, and for pairs past the heap limit.
+    #[test]
+    fn get_many_at_never_answers_with_part_of_the_pairs() {
+        use crate::object::PropertyValue::{Json, Text};
+        let (rt, tripped, refused) = crate::new_runtime(crate::MAX_INTERRUPT_TICKS, 8 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let _engine = crate::EngineGuard::new(&ctx);
+        ctx.with(|c| {
+            let bad = vec![("a".to_string(), Text("1".into())), ("b".to_string(), Json("not json".into()))];
+            assert!(crate::pairs_to_js(&c, bad).is_err(), "the second value is not JSON");
+            c.catch();
+            let big = (0..64).map(|i| (format!("p{i}"), Text("x".repeat(1 << 20)))).collect();
+            assert!(crate::pairs_to_js(&c, big).is_err(), "over the heap limit");
+            let cause = refused.get().or(crate::heap_refused(&c).then_some(crate::heap::Cause::Cap));
+            let stop = crate::stop_answer(tripped.get(), crate::stack_overflowed(&c), cause);
+            assert_eq!(stop.map(|e| e.code), Some("memory-limit".to_string()));
+        });
+    }
+
     /// Parse a JSON array of plain strings (no escapes in global names) without a dependency.
     fn serde_json_lite(s: &str) -> Vec<String> {
         s.trim()
@@ -2620,7 +2828,7 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own
+    /// (`log`, `apiRoot`, `compose`, `obj`, `caller`, `publish`, `publishEphemeral`, `llm`, `request`, `response`) and the script's own
     /// `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
@@ -2706,6 +2914,7 @@ mod tests {
         "parseInt",
         "performance",
         "publish",
+        "publishEphemeral",
         "queueMicrotask",
         "reportError",
         "request",

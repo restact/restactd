@@ -146,10 +146,11 @@ never an open topic.
 
 ### D9. Events already on their way, and other rules on events
 
-A change to `publish` is a `$policy` change and stamps the replay floor (ADR-0158 D1). So an event a verb had buffered for
-an HTTP response, or a worker had queued for its parent, is withheld if the policy changed before it was delivered, and a
+A change to `publish` is a `$policy` change and stamps the replay floor (ADR-0158 D1). So an event that waited for
+its frame's commit, or that a worker had queued for its parent, is withheld if the policy changed before it was
+delivered, and a
 subscriber that resumes gets one gap. A change to a property that only `publish` names with `prop:` is not one: it decides
-the next publish and withholds nothing. An event that waits, in an HTTP verb's buffer or in a worker, for an object the
+the next publish and withholds nothing. An event that waits, for its frame's commit or in a worker, for an object the
 same call creates is judged again on the stored record, after the commit and before it goes out.
 
 Under process isolation the worker decides both times, as it does for `set-at` (ADR-0118); the parent keeps the checks it

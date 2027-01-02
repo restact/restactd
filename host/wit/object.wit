@@ -81,6 +81,21 @@ interface object {
     /// can never read what the caller could not.
     get-at: func(path: string, name: string) -> option<property-value>;
 
+    /// `get-at` for several properties of one object in one call (feature
+    /// `object-get-many`). Returns a pair of name and value for each name in `names` for
+    /// which `get-at` at `path` would return a value, sorted by name, a repeated name
+    /// once. A name that is absent, that the runs-as-caller may not read or that is
+    /// reserved is left out, and nothing says which of these it is.
+    ///
+    /// All values that the object itself stores come from one version of it, with this
+    /// invocation's own buffered writes applied. An inherited or `shared` value is read in
+    /// the same call and may be of another moment.
+    ///
+    /// More than 2048 names fail the invocation with `invalid-input`, and inherited and
+    /// `shared` values that are too large together with `memory-limit`. The list is never
+    /// cut short instead. It is a pure READ, so `function` verbs may call it.
+    get-many-at: func(path: string, names: list<string>) -> list<tuple<string, property-value>>;
+
     /// Write a declared data property on ANOTHER object by path, ACL-gated
     /// against the runs-as-caller principal — the **cross-object write-policy
     /// intersection**: the write is permitted only if the CALLER could
@@ -105,9 +120,11 @@ interface object {
 
     /// Conditional write — a per-property compare-and-swap (feature
     /// `object-cas`). Write property `name` on the object at `path` to `value`
-    /// ONLY IF its current committed value (exactly what `get-at` would return for
-    /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
-    /// property is currently absent" (a create-if-absent). Two values are equal
+    /// ONLY IF its current committed value (what `get-at` would return for this
+    /// runs-as-caller if this invocation held no writes) equals `expected`;
+    /// `expected = none` means "iff the property is currently absent" (a
+    /// create-if-absent). A write or removal that this invocation still holds is
+    /// not seen, although `get-at` shows it. Two values are equal
     /// when their stored forms are equal: `text` byte-for-byte, `json` by its
     /// canonical form, and a `text` never equals a `json`. Fails with the
     /// `precondition-failed` code on a mismatch — the guest's signal to re-read and
@@ -205,6 +222,26 @@ interface object {
     /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
+
+    /// `remove-at` with a comparison (feature `object-remove-if`): remove `name` ONLY IF an
+    /// object is stored at `path` AND one of its properties equals `expected`. `compare`
+    /// names that property; with none it is `name` itself. `expected = none` means that
+    /// the property is not set. Returns `not-found` for an absent object and
+    /// `precondition-failed` for a value that differs. Existence is judged on committed
+    /// state, except that an object this invocation deleted is absent.
+    ///
+    /// The authority and the refusals are those of `remove-at`. When the comparison holds
+    /// and `name` is not set, the call succeeds and changes nothing. It compares and
+    /// commits as `set-at-if` does: by stored form, against committed state, in one step
+    /// with the removal, and always at the call, for the verb's OWN bound object too. For
+    /// a property the runs-as-caller may not read on an object that exists, `expected` is
+    /// not compared and the call fails with `precondition-failed`. A reserved or
+    /// `shared`-scoped name in `name` or `compare` is `forbidden`. At the
+    /// `atomic-invocation` level, and in the call tree of a verb deployed with
+    /// `http=true`, it is refused with `unsupported-consistency`, as `set-at-if` is.
+    remove-at-if: func(path: string, name: string, expected: option<property-value>,
+                       compare: option<string>)
+        -> result<_, invocation-error>;
 
     /// Delete the bound object `this` (feature `object-delete`), as a data-plane
     /// `DELETE /act/<this>` by the runs-as-caller principal would: the same
@@ -448,8 +485,7 @@ world plugin-object {
 }
 
 /// Object-data access plus the gated `compose` capability — a verb that both
-/// acts on data and invokes other verbs. Also carries ambient `identity`;
-/// this is the superset world the reference host binds.
+/// acts on data and invokes other verbs. Also carries ambient `identity`.
 world plugin-object-compose {
     include plugin-compose;
     import object;

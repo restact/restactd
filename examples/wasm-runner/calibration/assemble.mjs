@@ -476,4 +476,7 @@ const results = {
   ...bulk,
 };
 writeResults(results);
+if ([A, B].some((R) => R.translation_cost?.data.points.some((p) => p.without_pool_parity == null))) {
+  console.error('translation_cost: without_pool_parity was not measured; build the variant and set CALIBRATION_VARIANT_DIR (README.md, "A full re-run")');
+}
 console.error(`results.json written: ${Object.keys(results.items).length} items; ${above.length} compiled points above 1024 MiB; agreement: ${Object.entries(agreement).map(([k, v]) => `${k} t${v.timings_over_10pct ?? '?'}/p${v.peaks_off_by_a_page ?? '?'}`).join(' ')}`);

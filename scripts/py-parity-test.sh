@@ -34,6 +34,8 @@
 #       `RESTACT_ISOLATION=process`); the cap leg and the HS256 leg run in-process only.
 #   (6) request/response: the globals in a plain verb (synthetic method; setters refused naming the
 #       Python spelling and http=true, sticky when caught; request.header refused; shadowing), both backends;
+#   (7) publish_ephemeral (ADR-0233): an open stream that asked gets it without an id; the refusals are catchable,
+#       both backends;
 # Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
 set -u
 
@@ -433,6 +435,10 @@ def invoke(i):
         "publish_data_none": t(lambda: publish("t", "n", None)),
         "publish_extra": t(lambda: publish("t", "n", "{}", "x")),
         "publish_bogus_kwarg": t(lambda: publish("t", "n", bogus=1)),
+        "ephemeral_data_int": t(lambda: publish_ephemeral("t", "n", 1)),
+        "ephemeral_data_none": t(lambda: publish_ephemeral("t", "n", None)),
+        "ephemeral_extra": t(lambda: publish_ephemeral("t", "n", "{}", "x")),
+        "ephemeral_bogus_kwarg": t(lambda: publish_ephemeral("t", "n", bogus=1)),
     }'
 # A method name on the wrong receiver is an AttributeError, never another receiver's method.
 VAL_RECV='def t(f):
@@ -565,6 +571,101 @@ typed_matrix() {
   case "$g$g2" in ok*ok*) ok "[$p] control: 12000 plus 6000 objects stay under the cap";; *) bad "[$p] control: wanted ok and ok, got '${g:0:100}' '${g2:0:100}'";; esac
 }
 
+# Every argument of obj.remove_at_if: positional, by keyword and left out.
+RMIF='import json
+def invoke(i):
+    o = json.loads(i)
+    p = o["path"]
+    try:
+        if o["op"] == "kw":
+            obj.remove_at_if(compare=o.get("compare"), expected=o.get("exp"), name=o["k"], path=p)
+        elif o["op"] == "omit":
+            obj.remove_at_if(p, o["k"])
+        else:
+            obj.remove_at_if(p, o["k"], o.get("exp"), o.get("compare"))
+        return "ok"
+    except Exception as e:
+        return str(e)'
+
+remove_if_matrix() {
+  local p="$1" r="rmif/$1"
+  say "[$p] obj.remove_at_if(): match, difference, typed values, compare, absent object"
+  dep "[$p] deploy rmif:run" 'rmif:run' action "$RMIF"
+  code "[$p] seed $r" 201 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"s":"5","d":{"a":2,"z":1},"owner":"ann","k":"v","other":"o"}' "$B/act/$r"
+  rm_is() { # rm_is DESC WANT OP NAME [MEMBERS]
+    local d="$1" w="$2" g
+    g="$(curl -gs -X POST --data "{\"path\":\"$r\",\"op\":\"$3\",\"k\":\"$4\"${5:-}}" "$B/act/rmif:run")"
+    case "$g" in *"$w"*) ok "$d";; *) bad "$d: wanted '$w', got '$g'";; esac
+  }
+  rm_is "[$p] the str \"5\" never matches the int 5" precondition-failed pos n ',"exp":"5"'
+  rm_is "[$p] the int 5 never matches the str \"5\"" precondition-failed pos s ',"exp":5'
+  rm_is "[$p] omitted expected does not match a set property" precondition-failed omit k
+  body "[$p] the refused removals left the int" '"n":5' "$B/act/$r"
+  rm_is "[$p] the int matches the int" ok pos n ',"exp":5'
+  nbody "[$p] and it is removed" '"n":' "$B/act/$r"
+  rm_is "[$p] a dict matches canonically (reordered keys)" ok pos d ',"exp":{"z":1,"a":2}'
+  nbody "[$p] and the dict is removed" '"d":' "$B/act/$r"
+  rm_is "[$p] a differing compared property" precondition-failed kw k ',"exp":"bob","compare":"owner"'
+  rm_is "[$p] every argument by keyword" ok kw k ',"exp":"ann","compare":"owner"'
+  nbody "[$p] the keyword call removed the name" '"k":' "$B/act/$r"
+  body "[$p] and left the compared property" '"owner":"ann"' "$B/act/$r"
+  rm_is "[$p] omitted expected matches a property that is not set" ok omit k
+  body "[$p] the other properties stand" '"other":"o"' "$B/act/$r"
+  r="rmif/$p-gone"
+  rm_is "[$p] an absent object is not-found" not-found omit k
+  code "[$p] and is not created" 404 "$B/act/$r"
+}
+
+# publish_ephemeral (ADR-0233): what each call answers, in the input's order.
+EPH='import json
+
+def t(f):
+    try:
+        f()
+        return "ok"
+    except Exception as e:
+        for c in ("forbidden-side-effect", "forbidden", "invalid-input", "payload-too-large"):
+            if c in str(e):
+                return c
+        return "other:" + str(e)[:60]
+
+def invoke(i):
+    return ",".join([
+        t(lambda: publish_ephemeral("pe/t", "gap", "{}")),
+        t(lambda: publish_ephemeral("pe/t", "pe-list", "[]")),
+        t(lambda: publish_ephemeral("pe/t", "pe-big", json.dumps({"m": "x" * 4096}))),
+        t(lambda: publish_ephemeral("pe/t", "pe-data", json.dumps({"m": "text"}))),
+        t(lambda: publish_ephemeral("pe/t", "pe-bare")),
+        t(lambda: publish_ephemeral(topic="pe/t", name="pe-kw", data="{}")),
+    ])'
+ephemeral_matrix() {
+  local p="$1" live="$RUN_DIR/ephemeral-$1" sp n out
+  say "[$p] publish_ephemeral reaches an open stream that asked, without an id"
+  body "[$p] discovery advertises ephemeral-events" ephemeral-events "$B/.well-known/restact"
+  code "[$p] create pe/t" 201 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/act/pe/t"
+  dep "[$p] deploy pe:send" 'pe:send' action "$EPH" '&event=allow'
+  dep "[$p] deploy pe:fn" 'pe:fn' function "$EPH" '&event=allow'
+  curl -gsN --max-time 60 -D "$live.hdr" -H 'Accept: text/event-stream' "$B/act/pe/t?ephemeral=1" >"$live" 2>/dev/null &
+  sp=$!
+  # The response head is sent once the stream is subscribed.
+  for _ in $(seq 1 100); do grep -q '^HTTP/' "$live.hdr" 2>/dev/null && break; sleep 0.1; done
+  n="$(printf 'forbidden-side-effect,%.0s' 1 2 3 4 5 6)"; n="${n%,}"
+  exact "[$p] a function may send none" "$n" "$B/act/pe:fn"
+  exact "[$p] the refusals are catchable, the rest are sent" 'forbidden,invalid-input,payload-too-large,ok,ok,ok' -X POST --data x "$B/act/pe:send"
+  for _ in $(seq 1 100); do grep -q 'event: pe-kw' "$live" && break; sleep 0.1; done
+  sleep 0.1; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  out="$(cat "$live")"
+  for n in pe-data pe-bare pe-kw; do
+    case "$out" in *"event: $n"*) ok "[$p] $n arrives";; *) bad "[$p] $n did not arrive: $out";; esac
+  done
+  [ "$(grep -c 'event: pe-data' "$live")" = 1 ] && ok "[$p] once, from the action only" || bad "[$p] pe-data arrived $(grep -c 'event: pe-data' "$live") times"
+  case "$out" in *'"m": "text"'*) ok "[$p] with its data";; *) bad "[$p] its data is not in: $out";; esac
+  # The stream also replays stored events, which do have an id.
+  n="$(awk 'BEGIN { RS = "" } /(^|\n)event: pe-/ { f++; if (/(^|\n)id:/) i++ } END { print f + 0, i + 0 }' "$live")"
+  [ "$n" = '3 0' ] && ok "[$p] no ephemeral frame has an id" || bad "[$p] wanted 3 ephemeral frames and 0 with an id, got '$n': $out"
+  case "$out" in *pe-big*|*pe-list*|*'event: gap'*) bad "[$p] a refused event was sent";; *'event: pe-kw'*) ok "[$p] no refused event was sent";; *) bad "[$p] no later event, so the absence shows nothing";; esac
+}
+
 validation_matrix() {
   local p="$1" k out
   say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
@@ -579,7 +680,8 @@ validation_matrix() {
            unknown_kwarg too_many twice cas_noargs cas_bad_kwarg \
            get_none get_noargs get_at_int get_at_one set_no_value set_extra set_at_no_value \
            get_bytes_at_none shape_at_int path_extra claim_none claim_int subject_extra \
-           compose_none compose_input_int publish_data_int publish_data_none publish_extra publish_bogus_kwarg; do
+           compose_none compose_input_int publish_data_int publish_data_none publish_extra publish_bogus_kwarg \
+           ephemeral_data_int ephemeral_data_none ephemeral_extra ephemeral_bogus_kwarg; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
   done
   out="$(curl -gs -X POST --data x "$B/act/val:recv")"
@@ -853,6 +955,8 @@ path_matrix "inproc"
 query_matrix "inproc"
 select_matrix "inproc"
 typed_matrix "inproc"
+remove_if_matrix "inproc"
+ephemeral_matrix "inproc"
 absent_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
@@ -939,6 +1043,8 @@ path_matrix "isolation"
 query_matrix "isolation"
 select_matrix "isolation"
 typed_matrix "isolation"
+remove_if_matrix "isolation"
+ephemeral_matrix "isolation"
 absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"

@@ -391,6 +391,7 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-data-access", "object-data-read"),
     ("object-self-path", "object-data-read"),
     ("object-binary", "object-data-read"),
+    ("object-get-many", "object-data-read"),
     ("verb-object-query", "object-data-read"),
     ("object-cas", "object-data-access"),
     ("object-remove", "object-data-access"),
@@ -398,6 +399,8 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
     ("object-update", "object-data-access"),
+    ("object-remove-if", "object-cas"),
+    ("object-remove-if", "object-remove"),
     ("verb-object-query-select", "verb-object-query"),
 ];
 
@@ -1750,6 +1753,205 @@ fn publish_policy_checks(r: &mut Runner, has_js: bool) {
             status(&put, 400).map_err(|x| format!("a list the server does not judge: {x}"))?;
             status(&c.send("GET", &format!("/act/{ns}/bad"), &[], None)?, 404)
                 .map_err(|x| format!("the refused policy must store nothing: {x}"))
+        });
+    }
+}
+
+const EPHEMERAL_EVENTS: &str = "ephemeral-events";
+
+/// As `EVT_PUBLISHER_SRC`, with `publish-ephemeral` when the input has `e`.
+const EVT_EPHEMERAL_SRC: &[u8] = br#"function invoke(i){ var a = JSON.parse(i);
+  if (a.e) { publishEphemeral(a.t, a.n, a.d); } else { publish(a.t, a.n, a.d); } return "ok"; }"#;
+
+/// A publisher of both kinds of event at `<ns>/{id}:pub` and a fresh topic.
+fn eph_setup(c: &Client, ns: &str) -> Result<Evt, String> {
+    evt_deploy(c, &format!("{ns}/%7Bid%7D:pub"), EVT_EPHEMERAL_SRC)?;
+    Ok(Evt { topic: evt_topic(c, ns)?, route: format!("/act/{ns}/1:pub"), pattern: format!("{ns}/{{id}}:pub") })
+}
+
+/// Publishes the ephemeral event `typing` with `mark` and returns it as a stream that asked for ephemeral events
+/// got it. A server may drop any one of them, so it is published five times.
+fn eph_sent(c: &Client, e: &Evt, mark: &str) -> Result<client::SseFrame, String> {
+    let data = format!(r#"{{"m":"{mark}"}}"#);
+    let m = mark.to_string();
+    let frames = evt_stream(
+        c,
+        &format!("{}?ephemeral=1", e.topic),
+        &[],
+        move |fs| evt_has_marked(fs, "typing", &m),
+        || {
+            let body = serde_json::json!({"t": e.topic, "n": "typing", "d": data, "e": true}).to_string();
+            for _ in 0..5 {
+                let sent = c.send("POST", &e.route, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+                status(&sent, 200).map_err(|x| format!("publish-ephemeral: {x}"))?;
+            }
+            Ok(())
+        },
+    )?;
+    let got = frames.into_iter().find(|f| f.event == "typing" && f.data.contains(mark));
+    got.ok_or_else(|| "none of five ephemeral events reached a stream that asked for them".to_string())
+}
+
+/// `publish-ephemeral`. Each check that an event is absent from a stream first has it arrive on another one.
+fn ephemeral_event_checks(r: &mut Runner, has_js: bool) {
+    // Events, "Delivering events to clients (SSE)": "With `ephemeral=1` the stream also receives the ephemeral events
+    // published on the topic itself while it is open." and "The frame of an ephemeral event MUST NOT carry an `id`".
+    if gate(r, "OPT/EVENT-EPHEMERAL-01", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-01", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-01", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confepha")?;
+            let f = eph_sent(c, &e, &format!("eph-{}", run_uid()))?;
+            if let Some(id) = &f.id {
+                return Err(format!("the frame of an ephemeral event carries the id {id:?}"));
+            }
+            let p = evt_publisher(&f)?;
+            if pub_kind(&p) != "verb" || p["verb"].as_str() != Some(e.pattern.as_str()) {
+                return Err(format!("expected kind verb with the pattern {:?}, got {p}", e.pattern));
+            }
+            Ok(())
+        });
+    }
+    // Same section: "A server MUST NOT send an ephemeral event on a stream that was opened without `ephemeral=1`."
+    // and "Any other value has no effect."
+    if gate(r, "OPT/EVENT-EPHEMERAL-02", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-02", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-02", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephb")?;
+            for query in ["", "?ephemeral=0", "?ephemeral=true"] {
+                let mark = format!("eph-{}", run_uid());
+                let frames = evt_stream(
+                    c,
+                    &format!("{}{query}", e.topic),
+                    &[],
+                    |fs| evt_has(fs, "after"),
+                    || {
+                        eph_sent(c, &e, &mark)?;
+                        status(&evt_publish(c, &e, "after", "{}")?, 200)
+                    },
+                )?;
+                if !evt_has(&frames, "after") {
+                    return Err(format!("the event published last never arrived on the stream {query:?}"));
+                }
+                if frames.iter().any(|f| f.data.contains(&mark)) {
+                    return Err(format!("the stream opened with {query:?} got an ephemeral event"));
+                }
+            }
+            Ok(())
+        });
+    }
+    // Events, "Publishing events": "It MUST NOT keep the event for a replay or for a stream opened later."
+    if gate(r, "OPT/EVENT-EPHEMERAL-03", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-03", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-03", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephc")?;
+            let first = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                |fs| evt_has(fs, "first"),
+                || status(&evt_publish(c, &e, "first", "{}")?, 200),
+            )?;
+            let cursor = first.iter().find(|f| f.event == "first").and_then(|f| f.id.clone());
+            let cursor = cursor.ok_or("no 'first' event with an id arrived, so there is no cursor to resume from")?;
+            let mark = format!("eph-{}", run_uid());
+            eph_sent(c, &e, &mark)?;
+            status(&evt_publish(c, &e, "missed", "{}")?, 200)?;
+            let frames = evt_stream(
+                c,
+                &format!("{}?ephemeral=1", e.topic),
+                &[("last-event-id", cursor.as_str())],
+                |fs| evt_has(fs, "after"),
+                || status(&evt_publish(c, &e, "after", "{}")?, 200),
+            )?;
+            if !evt_has(&frames, "after") {
+                return Err("the event published last never arrived on the resumed stream".into());
+            }
+            if frames.iter().any(|f| f.data.contains(&mark)) {
+                return Err("an ephemeral event was sent to a stream opened after it".into());
+            }
+            if !evt_has(&frames, "missed") {
+                return Err(format!("{UNAVAILABLE}the server replayed nothing, so the check shows nothing"));
+            }
+            Ok(())
+        });
+    }
+    // Events, "Verb subscriptions": "An event matches a subscription when it […] is not an ephemeral event".
+    if gate(r, "OPT/EVENT-EPHEMERAL-04", EPHEMERAL_EVENTS)
+        && gate(r, "OPT/EVENT-EPHEMERAL-04", "event-subscriptions")
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-04", "verb-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-04", Level::Optional("ephemeral-events"), |c| {
+            let e = eph_setup(c, "confephd")?;
+            let target = format!("confephd/r{}", run_uid());
+            let source = br#"function invoke(i){ obj.set(i.indexOf("eph-") < 0 ? "kept" : "eph", i); return "ok"; }"#;
+            evt_deploy(c, "confephd/%7Bid%7D:rec", source)?;
+            let json = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{target}"), &json, Some(br#"{"k":"v"}"#))?)?;
+            reaped(c, |reap| {
+                let body = serde_json::json!({"topic": e.topic, "target": format!("{target}:rec")}).to_string();
+                let reg = c.send("POST", "/act/subscriptions", &json, Some(body.as_bytes()))?;
+                reap.add_own_registration("subscriptions", &reg);
+                status(&reg, 201)?;
+                eph_sent(c, &e, &format!("eph-{}", run_uid()))?;
+                // The kept event is published again about once a second, since a server may space deliveries.
+                for n in 0..300 {
+                    if n % 10 == 0 {
+                        status(&evt_publish(c, &e, "ping", "{}")?, 200)?;
+                    }
+                    let got = c.send("GET", &format!("/act/{target}"), &[], None)?;
+                    let seen: serde_json::Value = serde_json::from_str(&got.body).map_err(|x| x.to_string())?;
+                    if !seen["eph"].is_null() {
+                        return Err(format!("the subscription was given an ephemeral event: {}", seen["eph"]));
+                    }
+                    if !seen["kept"].is_null() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err("the subscription was given no kept event within 30s, so the check shows nothing".into())
+            })
+        });
+    }
+    // Events, "Publishing events": "Every rule of this document for `publish` […] holds for it", so a function's call is
+    // refused. The same source as an action succeeds, which leaves the verb's kind as the reason.
+    if gate(r, "OPT/EVENT-EPHEMERAL-05", EPHEMERAL_EVENTS)
+        && js_gate(r, has_js, "OPT/EVENT-EPHEMERAL-05", "event-subscriptions")
+    {
+        r.run("OPT/EVENT-EPHEMERAL-05", Level::Optional("ephemeral-events"), |c| {
+            let topic = evt_topic(c, "confephe")?;
+            let src = format!(r#"function invoke(i){{ publishEphemeral("{topic}", "typing", "{{}}"); return "ok"; }}"#);
+            for kind in ["action", "function"] {
+                let path = format!(
+                    "/act/modules?verb=confephe:{kind}&kind={kind}&event=allow&lang=text/javascript&wall_ms=30000"
+                );
+                deploy_replaced(&c.send(
+                    "POST",
+                    &path,
+                    &[("content-type", "text/javascript")],
+                    Some(src.as_bytes()),
+                )?)?;
+            }
+            status(&c.send("POST", "/act/confephe:action", &[], Some(b""))?, 200)
+                .map_err(|x| format!("control: an action: {x}"))?;
+            vnd_problem(&c.send("GET", "/act/confephe:function", &[], None)?, 403, "forbidden-side-effect")
+        });
+    }
+    // Core, "HTTP Method Semantics": "A server without that feature refuses the name as it would an unknown name." A
+    // server that ignores the name leaves a client waiting for events that never come.
+    if r.features.contains(EPHEMERAL_EVENTS) {
+        r.skip("OPT/EVENT-EPHEMERAL-UNKNOWN", "the server has ephemeral events");
+    } else if gate(r, "OPT/EVENT-EPHEMERAL-UNKNOWN", "object-data-access") {
+        r.run("OPT/EVENT-EPHEMERAL-UNKNOWN", Level::Optional("object-data-access"), |c| {
+            let path = format!("/act/{}", evt_topic(c, "confephu")?);
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|x| format!("control: without the name: {x}"))?;
+            for accept in ["application/json", "text/event-stream"] {
+                let got = c.send("GET", &format!("{path}?ephemeral=1"), &[("accept", accept)], None)?;
+                vnd_problem(&got, 400, "invalid-input").map_err(|x| format!("Accept {accept}: {x}"))?;
+            }
+            Ok(())
         });
     }
 }
@@ -5898,6 +6100,139 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // `getManyAt` reads several properties of one object in one call (feature object-get-many). The verb holds each
+    // answer against `getAt` name by name, so the two cannot differ on a name.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJGETMANY-01", "object-get-many") {
+        let declares = r.features.contains("data-properties");
+        r.run("OPT/OBJGETMANY-01", Optional("object-get-many"), |c| {
+            let base = format!("confmany{}", run_uid());
+            let src = br#"function invoke(i){ var a=JSON.parse(i), one={};
+                a.names.forEach(function(n){ var v=obj.getAt(a.path,n); if(v!==null&&v!==undefined) one[n]=v; });
+                var many=obj.getManyAt(a.path,a.names);
+                return JSON.stringify({one:one, many:many, order:Object.keys(many)}); }"#;
+            let route = format!("{base}/%7Bid%7D:many");
+            deploy_replaced(&c.send(
+                "POST",
+                &format!("/act/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000"),
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?)?;
+            if declares {
+                let acl = r#"{"read":["role:conf-nobody"],"write":["public"]}"#;
+                dp_props(c, &route, &format!(r#"[{{"name":"kept","acl":{acl}}}]"#))?;
+            }
+            let j = &[("content-type", "application/json")];
+            let rec = br#"{"b":"two","a":{"n":[1,true]},"c":3,"kept":"k"}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/rec"), j, Some(rec))?)?;
+            let locked =
+                br#"{"a":"x","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &format!("/act/{base}/locked"), j, Some(locked))?)?;
+            if c.send("GET", &format!("/act/{base}/locked"), &[], None)?.status == 200 {
+                return Err("control: the caller must not be able to read the locked object".to_string());
+            }
+            // The values, once the two reads agree, and the order of the names.
+            let ask = |path: &str, names: &[&str]| -> Result<(serde_json::Value, Vec<String>), String> {
+                let args = serde_json::json!({"path": format!("{base}/{path}"), "names": names}).to_string();
+                let got = c.send("GET", &qin(&format!("/act/{base}/rec:many"), &args), &[], None)?;
+                status(&got, 200)?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+                if v["one"] != v["many"] {
+                    return Err(format!("{path} {names:?}: getAt gives {}, getManyAt gives {}", v["one"], v["many"]));
+                }
+                let order = v["order"].as_array().ok_or_else(|| format!("no names: {v}"))?;
+                let order = order.iter().map(|n| n.as_str().unwrap_or_default().to_string()).collect();
+                Ok((v["many"].clone(), order))
+            };
+            let (values, order) = ask("rec", &["c", "b", "nosuch", "a", "b", "$owner", "c"])?;
+            if values != serde_json::json!({"a": {"n": [1, true]}, "b": "two", "c": 3}) {
+                return Err(format!("the three names that are set, and no other: {values}"));
+            }
+            if order != ["a", "b", "c"] {
+                return Err(format!("each name once and in order: {order:?}"));
+            }
+            let nothing = serde_json::json!({});
+            if declares && ask("rec", &["kept"])?.0 != nothing {
+                return Err("a property the caller may not read must look like one that is not set".to_string());
+            }
+            for (path, names) in [("rec", &[][..]), ("rec", &["nosuch"]), ("locked", &["a"]), ("absent", &["a"])] {
+                let (values, _) = ask(path, names)?;
+                if values != nothing {
+                    return Err(format!("{path} {names:?} must answer nothing: {values}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    // A removal that compares first (feature object-remove-if). The data plane reads back every case.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVEIF-01", "object-remove-if") {
+        r.run("OPT/OBJREMOVEIF-01", Optional("object-remove-if"), |c| {
+            let base = format!("confrmif{}", run_uid());
+            let src = br#"function invoke(i){ var o=JSON.parse(i); obj.removeAtIf(o.path,o.name,o.expected,o.compare); return "ok"; }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:rm"), src)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/host"), j, Some(br#"{"h":"1"}"#))?)?;
+            let call = |mut args: serde_json::Value, path: &str| -> Result<Resp, String> {
+                args["path"] = serde_json::Value::String(format!("{base}/{path}"));
+                c.send("POST", &format!("/act/{base}/host:rm"), &[], Some(args.to_string().as_bytes()))
+            };
+            let refused = |got: Resp, want: u16, code: &str| -> Result<(), String> {
+                status(&got, want).and_then(|_| contains(&got.body, code))
+            };
+            let read = |path: &str| -> Result<serde_json::Value, String> {
+                let got = c.send("GET", &format!("/act/{base}/{path}"), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let put = |path: &str, body: &[u8]| -> Result<(), String> {
+                stored(&c.send("PUT", &format!("/act/{base}/{path}"), j, Some(body))?).map(|_| ())
+            };
+            put("rec", br#"{"k":"held-by-a","owner":"ann","other":"2"}"#)?;
+
+            let take = serde_json::json!({"name":"k","expected":"held-by-b"});
+            refused(call(take, "rec")?, 412, "precondition-failed")?;
+            refused(call(serde_json::json!({"name":"k"}), "rec")?, 412, "precondition-failed")?;
+            if read("rec")?["k"] != "held-by-a" {
+                return Err("a refused removeAtIf must leave the value".to_string());
+            }
+            status(&call(serde_json::json!({"name":"k","expected":"held-by-a"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v.get("k").is_some() || v["other"] != "2" {
+                return Err(format!("removeAtIf must remove k and keep the rest: {v}"));
+            }
+            refused(call(serde_json::json!({"name":"k","expected":"held-by-a"}), "rec")?, 412, "precondition-failed")?;
+            status(&call(serde_json::json!({"name":"k"}), "rec")?, 200)
+                .map_err(|e| format!("expected not set matches a property that is not set: {e}"))?;
+
+            let other = serde_json::json!({"name":"other","expected":"bob","compare":"owner"});
+            refused(call(other, "rec")?, 412, "precondition-failed")?;
+            status(&call(serde_json::json!({"name":"other","expected":"ann","compare":"owner"}), "rec")?, 200)?;
+            let v = read("rec")?;
+            if v.get("other").is_some() || v["owner"] != "ann" {
+                return Err(format!("compare must name the property tested, not the one removed: {v}"));
+            }
+
+            for args in [serde_json::json!({"name":"k"}), serde_json::json!({"name":"k","expected":"x"})] {
+                refused(call(args, "gone")?, 404, "not-found")?;
+            }
+            let locked = br#"{"k":"old","$policy":{"read":["role:conf-nobody"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            put("hidden", locked)?;
+            refused(call(serde_json::json!({"name":"k","expected":"old"}), "hidden")?, 404, "not-found")
+                .map_err(|e| format!("an object the caller may neither read nor write must look absent: {e}"))?;
+            let readable = br#"{"k":"old","$policy":{"read":["public"],"write":["role:conf-nobody"],"delete":["owner"]}}"#;
+            put("readonly", readable)?;
+            for expected in ["old", "wrong"] {
+                let args = serde_json::json!({"name":"k","expected":expected});
+                refused(call(args, "readonly")?, 403, "forbidden")?;
+            }
+            if read("readonly")?["k"] != "old" {
+                return Err("a refused removeAtIf must leave the value".to_string());
+            }
+            refused(call(serde_json::json!({"name":"$policy"}), "rec")?, 403, "forbidden")
+        });
+    }
+
     // `querySelect` is `query` with a list of property names (feature verb-object-query-select): each page is held
     // against `query` with the same arguments, so only the carried properties may differ.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-SELECT-01", "verb-object-query-select") {
@@ -6333,6 +6668,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
     publish_policy_checks(r, disc.body.contains("text/javascript"));
+    ephemeral_event_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
     mcp_tool_checks(r, disc.body.contains("text/javascript"));
 
@@ -19283,6 +19619,7 @@ mod tests {
             &["object-data-access"][..],
             &["object-self-path"],
             &["object-binary"],
+            &["object-get-many"],
             &["verb-object-query"],
             &["object-data-read", "object-cas"],
             &["object-data-read", "object-remove"],

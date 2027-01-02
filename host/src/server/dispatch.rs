@@ -12,7 +12,11 @@ const LISTING_PARAMS: [&str; 6] = ["prefix", "pageSize", "pageToken", "filter", 
 /// judged later, apart from `access_token` and `_` names.
 fn object_query_refusal(stream: bool, facet: Option<&str>, query: &ParsedQuery) -> Option<QueryRefusal> {
     match (stream, facet) {
-        (true, _) => builtin_refusal(&["scope", "after"], "an event stream takes only scope and after", query),
+        (true, _) => builtin_refusal(
+            &["scope", "after", "ephemeral"],
+            "an event stream takes only scope, after and ephemeral",
+            query,
+        ),
         (false, Some("policy")) => builtin_refusal(&["meta", "raw"], "?meta=policy takes only meta and raw", query),
         (false, Some(_)) => builtin_refusal(&["meta"], "this ?meta= read takes only meta", query),
         (false, None) => request_only_refusal(query),
@@ -627,12 +631,15 @@ async fn handle_act_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
+                // ADR-0233: only `1` opts in; any other value reads as absent.
+                let ephemeral = params.get("ephemeral").map(String::as_str) == Some("1");
                 let resp = sse_subscribe(
                     &state,
                     &path,
                     &principal,
                     last_id,
                     subtree_scope,
+                    ephemeral,
                     Preconditions::any_header(&headers),
                     is_head,
                 )

@@ -98,6 +98,7 @@ pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
     HostState {
         property_refusal: None,
         publisher: Default::default(),
+        held: Default::default(),
         call_owners: Default::default(),
         wall: WallGuard::default(),
         tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),

@@ -307,6 +307,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // The read subset of the object capability (`get`/`get-at`). The host can always
         // write, so it advertises this beside `object-data-access`, never alone.
         "object-data-read",
+        // `object.get-many-at` (ADR-0237): a component importing it cannot LINK on an older host.
+        "object-get-many",
         "object-listing",
         // Object-collection query: `filter=`/`readMask=` on `GET /act` (ADR-0038).
         "object-query",
@@ -492,6 +494,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push("event-subscriptions");
         // The publish list of `$policy` (ADR-0223 D10).
         features.push("event-publish-policy");
+        // `publish-ephemeral` and a stream's `?ephemeral=1` (ADR-0233).
+        features.push("ephemeral-events");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
         // SSE `event-subscriptions` token above; killed by the same switch (no
@@ -595,6 +599,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // advert cannot drift from the behavior.
     if crate::wasm_exec::consistency_from_env() != "atomic-invocation" {
         features.push("object-cas");
+        // `object.remove-at-if` (ADR-0127 D9), a compare-and-swap too.
+        features.push("object-remove-if");
     }
     // `object.delete` / `object.delete-at`: read from the executor's switch that also gates the upload refusal.
     if state.exec.object_delete_supported() {

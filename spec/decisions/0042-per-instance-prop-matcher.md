@@ -69,9 +69,9 @@ A list lets somebody other than the owner look after the members. With
 A verb runs with its caller's authority. Code that somebody else wrote could add a name to a member list
 whenever a person who may write that list calls it, and the name would keep its access after the call. So
 where the object's own `$policy` names a property with `prop:<name>`, no verb changes that property while
-the stored value or the value written is a list: `set`, `set-at`, `set-at-if`, `set-subject`,
-`set-subject-at`, `remove` and `remove-at` fail with `forbidden`, and the detail says to change the list
-with a `PUT`. The rule holds for every caller, the object's owner included, and for a native verb.
+the stored value or the value written is a list: `set`, `set-at`, `set-at-if`, `update-at`, `update-at-if`,
+`set-subject`, `set-subject-at`, `remove`, `remove-at` and `remove-at-if` fail with `forbidden`, and the detail
+says to change the list with a `PUT`. The rule holds for every caller, the object's owner included, and for a native verb.
 
 - The check follows the authority the write needs, and at the call it comes before `final`. It is judged at the
   call and again under the object's lock when the write is committed, in both executor modes.

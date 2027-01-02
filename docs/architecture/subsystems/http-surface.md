@@ -121,6 +121,13 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
   check, and a withheld one reaches an exact stream as a floor `gap` only if the subscriber can read the topic
   (ADR-0158 D7). An event that a site check covers passes the gate and then the check in one blocking hop, right before it is
   sent, a replayed event included; one the check leaves out sends no `gap` (ADR-0221).
+- Ephemeral events (`publish-ephemeral`, `?ephemeral=1`, ADR-0233) have a channel of their own in `events.rs`, there
+  only while a stream holds a receiver of the topic and holding at most 32 events. Nothing goes into a ring, the durable
+  log, the subscription tap or a hook. Under the rings' lock the deletion check and the event's sequence number are one
+  step; the number is never sent. A durable bus stores its counter when a replay mark is taken past such numbers, so a
+  restart does not resume below the mark. On PostgreSQL `restact_event_send_ephemeral` does the step under the ledger
+  lock and sends the whole event on the `restact_events_ephemeral` channel, storing no row. Each stream judges the event
+  with its own read gate and floors, and drops a refused one without a `gap`.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

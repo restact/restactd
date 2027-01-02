@@ -108,10 +108,17 @@ impl Guest for Probe {
                 format!("{answer}|done")
             }
             "publish" => return unit(event::publish(a, b, c)),
+            "publish-ephemeral" => return unit(event::publish_ephemeral(a, b, c)),
             "obj-path" => opt(object::path(), |s| s.clone()),
             "obj-get" => opt(object::get(a), pv),
             "obj-set" => return unit(object::set(a, &PropertyValue::Text(bc))),
             "obj-get-at" => opt(object::get_at(a, b), pv),
+            // `obj-get-many-at <path> <name,name|->`, `-` asks for nothing.
+            "obj-get-many-at" => {
+                let names: Vec<String> = b.split(',').filter(|n| *n != "-").map(String::from).collect();
+                let pairs = object::get_many_at(a, &names);
+                pairs.iter().map(|(n, v)| format!("{n}={}", pv(v))).collect::<Vec<_>>().join(";")
+            }
             "obj-set-at" => return unit(object::set_at(a, b, &PropertyValue::Text(c.into()))),
             // `obj-set-at-if <path> <name> <expected|-> <value>`
             "obj-set-at-if" => {
@@ -130,6 +137,13 @@ impl Guest for Probe {
             }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
+            // `obj-remove-at-if <path> <name> <expected|-> <compare|->`
+            "obj-remove-at-if" => {
+                let (exp, cmp) = c.split_once(' ').unwrap_or((c, "-"));
+                let expected = (!exp.is_empty() && exp != "-").then(|| value(exp));
+                let compare = (cmp != "-").then_some(cmp);
+                return unit(object::remove_at_if(a, b, expected.as_ref(), compare));
+            }
             "obj-delete" => return unit(object::delete()),
             "obj-delete-at" => return unit(object::delete_at(a)),
             "obj-remove-bytes" => return unit(object::remove_bytes()),

@@ -263,6 +263,11 @@ impl event::Host for Doubles {
         self.denied()?;
         Ok(())
     }
+    fn publish_ephemeral(&mut self, topic: String, name: String, data: String) -> Result<(), types::InvocationError> {
+        self.note(format!("event.publish-ephemeral({topic:?}, {name:?}, {data:?})"));
+        self.denied()?;
+        Ok(())
+    }
 }
 
 impl identity::Host for Doubles {
@@ -343,6 +348,11 @@ impl object::Host for Doubles {
         self.note(format!("object.get-at({path:?}, {name:?})"));
         self.objects.get(&format!("{path}#{name}")).cloned()
     }
+    /// The pairs in the order asked, repeats included, so a caller sees exactly what was passed on.
+    fn get_many_at(&mut self, path: String, names: Vec<String>) -> Vec<(String, object::PropertyValue)> {
+        self.note(format!("object.get-many-at({path:?}, {names:?})"));
+        names.into_iter().filter_map(|n| self.objects.get(&format!("{path}#{n}")).cloned().map(|v| (n, v))).collect()
+    }
     fn set_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Result<(), types::InvocationError> {
         self.note(format!("object.set-at({path:?}, {name:?}, {})", pv_text(&value)));
         self.denied()?;
@@ -403,6 +413,26 @@ impl object::Host for Doubles {
         self.note(format!("object.remove({name:?})"));
         self.denied()?;
         self.objects.remove(&name);
+        Ok(())
+    }
+    fn remove_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        expected: Option<object::PropertyValue>,
+        compare: Option<String>,
+    ) -> Result<(), types::InvocationError> {
+        self.note(format!(
+            "object.remove-at-if({path:?}, {name:?}, {:?}, {compare:?})",
+            expected.as_ref().map(pv_text)
+        ));
+        self.denied()?;
+        self.stored(&path)?;
+        let cur = self.objects.get(&format!("{path}#{}", compare.as_ref().unwrap_or(&name))).map(pv_text);
+        if cur != expected.as_ref().map(pv_text) {
+            return Err(err(("precondition-failed".into(), "expected value differs".into())));
+        }
+        self.objects.remove(&format!("{path}#{name}"));
         Ok(())
     }
     fn remove_at(&mut self, path: String, name: String) -> Result<(), types::InvocationError> {

@@ -17,7 +17,7 @@ use crate::policy::{allow_list_admits, Decision, Publishing, Subject};
 use crate::site_checks::judge::{PageChecks, RowVerdict};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
-use inherit_pass::{Ask, Keep, Pass, PassError, Projection};
+use inherit_pass::{value_bound, Ask, ByName, Keep, Pass, PassError, Projection};
 use settle::{settle, settle_from, settle_read, settle_row, Turn};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -68,6 +68,220 @@ fn observe_read(path: &str) {
     if let Some(r) = crate::request::current() {
         r.record_read(path);
     }
+}
+
+/// What one name of a read answers.
+pub(super) struct Given {
+    pub(super) value: serde_json::Value,
+    /// Inherited or `shared`, so counted against the bound on what one `get-many-at` returns (ADR-0237 D6).
+    pub(super) counted: bool,
+}
+
+/// The refusal of a `get-many-at` past that bound. It names no property.
+fn too_large_together() -> InvokeError {
+    InvokeError::Refused {
+        code: "memory-limit".into(),
+        detail: "the inherited and shared values asked for are too large to return together".into(),
+    }
+}
+
+/// The counted values of one `get-many-at` so far, refused once they are too large together.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Counted(usize);
+
+impl Counted {
+    pub(super) fn add(&mut self, given: &Given) -> std::result::Result<(), InvokeError> {
+        if given.counted {
+            self.0 = self.0.saturating_add(crate::strict_json::parsed_size(&given.value));
+        }
+        if self.0 > value_bound() {
+            return Err(too_large_together());
+        }
+        Ok(())
+    }
+}
+
+/// Refuses the counted values of one `get-many-at` that are too large together.
+pub(super) fn check_counted<'a>(mut given: impl Iterator<Item = &'a Given>) -> std::result::Result<(), InvokeError> {
+    let mut counted = Counted::default();
+    given.try_for_each(|g| counted.add(g))
+}
+
+/// What one load of the records of a read of several may hold decoded, past its last record.
+const CHUNK_BYTES: usize = 4 << 20;
+/// Tries at such a read without the object's lock, before one under it.
+const UNLOCKED_TRIES: usize = 3;
+
+/// Each asked name's rule at the object, resolved once for a read of several; none for a reserved name.
+pub(super) type Rules<'n> = HashMap<&'n str, Option<PropertyRule>>;
+
+/// The `shared` values a read of several may return, each moved out where it is given. Past the bound on what the
+/// call counts they are dropped, and only that they were is kept (ADR-0237 D6).
+#[derive(Default)]
+pub(super) struct Kept<'n> {
+    values: std::cell::RefCell<HashMap<&'n str, serde_json::Value>>,
+    /// What the call counts so far: what it held before the load, and each value taken.
+    bytes: usize,
+}
+
+impl<'n> Kept<'n> {
+    fn take(&mut self, record: &crate::store::Attrs, names: &[&'n str]) {
+        for &name in names {
+            let Some(value) = record.get(name) else { continue };
+            self.bytes = self.bytes.saturating_add(crate::strict_json::parsed_size(value));
+            if self.over() {
+                self.values.get_mut().clear();
+            } else {
+                self.values.get_mut().insert(name, value.clone());
+            }
+            #[cfg(test)]
+            inherit_test_hooks::shared_kept(self.values.get_mut().values());
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.bytes > value_bound()
+    }
+}
+
+/// Where a judgement of names finds `shared` values: the records read, with what the call counts already, or of
+/// several records the values kept.
+#[derive(Clone, Copy)]
+pub(super) enum Shared<'a, 'n> {
+    Records(&'a [(String, crate::store::Attrs)], Counted),
+    /// The values kept, and the inherited bytes the views already judged gave.
+    Kept(&'a Kept<'n>, usize),
+}
+
+impl Shared<'_, '_> {
+    /// What is left of the bound for the inherited values: one bound covers them and the `shared` ones.
+    fn left(self) -> usize {
+        let counted = match self {
+            Self::Records(_, counted) => counted.0,
+            Self::Kept(kept, given) => kept.bytes.saturating_add(given),
+        };
+        value_bound().saturating_sub(counted)
+    }
+
+    /// For the view after one that gave `given`: what it gave comes off the bound. The `shared` values kept are
+    /// counted where they were taken.
+    fn less(self, given: &[(&str, Given)], rules: &Rules<'_>) -> Self {
+        let shared = |name: &str| rules.get(name).and_then(Option::as_ref).is_some_and(PropertyRule::is_shared);
+        let bytes = |of: &(&str, Given)| crate::strict_json::parsed_size(&of.1.value);
+        let counted = given.iter().filter(|(_, g)| g.counted);
+        match self {
+            Self::Records(records, before) => {
+                let more = counted.map(bytes).fold(0, usize::saturating_add);
+                Self::Records(records, Counted(before.0.saturating_add(more)))
+            }
+            Self::Kept(kept, before) => {
+                let more = counted.filter(|(name, _)| !shared(name)).map(bytes).fold(0, usize::saturating_add);
+                Self::Kept(kept, before.saturating_add(more))
+            }
+        }
+    }
+}
+
+/// A read of several names of one object, as each attempt at loading it needs it.
+struct ManyAsk<'a, 'n> {
+    path: &'a str,
+    principal: &'a Principal,
+    rules: Rules<'n>,
+    until: Option<std::time::Instant>,
+    /// What the call counts before this read.
+    counted: Counted,
+    /// From the stored row, what each name is judged by and whether the call is creating the object.
+    views: &'a dyn Fn(crate::store::Attrs) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError>,
+}
+
+impl<'n> ManyAsk<'_, 'n> {
+    /// The keys of the `shared` records the names are in, each once.
+    fn shared_keys(&self) -> Vec<String> {
+        let homes = self.rules.values().flatten().filter_map(PropertyRule::shared_path);
+        homes.map(|home| format!("@shared/{home}")).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn asked(&self) -> BTreeSet<String> {
+        self.rules.keys().map(|name| name.to_string()).collect()
+    }
+
+    fn check_wall(&self) -> std::result::Result<(), InvokeError> {
+        if self.until.is_some_and(|at| std::time::Instant::now() >= at) {
+            return Err(InvokeError::Timeout);
+        }
+        Ok(())
+    }
+
+    /// An attempt's load, from the object's `row`: its views, and what to take from each record.
+    fn open(&self, row: crate::store::Attrs) -> std::result::Result<ManyLoad<'n>, InvokeError> {
+        #[cfg(test)]
+        let held = inherit_test_hooks::HeldRecord::of(&row);
+        let views = (self.views)(row)?;
+        Ok(ManyLoad {
+            wanted: self.wanted(&views),
+            views,
+            kept: Kept { bytes: self.counted.0, ..Kept::default() },
+            #[cfg(test)]
+            _row: held,
+        })
+    }
+
+    /// Of each `shared` record, the names whose rule admits the caller on the view that judges them.
+    fn wanted(&self, views: &[JudgedView<'n>]) -> HashMap<String, Vec<&'n str>> {
+        let mut wanted = HashMap::<String, Vec<&'n str>>::new();
+        for (attrs, creating, group) in views {
+            let owner = acl_owner_of(attrs, creating.then(|| self.principal.label()));
+            for &name in group {
+                let Some(rule) = self.rules.get(name).and_then(Option::as_ref) else { continue };
+                let admits = || rule.admits_read(self.principal, &owner, attrs);
+                if let Some(home) = rule.shared_path().filter(|_| admits()) {
+                    wanted.entry(format!("@shared/{home}")).or_default().push(name);
+                }
+            }
+        }
+        wanted
+    }
+}
+
+/// One attempt's load of an object and the `shared` records beside it.
+struct ManyLoad<'n> {
+    views: Vec<JudgedView<'n>>,
+    wanted: HashMap<String, Vec<&'n str>>,
+    kept: Kept<'n>,
+    #[cfg(test)]
+    _row: inherit_test_hooks::HeldRecord,
+}
+
+impl ManyLoad<'_> {
+    fn take(&mut self, key: &str, record: &crate::store::Attrs) {
+        if let Some(names) = self.wanted.get(key) {
+            self.kept.take(record, names);
+        }
+    }
+}
+
+fn by_path(rows: Vec<crate::store::QueryRow>) -> HashMap<String, crate::store::Record> {
+    rows.into_iter().map(|r| (r.path, r.attrs)).collect()
+}
+
+/// What of an object's row can change the answer to a read of several: the members `want` builds, and of each
+/// other one whether it names `subject`. Rows equal in this are one version to the read.
+fn bearing(
+    row: &crate::store::Attrs,
+    left_out: &crate::store::LeftOut,
+    want: crate::store::Want<'_>,
+    subject: Option<&str>,
+) -> (crate::store::Attrs, BTreeMap<String, bool>) {
+    let mut built = crate::store::Attrs::new();
+    let mut named = left_out.0.clone();
+    for (name, value) in row {
+        if want.builds(name) {
+            built.insert(name.clone(), value.clone());
+        } else {
+            named.insert(name.clone(), subject.is_some_and(|s| crate::policy::names_subject(value, s)));
+        }
+    }
+    (built, named)
 }
 
 /// The log label of a write's origin (the `at` field of the operator log line).
@@ -2905,6 +3119,7 @@ impl ExecCtx {
             project,
             gate: Some(&gate),
             defaults: Some((&named, &acl_owner)),
+            until: None,
         };
         let pass = self.inherit_pass(ask, &wanted);
         drop(gate);
@@ -4639,8 +4854,86 @@ impl ExecCtx {
         read: Option<&(String, crate::store::Attrs)>,
         note: &mut dyn FnMut(&str, Option<&serde_json::Value>),
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        if !may_be_bound(path) || is_reserved_property(name) {
-            return Ok(None);
+        let read = Shared::Records(read.map_or(&[][..], std::slice::from_ref), Counted::default());
+        let rule = self.registry.resolve_property(path, name).filter(|_| !is_reserved_property(name));
+        let rules = [rule.as_ref()];
+        let mut note = |_: &str, home: &str, value: Option<&serde_json::Value>| note(home, value);
+        let given = self
+            .judge_names(path, &[name], &rules, principal, attrs, pending_create, held, read, &mut note, None)?
+            .pop();
+        Ok(given.flatten().map(|g| g.value))
+    }
+
+    pub(super) fn rules_of<'n>(&self, path: &str, names: &[&'n str]) -> Rules<'n> {
+        let rule = |name| self.registry.resolve_property(path, name).filter(|_| !is_reserved_property(name));
+        names.iter().map(|&name| (name, rule(name))).collect()
+    }
+
+    /// What each of `names` answers over `attrs`, in their order, for a read of several (ADR-0237). `rules` holds
+    /// each name's rule, and `note` gets the name before the definition.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn object_get_many_in(
+        &self,
+        path: &str,
+        names: &[&str],
+        rules: &Rules<'_>,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+        pending_create: bool,
+        held: Held<'_>,
+        read: Shared<'_, '_>,
+        note: &mut dyn FnMut(&str, &str, Option<&serde_json::Value>),
+        until: Option<std::time::Instant>,
+    ) -> std::result::Result<Vec<Option<Given>>, InvokeError> {
+        let rules: Vec<_> = names.iter().map(|name| rules.get(name).and_then(Option::as_ref)).collect();
+        self.judge_names(path, names, &rules, principal, attrs, pending_create, held, read, note, until).map_err(|e| {
+            match e {
+                PassError::TooLarge => too_large_together(),
+                PassError::Failed(e) => e,
+            }
+        })
+    }
+
+    /// The value the `shared` record of `home` holds for `name`, from `read` where it was loaded.
+    fn shared_value(
+        &self,
+        read: Shared<'_, '_>,
+        home: &str,
+        name: &str,
+    ) -> std::result::Result<Option<serde_json::Value>, PassError> {
+        let key = format!("@shared/{home}");
+        let records = match read {
+            Shared::Kept(kept, _) if kept.over() => return Err(PassError::TooLarge),
+            // A judgement asks for each name once.
+            Shared::Kept(kept, _) => return Ok(kept.values.borrow_mut().remove(name)),
+            Shared::Records(records, _) => records,
+        };
+        if let Some((_, record)) = records.iter().find(|(read, _)| *read == key) {
+            return Ok(record.get(name).cloned());
+        }
+        let record = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
+        Ok(record.get(name).cloned())
+    }
+
+    /// The judging under `get-at` and `get-many-at`. The object's gate is decided once, on the walk for the
+    /// inherited names where one is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_names(
+        &self,
+        path: &str,
+        names: &[&str],
+        rules: &[Option<&PropertyRule>],
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+        pending_create: bool,
+        held: Held<'_>,
+        read: Shared<'_, '_>,
+        note: &mut dyn FnMut(&str, &str, Option<&serde_json::Value>),
+        until: Option<std::time::Instant>,
+    ) -> std::result::Result<Vec<Option<Given>>, PassError> {
+        let mut out: Vec<Option<Given>> = names.iter().map(|_| None).collect();
+        if !may_be_bound(path) || names.iter().all(|name| is_reserved_property(name)) {
+            return Ok(out);
         }
         // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
         // invocation read-your-writes branch, which also funnels here) is an
@@ -4652,76 +4945,86 @@ impl ExecCtx {
         let creator = pending_create.then(|| principal.label());
         // What the object-level read gate judges; the property rules read `attrs`.
         let judged = as_created(attrs, creator);
-        Ok(match self.registry.resolve_property(path, name) {
-            Some(rule) => {
-                let owner = acl_owner_of(attrs, creator);
-                if let Some(home) = rule.shared_path() {
-                    // `shared` state is single-valued component-private state on the
-                    // DEFINITION object, not part of the concrete object's data; it is
-                    // gated by its own per-property ACLs. restact#284 F2: a read
-                    // THROUGH an object path also needs that object's own read
-                    // grant — the ACLs only narrow, so they cannot be a way around a
-                    // read-denied object.
-                    if !rule.admits_read(principal, &owner, attrs) {
-                        return Ok(None);
-                    }
-                    if !self.object_read_allowed_checked(path, &judged, principal)? {
-                        return Ok(None);
-                    }
-                    let key = format!("@shared/{home}");
-                    let value = match read.filter(|(read, _)| *read == key) {
-                        Some((_, record)) => record.get(name).cloned(),
-                        None => {
-                            let record = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
-                            record.get(name).cloned()
-                        }
-                    };
-                    note(home, value.as_ref());
-                    return Ok(value);
-                }
-                // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
-                // gate): the nearest holder value the caller could read on the holder (ADR-0112 A1),
-                // else the default gated here. The pass decides this object's gate on the same walk.
-                if rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name) {
-                    let ask = Ask {
-                        path,
-                        principal,
-                        held,
-                        keep: Keep::Bounded,
-                        project: Projection::All,
-                        gate: Some(&*judged),
-                        defaults: Some((attrs, &owner)),
-                    };
-                    let Pass::Admitted { members, .. } = self.inherit_pass(ask, &[&rule])? else {
-                        return Ok(None);
-                    };
-                    return Ok(members.into_iter().next().map(|m| {
+        let owner = acl_owner_of(attrs, creator);
+        // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence gate): the
+        // nearest holder value the caller could read on the holder (ADR-0112 A1), else the default gated
+        // here. The pass decides this object's gate on the same walk.
+        let inherited = |name: &str, rule: &PropertyRule| {
+            rule.shared_path().is_none() && rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name)
+        };
+        let mut wanted = Vec::new();
+        let mut places = HashMap::new();
+        for (place, (name, &rule)) in names.iter().zip(rules).enumerate() {
+            if let Some(rule) = rule.filter(|rule| inherited(name, rule)) {
+                wanted.push(rule);
+                places.insert(*name, place);
+            }
+        }
+        let mut gate = None;
+        if !wanted.is_empty() {
+            let ask = Ask {
+                path,
+                principal,
+                held,
+                keep: Keep::Within(read.left()),
+                project: Projection::All,
+                gate: Some(&*judged),
+                defaults: Some((attrs, &owner)),
+                until,
+            };
+            match self.inherit_pass(ask, &wanted)? {
+                Pass::Denied { .. } => gate = Some(false),
+                Pass::Admitted { members, .. } => {
+                    gate = Some(true);
+                    for m in members {
+                        let Some(out) = places.get(m.name.as_str()).and_then(|place| out.get_mut(*place)) else {
+                            continue;
+                        };
                         // restact#449: the read depends on the holder.
                         if let Some(holder) = &m.holder {
                             observe_read(holder);
                         }
-                        m.value
-                    }));
+                        *out = Some(Given { value: m.value, counted: true });
+                    }
                 }
-                // Instance scope: gate on the object-level `$policy.read` (C1 — the
-                // same whole-object baseline the data plane's `read_object` applies).
-                if !self.object_read_allowed_checked(path, &judged, principal)? {
-                    return Ok(None);
-                }
-                // The target's own value, gated by the rule in effect at THIS object.
-                attrs.get(name).filter(|_| rule.admits_read(principal, &owner, attrs)).cloned()
             }
-            // Undeclared → instance-scoped, public per-property read (same default as
-            // `get`), but still gated by the object-level `$policy.read` (C1). A
-            // phantom path stores nothing, so this is `None` — no inheritance for an
-            // undeclared property, hence no existence oracle here either.
-            None => {
-                if !self.object_read_allowed_checked(path, &judged, principal)? {
-                    return Ok(None);
-                }
-                attrs.get(name).cloned()
+        }
+        for ((name, &rule), out) in names.iter().zip(rules).zip(&mut out) {
+            if is_reserved_property(name) || places.contains_key(name) {
+                continue;
             }
-        })
+            // `shared` state is single-valued component-private state on the DEFINITION object, not part
+            // of the concrete object's data. It is gated by its own per-property ACLs, and a shared read also
+            // needs the object's own read grant.
+            let shared = rule.and_then(|rule| rule.shared_path().map(|home| (rule, home)));
+            if shared.is_some_and(|(rule, _)| !rule.admits_read(principal, &owner, attrs)) {
+                continue;
+            }
+            // The object-level `$policy.read` (C1 — the same whole-object baseline the data plane's
+            // `read_object` applies).
+            let admitted = match gate {
+                Some(admitted) => admitted,
+                None => *gate.insert(self.object_read_allowed_checked(path, &judged, principal)?),
+            };
+            if !admitted {
+                continue;
+            }
+            *out = match (shared, rule) {
+                (Some((_, home)), _) => {
+                    let value = self.shared_value(read, home, name)?;
+                    note(name, home, value.as_ref());
+                    value.map(|value| Given { value, counted: true })
+                }
+                // The target's own value, gated by the rule in effect at THIS object. An undeclared name is
+                // public per-property, and a phantom path stores nothing, so there is no existence oracle.
+                (None, rule) => attrs
+                    .get(*name)
+                    .filter(|_| rule.is_none_or(|rule| rule.admits_read(principal, &owner, attrs)))
+                    .cloned()
+                    .map(|value| Given { value, counted: false }),
+            };
+        }
+        Ok(out)
     }
 
     /// The one read a site preparation makes (ADR-0221 D6): with `caller`'s own permissions, of the value the object
@@ -4782,13 +5085,23 @@ impl ExecCtx {
         if self.store.reads_pairs_whole() {
             return self.store.get_attrs_pair(path, beside).map_err(|e| store_fault(path, "read", &e));
         }
-        let read = || -> std::result::Result<_, InvokeError> {
+        self.settled_read(path, until, || {
             let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             #[cfg(test)]
             inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, path, name);
             Ok((row, self.store.get_attrs(beside).map_err(|e| store_fault_def_key(beside, "read", &e))?))
-        };
-        // The read may run more than once, so each run replaces the one before, its error included.
+        })
+    }
+
+    /// What `read` gives with no commit of `path` inside it. It may run more than once, and the last run counts.
+    /// Waits for a writer no longer than `until`. Never called under a lock.
+    fn settled_read<T>(
+        &self,
+        path: &str,
+        until: Option<std::time::Instant>,
+        mut read: impl FnMut() -> std::result::Result<T, InvokeError>,
+    ) -> std::result::Result<T, InvokeError> {
+        // Each run replaces the one before, its error included.
         let mut last = None;
         let taken = self.coordinator.read_settled(path, until, &mut || {
             last = Some(read());
@@ -4801,6 +5114,215 @@ impl ExecCtx {
             // The body answers `Ok`, so the lock itself failed: the store could not be read.
             Err(e) => Err(store_fault(path, "read", &std::io::Error::other(lock_error_text(&e)))),
         }
+    }
+
+    /// [`object_get_at_noted`](Self::object_get_at_noted) for several names of `path`: the values given, with their
+    /// names. `views` gives, from the stored row, what each name is judged by and whether the call is creating it.
+    /// `note` gets the name as well. A read of several store calls ends in `timeout` before one that would start
+    /// after `until`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn object_get_many_noted<'n>(
+        &self,
+        path: &str,
+        names: &[&'n str],
+        principal: &Principal,
+        held: Held<'_>,
+        note: &mut dyn FnMut(&str, &str, Option<&serde_json::Value>),
+        turn: &Turn<'_>,
+        until: Option<std::time::Instant>,
+        counted: Counted,
+        views: impl Fn(crate::store::Attrs) -> std::result::Result<Vec<JudgedView<'n>>, InvokeError>,
+    ) -> std::result::Result<Vec<(&'n str, Given)>, InvokeError> {
+        if !may_be_bound(path) {
+            return Ok(Vec::new());
+        }
+        let ask = ManyAsk { path, principal, rules: self.rules_of(path, names), until, counted, views: &views };
+        let mut judge = |views: Vec<JudgedView<'n>>, mut shared: Shared<'_, 'n>| {
+            let mut out: Vec<(&'n str, Given)> = Vec::new();
+            #[cfg(test)]
+            if let Shared::Kept(kept, _) = shared {
+                inherit_test_hooks::judging(kept.values.borrow().values());
+            }
+            for (attrs, pending_create, group) in views {
+                #[cfg(test)]
+                inherit_test_hooks::view_begins(
+                    out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value),
+                );
+                let rules = &ask.rules;
+                let given = self.object_get_many_in(
+                    path,
+                    &group,
+                    rules,
+                    principal,
+                    &attrs,
+                    pending_create,
+                    held,
+                    shared,
+                    note,
+                    until,
+                )?;
+                let before = out.len();
+                out.extend(group.into_iter().zip(given).filter_map(|(name, given)| Some((name, given?))));
+                shared = shared.less(out.get(before..).unwrap_or_default(), &ask.rules);
+            }
+            #[cfg(test)]
+            if let Shared::Kept(kept, _) = shared {
+                let given = out.iter().filter(|(_, g): &&(&str, Given)| g.counted).map(|(_, g)| &g.value);
+                inherit_test_hooks::judged(kept.values.borrow().values().chain(given));
+            }
+            Ok(out)
+        };
+        let keys = ask.shared_keys();
+        let found = match keys.as_slice() {
+            [] | [_] => {
+                let read = match keys.first() {
+                    Some(key) => {
+                        let read = self.read_beside(path, key, "", until);
+                        read.map(|(row, record)| (row, Some((key.clone(), record))))
+                    }
+                    None => {
+                        let row = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e));
+                        row.map(|row| (row, None))
+                    }
+                };
+                read.and_then(|(row, record)| {
+                    #[cfg(test)]
+                    let _held: Vec<_> = std::iter::once(&row)
+                        .chain(record.iter().map(|(_, record)| record))
+                        .map(inherit_test_hooks::HeldRecord::of)
+                        .collect();
+                    // Outside the object's lock: a view may read the policies above.
+                    judge((ask.views)(row)?, Shared::Records(record.as_slice(), ask.counted))
+                })
+            }
+            keys => self.load_many(&ask, keys).and_then(|load| judge(load.views, Shared::Kept(&load.kept, 0))),
+        };
+        names.iter().for_each(|name| turn.check_read(path, name));
+        found
+    }
+
+    /// An object and two or more `shared` records, each record read once, with the object's row reading the same
+    /// before the records and after them (ADR-0237 D3). The object's lock is taken only where it keeps changing, or
+    /// the store cannot read whole without it.
+    fn load_many<'n>(&self, ask: &ManyAsk<'_, 'n>, keys: &[String]) -> std::result::Result<ManyLoad<'n>, InvokeError> {
+        if self.store.reads_pairs_whole() {
+            for _ in 0..UNLOCKED_TRIES {
+                if let Some(load) = self.load_in_chunks(ask, keys)? {
+                    return Ok(load);
+                }
+            }
+        }
+        self.settled_read(ask.path, ask.until, || self.load_in_turn(ask, keys))
+    }
+
+    /// The row, then each record, reduced as it is read. Under `settled_read`.
+    fn load_in_turn<'n>(
+        &self,
+        ask: &ManyAsk<'_, 'n>,
+        keys: &[String],
+    ) -> std::result::Result<ManyLoad<'n>, InvokeError> {
+        let row = self.store.get_attrs(ask.path).map_err(|e| store_fault(ask.path, "read", &e))?;
+        #[cfg(test)]
+        inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, ask.path, "");
+        let mut load = ask.open(row)?;
+        for key in keys {
+            ask.check_wall()?;
+            let record = self.store.get_attrs(key).map_err(|e| store_fault_def_key(key, "read", &e))?;
+            #[cfg(test)]
+            let _held = inherit_test_hooks::HeldRecord::of(&record);
+            load.take(key, &record);
+        }
+        Ok(load)
+    }
+
+    /// [`load_in_turn`](Self::load_in_turn) without the object's lock, from statements of a bounded size. `None`:
+    /// the object's row does not read the same after the records as before them.
+    fn load_in_chunks<'n>(
+        &self,
+        ask: &ManyAsk<'_, 'n>,
+        keys: &[String],
+    ) -> std::result::Result<Option<ManyLoad<'n>>, InvokeError> {
+        // The first statement reads the row and the records beside it as of one moment.
+        let first = keys.iter().take(crate::store::ONE_MOMENT_ROWS - 1).cloned();
+        let paths: Vec<String> = std::iter::once(ask.path.to_string()).chain(first).collect();
+        let (rows, covered) = self.load_chunk(ask, &paths, crate::store::Want::All)?;
+        #[cfg(test)]
+        let held: Vec<_> = rows.iter().map(|r| inherit_test_hooks::HeldRecord::of(&r.attrs)).collect();
+        let mut found = by_path(rows);
+        let row = found.remove(ask.path).map(|record| crate::store::Attrs::clone(&record)).unwrap_or_default();
+        let read = covered - 1;
+        let asked = ask.asked();
+        let subject = crate::store::nameable(ask.principal.subject.as_deref());
+        let want = crate::store::Want::Only { names: &asked, subject };
+        let before = (read < keys.len()).then(|| bearing(&row, &Default::default(), want, subject));
+        let mut load = ask.open(row)?;
+        let absent = crate::store::Attrs::new();
+        for key in keys.iter().take(read) {
+            load.take(key, found.get(key).map_or(&absent, |record| record));
+        }
+        drop(found);
+        #[cfg(test)]
+        drop(held);
+        let Some(before) = before else { return Ok(Some(load)) };
+        #[cfg(test)]
+        inherit_test_hooks::reached(inherit_test_hooks::Point::BetweenRowAndShared, ask.path, "");
+        self.load_rest(ask, keys.get(read..).unwrap_or_default(), want, &mut load)?;
+        let (rows, _) = self.load_chunk(ask, &[ask.path.to_string()], want)?;
+        let (row, left_out) =
+            rows.first().map(|r| (crate::store::Attrs::clone(&r.attrs), r.left_out.clone())).unwrap_or_default();
+        Ok((bearing(&row, &left_out, want, subject) == before).then_some(load))
+    }
+
+    /// The records at `keys`, a statement at a time, each one's records reduced before the next is read.
+    fn load_rest(
+        &self,
+        ask: &ManyAsk<'_, '_>,
+        keys: &[String],
+        want: crate::store::Want<'_>,
+        load: &mut ManyLoad<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        let absent = crate::store::Attrs::new();
+        let (mut rest, mut size) = (keys, crate::store::ONE_MOMENT_ROWS);
+        while !rest.is_empty() {
+            let paths = rest.get(..size.min(rest.len())).unwrap_or(rest);
+            let (rows, covered) = self.load_chunk(ask, paths, want)?;
+            #[cfg(test)]
+            let _held: Vec<_> = rows.iter().map(|r| inherit_test_hooks::HeldRecord::of(&r.attrs)).collect();
+            let found = by_path(rows);
+            for key in paths.iter().take(covered) {
+                load.take(key, found.get(key).map_or(&absent, |record| record));
+            }
+            rest = rest.get(covered..).unwrap_or_default();
+            // A statement sends every record it is asked for, so after a short one the next asks for what that
+            // covered, and the size doubles back from there.
+            size = match covered < paths.len() {
+                true => covered,
+                false => size.saturating_mul(2).min(crate::store::ONE_MOMENT_ROWS),
+            };
+        }
+        Ok(())
+    }
+
+    /// One load of the records at `paths`, up to the chunk's bound, and how many of the paths it covers: at least
+    /// the first, or the store's fault on it.
+    fn load_chunk(
+        &self,
+        ask: &ManyAsk<'_, '_>,
+        paths: &[String],
+        want: crate::store::Want<'_>,
+    ) -> std::result::Result<(Vec<crate::store::QueryRow>, usize), InvokeError> {
+        ask.check_wall()?;
+        let loaded = self.store.load_rows(paths, want, CHUNK_BYTES, ask.until).and_then(|(rows, covered)| {
+            let none = || std::io::Error::other("a load covered no record");
+            (covered > 0).then_some((rows, covered)).ok_or_else(none)
+        });
+        loaded.or_else(|e| {
+            ask.check_wall()?;
+            Err(match paths.first() {
+                Some(key) if key != ask.path => store_fault_def_key(key, "read", &e),
+                _ => store_fault(ask.path, "read", &e),
+            })
+        })
     }
 
     /// Compares `copy`, an object as a frame loaded it, with the stored row: `beside`, where the rules the caller was
@@ -4860,6 +5382,47 @@ impl ExecCtx {
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
         let judged = as_created(instance_attrs, pending_create.then(|| principal.label()));
         self.object_read_allowed_checked(object_path, &judged, principal)
+    }
+
+    /// [`bound_read_allowed`](Self::bound_read_allowed) and the holder values of `wanted`, from one walk, for a read
+    /// of several names of `this` (ADR-0237 D8). `None`: the object's `$policy.read` does not admit `principal`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bound_read_inherited(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        principal: &Principal,
+        pending_create: bool,
+        wanted: &[&PropertyRule],
+        held: Held<'_>,
+        until: Option<std::time::Instant>,
+    ) -> std::result::Result<Option<ByName>, InvokeError> {
+        observe_read(object_path);
+        let judged = as_created(instance_attrs, pending_create.then(|| principal.label()));
+        if wanted.is_empty() {
+            let admitted = self.object_read_allowed_checked(object_path, &judged, principal)?;
+            return Ok(admitted.then(BTreeMap::new));
+        }
+        let ask = Ask {
+            path: object_path,
+            principal,
+            held,
+            keep: Keep::Bounded,
+            project: Projection::All,
+            gate: Some(&judged),
+            defaults: None,
+            until,
+        };
+        let pass = self.inherit_pass(ask, wanted).map_err(|e| match e {
+            PassError::TooLarge => too_large_together(),
+            PassError::Failed(e) => e,
+        })?;
+        Ok(match pass {
+            Pass::Admitted { members, .. } => {
+                Some(members.into_iter().filter_map(|m| m.holder.map(|h| (m.name, (h, m.value)))).collect())
+            }
+            Pass::Denied { .. } => None,
+        })
     }
 
     /// [`bound_read_allowed`](Self::bound_read_allowed), and the object's row where the store gave it with the last rule
@@ -5398,8 +5961,8 @@ impl ExecCtx {
 
     /// `object.set-at-if` (ADR-0061, feature `object-cas`): a per-property
     /// compare-and-swap. Write `value` to property `name` on `path` ONLY IF the
-    /// property's current committed value (exactly what `get-at` would return for
-    /// this caller) equals `expected` — `None` meaning "iff absent". The compare and
+    /// property's current committed value (what `get-at` would return for this caller
+    /// when the call holds no writes) equals `expected` — `None` meaning "iff absent". The compare and
     /// the write are one atomic step under the object's write lock, so two racing
     /// CAS writers can never both succeed (the loser gets `PreconditionFailed`),
     /// giving verbs a lost-update-free read-modify-write retry loop over JSON-encoded
@@ -5441,16 +6004,57 @@ impl ExecCtx {
         principal: &Principal,
         since: Option<&crate::registry::TrailMark>,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        let compare = self.compared_name(path, name, compare)?.to_string();
+        let pre = WritePrecondition::Cas { compare, expected, called: "update-at-if" };
+        self.object_cas_at(path, name, value, pre, principal, 0, true, since)
+    }
+
+    /// `object.remove-at-if` (ADR-0127 D9): [`Self::object_update_at_if`] with a removal in place of the write.
+    /// `None`: the comparison held with `name` unset, so nothing was stored.
+    pub(crate) fn object_remove_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        expected: Option<serde_json::Value>,
+        compare: Option<&str>,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        let compare = self.compared_name(path, name, compare)?.to_string();
+        self.refuse_foreign_name(path, name)?;
+        let removals: BTreeSet<String> = std::iter::once(name.to_string()).collect();
+        let pre = WritePrecondition::Cas { compare, expected, called: "remove-at-if" };
+        self.write_object_props_row(
+            path,
+            principal,
+            BTreeMap::new(),
+            &removals,
+            true,
+            Some(pre),
+            CreateOrigin::VerbFrame,
+            0,
+            false,
+            false,
+            None,
+        )
+        .map(|(_, row)| row)
+    }
+
+    /// The property a swap of `name` compares. Another than `name` is refused as `name` is; the write core judges
+    /// `name` itself.
+    fn compared_name<'a>(
+        &self,
+        path: &str,
+        name: &'a str,
+        compare: Option<&'a str>,
+    ) -> std::result::Result<&'a str, InvokeError> {
         let compare = compare.unwrap_or(name);
         if compare != name {
-            // Refused as `name` is; the write core judges `name` itself.
             self.refuse_foreign_name(path, compare)?;
             if self.registry.resolve_property(path, compare).is_some_and(|r| r.is_shared()) {
                 return Err(InvokeError::Forbidden(format!("property '{compare}' is shared-scoped")));
             }
         }
-        let pre = WritePrecondition::Cas { compare: compare.to_string(), expected, called: "update-at-if" };
-        self.object_cas_at(path, name, value, pre, principal, 0, true, since)
+        Ok(compare)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5513,7 +6117,7 @@ impl ExecCtx {
             }
             WritePrecondition::Cas { compare, expected, called } => {
                 // Compare against precisely what a `get-at` would return for this
-                // caller (ACL- and inheritance-consistent), so the verb's retry loop
+                // caller when the call holds no writes (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
                 // Noted before any holder's row is read.
@@ -6877,9 +7481,9 @@ pub(crate) enum WritePrecondition {
     /// nothing included.
     /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
-    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`): property `compare`'s current
-    /// committed value (as `get-at` returns) must equal `expected` (`None` = the property is
-    /// currently absent). It need not be the property written; `called` names the function.
+    /// Verb-tier compare-and-swap (`set-at-if`, `update-at-if`, `remove-at-if`): property `compare`'s current
+    /// committed value (as `get-at` returns it when the call holds no writes) must equal `expected` (`None` = the
+    /// property is currently absent). It need not be the property written; `called` names the function.
     Cas { compare: String, expected: Option<serde_json::Value>, called: &'static str },
 }
 

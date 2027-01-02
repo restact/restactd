@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `api_root`, `compose`, `compose_limited`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
+`log`, `api_root`, `compose`, `compose_limited`, `publish`, `publish_ephemeral`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values are typed (`PropertyValue`): a `str` reads back as the same `str`, so the string "5" is not
@@ -64,6 +64,15 @@ def publish(topic: str, name: str, data: str = "") -> None:
     """
     ...
 
+def publish_ephemeral(topic: str, name: str, data: str = "") -> None:
+    """`publish` for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored:
+    no id, no replay, no verb subscription.
+
+    The checks and errors of `publish`; `data` may be at most 4096 bytes, with the `$publisher` member counted.
+    Needs the `ephemeral-events` feature.
+    """
+    ...
+
 class ObjShape:
     """The names of the properties, children and verbs of one object."""
 
@@ -116,6 +125,13 @@ class Obj:
         """Read a property of another object. Returns None if it is absent or not readable."""
         ...
 
+    def get_many_at(self, path: str, names: Union[list[str], tuple[str, ...]]) -> dict[str, PropertyValue]:
+        """Read several properties of one object in one call: a dict with a key for each name `get_at` would give
+        a value for. A name that is left out may be absent, hidden or reserved. More than 2048 names end the
+        call with `invalid-input`, and values that are too large together end it with `memory-limit`, so ask for
+        the names you need. Needs the `object-get-many` feature."""
+        ...
+
     def get_bytes(self) -> Optional[BinaryValue]:
         """Read the bound object's binary value, or None when it has none. Raises if it is over the script read limit; read it from a compiled verb."""
         ...
@@ -134,6 +150,18 @@ class Obj:
 
     def remove_at(self, path: str, name: str) -> None:
         """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
+        ...
+
+    def remove_at_if(
+        self,
+        path: str,
+        name: str,
+        expected: Optional[PropertyValue] = None,
+        compare: Optional[str] = None,
+    ) -> None:
+        """`remove_at` with a comparison: raises `precondition-failed` when the value differs. `expected` None
+        or left out means "not set yet", and `compare` names the property it is compared with, by default
+        `name`. Needs the `object-remove-if` feature."""
         ...
 
     def delete(self) -> None:

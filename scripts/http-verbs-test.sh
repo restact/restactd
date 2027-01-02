@@ -320,6 +320,70 @@ update_cells() { # update_cells <label> <tier: js|py>
   r="$(curl -gs "$B/act/$o-c")"; case "$r" in *'"k":"child"'*) ok "[$p/$t] control: the swap is stored";; *) bad "[$p/$t] control: not stored: $r";; esac
 }
 
+# remove-at-if (feature object-remove-if) is refused in an HTTP verb's frame, and an HTTP verb cannot require it.
+remove_if_cells() { # remove_if_cells <label> <tier: js|py>
+  local p="$1" t="$2" mt src child r o
+  if [ "$t" = js ]; then
+    mt=text/javascript
+    src='function handle(i){ let out = "ok"; try { obj.removeAtIf(String(i), "k", "v"); } catch (e) { out = String(e); } return {status: 200, body: out}; }'
+    child='function invoke(i){ try { obj.removeAtIf(String(i), "k", "v"); } catch (e) { return String(e); } return "ok"; }'
+  else
+    mt=text/x-python
+    src=$'def handle(i):\n    out = "ok"\n    try:\n        obj.remove_at_if(i, "k", "v")\n    except Exception as e:\n        out = str(e)\n    return {"status": 200, "body": out}\n'
+    child=$'def invoke(i):\n    try:\n        obj.remove_at_if(i, "k", "v")\n    except Exception as e:\n        return str(e)\n    return "ok"\n'
+  fi
+  say "[$p] $t handle: remove-at-if is refused"
+  hdep "[$p/$t] deploy the removing handle" "rm$t:act" "$mt" "$mt" "$src"
+  o="rmif/$t-$p"
+  code "[$p/$t] seed $o" 201 -X PUT -H "$JA" -d '{"k":"v","other":"o"}' "$B/act/$o"
+  r="$(curl -gs -w '\n%{http_code}' -X POST --data-binary "$o" "$B/act/rm$t:act")"
+  expect "[$p/$t] remove-at-if is refused in an HTTP verb" 200 unsupported-consistency '' "$r"
+  r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k":"v"'*) ok "[$p/$t] the refused removal removed nothing";; *) bad "[$p/$t] a refused removal wrote: $r";; esac
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Content-Type: $mt" --data-binary "$src" "$B/act/modules?verb=rh$t:act&kind=action&lang=$mt&exec=public&http=true&requires=object-remove-if&$WALL")"
+  expect "[$p/$t] an HTTP verb cannot require object-remove-if" 400 object-remove-if '' "$r"
+  code "[$p/$t] deploy the plain remover" 201 -X POST -H "Content-Type: $mt" --data-binary "$child" "$B/act/modules?verb=rc$t:run&kind=action&lang=$mt&exec=public&requires=object-remove-if&$WALL"
+  r="$(curl -gs -X POST --data-binary "$o" "$B/act/rc$t:run")"
+  case "$r" in ok|'"ok"') ok "[$p/$t] control: a plain verb removes with remove-at-if";; *) bad "[$p/$t] control: wanted ok, got '$r'";; esac
+  r="$(curl -gs "$B/act/$o")"; case "$r" in *'"k"'*) bad "[$p/$t] control: not removed: $r";; *'"other":"o"'*) ok "[$p/$t] control: the removal is stored";; *) bad "[$p/$t] control: unexpected record $r";; esac
+}
+
+# ephemeral_cells <label>: events for the open streams only (ADR-0233), from the publisher probe on ptev/t.
+ephemeral_cells() {
+  local p="$1" live="$RUN_DIR/ephemeral-$1" sp r big row name data want out
+  say "[$p] ephemeral events from an HTTP verb"
+  curl -gsN --max-time 120 -D "$live.hdr" -H 'Accept: text/event-stream' "$B/act/ptev/t?ephemeral=1" >"$live" 2>/dev/null &
+  sp=$!
+  # The response head is sent once the stream is subscribed.
+  for _ in $(seq 1 100); do grep -q '^HTTP/' "$live.hdr" 2>/dev/null && break; sleep 0.1; done
+  grep -q '^HTTP/[0-9.]* 200' "$live.hdr" 2>/dev/null && ok "[$p] ?ephemeral=1 opens the stream" || bad "[$p] ?ephemeral=1 did not open a stream: $(head -1 "$live.hdr" 2>/dev/null)"
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/t","name":"eph-dropped","data":"{}"},{"op":"set-status","value":409}]')"
+  expect "[$p] a 409 after an ephemeral event" 409 '' 'ERR:' "$r"
+  big="$(printf '%4096s' '' | tr ' ' x)"
+  for row in 'eph-big|{\"m\":\"'"$big"'\"}|payload-too-large' 'gap|{}|forbidden' 'onDelete|{}|forbidden' '|{}|invalid-input' 'eph-list|[]|invalid-input'; do
+    IFS='|' read -r name data want <<<"$row"
+    r="$(pcall ptev:act "[{\"op\":\"publish-ephemeral\",\"topic\":\"ptev/t\",\"name\":\"$name\",\"data\":\"$data\"}]")"
+    expect "[$p] ephemeral '$name' with ${#data} bytes is refused" 200 "ERR:$want" '' "$r"
+  done
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/nothing","name":"eph-nowhere","data":"{}"}]')"
+  expect "[$p] an ephemeral event on a path with nothing stored is refused" 200 'ERR:forbidden' '' "$r"
+  r="$(pcall ptev:act '[{"op":"publish-ephemeral","topic":"ptev/t","name":"eph-sent","data":"{}"},{"op":"set-status","value":202}]')"
+  expect "[$p] control: a 202 after an ephemeral event" 202 '' 'ERR:' "$r"
+  for _ in $(seq 1 100); do grep -q 'event: eph-sent' "$live" && break; sleep 0.1; done
+  sleep 0.1; kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+  out="$(cat "$live")"
+  case "$out" in
+    *'event: eph-sent'*)
+      ok "[$p] control: a status below 400 sends its ephemeral event"
+      case "$out" in *eph-dropped*) bad "[$p] a 409's ephemeral event was sent: $out";; *) ok "[$p] a status of 400 or more sends none";; esac
+      case "$out" in *eph-big*|*eph-list*|*'event: gap'*|*'event: onDelete'*) bad "[$p] a refused ephemeral event was sent: ${out:0:400}";; *) ok "[$p] no refused one was sent";; esac ;;
+    *) bad "[$p] control: the 202's ephemeral event did not arrive: ${out:0:400}"; bad "[$p] so nothing shows that the 409's was dropped"; bad "[$p] nor the refused ones" ;;
+  esac
+  r="$(printf '%s' "$out" | awk 'BEGIN{RS=""} /event: eph-sent/{print; exit}')"
+  case "$r" in '') bad "[$p] no frame to look for an id in";; 'id:'*|*$'\nid:'*) bad "[$p] the ephemeral frame has an id: $r";; *) ok "[$p] the ephemeral frame has no id";; esac
+  r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/act/ptev/t?ephemeral=1" 2>/dev/null || true)"
+  case "$r" in *eph-*) bad "[$p] an ephemeral event was replayed: $r";; *'event: kept'*) ok "[$p] a new stream replays the kept event only";; *) bad "[$p] the kept event did not replay: $r";; esac
+}
+
 open_matrix() { # open_matrix <label> <iso>
   local p="$1" iso="$2" st want out r hdrs ops sid subid seen
   start_host ${iso:+RESTACT_ISOLATION=process} || return 1
@@ -421,12 +485,15 @@ open_matrix() { # open_matrix <label> <iso>
   r="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/act/ptev/t" 2>/dev/null || true)"
   case "$r" in *"event: kept"*) ok "[$p] control: a status below 400 publishes its event";; *) bad "[$p] control: the 200 event is not on the stream (the intercept is vacuous): $r";; esac
   case "$r" in *"event: dropped"*) bad "[$p] a 409's event reached the stream: $r";; *) ok "[$p] a status of 400 or more publishes no event";; esac
+  ephemeral_cells "$p"
 
   # --- Script `handle` (JS + Python) ---
   [ "$have_js" = 1 ] && handle_cells "$p" js
   [ "$have_py" = 1 ] && handle_cells "$p" py
   [ "$have_js" = 1 ] && update_cells "$p" js
   [ "$have_py" = 1 ] && update_cells "$p" py
+  [ "$have_js" = 1 ] && remove_if_cells "$p" js
+  [ "$have_py" = 1 ] && remove_if_cells "$p" py
 
   # --- SDK HTTP verb (examples/http-sdk) ---
   say "[$p] examples/http-sdk (switch on)"

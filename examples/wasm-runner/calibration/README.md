@@ -28,9 +28,11 @@ Commit every input to the pair first: `assemble.mjs` records the fingerprint of 
 ```sh
 make release-runners
 make build-wasm-runner
+make build-wasm-runner-variant
 scripts/build-js-runner.sh
 scripts/build-py-runner.sh
 export WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner
+export CALIBRATION_VARIANT_DIR="$PWD/examples/wasm-runner/target/wasm-runner-no-pool-parity"
 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_export_inputs
 cd examples/wasm-runner/calibration/node
 mise exec node@22 -- npm ci
@@ -45,6 +47,8 @@ CALIBRATION_ANCHOR_LABEL=release cargo test --release --manifest-path examples/w
 (unset WASM_RUNNER_PAIR_DIR; CALIBRATION_ANCHOR_LABEL=local cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture)
 node examples/wasm-runner/calibration/assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2
 ```
+
+`make build-wasm-runner-variant` builds the compiler without its pool-parity check, from the tracked files in the working tree. `calibrate_translation_cost` times the scripting runners' VALIDATE on it as well when `CALIBRATION_VARIANT_DIR` (an absolute path) names its directory, so `translation_cost` in `results.json` shows what the check costs. Without the variable `without_pool_parity` is `null`, and `assemble.mjs` says so. The variant is a local build, like the one from `make build-wasm-runner`.
 
 `run3` is the third run of the points the first two disagree on. The loop above measures every point, which is always enough. To measure only the points needed, stop the loop after `run2`, make an empty `runs/run3`, assemble with `--rerun run3`, and read the points from `reruns.points`: each is marked `not re-run`. Then set `CALIBRATION_POINTS='name|name'` for the native tests, and run the Node items whole with `--only validate,hash` (the names without `node-`; `--filter` takes one substring and each call replaces the item's file). A point with no name needs its whole item. Do this before the anchors: with `WASM_RUNNER_PAIR_DIR` set, a run of every native test also writes `runs/anchors-local.json`. A workerd run that starts above a load of 4 does not count. The input export reads the local JavaScript and Python runner builds as real-world components. `assemble.mjs` takes `pair_sha256` from the release anchors and `local_build_sha256` from the local ones, so skipping either leaves the old pair's sha256s in `results.json`. `measured_pair_sha256_ab` is the pair the first two runs recorded, and is absent when they recorded more than one.
 

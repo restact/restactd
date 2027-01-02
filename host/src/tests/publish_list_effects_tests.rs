@@ -52,6 +52,7 @@ function step(o) {
   if (o.op === "publish") publish(o.topic, o.name, o.data);
   else if (o.op === "set") obj.set(o.key, o.value);
   else if (o.op === "setAt") obj.setAt(o.path, o.key, o.value);
+  else if (o.op === "deleteAt") obj.deleteAt(o.path);
   else if (o.op === "compose") return compose(o.verb, o.input);
   else if (o.op === "flood") {
     var last = "ok", data = JSON.stringify({ x: "a".repeat(o.size) });
@@ -130,6 +131,10 @@ fn set(key: &str, value: &str) -> Value {
 
 fn set_at(path: &str, key: &str, value: &str) -> Value {
     json!({"op": "setAt", "path": path, "key": key, "value": value})
+}
+
+fn delete_at(path: &str) -> Value {
+    json!({"op": "deleteAt", "path": path})
 }
 
 fn compose(verb: &str, input: &str) -> Value {
@@ -615,7 +620,7 @@ async fn a_call_may_publish_to_an_object_it_creates_and_a_composed_child_may_not
                 assert_eq!(got, ["ok", "ok"], "{at} control: {say}: a bound set, then a publish");
                 assert!(!w.stored(&bound).is_empty(), "{at} control: {say} stored the object");
                 // An event sent before the save has no reader, so only the ones that wait are looked for.
-                if w.process || say == "httpsay" {
+                if w.process || atomic || say == "httpsay" {
                     assert!(w.has(&bound, "note"), "{at} control: {say} kept the event");
                 }
 
@@ -649,6 +654,31 @@ async fn a_call_may_publish_to_an_object_it_creates_and_a_composed_child_may_not
         }
     }
     report(bad);
+}
+
+/// An event that waited for the commit is not sent when that commit deletes its object. An HTTP verb's events wait at
+/// both levels, a plain verb's at atomic-invocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_event_of_an_object_the_same_call_deletes_is_not_sent() {
+    for atomic in [false, true] {
+        let Some((_stores, all)) = worlds(Cfg { atomic, ..PLAIN }).await else { return };
+        for w in &all {
+            for say in ["say", "httpsay"] {
+                let at = format!("[{} atomic={atomic}] {say}", w.name);
+                let (gone, kept) = (w.path(&format!("gone-{say}")), w.path(&format!("kept-{say}")));
+                for p in [&gone, &kept] {
+                    w.must_put("mia", p, &readable_by(&["public"])).await;
+                }
+                let (_ring, mut live) = w.bus.subscribe(&gone, 0);
+                let ops = vec![publish(&gone, "note"), publish(&kept, "note"), delete_at(&gone)];
+                assert_eq!(w.run("mia", say, ops).await, ["ok", "ok", "ok"], "{at}");
+                assert!(w.stored(&gone).is_empty(), "{at} control: the object is deleted");
+                assert!(w.has(&kept, "note"), "{at} control: the other object's event is sent");
+                let want: &[&str] = if atomic || say == "httpsay" { &["onDelete"] } else { &["note", "onDelete"] };
+                assert_eq!(live_names(&mut live), want, "{at}");
+            }
+        }
+    }
 }
 
 /// `mia` creates an object and publishes to it, and `rival` stores the object before the call commits.

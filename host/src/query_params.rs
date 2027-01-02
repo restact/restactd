@@ -7,7 +7,7 @@ use crate::wasm_exec::VerbKind;
 
 /// Query names the server answers before it chooses an accessor, so a request that carries one never reaches
 /// an accessor verb; an accessor cannot declare them (the listing names are not here and are allowed).
-pub(crate) const PRE_DISPATCH_NAMES: [&str; 4] = ["meta", "raw", "scope", "after"];
+pub(crate) const PRE_DISPATCH_NAMES: [&str; 5] = ["meta", "raw", "scope", "after", "ephemeral"];
 
 /// The most characters of a parameter name a refusal repeats, so a megabyte name cannot echo back.
 pub(crate) const NAME_ECHO_CHARS: usize = 64;

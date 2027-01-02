@@ -1806,7 +1806,7 @@ async fn h5e_a_binary_writes_hook_counts_the_pending_creations() {
     }
 }
 
-/// The same, fired by an update at the call; only a component reaches `update-at-if` and `update-at` here.
+/// The same, fired by a write at the call, which only a component reaches here.
 async fn h5e_an_updates_hook_counts_the_pending_creations() {
     let Some(runner) = have_runner() else { return };
     let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1818,7 +1818,11 @@ async fn h5e_an_updates_hook_counts_the_pending_creations() {
         );
         return;
     };
-    for (what, op) in [("an update-at hook", "updat $t/h/1 j w"), ("an update-at-if hook", "updatif $t/h/1 j w v")] {
+    for (what, op, left) in [
+        ("an update-at hook", "updat $t/h/1 j w", Some("w")),
+        ("an update-at-if hook", "updatif $t/h/1 j w v", Some("w")),
+        ("a remove-at-if hook", "rmatif $t/h/1 j v", None),
+    ] {
         let case = HookCase {
             stored: &[("a", "alice"), ("h/1", "alice")],
             marks: vec![("mark", serde_json::json!(["quota"]))],
@@ -1847,7 +1851,7 @@ async fn h5e_an_updates_hook_counts_the_pending_creations() {
             assert_eq!(r.text, "ok\nok", "[{n}] what each call saw");
             assert_left(&st, &t, &case, &n);
             let attrs = st.store.get_attrs(&format!("{t}/h/1")).expect("get_attrs");
-            assert_eq!(attrs.str_of("j"), Some("w"), "[{n}] the update is stored");
+            assert_eq!(attrs.str_of("j"), left, "[{n}] the write is stored");
         }
     }
 }

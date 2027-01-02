@@ -65,12 +65,26 @@ const SELF_JUDGED: &str = "`readers_can_read` judges its own read, which WRAPPED
 
 const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "bound_target_refusal", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "copy_value", calls: &["rules_if_shared_at"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "get_from_store", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "answers", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "compare", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "read_copy", calls: &["rules_if_shared_at"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "own", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "reads_written", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "compare_ahead", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "get_from_copy", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "answered_from", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "forget_replaced", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "unwritten", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "get_many_bound", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "differs", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "get_at_bound", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "bound_get_answers", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "resolve_bound", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "give_bound", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec.rs", function: "judged_views", calls: &["resolve_property"], why: VERB },
+    Reviewed {
+        file: "wasm_exec.rs",
+        function: "get_many_seen",
+        calls: &["object_read_allowed_checked", "resolve_property"],
+        why: VERB,
+    },
     Reviewed { file: "wasm_exec.rs", function: "bound_member_closed", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "write_bound", calls: &["resolve_property"], why: VERB },
     Reviewed {
@@ -92,8 +106,6 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed { file: "wasm_exec.rs", function: "decide_instance_gates", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "refused_unseen", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec.rs", function: "atomic_write_rules", calls: &["write_policy"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "get_value", calls: &["resolve_property"], why: VERB },
-    Reviewed { file: "wasm_exec.rs", function: "judged_view", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec.rs",
         function: "get_at_seen",
@@ -122,7 +134,7 @@ const REVIEWED: &[Reviewed] = &[
         calls: &["resolve_property"],
         why: VERB,
     },
-    Reviewed { file: "wasm_exec/data.rs", function: "object_update_at_if", calls: &["resolve_property"], why: VERB },
+    Reviewed { file: "wasm_exec/data.rs", function: "compared_name", calls: &["resolve_property"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "buffered_set_check", calls: &["write_policy"], why: VERB },
     Reviewed { file: "wasm_exec/data.rs", function: "bound_policy", calls: &["write_policy"], why: VERB },
     Reviewed {
@@ -217,10 +229,18 @@ const REVIEWED: &[Reviewed] = &[
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "object_get_at_in",
-        calls: &["object_read_allowed_checked", "resolve_property"],
+        calls: &["resolve_property"],
         why:
             "a verb's get-at and a write's precondition: each holds a wasm permit, which a reset on this node waits for",
     },
+    Reviewed { file: "wasm_exec/data.rs", function: "judge_names", calls: &["object_read_allowed_checked"], why: VERB },
+    Reviewed {
+        file: "wasm_exec/data.rs",
+        function: "bound_read_inherited",
+        calls: &["object_read_allowed_checked"],
+        why: VERB,
+    },
+    Reviewed { file: "wasm_exec/data.rs", function: "rules_of", calls: &["resolve_property"], why: VERB },
     Reviewed {
         file: "wasm_exec/data.rs",
         function: "object_get_at_noted",

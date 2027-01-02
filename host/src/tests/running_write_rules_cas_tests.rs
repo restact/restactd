@@ -77,9 +77,11 @@ enum At {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::enum_variant_names)] // each is the host function's name
 enum Swap {
     SetAtIf,
     UpdateAtIf,
+    RemoveAtIf,
 }
 
 /// `{root}/ws/o` under `{root}/ws`, with MEMBER inherited and readable by `read`.
@@ -122,6 +124,22 @@ fn held_read<T: Send + 'static>(
     th.join().expect("swap thread")
 }
 
+/// A verb at `{root}/{id}:w` that removes `name` from `target`, comparing MEMBER, and keeps its answer.
+fn register_remover(fx: &Fx, target: String, name: &'static str, expected: Option<&'static str>) -> Seen {
+    let seen = Seen::default();
+    let kept = seen.clone();
+    fx.exec.register_native_verb(
+        &format!("{}/{{id}}:w", fx.root),
+        action_spec(Vec::new()),
+        std::sync::Arc::new(move |ctx: &mut NativeCtx| {
+            let answer = line(ctx.remove_at_if(&target, name, expected, Some(MEMBER)));
+            kept.lock().expect("answers").push(answer);
+            Ok(Vec::new())
+        }),
+    );
+    seen
+}
+
 /// A verb at `{root}/{id}:w` that swaps `name` on `target`, comparing MEMBER, and keeps its answer.
 fn register_updater(fx: &Fx, target: String, name: &'static str, expected: Option<&'static str>) -> Seen {
     let seen = Seen::default();
@@ -143,7 +161,7 @@ async fn a_swap_by_a_caller_who_cannot_read_the_member_answers_the_same_while_it
     let mut wrong = Vec::new();
     for b in backends() {
         for at in [At::Object, At::Nowhere, At::Parent] {
-            for swap in [Swap::SetAtIf, Swap::UpdateAtIf] {
+            for swap in [Swap::SetAtIf, Swap::UpdateAtIf, Swap::RemoveAtIf] {
                 for (case, expected) in [("equal", Some(VALUE)), ("other", Some("fixture-other-8")), ("none", None)] {
                     for change in [false, true] {
                         let n = format!("[{}] {at:?} {swap:?} expected {case} change={change}", b.name);
@@ -165,8 +183,10 @@ async fn a_swap_by_a_caller_who_cannot_read_the_member_answers_the_same_while_it
                                 let out = held_read(&fx, &held, &n, call, during);
                                 (matches!(out, Err(InvokeError::PreconditionFailed(_))), format!("{out:?}"))
                             }
-                            Swap::UpdateAtIf => {
-                                let seen = register_updater(&fx, child.clone(), MEMBER, expected);
+                            Swap::UpdateAtIf | Swap::RemoveAtIf => {
+                                let register =
+                                    if swap == Swap::RemoveAtIf { register_remover } else { register_updater };
+                                let seen = register(&fx, child.clone(), MEMBER, expected);
                                 let (exec, route) = (fx.exec.clone(), format!("{}:w", fx.o()));
                                 let call = move || {
                                     let who = principal("bob");
@@ -226,6 +246,41 @@ async fn a_verb_whose_swap_compares_an_inherited_member_is_told_unavailable_when
                     if !ok {
                         wrong.push(format!("{n}: {out:?}, {lines:?}, stored: {stored}"));
                     }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong answers: {wrong:#?}");
+}
+
+/// The removal is told the same, and changes nothing when the comparison holds: the value is inherited.
+#[tokio::test]
+async fn a_verb_whose_removal_compares_an_inherited_member_is_told_unavailable_when_its_declaration_changes() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for (case, expected) in [("equal", Some(VALUE)), ("other", Some("fixture-other-8")), ("none", None)] {
+            for change in [false, true] {
+                let n = format!("[{}] expected {case} change={change}", b.name);
+                let fx = Fx::new(b.store.clone(), Cfg::default()).await;
+                let (parent, child, keep) = family(&fx, At::Parent, &["public"]).await;
+                let seen = register_remover(&fx, child.clone(), MEMBER, expected);
+                let (exec, route) = (fx.exec.clone(), format!("{}:w", fx.o()));
+                let call =
+                    move || exec.invoke(&route, Some(VerbKind::Action), &principal("alice"), Vec::new()).map(|_| ());
+                let out = held_read(&fx, &parent, &n, call, || {
+                    if change {
+                        set_props(&fx.exec, &keep, vec![inherited(&["public"], &["public", "owner"])]);
+                    }
+                });
+                let lines = answers(&seen);
+                let want = match (change, case) {
+                    (true, _) => "ERR:unavailable:",
+                    (false, "equal") => "ok",
+                    (false, _) => "ERR:precondition-failed:",
+                };
+                let stored = row(&fx, &child).contains_key(MEMBER);
+                if !(out.is_ok() && lines.len() == 1 && lines[0].starts_with(want) && !stored) {
+                    wrong.push(format!("{n}: {out:?}, {lines:?}, stored: {stored}"));
                 }
             }
         }

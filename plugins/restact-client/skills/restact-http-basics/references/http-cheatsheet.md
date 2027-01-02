@@ -94,11 +94,11 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | Query refinement | `GET /act?filter=kind=note&readMask=title,kind` | feature `object-query` |
 | Read effective policy | `GET /act/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
 | Read your own access | `GET /act/<obj>?meta=access` | feature `object-access-read`; `{read,write,delete,manage}` booleans for the caller; advisory, `no-store`, no `ETag`; a non-reader gets the `404` a `GET` gives |
-| SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
+| SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID`; `?ephemeral=1` adds never-stored events with no `id` (feature `ephemeral-events`) |
 
 Rules that bite:
 - A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
-  a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
+  a stream takes `scope`, `after` and `ephemeral`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
   an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` of an object (check the feature token first). `…:verb/code` and the other verb properties take no parameter at all: any is `400` and nothing changes.
 - The first writer becomes `$owner`. By default only the owner can read, write
   or delete (an object `anonymous` owns is public-read). Undeclared properties follow

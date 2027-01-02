@@ -4,11 +4,13 @@
 //!
 //! The guest is `examples/http-probe-gated`. Besides the ops `http_response_tests` lists, these cells use:
 //!
-//! * `{"op":"publish","topic":..,"name":..,"data":<string, default "">}` calls `event.publish`.
+//! * `{"op":"publish","topic":..,"name":..,"data":<string, default "">}` calls `event.publish`,
+//!   and `{"op":"publish-ephemeral",..}`, with the same members, `event.publish-ephemeral`.
 //! * `{"op":"set-at-if","path":..,"value":<string>,"expected":<string, absent = none>}` calls
 //!   `object.set-at-if(path, "value", text(value), expected)`.
 //! * `{"op":"remove","name":..}` and `{"op":"remove-at","path":..,"name":..}` call `object.remove` and
 //!   `object.remove-at`.
+//! * `{"op":"remove-at-if",..}` calls `object.remove-at-if`, on the bound object when `path` is absent.
 //! * `{"op":"update-at",..}` and `{"op":"update-at-if",..}` call `object.update-at` and
 //!   `object.update-at-if`, on the bound object when `path` is absent.
 //!
@@ -340,6 +342,9 @@ fn set_at(path: &str, v: &str) -> Value {
 fn publish(topic: &str, name: &str) -> Value {
     json!({"op": "publish", "topic": topic, "name": name})
 }
+fn publish_ephemeral(topic: &str, name: &str) -> Value {
+    json!({"op": "publish-ephemeral", "topic": topic, "name": name})
+}
 fn set_at_if(path: &str, v: &str, expected: Option<&str>) -> Value {
     match expected {
         Some(x) => json!({"op": "set-at-if", "path": path, "value": v, "expected": x}),
@@ -391,7 +396,9 @@ struct Gate {
 fn native(e: &WasmtimeExecutor, route: &str, kind: VerbKind, h: NativeHandler) {
     let (object, _) = split_route(route);
     seed(e, object, None);
-    e.register_native_verb(route, NativeVerbSpec::new(kind, Policy::owner_only("alice")), h);
+    let mut spec = NativeVerbSpec::new(kind, Policy::owner_only("alice"));
+    spec.granted_event = true;
+    e.register_native_verb(route, spec, h);
 }
 
 fn gate(e: &WasmtimeExecutor, route: &str) -> Gate {
@@ -668,7 +675,7 @@ fn parked_read<T: Send + 'static, R>(
 /// The guard for the refactor: a plain verb behaves at each level exactly as it did. At the per-key levels its
 /// foreign write is committed at the call (a concurrent reader sees it, and it survives a later trap) and its
 /// event is on the bus at the call; at `atomic-invocation` neither is visible before the return, and a trap
-/// discards the write.
+/// discards both.
 /// Kills: the HTTP predicate leaking onto a verb that is not an HTTP verb.
 #[test]
 fn a_plain_verb_keeps_its_levels_commit_behaviour() {
@@ -692,14 +699,16 @@ fn a_plain_verb_keeps_its_levels_commit_behaviour() {
                 "[{level}] and its lifecycle event is out: {mid:?}"
             );
         }
-        assert!(
+        assert_eq!(
             mid.topic_events.contains(&"note".to_string()),
-            "[{level}] a plain verb's event is published at the call: {mid:?}"
+            !atomic,
+            "[{level}] the event is out at the call, or waits for the commit at the atomic level: {mid:?}"
         );
         assert_eq!(mid.bound.as_deref(), Some("v0"), "[{level}] the bound write waits for the return: {mid:?}");
         let end = seen(&e, &w);
         assert_eq!((end.bound.as_deref(), end.foreign.as_deref()), (Some("v1"), Some("v2")), "[{level}] {end:?}");
         assert!(end.bound_hook_fired && end.foreign_hook_fired, "[{level}] the hooks fired: {end:?}");
+        assert_eq!(end.topic_events.iter().filter(|n| *n == "note").count(), 1, "[{level}] the event once: {end:?}");
 
         // A trap after the writes: the per-key level has committed the foreign write, atomic discards it.
         let w = world_with(&e, false, &[]);
@@ -714,6 +723,11 @@ fn a_plain_verb_keeps_its_levels_commit_behaviour() {
             if atomic { "discarded" } else { "committed" }
         );
         assert_eq!(after.bound.as_deref(), Some("v0"), "[{level}] and never the bound one: {after:?}");
+        assert_eq!(
+            after.topic_events.contains(&"note".to_string()),
+            !atomic,
+            "[{level}] the event goes the way of the foreign write: {after:?}"
+        );
     }
 }
 
@@ -1253,6 +1267,93 @@ fn a_change_before_the_frame_started_does_not_drop_its_events() {
     }
 }
 
+// ---- events for open streams only (ADR-0233) ---------------------------------------------------------
+//
+// At the per-key level: what an HTTP verb's tree holds back does not depend on the level.
+
+/// The names of the ephemeral events `rx` has not read yet.
+fn ephemeral(rx: &mut crate::events::EphemeralReceiver) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv()).map(|ev| ev.name.clone()).collect()
+}
+
+/// An HTTP verb's ephemeral event waits for the commit: nobody has it while the frame is parked with its writes
+/// unmade, and the topic's receivers have it once the frame answered 201. It is kept nowhere.
+#[test]
+fn an_http_frames_ephemeral_event_goes_out_after_the_commit() {
+    let e = rig(false);
+    let w = world_with(&e, true, &["gate/x:wait"]);
+    let g = gate(&e, "gate/x:wait");
+    let mut rx = e.event_bus().subscribe_ephemeral(&w.topic);
+    let ops = vec![
+        set_at(&w.foreign, "v2"),
+        publish_ephemeral(&w.topic, "typing"),
+        compose("gate/x:wait", ""),
+        status(201),
+        body("done"),
+    ];
+    let route = w.route.clone();
+    let during = || (ephemeral(&mut rx), value_of(&e, &w.foreign));
+    let ((sent, foreign), out) = parked_read(&e, &g, move |e| run_http(e, &route, &ops), during);
+    assert_eq!((sent, foreign.as_deref()), (Vec::new(), Some("v0")), "nothing before the commit");
+    let o = ok(out);
+    assert_eq!((o.status, !text(&o).contains("ERR:")), (201, true), "every op was accepted: {}", text(&o));
+    assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v2"), "the write is committed");
+    assert_eq!(ephemeral(&mut rx), ["typing"], "once, after the commit");
+    assert!(!names(&e, &w.topic).contains(&"typing".to_string()), "not kept: {:?}", names(&e, &w.topic));
+}
+
+/// Where the frame's writes are dropped, by its status, a trap or an error return, its ephemeral event is too.
+#[test]
+fn an_ephemeral_event_is_dropped_with_the_http_frames_writes() {
+    let e = rig(false);
+    for (what, tail) in [
+        ("400", status(400)),
+        ("409", status(409)),
+        ("trap", json!({"op": "trap"})),
+        ("error", json!({"op": "fail", "code": "invalid-input", "message": "no"})),
+    ] {
+        let w = world(&e);
+        let mut rx = e.event_bus().subscribe_ephemeral(&w.topic);
+        let dropped = [set_at(&w.foreign, "v2"), publish_ephemeral(&w.topic, "dropped"), tail];
+        if let Ok(o) = run_http(&e, &w.route, &dropped) {
+            assert!(!text(&o).contains("ERR:"), "{what}: every op was accepted: {}", text(&o));
+        }
+        assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v0"), "{what}: the write is dropped");
+        ok(run_http(&e, &w.route, &[publish_ephemeral(&w.topic, "sent"), status(201)]));
+        assert_eq!(ephemeral(&mut rx), ["sent"], "{what}: only the event of the frame that committed");
+    }
+}
+
+/// An ephemeral event that waited for the commit while the topic's policy or owner changed is dropped, and the
+/// receivers of the topic get no gap; a topic that did not change keeps its event.
+#[test]
+fn an_ephemeral_event_that_waited_through_a_policy_or_owner_change_is_dropped() {
+    for (what, change) in [("$policy", policy_change as fn(&WasmtimeExecutor, &str)), ("$owner", owner_change)] {
+        let e = rig(false);
+        let w = world_with(&e, true, &["gate/x:wait"]);
+        let other = format!("{}-o", w.topic);
+        seed(&e, &other, None);
+        let g = gate(&e, "gate/x:wait");
+        let bus = e.event_bus();
+        let (mut changed, mut untouched) = (bus.subscribe_ephemeral(&w.topic), bus.subscribe_ephemeral(&other));
+        let (_, mut kept) = bus.subscribe(&w.topic, 0);
+        let ops = vec![
+            publish_ephemeral(&w.topic, "typing"),
+            publish_ephemeral(&other, "typing"),
+            compose("gate/x:wait", ""),
+            status(201),
+            body("done"),
+        ];
+        let route = w.route.clone();
+        let ((), out) = parked_read(&e, &g, move |e| run_http(e, &route, &ops), || change(&e, &w.topic));
+        assert_eq!(ok(out).status, 201, "{what}");
+        assert!(ephemeral(&mut changed).is_empty(), "{what}: built under the old authority");
+        assert_eq!(ephemeral(&mut untouched), ["typing"], "{what}: control");
+        let kept = live(&mut kept);
+        assert!(!kept.iter().any(|(_, n)| n == "gap" || n == "typing"), "{what}: no gap says so: {kept:?}");
+    }
+}
+
 /// A test transport over a log the test reads. `reserve` is what `reserve_seq` answers (`None`: the transport
 /// reserves nothing); the mark is a constant `("e", 9)`, so a topic marked before the frame sits at 9.
 struct Recording {
@@ -1338,6 +1439,242 @@ fn a_plain_root_composing_an_http_action_that_answers_409_sees_conflict_and_noth
     assert!(text.starts_with("ERR:conflict:") && text.contains("409"), "the caller sees the table's code: {text}");
     assert!(!text.contains("taken"), "the child's body is not passed up: {text}");
     assert_eq!(value_of(&e, "mx/k"), None, "the child's write is discarded with its 409");
+}
+
+// ---- events of any verb at the atomic level (ADR-0046) -----------------------------------------------------
+
+/// The events `rx` and `eph` have not read yet that a verb of these tests published.
+fn sent(
+    rx: &mut crate::events::LiveReceiver,
+    eph: &mut crate::events::EphemeralReceiver,
+) -> (Vec<String>, Vec<String>) {
+    let kept = live(rx).into_iter().map(|(_, n)| n).filter(|n| !n.starts_with("on")).collect();
+    (kept, ephemeral(eph))
+}
+
+/// At the atomic level a plain verb's events, the ephemeral one too, reach a stream after the commit, in call
+/// order and behind the commit's own lifecycle events.
+/// Kills: an event sent at the call, or before the rows can be read.
+#[test]
+fn at_the_atomic_level_a_plain_verbs_events_go_out_after_its_commit() {
+    let e = rig(true);
+    let w = world_with(&e, false, &["gate/x:wait"]);
+    let g = gate(&e, "gate/x:wait");
+    let bus = e.event_bus();
+    let (mut rx, mut eph) = (bus.subscribe(&w.topic, 0).1, bus.subscribe_ephemeral(&w.topic));
+    let ops = vec![
+        publish(&w.topic, "first"),
+        set_at(&w.foreign, "v2"),
+        publish_ephemeral(&w.topic, "typing"),
+        publish(&w.topic, "second"),
+        compose("gate/x:wait", ""),
+        body("done"),
+    ];
+    let route = w.route.clone();
+    let during = || (sent(&mut rx, &mut eph), value_of(&e, &w.foreign));
+    let (mid, out) = parked_read(&e, &g, move |e| run_plain(e, &route, &ops), during);
+    assert_eq!(mid, ((vec![], vec![]), Some("v0".to_string())), "nothing before the commit");
+    assert!(!String::from_utf8(out.expect("the verb ran")).unwrap().contains("ERR:"), "every op was accepted");
+    assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v2"), "the write is stored");
+    let order = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(sent(&mut rx, &mut eph), (order(&["first", "second"]), order(&["typing"])));
+    let seq_of = |topic: &str, name: &str| {
+        bus.subscribe(topic, 0).0.into_iter().filter(|ev| ev.name == name).map(|ev| ev.seq).max()
+    };
+    let (first, change) = (seq_of(&w.topic, "first"), seq_of(&w.foreign, "onChange"));
+    assert!(change.is_some() && first > change, "behind the write's own event: {first:?}, {change:?}");
+}
+
+/// A plain verb that traps or returns an error sends none of its events at the atomic level. At the other
+/// levels they are out at the call.
+#[test]
+fn at_the_atomic_level_a_failed_plain_verb_sends_no_event() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        for (what, tail) in [
+            ("trap", json!({"op": "trap"})),
+            ("error", json!({"op": "fail", "code": "invalid-input", "message": "no"})),
+        ] {
+            let w = world_with(&e, false, &[]);
+            let bus = e.event_bus();
+            let (mut rx, mut eph) = (bus.subscribe(&w.topic, 0).1, bus.subscribe_ephemeral(&w.topic));
+            let ops = [publish(&w.topic, "note"), publish_ephemeral(&w.topic, "typing"), tail];
+            assert!(run_plain(&e, &w.route, &ops).is_err(), "[{level}] {what}: the verb failed");
+            let n = usize::from(!atomic);
+            let (kept, short) = sent(&mut rx, &mut eph);
+            assert_eq!((kept.len(), short.len()), (n, n), "[{level}] {what}: {kept:?} {short:?}");
+        }
+    }
+}
+
+/// A commit that is refused sends no event, for a plain verb as for an HTTP verb: here the object the verb
+/// updates is deleted while it runs.
+#[test]
+fn at_the_atomic_level_a_refused_commit_sends_no_event() {
+    for (http, deleted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let e = rig(true);
+        let w = world_with(&e, http, &["gate/x:wait"]);
+        let g = gate(&e, "gate/x:wait");
+        let bus = e.event_bus();
+        let (mut rx, mut eph) = (bus.subscribe(&w.topic, 0).1, bus.subscribe_ephemeral(&w.topic));
+        let ops = vec![
+            update_at(Some(&w.foreign), "u1"),
+            publish(&w.topic, "note"),
+            publish_ephemeral(&w.topic, "typing"),
+            compose("gate/x:wait", ""),
+            body("done"),
+        ];
+        let route = w.route.clone();
+        let call = move |e: &WasmtimeExecutor| match http {
+            true => run_http(e, &route, &ops).map(|o| o.body),
+            false => run_plain(e, &route, &ops),
+        };
+        let change = || {
+            if deleted {
+                delete_object(&e, &w.foreign);
+            }
+        };
+        let ((), out) = parked_read(&e, &g, call, change);
+        let (kept, short) = sent(&mut rx, &mut eph);
+        if !deleted {
+            assert!(out.is_ok(), "http={http} control: nothing is deleted: {out:?}");
+            assert_eq!((kept.len(), short.len()), (1, 1), "http={http} control: {kept:?} {short:?}");
+            continue;
+        }
+        let err = crate::wasm_exec::invoke_error_to_ie(out.expect_err("the commit is refused"));
+        assert_eq!(err.code, "conflict", "http={http}: {}", err.message);
+        assert_eq!((kept, short), (vec![], vec![]), "http={http}");
+    }
+}
+
+/// Each frame of a tree commits on its own, so a child that succeeded has sent its events when its caller
+/// fails, and the caller's own are dropped. A child that failed sends none when its caller succeeds.
+#[test]
+fn at_the_atomic_level_each_frame_sends_its_own_events_when_it_commits() {
+    let e = rig(true);
+    seed(&e, "he/k", None);
+    put(&e, "he/k", "run", VerbKind::Action, None, &[]);
+    let trap = json!({"op": "trap"});
+    for (child_fails, want) in [(false, "child"), (true, "caller")] {
+        let w = world_with(&e, false, &["he/k:run"]);
+        let bus = e.event_bus();
+        let (mut rx, mut eph) = (bus.subscribe(&w.topic, 0).1, bus.subscribe_ephemeral(&w.topic));
+        let mut child = vec![publish(&w.topic, "child")];
+        let mut ops = vec![publish(&w.topic, "caller")];
+        if child_fails {
+            child.push(json!({"op": "fail", "code": "invalid-input", "message": "no"}));
+        }
+        ops.push(compose("he/k:run", &json!(child).to_string()));
+        if !child_fails {
+            ops.push(trap.clone());
+        }
+        assert_eq!(run_plain(&e, &w.route, &ops).is_err(), !child_fails, "child_fails={child_fails}");
+        assert_eq!(sent(&mut rx, &mut eph).0, [want], "child_fails={child_fails}");
+    }
+}
+
+/// A native verb's events wait for its commit too, in call order, and a failed one sends none.
+/// Kills: a hold that only a guest's frame gives back, so a native verb's events are lost.
+#[test]
+fn at_the_atomic_level_a_native_verbs_events_wait_for_its_commit() {
+    for (level, atomic) in levels() {
+        for fails in [false, true] {
+            let e = rig(atomic);
+            seed(&e, "nh/t", None);
+            let bus = e.event_bus();
+            let (mut rx, mut eph) = (bus.subscribe("nh/t", 0).1, bus.subscribe_ephemeral("nh/t"));
+            let (tx, seen) = mpsc::channel();
+            let (tx, inner) = (std::sync::Mutex::new(tx), bus.clone());
+            native(
+                &e,
+                "nh/v:go",
+                VerbKind::Action,
+                Arc::new(move |ctx: &mut NativeCtx| {
+                    ctx.publish("nh/t", "first", "{}")?;
+                    ctx.publish_ephemeral("nh/t", "typing", "{}")?;
+                    ctx.publish("nh/t", "second", "{}")?;
+                    let out = inner.subscribe("nh/t", 0).0.iter().filter(|ev| ev.name == "first").count();
+                    tx.lock().unwrap().send(out).ok();
+                    if fails {
+                        return Err(ie("invalid-input", "no".into()));
+                    }
+                    Ok(Vec::new())
+                }),
+            );
+            let at = format!("[{level}] fails={fails}");
+            assert_eq!(e.invoke("nh/v:go", None, &who("alice"), Vec::new()).is_err(), fails, "{at}");
+            assert_eq!(seen.recv().expect("the handler ran"), usize::from(!atomic), "{at}: out at the call");
+            let (kept, short) = sent(&mut rx, &mut eph);
+            if atomic && fails {
+                assert_eq!((kept.len(), short.len()), (0, 0), "{at}");
+            } else {
+                assert_eq!(kept, ["first", "second"], "{at}");
+                assert_eq!(short, ["typing"], "{at}");
+            }
+        }
+    }
+}
+
+/// A lifecycle hook is a frame of its own: what it publishes goes out when it commits, and not when it fails.
+/// The write that fired it stands either way.
+#[test]
+fn at_the_atomic_level_a_failed_hook_sends_no_event() {
+    for fails in [false, true] {
+        let e = rig(true);
+        seed(&e, "hh/t", None);
+        native(
+            &e,
+            "hh/o:onChange",
+            VerbKind::Action,
+            Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.publish("hh/t", "hooked", "{}")?;
+                match fails {
+                    true => Err(ie("invalid-input", "no".into())),
+                    false => Ok(Vec::new()),
+                }
+            }),
+        );
+        seed(&e, "hh/o", Some("v1"));
+        assert_eq!(value_of(&e, "hh/o").as_deref(), Some("v1"), "fails={fails}");
+        assert_eq!(names(&e, "hh/t").contains(&"hooked".to_string()), !fails, "fails={fails}");
+    }
+}
+
+/// An event a plain verb holds while its topic's policy changes is judged as an HTTP verb's is: it is dropped,
+/// and the topic's stream gets one gap. A topic that did not change keeps its event.
+/// Kills: a hold whose frame took no mark at its start, in a guest's frame or in a native verb's.
+#[test]
+fn at_the_atomic_level_an_event_held_through_a_policy_change_is_dropped_with_a_gap() {
+    for native_verb in [false, true] {
+        let e = rig(true);
+        let w = world_with(&e, false, &["gate/x:wait"]);
+        let other = format!("{}-o", w.topic);
+        seed(&e, &other, None);
+        let bus = e.event_bus();
+        let (mut changed, mut untouched) = (bus.subscribe(&w.topic, 0).1, bus.subscribe(&other, 0).1);
+        if native_verb {
+            let (e2, t, o) = (Arc::downgrade(&e), w.topic.clone(), other.clone());
+            let handler = move |ctx: &mut NativeCtx| {
+                ctx.publish(&t, "note", "{}")?;
+                ctx.publish(&o, "note", "{}")?;
+                policy_change(&e2.upgrade().expect("the executor"), &t);
+                Ok(Vec::new())
+            };
+            native(&e, "ph/v:go", VerbKind::Action, Arc::new(handler));
+            e.invoke("ph/v:go", None, &who("alice"), Vec::new()).expect("the native verb ran");
+        } else {
+            let g = gate(&e, "gate/x:wait");
+            let ops = vec![publish(&w.topic, "note"), publish(&other, "note"), compose("gate/x:wait", ""), body("ok")];
+            let route = w.route.clone();
+            let ((), out) = parked_read(&e, &g, move |e| run_plain(e, &route, &ops), || policy_change(&e, &w.topic));
+            out.expect("the verb ran");
+        }
+        let keep = |v: Vec<(u64, String)>| v.into_iter().filter(|(_, n)| n == "note" || n == "gap").collect::<Vec<_>>();
+        assert_eq!(keep(live(&mut changed)), [(0, "gap".to_string())], "native={native_verb}");
+        let untouched = keep(live(&mut untouched));
+        assert_eq!(untouched.len(), 1, "native={native_verb}: {untouched:?}");
+        assert_eq!(untouched[0].1, "note", "native={native_verb}: control");
+    }
 }
 
 // ---- update-at and update-at-if (ADR-0230) -----------------------------------------------------------------
@@ -1471,6 +1808,45 @@ fn an_object_deleted_and_created_again_takes_the_held_update_of_an_http_frame() 
             assert_eq!(ok(out).status, 200, "[{at}]");
             assert_eq!(value_of(&e, &target).as_deref(), Some("u1"), "[{at}]");
         }
+    }
+}
+
+fn remove_at_if(path: Option<&str>, expected: &str) -> Value {
+    let mut op = json!({"op": "remove-at-if", "name": "value", "expected": expected});
+    if let Some(p) = path {
+        op["path"] = json!(p);
+    }
+    op
+}
+
+/// Kills: a conditional removal that commits at the call from an HTTP frame.
+#[test]
+fn remove_at_if_is_unsupported_in_an_http_frame_and_in_one_composed_below() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let w = world(&e);
+        let ops = [remove_at_if(Some(&w.foreign), "v0"), body("|"), remove_at_if(None, "v0")];
+        let t = text(&ok(run_http(&e, &w.route, &ops)));
+        let parts: Vec<&str> = t.split('|').collect();
+        assert!(
+            parts.len() == 2 && parts.iter().all(|p| p.starts_with("ERR:unsupported-consistency:")),
+            "[{level}] {t}"
+        );
+        assert_eq!(
+            (value_of(&e, &w.foreign).as_deref(), value_of(&e, &w.bound).as_deref()),
+            (Some("v0"), Some("v0")),
+            "[{level}] nothing removed"
+        );
+
+        // An HTTP frame composes only functions, so the composed frame here is an HTTP action below a plain one.
+        seed(&e, "rx/k", Some("v0"));
+        put(&e, "rx/k", "act", VerbKind::Action, Some(decl()), &[]);
+        put(&e, "rx/r", "go", VerbKind::Action, None, &["rx/k:act"]);
+        let child = serde_json::to_string(&[remove_at_if(None, "v0")]).unwrap();
+        let out = run_plain(&e, "rx/r:go", &[compose("rx/k:act", &child)]).expect("the root ran");
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("ERR:unsupported-consistency:"), "[{level}] composed: {out}");
+        assert_eq!(value_of(&e, "rx/k").as_deref(), Some("v0"), "[{level}] composed: nothing removed");
     }
 }
 

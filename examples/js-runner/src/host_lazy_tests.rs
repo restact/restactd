@@ -5,12 +5,13 @@ use super::web_text_tests::{js, js_heap};
 use super::{lazy, run};
 
 /// Every host global, in the order it is defined.
-const NAMES: &str = "log,console,apiRoot,compose,composeLimited,publish,obj,llm,caller,request,response";
+const NAMES: &str =
+    "log,console,apiRoot,compose,composeLimited,publish,publishEphemeral,obj,llm,caller,request,response";
 
 /// Captures what the dump needs before a cell tampers with it, then describes each host global: its attributes, its
 /// prototype, and for a namespace every member with its own attributes, length and own names.
 const DUMP: &str = r#"
-var __names = 'log,console,apiRoot,compose,composeLimited,publish,obj,llm,caller,request,response'.split(',');
+var __names = 'log,console,apiRoot,compose,composeLimited,publish,publishEphemeral,obj,llm,caller,request,response'.split(',');
 var __dump = (function () {
     var gopd = Object.getOwnPropertyDescriptor, gopn = Object.getOwnPropertyNames, gpo = Object.getPrototypeOf;
     var ext = Object.isExtensible, FP = Function.prototype, OP = Object.prototype, G = globalThis;
@@ -76,7 +77,7 @@ fn the_host_globals_are_listed_in_one_place_and_order() {
     assert_eq!(answer("", &format!("{reversed} {listed}")), NAMES);
     // Values read while the global object is being walked are the ones a later read sees.
     let entries = "var e = Object.entries(globalThis); return e.filter(function (p) { return __names.indexOf(p[0]) >= 0 && globalThis[p[0]] === p[1]; }).length;";
-    assert_eq!(answer("", entries), "11");
+    assert_eq!(answer("", entries), "12");
 }
 
 #[test]
@@ -121,8 +122,8 @@ fn a_frozen_sealed_or_closed_global_object_keeps_every_host_global() {
     let state = "return __names.map(function (k) { var d = Object.getOwnPropertyDescriptor(globalThis, k); return typeof d.value + (d.writable ? 'w' : '-') + (d.enumerable ? 'e' : '-') + (d.configurable ? 'c' : '-'); }).join();";
     let want = |attrs: &str| {
         [
-            "function", "object", "function", "function", "function", "function", "object", "object", "object",
-            "object", "object",
+            "function", "object", "function", "function", "function", "function", "function", "object", "object",
+            "object", "object", "object",
         ]
         .map(|t| format!("{t}{attrs}"))
         .join(",")
@@ -175,7 +176,7 @@ const HIJACKS: &[(&str, &str)] = &[
     ),
 ];
 
-const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
+const HIJACK_SETUP: &str = "var __hits = 0, __dp = Object.defineProperty, __members = 'log,info,debug,warn,error,path,get,getAt,getManyAt,getBytes,getBytesAt,setBytes,setBytesAt,set,remove,removeAt,removeAtIf,delete,deleteAt,removeBytes,removeBytesAt,setSubject,setSubjectAt,setAt,setAtIf,updateAt,updateAtIf,query,querySelect,shape,shapeAt,complete,subject,isAnonymous,roles,scopes,groups,claim,invoker,actor,subjectKind,method,header,queryAll,setStatus,setHeader,setContentType'.split(',');";
 
 #[test]
 fn a_build_after_the_script_replaced_what_it_can_reach_gives_the_same_globals() {
@@ -238,7 +239,7 @@ fn a_build_that_runs_out_of_heap_ends_the_call() {
         assert!(!names.contains(&"publish"), "a catch clause ran: {filler} {read}");
         (r, names)
     };
-    for (name, last, members) in [("obj", "shapeAt", 22), ("caller", "subjectKind", 9), ("console", "error", 5)] {
+    for (name, last, members) in [("obj", "shapeAt", 24), ("caller", "subjectKind", 9), ("console", "error", 5)] {
         // The largest filler that still fits when the call builds nothing.
         let (mut fits, mut over) = (0, HEAP);
         while over - fits > 64 {
@@ -304,7 +305,7 @@ fn a_build_at_the_end_of_the_stack_is_whole_or_ends_the_call() {
     for spare in 0..16 {
         match call(fits - spare, "typeof obj + Object.keys(obj).length + typeof obj.shapeAt") {
             Ok(v) => {
-                assert_eq!(v, "object22function", "{spare} frames to spare");
+                assert_eq!(v, "object24function", "{spare} frames to spare");
                 whole += 1;
             }
             Err(e) => assert_eq!(e, overflow, "{spare} frames to spare"),

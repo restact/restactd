@@ -501,6 +501,7 @@ cas_and_self_path_matrix() {
   fi
 
   update_matrix "$p"
+  get_many_matrix "$p"
 }
 
 # ---- Group 2: Atomic-invocation on open host (ADR-0046) -----------------------------------------
@@ -532,6 +533,24 @@ composed_commit_matrix() {
   body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
 }
 
+# A verb's events go out with its commit: the verb that fails sends neither the one before its write nor the one after.
+HELD_EV='function invoke(i){ publish("held/topic", String(i)==="boom" ? "lost" : "first"); obj.setAt("held/row","v",String(i)); publish("held/topic", String(i)==="boom" ? "lost" : "second"); if(String(i)==="boom") throw new Error("abort"); return "ok"; }'
+held_events_matrix() {
+  local p="$1" got="" t
+  say "[$p] events wait for the commit at atomic-invocation"
+  code "[$p] create held/topic" 201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/held/topic"
+  code "[$p] deploy held:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HELD_EV" "$B/act/modules?verb=held:run&kind=action&lang=text/javascript&event=allow&$WALL"
+  body "[$p] the failing call reached its error" "script-error" -X POST --data-binary 'boom' "$B/act/held:run"
+  code "[$p] and stored nothing (404)" 404 "$B/act/held/row"
+  exact "[$p] the good call ran" "ok" -X POST --data-binary 'go' "$B/act/held:run"
+  # The replay comes with the answer; the later tries are for a busy machine.
+  for t in 1 2 3; do
+    got="$(curl -gsN -m 5 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/held/topic" | sed -n 's/^event: *//p' | tr -d '\r' | grep -v '^on' | tr '\n' ' ')"
+    case "$got" in *second*) break ;; esac
+  done
+  [ "$got" = "first second " ] && ok "[$p] only the good call's events went out, in order" || bad "[$p] the topic's events are '$got' (want 'first second ')"
+}
+
 atomic_open_matrix() {
   local p="$1" c g
   g="$(curl -gs "$B/.well-known/restact")"
@@ -560,7 +579,9 @@ atomic_open_matrix() {
   code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
 
   composed_commit_matrix "$p"
+  held_events_matrix "$p"
   update_atomic_matrix "$p"
+  get_many_matrix "$p"
 }
 
 # ---- Writes that never create (feature object-update): obj.updateAt/updateAtIf, obj.update_at/update_at_if ------
@@ -661,12 +682,196 @@ update_cells() {
   fi
 }
 
+# ---- Several properties in one read (feature object-get-many, ADR-0237) ----------------------------------------
+# The verb answers whether the read equals get-at name by name, the names it gave and the value of k. "write" makes
+# three writes first, "repeat" asks for k that many times, and "share" sets the definition's shared value.
+GMA_JS='function invoke(i){ var a=JSON.parse(i), one=[], names=a.names, n;
+  if (a.share) { obj.set("sh",a.share); return "shared"; }
+  if (a.write) { obj.setAt(a.path,"k","new"); obj.setAt(a.path,"added","1"); obj.removeAt(a.path,"gone"); }
+  if (a.repeat) { names=[]; for (n=0;n<a.repeat;n++) names.push("k"); }
+  else names.filter(function(n,i){ return names.indexOf(n)===i; }).sort().forEach(function(n){ var v=obj.getAt(a.path,n); if(v!==null&&v!==undefined) one.push([n,v]); });
+  var many=obj.getManyAt(a.path,names), keys=Object.keys(many);
+  var same=a.repeat?"-":JSON.stringify(one)===JSON.stringify(keys.map(function(n){return [n,many[n]];}))?"same":"differs";
+  return same+" ["+keys.join(",")+"] k="+many.k; }'
+GMA_PY='import json
+def invoke(i):
+    a = json.loads(i)
+    names = a.get("names")
+    if a.get("share"):
+        obj.set("sh", a["share"])
+        return "shared"
+    if a.get("write"):
+        obj.set_at(a["path"], "k", "new")
+        obj.set_at(a["path"], "added", "1")
+        obj.remove_at(a["path"], "gone")
+    one = {}
+    if a.get("repeat"):
+        names = ["k"] * a["repeat"]
+    else:
+        for n in names:
+            v = obj.get_at(a["path"], n)
+            if v is not None:
+                one[n] = v
+    many = obj.get_many_at(a["path"], names)
+    same = "-" if a.get("repeat") else ("same" if many == one else "differs")
+    return same + " [" + ",".join(list(many)) + "] k=" + str(many.get("k", "undefined"))'
+GMA_PROPS='[{"name":"inh","inherit":true,"acl":{"read":["public"],"write":["public"]}},{"name":"sh","scope":"shared","acl":{"read":["public"],"write":["public"]}},{"name":"dflt","inherit":true,"default":"d","acl":{"read":["public"],"write":["public"]}},{"name":"hid","acl":{"read":["sub:nobody"],"write":["public"]}}]'
+GMA_ALL='"names":["sh","inh","k","dflt","hid","gone","$owner","nosuch","added","k"]'
+
+# gma_is DESC WANT LANG PATH MEMBERS [VERB]: the verb's whole answer.
+gma_is() { exact "$1" "$2" -X POST --data "{\"path\":\"$4\",$5}" "$B/act/gma$3:${6:-run}"; }
+
+get_many_cells() {
+  local p="$1" lang="$2" g="gma$2" t=text/javascript src="$GMA_JS" r
+  [ "$lang" = py ] && { t=text/x-python; src="$GMA_PY"; }
+  r="$g/rec"
+  code "[$p] deploy $g:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:run&kind=action&lang=$t&$WALL"
+  code "[$p] $lang: declare the properties" 204 -X PUT -H "$JA" -d "{\"dataProperties\":$GMA_PROPS}" "$B/act/$g:run/props"
+  code "[$p] $lang: seed the holder of the inherited value" 201 -X PUT -H "$JA" --data '{"inh":"up"}' "$B/act/$g"
+  code "[$p] $lang: seed the record" 201 -X PUT -H "$JA" --data '{"k":"old","gone":"g","hid":"h"}' "$B/act/$r"
+  gma_is "[$p] $lang: set the shared value" shared "$lang" "$r" '"share":"s"'
+  gma_is "[$p] $lang the read equals get-at: stored, inherited, shared and default values, each name once" 'same [dflt,gone,inh,k,sh] k=old' "$lang" "$r" "$GMA_ALL"
+  gma_is "[$p] $lang a hidden, a reserved and an unset name are left out" 'same [] k=undefined' "$lang" "$r" '"names":["hid","$owner","nosuch"]'
+  gma_is "[$p] $lang no names, no values" 'same [] k=undefined' "$lang" "$r" '"names":[]'
+  gma_is "[$p] $lang it shows the verb's own writes as get-at does" 'same [added,dflt,inh,k,sh] k=new' "$lang" "$r" "\"write\":true,$GMA_ALL"
+  code "[$p] $lang: seed a hidden object" 201 -X PUT -H "$JA" --data '{"k":"old","$policy":{"read":["sub:nobody"],"write":["sub:nobody"]}}' "$B/act/$g/locked"
+  code "[$p] $lang: control, the hidden object cannot be read" 404 "$B/act/$g/locked"
+  gma_is "[$p] $lang a hidden object answers nothing" 'same [] k=undefined' "$lang" "$g/locked" '"names":["k","nosuch"]'
+  gma_is "[$p] $lang an absent object answers the same" 'same [] k=undefined' "$lang" "$g/absent" '"names":["k","nosuch"]'
+  gma_is "[$p] $lang 2048 names are read" '- [k] k=new' "$lang" "$r" '"repeat":2048'
+  rw_call "[$p] $lang 2049 names end the call" 422 invalid-input -X POST --data "{\"path\":\"$r\",\"repeat\":2049}" "$B/act/$g:run"
+  code "[$p] deploy $g:nogrant (object=deny)" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$g:nogrant&kind=action&lang=$t&object=deny&$WALL"
+  gma_is "[$p] $lang object=deny reads nothing" 'same [] k=undefined' "$lang" "$r" '"names":["k"]' nogrant
+}
+
+get_many_matrix() {
+  local p="$1"
+  say "[$p] several properties in one read (feature object-get-many)"
+  body "[$p] discovery advertises object-get-many" '"object-get-many"' "$B/.well-known/restact"
+  need_js "[$p] get-many-at from JS" && get_many_cells "$p" js
+  if [ "$HAVE_PY" = 1 ]; then get_many_cells "$p" py; else skip "[$p] get_many_at from Python: runner not built"; fi
+}
+
+# ---- A removal that compares first (feature object-remove-if): a lease is taken, held and released ----------
+RMIF_JS='function invoke(i){ var o=JSON.parse(i);
+  try { obj.removeAtIf(o.path,o.name,o.expected,o.compare); return "ok"; }
+  catch(e){ return String((e&&e.message)||e); } }'
+RMIF_PY='import json
+def invoke(i):
+    o = json.loads(i)
+    try:
+        if "compare" in o:
+            obj.remove_at_if(o["path"], o["name"], o.get("expected"), o["compare"])
+        elif "expected" in o:
+            obj.remove_at_if(o["path"], o["name"], o["expected"])
+        else:
+            obj.remove_at_if(o["path"], o["name"])
+        return "ok"
+    except Exception as e:
+        return str(e)'
+
+# rmif_deploy LABEL LANG: deploys rmif<LANG>:run, the js or py form of the verb above.
+rmif_deploy() {
+  local p="$1" lang="$2" t=text/javascript src="$RMIF_JS"
+  [ "$lang" = py ] && { t=text/x-python; src="$RMIF_PY"; }
+  code "[$p] deploy rmif$lang:run" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=rmif$lang:run&kind=action&lang=$t&$WALL"
+}
+# rmif_is DESC WANT LANG PATH NAME [MEMBERS]: "ok" exactly, or an error whose text holds WANT.
+rmif_is() {
+  local d="$1" w="$2" g
+  g="$(curl -gs -X POST --data "{\"path\":\"$4\",\"name\":\"$5\"${6:-}}" "$B/act/rmif$3:run")"
+  if [ "$w" = ok ]; then same_val "$d" ok "$g"; else want_sub "$d" "$w" "$g"; fi
+}
+# unset_in DESC PATH MEMBER: the object answers and does not carry MEMBER.
+unset_in() {
+  local g; g="$(curl -gs "$B/act/$2")"
+  case "$g" in *"\"$3\""*) bad "$1: $g";; *'"other"'*) ok "$1";; *) bad "$1: unexpected record $g";; esac
+}
+
+lease_cells() {
+  local p="$1" lang="$2" r="rmif/$2/rec" gone="rmif/$2/gone"
+  rmif_deploy "$p" "$lang"
+  code "[$p] $lang: seed the lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","owner":"ann","other":"o"}' "$B/act/$r"
+  rmif_is "[$p] $lang another holder's release is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"holder-b"'
+  rmif_is "[$p] $lang a release that expects no lease is precondition-failed" precondition-failed "$lang" "$r" lease
+  body "[$p] $lang the refused releases left the lease" '"lease":"holder-a"' "$B/act/$r"
+  rmif_is "[$p] $lang the holder releases" ok "$lang" "$r" lease ',"expected":"holder-a"'
+  unset_in "[$p] $lang the lease is gone and the rest stays" "$r" lease
+  rmif_is "[$p] $lang a second release is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"holder-a"'
+  rmif_is "[$p] $lang expected not given matches a lease that is not set" ok "$lang" "$r" lease
+  rmif_is "[$p] $lang a null expected matches it too" ok "$lang" "$r" lease ',"expected":null'
+  upd_is "[$p] $lang the next holder takes the free lease" ok "$lang" if "$r" lease ',"value":"holder-b"'
+  rmif_is "[$p] $lang the former holder cannot release it" precondition-failed "$lang" "$r" lease ',"expected":"holder-a"'
+  body "[$p] $lang the next holder keeps it" '"lease":"holder-b"' "$B/act/$r"
+  rmif_is "[$p] $lang a differing compared property is precondition-failed" precondition-failed "$lang" "$r" lease ',"expected":"bob","compare":"owner"'
+  rmif_is "[$p] $lang a matching compared property removes the name" ok "$lang" "$r" lease ',"expected":"ann","compare":"owner"'
+  unset_in "[$p] $lang it removed the name" "$r" lease
+  body "[$p] $lang the compared property stands" '"owner":"ann"' "$B/act/$r"
+  rmif_is "[$p] $lang an absent object is not-found" not-found "$lang" "$gone" lease
+  rmif_is "[$p] $lang an absent object with an expected is not-found" not-found "$lang" "$gone" lease ',"expected":"holder-a"'
+  code "[$p] $lang nothing was created" 404 "$B/act/$gone"
+  code "[$p] $lang: seed a read-only lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","$policy":{"read":["public"],"write":["sub:nobody"]}}' "$B/act/rmif/$lang/ro"
+  rmif_is "[$p] $lang a release without write access is forbidden" forbidden "$lang" "rmif/$lang/ro" lease ',"expected":"holder-a"'
+  body "[$p] $lang and it stays" '"lease":"holder-a"' "$B/act/rmif/$lang/ro"
+  code "[$p] $lang: seed a hidden lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a","$policy":{"read":["sub:nobody"],"write":["sub:nobody"]}}' "$B/act/rmif/$lang/hidden"
+  rmif_is "[$p] $lang an object it may not read is not-found" not-found "$lang" "rmif/$lang/hidden" lease ',"expected":"holder-a"'
+  rmif_is "[$p] $lang a reserved name is forbidden" forbidden "$lang" "$r" '$policy'
+}
+
+# Events and hooks of remove-at-if, from another object's verb and from the object's own. The frame that removes
+# throws afterwards: the removal, its event and its hook stay. A call that removes nothing adds neither.
+RMFX_JS='function invoke(i){ var o=JSON.parse(i);
+  try { obj.removeAtIf(o.path,o.name,o.expected,o.compare); } catch(e){ return String((e&&e.message)||e); }
+  if (o.fail) throw new Error("abort");
+  return "ok"; }'
+RMFX_HOOK='function invoke(i){ var k=obj.path().split("/").pop(); obj.setAt("rmfxhits",k,String(Number(obj.getAt("rmfxhits",k)||"0")+1)); return "ok"; }'
+# rmfx_fired DESC OBJECT COUNT: the object's stream and its hook each saw COUNT changes.
+rmfx_fired() {
+  local n
+  n="$(curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/rmfx/par/$2" 2>/dev/null | grep -c '^event: onChange')"
+  same_val "$1: $3 onChange in the stream" "$3" "$n"
+  same_val "$1: $3 hook runs" "$3" "$(curl -gs "$B/act/rmfxhits" | jf "$2")"
+}
+lease_effects() {
+  local p="$1" o at t c tag
+  say "[$p] remove-at-if: one event and one hook per effective removal"
+  code "[$p] seed the holder of an inherited value" 201 -X PUT -H "$JA" --data '{"inh":"up","other":"o"}' "$B/act/rmfx/par"
+  code "[$p] seed the hook counter" 201 -X PUT -H "$JA" --data '{"other":"o"}' "$B/act/rmfxhits"
+  code "[$p] seed rmfx/par/home" 201 -X PUT -H "$JA" --data '{"other":"o"}' "$B/act/rmfx/par/home"
+  code "[$p] deploy rmfx/par/{id}:rel" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RMFX_JS" "$B/act/modules?verb=rmfx/par/%7Bid%7D:rel&kind=action&lang=text/javascript&$WALL"
+  code "[$p] declare the inherited property" 204 -X PUT -H "$JA" --data '{"dataProperties":[{"name":"inh","inherit":true}]}' "$B/act/rmfx/par/%7Bid%7D:rel/props"
+  code "[$p] deploy rmfx/par/{id}:onChange" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RMFX_HOOK" "$B/act/modules?verb=rmfx/par/%7Bid%7D:onChange&kind=action&lang=text/javascript&$WALL"
+  for o in away own; do
+    at=home; [ "$o" = own ] && at=own
+    t="rmfx/par/$o"
+    code "[$p] seed $t" 201 -X PUT -H "$JA" --data '{"lease":"me","k":"1","other":"o"}' "$B/act/$t"
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data "{\"path\":\"$t\",\"name\":\"lease\",\"expected\":\"me\",\"fail\":true}" "$B/act/rmfx/par/$at:rel")"
+    [ "$c" != 200 ] && ok "[$p] $o: the call that removes and throws fails (HTTP $c)" || bad "[$p] $o: the throwing call returned 200"
+    unset_in "[$p] $o: its removal stays" "$t" lease
+    rmfx_fired "[$p] $o: after the removal" "$o" 1
+
+    tag="$(etag_of "$B/act/$t")"
+    exact "[$p] $o: a match with the name unset succeeds" ok -X POST --data "{\"path\":\"$t\",\"name\":\"lease\",\"expected\":\"1\",\"compare\":\"k\"}" "$B/act/rmfx/par/$at:rel"
+    exact "[$p] $o: an inherited value equal to expected succeeds" ok -X POST --data "{\"path\":\"$t\",\"name\":\"inh\",\"expected\":\"up\"}" "$B/act/rmfx/par/$at:rel"
+    body "[$p] $o: a different expected is precondition-failed" precondition-failed -X POST --data "{\"path\":\"$t\",\"name\":\"k\",\"expected\":\"2\"}" "$B/act/rmfx/par/$at:rel"
+    [ -n "$tag" ] && same_val "[$p] $o: the three calls left the ETag" "$tag" "$(etag_of "$B/act/$t")" || bad "[$p] $o: no ETag"
+    body "[$p] $o: the holder keeps the inherited value" '"inh":"up"' "$B/act/rmfx/par"
+    rmfx_fired "[$p] $o: after three calls that removed nothing" "$o" 1
+
+    exact "[$p] $o: a second removal" ok -X POST --data "{\"path\":\"$t\",\"name\":\"k\",\"expected\":\"1\"}" "$B/act/rmfx/par/$at:rel"
+    rmfx_fired "[$p] $o: after the second removal" "$o" 2
+  done
+}
+
 update_matrix() {
   local p="$1"
   say "[$p] writes that never create (feature object-update)"
   body "[$p] discovery advertises object-update" '"object-update"' "$B/.well-known/restact"
   need_js "[$p] update-at from JS" && update_cells "$p" js
   if [ "$HAVE_PY" = 1 ]; then update_cells "$p" py; else skip "[$p] update_at from Python: runner not built"; fi
+  body "[$p] discovery advertises object-remove-if" '"object-remove-if"' "$B/.well-known/restact"
+  need_js "[$p] remove-at-if from JS" && { lease_cells "$p" js; lease_effects "$p"; }
+  if [ "$HAVE_PY" = 1 ]; then lease_cells "$p" py; else skip "[$p] remove_at_if from Python: runner not built"; fi
 }
 
 # Under atomic-invocation update-at is held with the frame and update-at-if is refused, as set-at-if is.
@@ -692,6 +897,21 @@ update_atomic_matrix() {
     upd_is "[$p] py update_at_if is unsupported-consistency" unsupported-consistency py if upd/held k ',"value":"x","expected":"new"'
     body "[$p] and py wrote nothing" '"k":"new"' "$B/act/upd/held"
   else skip "[$p] update_at_if from Python: runner not built"; fi
+  local disc; disc="$(curl -gs "$B/.well-known/restact")"
+  case "$disc" in
+    *'"object-remove-if"'*) bad "[$p] object-remove-if is advertised under atomic-invocation";;
+    *'"object-update"'*) ok "[$p] object-remove-if is not advertised at this level";;
+    *) bad "[$p] discovery did not answer: $disc";;
+  esac
+  code "[$p] seed a lease" 201 -X PUT -H "$JA" --data '{"lease":"holder-a"}' "$B/act/rmif/held"
+  rmif_deploy "$p" js
+  rmif_is "[$p] js remove-at-if is unsupported-consistency" unsupported-consistency js rmif/held lease ',"expected":"holder-a"'
+  body "[$p] and removed nothing" '"lease":"holder-a"' "$B/act/rmif/held"
+  if [ "$HAVE_PY" = 1 ]; then
+    rmif_deploy "$p" py
+    rmif_is "[$p] py remove_at_if is unsupported-consistency" unsupported-consistency py rmif/held lease ',"expected":"holder-a"'
+    body "[$p] and py removed nothing" '"lease":"holder-a"' "$B/act/rmif/held"
+  else skip "[$p] remove_at_if from Python: runner not built"; fi
 }
 
 # ---- A write refused under a declared `acl` or `final` ends the verb's frame --------------------

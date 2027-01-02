@@ -100,7 +100,7 @@ The deploy is refused when a rule is not met. The detail names the rule:
 
 | Refusal | Cause |
 |---|---|
-| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A new verb holds `llm` only with `llm=allow`, so leave that out; a redeploy that omits the flag keeps the stored grant, so send `llm=deny` when you turn a verb that holds `llm` into a receiver |
+| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` or `object-remove-if` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A new verb holds `llm` only with `llm=allow`, so leave that out; a redeploy that omits the flag keeps the stored grant, so send `llm=deny` when you turn a verb that holds `llm` into a receiver |
 | `403` `secret-denied` | the secret does not exist or you may not read it, answered alike |
 | `403` `secret-not-bound` | the secret's `verifiers` member does not list this route and owner; the detail gives the entry to add |
 | `403` `secret-too-short` | the key is under 16 bytes, or a `standard-webhooks` value is not valid base64 |
@@ -178,7 +178,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 
 After the next tick the item reads `{"state":"done","summary":"handled 9f2c1a7",…}`. See [Schedules and subscriptions](schedules.md) for the registration.
 
-The claim uses `setAtIf`, which needs the `object-cas` feature. A host that runs with `RESTACT_CONSISTENCY` set to a buffered level withdraws it (see [Update safely under contention](object-data.md#update-safely-under-contention)), and the drain would be refused. The receiver cannot claim anything itself, since an HTTP verb may not call `setAtIf` or `updateAtIf`.
+The claim uses `setAtIf`, which needs the `object-cas` feature. A host that runs with `RESTACT_CONSISTENCY` set to a buffered level withdraws it (see [Update safely under contention](object-data.md#update-safely-under-contention)), and the drain would be refused. The receiver cannot claim anything itself, since an HTTP verb may not call `setAtIf`, `updateAtIf` or `removeAtIf`.
 
 Use a schedule and not a hook or a subscription. A hook runs inside the delivery's path and its cost is the owner's, at the sender's rate. A subscription is best effort and drops a firing that arrives inside its minimum gap, after the sender has already had its `2xx`.
 
@@ -340,7 +340,7 @@ Rotate per sender, and give each route its own secret. When one secret lists sev
 - A verify-gated verb runs only as the root of a verified delivery. A composed call, a hook, a schedule, a subscription, accessor dispatch and the MCP facet are refused with `403`, and the `restact mcp` bridge lists it as no tool. Test it with signed requests, as above.
 - Only the verb's owner may set, keep or clear `verify`. Another principal with write access to the verb gets `403` for a replacement that keeps it.
 - A replacement that omits `verify` keeps the scheme and the secret, and one that also leaves out `http=true` keeps the verb's declared `http` settings. What is kept counts as if the request had stated it: the code may import `request` and `response`, and `produces` may not name a type only the server writes (`400`). `verify=none` clears them, and for a verb that runs as its owner it is refused unless the same request states `runs_as`, so the deployer says whether the owner's authority stays.
-- An HTTP verb cannot call `setAtIf` or `updateAtIf`, and a verify-gated verb cannot hold `llm`: the deploy is refused with a detail that points here. A delivery that needs a model call writes a work item that a schedule drains.
+- An HTTP verb cannot call `setAtIf`, `updateAtIf` or `removeAtIf`, and a verify-gated verb cannot hold `llm`: the deploy is refused with a detail that points here. A delivery that needs a model call writes a work item that a schedule drains.
 - The deploy result carries a warning when the secret's `verifiers` lists more than one route.
 
 ## Watching it

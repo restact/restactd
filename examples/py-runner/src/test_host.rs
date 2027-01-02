@@ -30,6 +30,7 @@ struct State {
     json: Option<String>,
     error: Option<(String, String)>,
     row: Option<(String, String, String)>,
+    many: Vec<(String, crate::bindings::rest_act::plugin::object::PropertyValue)>,
 }
 
 thread_local! {
@@ -56,6 +57,11 @@ pub fn set_json(v: Option<&str>) {
 /// after it.
 pub fn set_row(path: &str, name: &str, value: &str) {
     STATE.with(|s| s.borrow_mut().row = Some((path.to_string(), name.to_string(), value.to_string())));
+}
+
+/// Make `object::get_many_at` answer exactly these pairs.
+pub fn set_many(pairs: Vec<(String, crate::bindings::rest_act::plugin::object::PropertyValue)>) {
+    STATE.with(|s| s.borrow_mut().many = pairs);
 }
 
 fn pv_out() -> Option<crate::bindings::rest_act::plugin::object::PropertyValue> {
@@ -126,6 +132,10 @@ pub mod event {
     use super::*;
     pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
         rec("event::publish", vec![topic.to_string(), name.to_string(), data.to_string()]);
+        unit()
+    }
+    pub fn publish_ephemeral(topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        rec("event::publish_ephemeral", vec![topic.to_string(), name.to_string(), data.to_string()]);
         unit()
     }
 }
@@ -255,6 +265,18 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
+    pub fn remove_at_if(
+        path: &str,
+        name: &str,
+        expected: Option<&PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), InvocationError> {
+        rec(
+            "object::remove_at_if",
+            vec![path.to_string(), name.to_string(), expected.map_or_else(|| "<none>".to_string(), pv), opt(compare)],
+        );
+        unit()
+    }
     pub fn delete() -> Result<(), InvocationError> {
         rec("object::delete", vec![]);
         unit()
@@ -282,6 +304,10 @@ pub mod object {
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
         super::pv_out()
+    }
+    pub fn get_many_at(path: &str, names: &[String]) -> Vec<(String, PropertyValue)> {
+        rec("object::get_many_at", vec![path.to_string(), format!("{names:?}")]);
+        super::STATE.with(|s| s.borrow().many.clone())
     }
     pub fn set_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
@@ -415,6 +441,7 @@ mod pins {
     pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
     pin!(fn(&str, &[u8], real::compose::CallLimits) -> Result<Vec<u8>, E>; real::compose::invoke_limited, dbl::compose::invoke_limited);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
+    pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish_ephemeral, dbl::event::publish_ephemeral);
     pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
     pin!(fn() -> Option<String>; real::identity::subject, dbl::identity::subject);
     pin!(fn() -> bool; real::identity::is_anonymous, dbl::identity::is_anonymous);
@@ -437,6 +464,7 @@ mod pins {
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn(&str, &str, Option<&real::object::PropertyValue>, Option<&str>) -> Result<(), E>; real::object::remove_at_if, dbl::object::remove_at_if);
     pin!(fn() -> Result<(), E>; real::object::delete, dbl::object::delete);
     pin!(fn(&str) -> Result<(), E>; real::object::delete_at, dbl::object::delete_at);
     pin!(fn() -> Result<(), E>; real::object::remove_bytes, dbl::object::remove_bytes);
@@ -444,6 +472,7 @@ mod pins {
     pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
+    pin!(fn(&str, &[String]) -> Vec<(String, real::object::PropertyValue)>; real::object::get_many_at, dbl::object::get_many_at);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::update_at, dbl::object::update_at);

@@ -433,6 +433,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/WSCOPE-UPDATEATIF",
     "OPT/WSCOPE-REMOVE",
     "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-REMOVEATIF",
     "OPT/WSCOPE-SETBYTES",
     "OPT/WSCOPE-SETBYTESAT",
     "OPT/WSCOPE-SETSUBJECT",
@@ -636,6 +637,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-SHAPE-02",
     "OPT/DATAPROP-SHARED-RACE",
     "OPT/EVENT-BINARY",
+    "OPT/EVENT-EPHEMERAL-01",
+    "OPT/EVENT-EPHEMERAL-02",
+    "OPT/EVENT-EPHEMERAL-03",
+    "OPT/EVENT-EPHEMERAL-04",
+    "OPT/EVENT-EPHEMERAL-05",
+    "OPT/EVENT-EPHEMERAL-UNKNOWN",
     "OPT/EVENT-GAP-FRAME",
     "OPT/EVENT-GAP-SIGNAL",
     "OPT/EVENT-NAME-RULE",
@@ -771,6 +778,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJDELETE-PATTERN",
     "OPT/OBJDELETE-READ",
     "OPT/OBJDELETE-STRICT",
+    "OPT/OBJGETMANY-01",
     "OPT/OBJLIST-01",
     "OPT/OBJLIST-PREFIX-01",
     "OPT/OBJLIST-PREFIX-02",
@@ -788,6 +796,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-SELECT-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJREMOVEBYTES-01",
+    "OPT/OBJREMOVEIF-01",
     "OPT/OBJSHAPE-COMMITTED-01",
     "OPT/OBJUPDATE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
@@ -1377,7 +1386,7 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 9] = [
+const HTTPV_GATED_OPS: [(&str, &str); 10] = [
     ("query", "verb-http-query"),
     ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
@@ -1387,6 +1396,7 @@ const HTTPV_GATED_OPS: [(&str, &str); 9] = [
     ("remove-at", "object-remove"),
     ("update-at", "object-update"),
     ("update-at-if", "object-update"),
+    ("remove-at-if", "object-remove-if"),
 ];
 
 /// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate

@@ -483,9 +483,9 @@ pub struct WireResponse {
     pub(crate) fuel_audience: Option<crate::request::FuelAudience>,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
-    /// ADR-0030). Each is `(topic, name, data, by_verb, read_set)`; the parent assigns the seq. `by_verb` is set by
-    /// the worker's own host code for events a verb published, never read from the guest; `read_set` is a
-    /// delete's encoded pre-delete read set.
+    /// ADR-0030). Each is `(topic, name, data, by_verb, read_set, ephemeral)`; the parent assigns the seq. `by_verb`
+    /// is set by the worker's own host code for events a verb published, never read from the guest; `read_set` is a
+    /// delete's encoded pre-delete read set; `ephemeral` marks a `publish-ephemeral`.
     #[serde(default)]
     pub events: Vec<crate::events::CapturedEvent>,
     /// The objects the worker's commit stamped `pending` (ADR-0158 D11), at most `MAX_PENDING_MARKS`, for the
@@ -1973,7 +1973,7 @@ impl ProcessExecutor {
         // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
         // it, not the spawn mark, so an object the verb deleted and re-created keeps its `onCreate`.
         let mut own_delete: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
-        for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
+        for crate::events::CapturedEvent(topic, name, data, by_verb, read_set, ephemeral) in worker_events {
             // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
             // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
             // earlier owner's history. A budget or a read set that would withhold it narrows the set to admit no
@@ -2038,8 +2038,9 @@ impl ProcessExecutor {
                     dropped_deleted += 1;
                     continue;
                 }
+                // Nothing of an ephemeral event is ever replayed, so one dropped owes no gap.
                 Some(crate::replay_floor::LateVerdict::Withheld) => {
-                    if gapped.insert(topic.as_str()) {
+                    if !ephemeral && gapped.insert(topic.as_str()) {
                         bus.signal_topic_gap(topic);
                     }
                     continue;
@@ -2047,7 +2048,7 @@ impl ProcessExecutor {
                 Some(crate::replay_floor::LateVerdict::Deliver) => {}
                 // Every topic has a verdict; a missing one withholds rather than delivers.
                 None => {
-                    if gapped.insert(topic.as_str()) {
+                    if !ephemeral && gapped.insert(topic.as_str()) {
                         bus.signal_topic_gap(topic);
                     }
                     continue;
@@ -2058,6 +2059,15 @@ impl ProcessExecutor {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_EVENTS,
                     "warning: dropping a worker event with an invalid name (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
+            // Only a verb's `publish-ephemeral` on an object's topic carries the mark (ADR-0233 D9).
+            if *ephemeral && (!*by_verb || !crate::is_addressable_object_path(topic)) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping an ephemeral worker event that no verb could have published (topic {})",
                     crate::egress::escape_field(topic)
                 );
                 continue;
@@ -2105,7 +2115,12 @@ impl ProcessExecutor {
                 continue;
             }
             // The worker checked the per-event cap already; the parent does not rely on it.
-            if data.len() > crate::events::max_event_data_bytes() {
+            let cap = if *ephemeral {
+                crate::events::max_ephemeral_data_bytes()
+            } else {
+                crate::events::max_event_data_bytes()
+            };
+            if data.len() > cap {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_EVENTS,
                     "warning: dropping a worker event over the event data cap (topic {})",
@@ -2123,7 +2138,12 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            if !bus.publish_unless_deleted_since(topic, name, data, mark) {
+            let sent = if *ephemeral {
+                bus.publish_ephemeral(topic, name, data, Some(mark))
+            } else {
+                bus.publish_unless_deleted_since(topic, name, data, mark)
+            };
+            if !sent {
                 dropped_deleted += 1;
             }
         }
@@ -8169,7 +8189,7 @@ mod tests {
     }
 
     fn lifecycle(topic: &str, name: &str, data: &str, set: Option<String>) -> crate::events::CapturedEvent {
-        crate::events::CapturedEvent(topic.into(), name.into(), data.into(), false, set)
+        crate::events::CapturedEvent(topic.into(), name.into(), data.into(), false, set, false)
     }
 
     fn bare_delete(topic: &str) -> crate::events::CapturedEvent {
@@ -8193,7 +8213,8 @@ mod tests {
     #[test]
     fn the_stdout_limit_has_room_for_a_maximal_lifecycle_load() {
         let (memory, ring, budget) = (1024 * 1024, 64 * 1024, lifecycle_budget());
-        let mut events = vec![crate::events::CapturedEvent("t".into(), "e".into(), "\u{1}".repeat(ring), true, None)];
+        let mut events =
+            vec![crate::events::CapturedEvent("t".into(), "e".into(), "\u{1}".repeat(ring), true, None, false)];
         let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
         let fits = (budget - encoded(&bare_delete(""))) / encoded(&one);
         events.extend(std::iter::repeat_n(one.clone(), fits));
@@ -8278,7 +8299,7 @@ mod tests {
         }
         fn guest_events_are_neither_reduced_nor_counted() {
             let guest =
-                |name: &str| crate::events::CapturedEvent("g".into(), name.into(), "v".repeat(4000), true, None);
+                |name: &str| crate::events::CapturedEvent("g".into(), name.into(), "v".repeat(4000), true, None, false);
             let host = lifecycle("a/1", "onChange", "{}", None);
             let events = vec![guest("say"), guest("onDelete"), host.clone()];
             assert_eq!(bound_lifecycle_events(events.clone(), encoded(&host)), events);
@@ -8331,7 +8352,7 @@ mod tests {
             assert!(reply.events == events, "a reply at the limit keeps every read set");
         }
         fn a_reply_over_the_limit_is_reduced_just_enough_to_fit() {
-            let guest = crate::events::CapturedEvent("g".into(), "say".into(), "v".repeat(4000), true, None);
+            let guest = crate::events::CapturedEvent("g".into(), "say".into(), "v".repeat(4000), true, None, false);
             let mut events = vec![guest.clone(), lifecycle("a/new", "onCreate", "{}", None)];
             events.extend(
                 (0..40).map(|i| lifecycle(&format!("a/{i}"), "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(5000)))),
@@ -8673,6 +8694,81 @@ mod tests {
             assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
             assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
         }
+    }
+
+    /// An ephemeral event dropped where it takes its number, for a delete that landed after the verdicts, is counted.
+    #[cfg(unix)]
+    #[test]
+    fn an_ephemeral_event_dropped_for_a_late_delete_is_counted() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        /// Answers the verdicts "not deleted" and then drops what is sent on a topic ending in `/gone`.
+        struct Late;
+        impl crate::events::EventTransport for Late {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                1
+            }
+            fn publish_ephemeral(&self, t: &str, _n: &str, _d: &str, _m: Option<u64>) -> bool {
+                !t.ends_with("/gone")
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                (Vec::new(), false)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 0))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let events = serde_json::json!([
+            ["wk/late/gone", "typing", "{}", true, null, true],
+            ["wk/late/kept", "typing", "{}", true, null, true]
+        ]);
+        let (pe, _dir) = stub_worker(&events_reply(events));
+        pe.inner.event_bus().set_transport(Arc::new(Late));
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let lines: Vec<String> = logs.events().into_iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+        let counted = "dropped 1 worker events on topics deleted while the worker ran";
+        assert!(lines.iter().any(|l| l.ends_with(counted)), "{lines:?}");
+    }
+
+    /// The mark the parent dates a worker's `prop:` change with is past the ephemeral numbers, and a restart
+    /// resumes at or above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_dated_mark_past_ephemeral_numbers_survives_a_restart() {
+        let (mut pe, _dir) = stub_worker(
+            &serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0, "events": [], "pending_marks": ["wk/named"]
+            })
+            .to_string(),
+        );
+        let log = Arc::new(crate::store::MemStore::new());
+        pe.inner.set_event_bus(Arc::new(crate::events::EventBus::with_store(log.clone())));
+        let bus = pe.inner.event_bus();
+        bus.publish("wk/named", "note", "{}");
+        let _stream = bus.subscribe_ephemeral("wk/named");
+        for _ in 0..1000 {
+            bus.publish_ephemeral("wk/named", "typing", "{}", None);
+        }
+        let epoch = bus.floor_basis().expect("an in-process bus has an epoch").0;
+        let mut attrs = crate::store::Attrs::new();
+        let pending = format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX);
+        attrs.insert(crate::replay_floor::ATTR.to_string(), pending.into());
+        pe.inner.store().put_attrs("wk/named", &attrs).unwrap();
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let stored = pe.inner.store().get_attrs("wk/named").unwrap();
+        let mark = stored.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays");
+        let mark: u64 = mark.rsplit(':').next().and_then(|n| n.parse().ok()).expect("a dated mark");
+        assert!(mark > 1001, "control: the mark is past the ephemeral numbers: {mark}");
+        let next = crate::events::EventBus::with_store(log);
+        assert!(next.replay_mark().expect("mark").1 >= mark, "the counter resumes below the mark {mark}");
     }
 
     /// The overrun line names the killed worker, so an operator can match it to that worker's other lines.

@@ -42,8 +42,8 @@ additions rather than a version bump or a sibling package.
   against a compose world, and MUST refuse to link `compose` to a verb without it. Because
   Wasmtime wires only the imports a component declares, deny-by-default falls out for free: a
   verb that never imports `compose` can never reach it.
-- **`object`** — `get`/`set` the bound object's declared data properties, plus `get-at`/`set-at`/
-  `set-at-if`, `update-at`/`update-at-if`, `remove`/`remove-at`, `shape`/`shape-at`, `get-bytes`/`get-bytes-at`, `query`/
+- **`object`** — `get`/`set` the bound object's declared data properties, plus `get-at`/`get-many-at`/`set-at`/
+  `set-at-if`, `update-at`/`update-at-if`, `remove`/`remove-at`/`remove-at-if`, `shape`/`shape-at`, `get-bytes`/`get-bytes-at`, `query`/
   `query-select` and `path`; **gated** the same way. ACL-,
   scope- (`instance`/`shared`), and `final`-aware, evaluated against the runs-as-caller principal. The first member of the
   "world"/object-graph capability tier.
@@ -58,7 +58,7 @@ additions rather than a version bump or a sibling package.
   `actor` names the delegation actor whose grant bounds the frame, and is
   ambient — it discloses the actor id only, never the delegating subject
   (`identity-actor`). Every verb a delegated tree reaches can read it, other owners' included.
-- **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`,
+- **`event`** — `publish(topic, name, data)` to the event bus, and `publish-ephemeral` for an event that only open streams get; **gated** like `compose`/`object`,
   and subject to function purity (a `function` may not publish). Added additively in
   [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.
 - **`llm`** — `complete(request)` one bounded, synchronous, text-only model completion through a

@@ -8656,6 +8656,7 @@ async fn js_runner_verb_globals_cases() {
             "Promise",
             "Proxy",
             "publish",
+            "publishEphemeral",
             "queueMicrotask",
             "RangeError",
             "ReferenceError",

@@ -2,7 +2,7 @@
 status: accepted
 amends: [33, 61]
 summary: >-
-  RESTACT_CONSISTENCY=atomic-invocation makes a verb invocation's whole write set (bound instance, bound shared, foreign set-at targets) commit together under sorted per-key locks at frame success and discard in full on a trap or commit-time refusal. At this level set-at-if is refused and the object-cas token is withdrawn.
+  RESTACT_CONSISTENCY=atomic-invocation makes a verb invocation's whole write set (bound instance, bound shared, foreign set-at targets) commit together under sorted per-key locks at frame success and discard in full on a trap or commit-time refusal. Events wait for that commit. At this level set-at-if is refused and the object-cas token is withdrawn.
 ---
 # ADR-0046 — The `atomic-invocation` consistency level (opt-in)
 
@@ -57,6 +57,16 @@ per-key write is applied; per-path semantics are preserved (a foreign commit sta
 first-writer-owns like the data-plane PUT it replaces; the bound buffered `set` does not stamp). Lifecycle reactions fire per changed object after all locks are released (a hook may
 re-enter `lock_for`). A trap still discards everything — `persist_object_data` only runs on
 success, which the buffering makes complete.
+
+### Events wait for the commit
+
+An event that a verb publishes waits for its frame's commit, as an HTTP verb's event does at every level ([ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md) D10). The checks on it run at the call, so a refused event is refused there. After the commit the held events go out in call order, under the authorization floor of D10, and after the commit's own `onCreate`, `onChange` and `onDelete`. A frame that fails, a refused commit included, sends none of them. An ephemeral event is held in the same way.
+
+- **Per frame, as the writes are.** A composed verb's events go out with its own commit, so before those its caller already published, and they stay out when the caller fails later. A hook's, a schedule's and a subscription's verb is a frame of its own.
+- **Progress is heard at the end.** Nobody hears an event of a running verb at this level.
+- **Bounds.** What one call may publish in total (`RESTACT_EVENT_RING_MAX_BYTES`) bounds what it holds.
+- **The call's own changes count.** An event on an object that the same call deletes is not sent. When the call changes a property that the object's `$policy.read` names with `prop:`, its events on that object are withheld and the topic gets one gap.
+- **Not stored with the writes.** A host that stops between the commit and the send loses the held events, and a commit whose outcome is unknown sends none.
 
 ### `set-at-if` at this level
 

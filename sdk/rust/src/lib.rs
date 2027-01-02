@@ -37,7 +37,7 @@
 //!
 //! ## Typed property values (`json` feature)
 //!
-//! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`update_at`/`update_at_if`/`query`/`query_select` carry an `object::PropertyValue`
+//! `object::get`/`set`/`get_at`/`get_many_at`/`set_at`/`set_at_if`/`update_at`/`update_at_if`/`query`/`query_select` carry an `object::PropertyValue`
 //! (`Text` or `Json`, ADR-0136). The optional `json` Cargo feature adds `TryFrom` conversions to and
 //! from `serde_json::Value` (a string is `Text`; anything else is `Json` in RFC 8785 canonical form;
 //! top-level null is `invalid-input`). `json` takes effect with `object`; the SDK does no validation of a `Json` payload, the host refuses a bad one with
@@ -223,6 +223,14 @@ pub fn compose_limited(verb: &str, input: &[u8], limits: CallLimits) -> Result<P
 #[cfg(feature = "event")]
 pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)
+}
+
+/// [`publish`] for an event that only the streams open now with `?ephemeral=1` receive, and that is never stored
+/// (feature `ephemeral-events`, ADR-0233). The checks and errors of [`publish`]; `data` may be at most 4096
+/// bytes, with the `$publisher` member counted. A component that calls it links only on a host that has it.
+#[cfg(feature = "event")]
+pub fn publish_ephemeral(topic: &str, name: &str, data: &str) -> Result<(), Error> {
+    bindings::rest_act::plugin::event::publish_ephemeral(topic, name, data)
 }
 
 /// The HTTP request that started this frame and the verb's own HTTP response (the gated
@@ -415,6 +423,18 @@ pub mod object {
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
     }
+    /// `remove_at` with a comparison (feature `object-remove-if`): remove `name` only if the object exists and
+    /// its property `compare` (`None` = `name`) equals `expected` (`None` = not set), else `not-found` or
+    /// `precondition-failed`. It commits at the call, so at the `atomic-invocation` level and in the call
+    /// tree of an `http=true` verb it is `unsupported-consistency`.
+    pub fn remove_at_if(
+        path: &str,
+        name: &str,
+        expected: Option<PropertyValue>,
+        compare: Option<&str>,
+    ) -> Result<(), Error> {
+        raw::remove_at_if(path, name, expected.as_ref(), compare)
+    }
     /// Delete the bound object `this` (feature `object-delete`), with the authority a data-plane `DELETE` of it
     /// needs. A component that calls it links only on a host that advertises `object-delete`, and a
     /// `function` verb gets `forbidden-side-effect`.
@@ -446,6 +466,14 @@ pub mod object {
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         raw::get_at(path, name)
+    }
+    /// Read several properties of one object in one call (feature `object-get-many`): one pair for each name
+    /// `get_at` would give a value for, ordered by name. More than 2048 names end the invocation with `invalid-input`, and
+    /// inherited and `shared` values that are too large together end it with `memory-limit`. A component that
+    /// calls it links only on a host that advertises the feature.
+    pub fn get_many_at(path: &str, names: &[&str]) -> Vec<(String, PropertyValue)> {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        raw::get_many_at(path, &names)
     }
     /// Write a property on ANOTHER object by path (cross-object write-policy intersection).
     pub fn set_at(path: &str, name: &str, value: PropertyValue) -> Result<(), Error> {

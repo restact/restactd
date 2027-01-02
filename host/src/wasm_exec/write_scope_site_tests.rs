@@ -377,9 +377,7 @@ fn a_publish_outside_the_scope_leaves_no_trace() {
             refused(trapped(st.publish("ws/out/topic".into(), "changed".into(), r#"{"a":1}"#.into())), &case);
             assert_eq!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: not retained");
             assert_eq!(crate::events::invocation_event_bytes(), charged, "{case}: not charged to the invocation");
-            if let Some(h) = st.http.as_mut() {
-                assert!(h.take_events().is_empty(), "{case}: not buffered for the commit");
-            }
+            assert!(st.held.events.is_empty(), "{case}: not held for the commit");
             // The scope bounds the topic as it does an object: a prefix of it does not hold it, a boundary-sharing sibling neither.
             refused(
                 trapped(st.publish("ws/inside".into(), "changed".into(), "{}".into())),
@@ -389,11 +387,11 @@ fn a_publish_outside_the_scope_leaves_no_trace() {
             trapped(st.publish("ws/in/topic".into(), "changed".into(), "{}".into()))
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(crate::events::invocation_event_bytes() > charged, "{case}: an admitted publish is charged");
-            match st.http.as_mut() {
-                Some(h) => assert_eq!(
-                    h.take_events().len(),
+            match st.http {
+                Some(_) => assert_eq!(
+                    st.held.events.len(),
                     usize::from(enabled),
-                    "{case}: an HTTP frame buffers it, unless events are off"
+                    "{case}: an HTTP frame holds it, unless events are off"
                 ),
                 None if enabled => assert_ne!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: retained"),
                 None => assert_eq!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: events are off"),

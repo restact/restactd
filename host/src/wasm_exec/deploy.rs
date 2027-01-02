@@ -1010,6 +1010,7 @@ impl WasmtimeExecutor {
         let state = HostState {
             property_refusal: None,
             publisher: Default::default(),
+            held: Default::default(),
             call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
