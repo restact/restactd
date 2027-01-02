@@ -866,6 +866,136 @@ fn propdef_skips_without_property_inheritance() {
     assert_skip_names(&run(&srv, PROPDEF), PROPDEF, "property-inheritance");
 }
 
+// ---- OPT/CAS-INHERITED and OPT/CAS-DEFAULT: set-at-if on a property the object does not store ---
+
+const CAS_IDS: [&str; 2] = ["OPT/CAS-INHERITED", "OPT/CAS-DEFAULT"];
+const CAS_FEATURES: &[&str] =
+    &["object-cas", "property-inheritance", "data-plane", "data-properties", "object-data-access", "source-languages"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cas {
+    Compliant,
+    /// Compares with what the object stores: none matches, the current value does not.
+    ComparesStored,
+    /// Refuses none where there is a current value, but compares a given `expected` with what the object stores.
+    ComparesGivenWithStored,
+    /// Refuses none where there is a current value, and takes any given `expected`.
+    TakesAnyGiven,
+    /// Writes whatever `expected` is, and answers that it swapped.
+    Unconditional,
+    /// Refuses, but writes all the same.
+    WritesOnRefusal,
+    /// Answers that it swapped and stores nothing.
+    StoresNothing,
+    /// Stores the value on the object above.
+    WritesAbove,
+}
+
+fn cas_server(mode: Cas, features: &'static [&'static str]) -> stub::Stub {
+    type State = (BTreeMap<String, Vec<Value>>, BTreeMap<String, Map<String, Value>>);
+    let state: Mutex<State> = Mutex::default();
+    serve(move |req: &Req| {
+        let (decls, objects) = &mut *state.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let mut doc = features_doc(features, vec![]);
+            doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript"]);
+            return Reply::json(200, doc);
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            return Reply::json(201, json!({}));
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        if let Some(route) = path.strip_suffix("/props") {
+            if req.method == "OPTIONS" {
+                return props_options();
+            }
+            let carrier = route.split(':').next().unwrap_or("").to_string();
+            decls.insert(carrier, body["dataProperties"].as_array().cloned().unwrap_or_default());
+            return Reply::empty(204);
+        }
+        let current = |objects: &BTreeMap<String, Map<String, Value>>, at: &str| {
+            let above = at.rsplit_once('/').map_or("", |(above, _)| above);
+            let default = || decls.get(above)?.iter().find(|d| d["name"] == "hue")?.get("default").cloned();
+            let held = |p: &str| objects.get(p)?.get("hue").cloned();
+            held(at).or_else(|| held(above)).or_else(default).unwrap_or(Value::Null)
+        };
+        match (req.method.as_str(), path.ends_with(":swap")) {
+            ("POST", true) => {
+                let at = body["path"].as_str().unwrap_or("").to_string();
+                let now = current(objects, &at);
+                let say = |body: String| Reply { content_type: "text/plain", body, ..Reply::empty(200) };
+                if body["op"] == "get" {
+                    return say(now.as_str().map_or("none".into(), |v| format!("got:{v}")));
+                }
+                let compared = match mode {
+                    Cas::ComparesGivenWithStored if body["exp"].is_null() => now,
+                    Cas::ComparesStored | Cas::ComparesGivenWithStored => {
+                        objects[&at].get("hue").cloned().unwrap_or(Value::Null)
+                    }
+                    _ => now,
+                };
+                let matched = body["exp"] == compared
+                    || mode == Cas::Unconditional
+                    || (mode == Cas::TakesAnyGiven && !body["exp"].is_null());
+                let target = match mode {
+                    Cas::WritesAbove => at.rsplit_once('/').unwrap().0.to_string(),
+                    _ => at,
+                };
+                if (matched && mode != Cas::StoresNothing) || mode == Cas::WritesOnRefusal {
+                    objects.entry(target).or_default().insert("hue".into(), body["v"].clone());
+                }
+                say(if matched { "swapped" } else { "precondition-failed" }.into())
+            }
+            ("PUT", _) => {
+                objects.insert(path, body.as_object().cloned().unwrap_or_default());
+                Reply::empty(201)
+            }
+            ("GET", _) => {
+                let Some(mut data) = objects.get(&path).cloned() else { return not_found() };
+                data.insert("hue".into(), current(objects, &path));
+                Reply::json(200, Value::Object(data))
+            }
+            _ => Reply::empty(204),
+        }
+    })
+}
+
+#[test]
+fn a_swap_on_the_current_value_passes() {
+    for id in CAS_IDS {
+        let rep = run(&cas_server(Cas::Compliant, CAS_FEATURES), id);
+        assert_eq!(rep.tag(id), "PASS", "{}", rep.dump());
+    }
+}
+
+#[test]
+fn a_swap_that_does_not_follow_the_current_value_fails() {
+    for id in CAS_IDS {
+        for (mode, word) in [
+            (Cas::ComparesStored, "expected none"),
+            (Cas::ComparesGivenWithStored, "expected = the current value"),
+            (Cas::TakesAnyGiven, "a wrong expected"),
+            (Cas::Unconditional, "expected none"),
+            (Cas::WritesOnRefusal, "must write nothing"),
+            (Cas::StoresNothing, "must store the value"),
+            (Cas::WritesAbove, "must leave the object above"),
+        ] {
+            assert_fail_naming(&run(&cas_server(mode, CAS_FEATURES), id), id, &[word], &format!("{id} {mode:?}"));
+        }
+    }
+}
+
+#[test]
+fn the_swap_checks_need_both_features() {
+    for id in CAS_IDS {
+        for missing in ["object-cas", "property-inheritance"] {
+            let left: Vec<&'static str> = CAS_FEATURES.iter().copied().filter(|f| *f != missing).collect();
+            assert_skip_names(&run(&cas_server(Cas::Compliant, left.leak()), id), id, missing);
+        }
+    }
+}
+
 // ---- OPT/WILDCARD-PROP-01 and CORE/WILDCARD-NAME-01 --------------------------------------------
 
 const WILD_WRITE: &str = "OPT/WILDCARD-PROP-01";

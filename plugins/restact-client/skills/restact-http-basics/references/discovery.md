@@ -92,6 +92,7 @@ owner-only, `403` for others).
 | `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
 | `verb-reference-deployment` | `POST /act/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |
 | `verb-conditional-requests` | per-facet `ETag`s on `:verb/code`/`policy`/`props`, `If-Match` on every verb-management write, `If-None-Match: *` create-only `POST /act/modules` (ADR-0108) |
+| `verb-conditional-deployment` | `If-Match` on `POST /act/modules`, compared with the `deploymentTag` of `:verb/meta` or the last `201` (ADR-0108) |
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /act/subscriptions` |

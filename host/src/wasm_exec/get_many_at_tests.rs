@@ -559,6 +559,57 @@ fn changed_shared_value(stores: Stores, hidden: bool) {
     }
 }
 
+/// A read that is repeated keeps no shared value of the attempt it drops, so a write of the shared record is not
+/// refused for one.
+fn a_repeated_read_keeps_the_shared_value_of_the_attempt_that_answers(stores: Stores) {
+    use super::data::inherit_test_hooks::{once_at, Point};
+    for atomic in [false, true] {
+        let own_prop = |read| prop("a", PropScope::Instance, false, read, None);
+        let r = rig_at(stores(), vec![own_prop(Subject::Public)], atomic);
+        let own = format!("{}/own", r.root);
+        r.public(&own, &[]);
+        let record = format!("@shared/{}/{{id}}", r.root);
+        let (first, second) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (again, changed) = (first.clone(), second.clone());
+        // Weak: a handler that held its own executor would keep the store's connections for good.
+        let (exec, store, rec, asked, decl) = (
+            Arc::downgrade(&r.exec),
+            r.exec.ctx.store.clone(),
+            record.clone(),
+            own.clone(),
+            format!("{}:decl", r.root),
+        );
+        let props = vec![shared("count"), shared("total")];
+        r.verb(&format!("{}/{{id}}:go", r.root), VerbKind::Action, props, &[], move |ctx| {
+            let (exec, store, rec) = (exec.upgrade().expect("executor"), store.clone(), rec.clone());
+            let (again, changed) = (again.clone(), changed.clone());
+            let (at, decl) = (asked.clone(), decl.clone());
+            let redeclared = Box::new(move || {
+                redeclare(&exec, &decl, vec![prop("a", PropScope::Instance, false, Subject::Owner, None)]);
+                again.store(true, SeqCst);
+                // Armed from inside the first, so the two run in this order.
+                let change = Box::new(move || {
+                    store.put_attrs(&rec, &Attrs::from([("count".to_string(), json!("2"))])).expect("change");
+                    changed.store(true, SeqCst);
+                });
+                once_at(Point::BeforeStoreRead, &at, "", change);
+            });
+            once_at(Point::BeforeStoreRead, &asked, "", redeclared);
+            let got = ctx.get_many_at(&asked, &["a", "count"])?;
+            assert_eq!(got, vec![("count".to_string(), json!("2"))]);
+            ctx.set("total", "1")
+        });
+        assert_eq!(r.shared_record(&own, "count"), record);
+        r.put(&record, &Attrs::from([("count".to_string(), json!("1"))]));
+        let out = r.call(&format!("{own}:go"), &principal("alice")).map(|_| ()).map_err(|e| {
+            let (status, code, detail, _) = served(e);
+            (status, code, detail)
+        });
+        assert!(first.load(SeqCst) && second.load(SeqCst), "the read was repeated, atomic {atomic}");
+        assert_eq!(out, Ok(()), "atomic {atomic}");
+    }
+}
+
 fn the_object_and_each_holder_join_the_read_set(stores: Stores) {
     let r = rig(stores(), PQR.map(|n| inherited(n, Subject::Public)).to_vec());
     let at = |rest: &str| format!("{}{rest}", r.root);
@@ -2097,6 +2148,7 @@ fn a_written_shared_name_that_became_own_answers_with_its_neighbour(stores: Stor
         assert!(fired.load(SeqCst), "the object was stored during the read");
         assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
         assert_one_version(&got, &["a", "s"]);
+        assert_eq!(got, native_one_by_one(ctx, own, &["a", "mine", "p", "s"])?, "as get-at");
         Ok(())
     });
 }
@@ -2139,6 +2191,7 @@ fn a_shared_name_that_became_own_answers_with_its_neighbour(stores: Stores) {
         assert!(fired.load(SeqCst), "the object was stored during the read");
         assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
         assert_one_version(&got, &["a", "b"]);
+        assert_eq!(got, native_one_by_one(ctx, own, &["a", "b", "mine", "p"])?, "as get-at");
         Ok(())
     });
 }
@@ -2162,6 +2215,7 @@ fn a_name_redeclared_twice_answers_with_its_neighbour(stores: Stores) {
         assert!(turned.load(SeqCst) && back.load(SeqCst), "redeclared both ways during the read");
         assert!(got.contains(&("mine".to_string(), json!("w"))), "the written name: {got:?}");
         assert_one_version(&got, &["a", "b"]);
+        assert_eq!(got, native_one_by_one(ctx, own, &["a", "b", "mine", "p"])?, "as get-at");
         Ok(())
     });
 }
@@ -2185,6 +2239,7 @@ fn a_written_name_redeclared_twice_answers_with_the_calls_value(stores: Stores) 
         assert_eq!(ctx.get_at(own, "m")?.as_deref(), Some("w"), "control: get-at");
         assert!(got.contains(&("m".to_string(), json!("w"))), "the written name: {got:?}");
         assert_one_version(&got, &["a"]);
+        assert_eq!(got, native_one_by_one(ctx, own, &["a", "m", "p"])?, "as get-at");
         Ok(())
     });
 }
@@ -2220,6 +2275,8 @@ local! {
     all_values_are_of_one_version => all_values_are_of_one_version_mem, all_values_are_of_one_version_fs;
     own_writes_show_as_in_get_at => own_writes_show_as_in_get_at_mem, own_writes_show_as_in_get_at_fs;
     a_callers_writes_show_as_in_get_at => a_callers_writes_show_as_in_get_at_mem, a_callers_writes_show_as_in_get_at_fs;
+    a_repeated_read_keeps_the_shared_value_of_the_attempt_that_answers =>
+        a_repeated_read_keeps_the_shared_value_of_the_attempt_that_answers_mem, a_repeated_read_keeps_the_shared_value_of_the_attempt_that_answers_fs;
     a_changed_shared_value_ends_the_call_as_after_get_at =>
         a_changed_shared_value_ends_the_call_as_after_get_at_mem,
         a_changed_shared_value_ends_the_call_as_after_get_at_fs;
@@ -2564,6 +2621,12 @@ mod pg {
     fn pg_sf_get_many_at_a_written_name_redeclared_twice_answers_with_the_calls_value() {
         let Some(store) = pg_stores() else { return };
         a_written_name_redeclared_twice_answers_with_the_calls_value(&store);
+    }
+
+    #[test]
+    fn pg_sf_get_many_at_a_repeated_read_keeps_one_shared_value() {
+        let Some(store) = pg_stores() else { return };
+        a_repeated_read_keeps_the_shared_value_of_the_attempt_that_answers(&store);
     }
 
     #[test]

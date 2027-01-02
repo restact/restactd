@@ -63,9 +63,9 @@ The mandatory core of ADR-0015 changes in four ways.
 4. **Compute metering is a SHOULD (applied).** Every server MUST enforce a
    wall-clock limit and a memory limit. A compute limit SHOULD be enforced, in a deterministic unit
    (fuel, instructions or interpreter steps). One request tree shares one deadline and, where
-   compute is metered, one compute budget; it ends with `504` or `429`. A deadline the server enforced carries
-   no `Retry-After`, because it recurs on retry; `408` is only for a request whose content was still arriving,
-   and it and the `429` keep their advisory `Retry-After: 1` (restact/restact#74, restactd#1149).
+   compute is metered, one compute budget; it ends with `504` or `429`. Neither answer carries
+   a `Retry-After`, because both limits are met again on a retry; `408` is only for a request whose content was
+   still arriving, and it carries an advisory `Retry-After: 1` (restact/restact#74, restactd#1149).
 
 `data-plane` and `composition` stay optional. restact/restact#45 suggests promoting them as well; that needs its
 own ruling.

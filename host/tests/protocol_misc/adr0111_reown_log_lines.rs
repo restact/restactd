@@ -53,6 +53,8 @@ const MARK: &str = "c7sforged";
 const FORGED_PREFIX: &str = "fatal c7sforged";
 /// The object path, percent-encoded as sent on the wire.
 const FORGED_PATH_WIRE: &str = "things/x%0Afatal%20c7sforged";
+/// The same path, percent-decoded (what the host holds).
+const FORGED_PATH_RAW: &str = "things/x\nfatal c7sforged";
 /// The same path through `escape_field`.
 const FORGED_PATH_ESC: &str = "things/x\\x0afatal\\x20c7sforged";
 
@@ -141,7 +143,7 @@ struct HostProc {
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
 }
 
 impl HostProc {
@@ -183,7 +185,16 @@ impl HostProc {
             std::thread::sleep(Duration::from_millis(50));
         }
         warm.warmed(&String::from_utf8_lossy(&out.lock().expect("log mutex")));
-        Self { child, base, err, out, _data: data }
+        Self { child, base, err, out, data }
+    }
+
+    /// Puts an object straight into the store, at a path no request may create (ADR-0234).
+    fn store_object(&self, path: &str, attrs: &str) {
+        use sha2::Digest;
+        let name: String = Sha256::digest(path.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let state = self.data.path().join("store").join("state");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        std::fs::write(state.join(format!("{name}.json")), attrs).expect("write state file");
     }
 
     fn stderr_when(&self, ready: impl Fn(&str) -> bool) -> String {
@@ -362,18 +373,19 @@ fn paused_skip_line_is_one_escaped_record() {
     let host = HostProc::start(&auth_env(Some(&runner), "sub:op"));
     let (bob, alice, op) = (mint_hs256("bob"), mint_hs256("alice"), mint_hs256("op"));
     let hook = r#"function invoke(i){ return "ok"; }"#;
-    assert_eq!(host.deploy_js(&bob, "things/{id}:onCreate", hook), 201);
+    assert_eq!(host.deploy_js(&bob, "things/{id}:onChange", hook), 201);
     let body = serde_json::json!({"from": "bob", "to": "alice", "path": "things", "subtree": true});
     let (status, text) = host.reown(&op, &body);
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("\"paused\":true"), "precondition: the hook was moved and paused: {text}");
-    // A data-plane create under the pattern resolves the paused hook.
-    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 201);
+    // A data-plane change under the pattern resolves the paused hook.
+    host.store_object(FORGED_PATH_RAW, r#"{"$owner":"alice","a":"a"}"#);
+    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 204);
     let stderr = host.stderr_when(|s| s.contains("not fired: paused by an operator reown") && s.contains(MARK));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "[hook {FORGED_PATH_ESC}:onCreate] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
+            "[hook {FORGED_PATH_ESC}:onChange] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
         ),
     );
 }

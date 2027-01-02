@@ -255,7 +255,7 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     ]
 }
 
-/// The unused names put before a control or a `json_parse` row, one script for each count: 0, 32, 64 ... 992. Names
+/// The unused names put before a control, a `json_parse` or a `fast_slice` row, one script for each count: 0, 32, 64 ... 992. Names
 /// made earlier shift the engine's atom numbers and its heap, which moves these rows by up to 2.4% on one runner with no
 /// change to the code they run (ADR-0182, Consequences). Neighbouring counts mostly cost the same, so they are spread out.
 fn name_counts() -> impl Iterator<Item = usize> {
@@ -310,7 +310,7 @@ fn print_the_fuel_table() {
     for n in SIZES {
         for (name, setup, call, base) in builtin_cases(n) {
             let k = if n > 10_000 { (1, 3) } else { (50, 100) };
-            if name.starts_with("json_parse/") {
+            if name.starts_with("json_parse/") || name.starts_with("fast_slice/") {
                 for v in name_counts() {
                     let setup = unused_names(v) + &setup;
                     writeln!(table, "{name}@{v}\t{}", cost(&engine, &component, &setup, &call, &base, k)).unwrap();

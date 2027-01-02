@@ -409,6 +409,9 @@ pub(crate) mod object_remove_tests;
 // A write refused under a declared `acl` or `final` ends the verb's frame.
 #[cfg(test)]
 mod refused_property_write_tests;
+// A write refused when the call commits ends the call.
+#[cfg(test)]
+mod commit_refusal_tests;
 // `@`-prefixed property names are reserved everywhere, as `$` names are.
 #[cfg(test)]
 pub(crate) mod origin_guard_tests;
@@ -496,6 +499,9 @@ mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+/// ADR-0234: a new path holds no hidden character.
+#[cfg(test)]
+mod path_characters_tests;
 /// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
 #[cfg(test)]
 pub(crate) mod path_depth_tests;
@@ -762,6 +768,9 @@ pub(crate) mod sse_event_gate_tests;
 /// ADR-0144: one account's and the anonymous callers' shares of the open event streams.
 #[cfg(test)]
 pub(crate) mod sse_share_tests;
+/// `If-Match` on `POST /act/modules` against the `deploymentTag`.
+#[cfg(test)]
+pub(crate) mod verb_conditional_deployment_tests;
 /// ADR-0206: the `meta` body (route/verb equal the discovery entry, grants, limits, owner) and `HEAD` on verb properties.
 #[cfg(test)]
 pub(crate) mod verb_meta_2229_tests;

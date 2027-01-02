@@ -391,26 +391,6 @@ impl Spelling {
     }
 }
 
-/// An event publish an HTTP frame holds until its commit (ADR-0161 D10).
-#[derive(Debug)]
-pub(crate) struct BufferedEvent {
-    pub topic: String,
-    pub name: String,
-    pub data: String,
-    /// Set where nothing was stored at the topic: who to judge again after the commit (ADR-0223 D9).
-    pub second_look: Option<std::sync::Arc<crate::policy::Publishing>>,
-    /// For the streams open at the commit only, and never kept (ADR-0233).
-    pub ephemeral: bool,
-}
-
-/// The marks an HTTP frame takes when it starts, so a late publish is judged against the moment the
-/// frame began (ADR-0161 D10, ADR-0158 D7): the deletion mark and the reserved dispatch value `S0`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FrameMarks {
-    pub deletion: u64,
-    pub s0: u64,
-}
-
 /// One frame's HTTP state, carried on its `HostState`.
 #[derive(Debug)]
 pub(crate) struct HttpFrame {
@@ -429,10 +409,6 @@ pub(crate) struct HttpFrame {
     response_headers: Vec<(String, String)>,
     /// The fields to send, as the assembled check stored them.
     sent_headers: Vec<(String, String)>,
-    /// The events the verb published, in call order, held until the commit.
-    events: Vec<BufferedEvent>,
-    /// Taken at frame start for a frame that may publish; `None` for one that cannot.
-    marks: Option<FrameMarks>,
     /// The path and query a relative `Location` resolves against: the request's own at a route entry's root,
     /// else the URL a request to the frame's own route would have, with no query.
     target: String,
@@ -478,8 +454,6 @@ impl HttpFrame {
             status: None,
             response_headers: Vec::new(),
             sent_headers: Vec::new(),
-            events: Vec::new(),
-            marks: None,
             target: String::new(),
             sees_request: false,
         }
@@ -560,23 +534,6 @@ impl HttpFrame {
     /// The verb's own text of its `Location`.
     fn location_text(&self) -> Option<String> {
         self.response_headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.clone())
-    }
-
-    pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
-        self.marks = Some(marks);
-    }
-
-    pub(crate) fn marks(&self) -> Option<FrameMarks> {
-        self.marks
-    }
-
-    /// Hold an event the call checked, to publish after the commit (ADR-0161 D10).
-    pub(crate) fn buffer_event(&mut self, event: BufferedEvent) {
-        self.events.push(event);
-    }
-
-    pub(crate) fn take_events(&mut self) -> Vec<BufferedEvent> {
-        std::mem::take(&mut self.events)
     }
 
     pub(crate) fn method(&self) -> &str {

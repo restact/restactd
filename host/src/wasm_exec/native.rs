@@ -157,6 +157,11 @@ impl NativeCtx {
         self.inner.data.as_ref()
     }
 
+    /// What the frame held for its commit, once it has committed.
+    pub(super) fn take_held(&mut self) -> super::frame::HeldEvents {
+        std::mem::take(&mut self.inner.held)
+    }
+
     /// The request input payload (JSON by convention).
     pub fn input(&self) -> &[u8] {
         &self.input

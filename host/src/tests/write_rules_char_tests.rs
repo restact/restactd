@@ -452,10 +452,11 @@ async fn write_rules_char_put_paths() {
         assert_eq!((s, code_of(&colon).as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{}] {colon}", b.name);
         assert!(absent(&st, &format!("/act/{t}/a")).await, "[{}] no object a was created", b.name);
 
-        // A control character in a path is accepted today and the object reads back.
+        // ADR-0234: a new path holds no control character.
         let uri = format!("/act/{t}/ctl%01x");
-        assert_eq!(put(&st, &uri, body).await.0, StatusCode::CREATED, "[{}] control character in a path", b.name);
-        assert_eq!(get_json(&st, &uri).await["a"], "x", "[{}]", b.name);
+        let (s, ctl) = put(&st, &uri, body).await;
+        assert_eq!((s, code_of(&ctl).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {ctl}", b.name);
+        assert!(absent(&st, &uri).await, "[{}] nothing was created", b.name);
     }
 }
 

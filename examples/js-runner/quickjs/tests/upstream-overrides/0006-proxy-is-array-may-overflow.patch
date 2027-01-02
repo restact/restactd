@@ -4,8 +4,8 @@ rquickjs-sys/ sees it.
 
 test_proxy_is_array calls Array.isArray on 331,073 nested proxies. Under AddressSanitizer it allows a stack overflow and
 catches the RangeError, which 0033 makes impossible on purpose. GCC 15 keeps the recursion and overflows; GCC 16 makes a
-loop of it. The test moves to a file of its own that ends with a RangeError in both cases, so a crash, another error or a
-wrong answer still fails.
+loop of it. The test moves to a file of its own that ends with a RangeError in both cases, so a crash, an error of
+another class or a wrong answer still fails.
 
 diff --git i/tests/test_builtin.js w/tests/test_builtin.js
 --- i/tests/test_builtin.js

@@ -1931,7 +1931,7 @@ fn props_options_decide_skip_or_fail() {
 }
 
 /// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
-const PROPS_WRITERS: [(&str, &str, bool); 21] = [
+const PROPS_WRITERS: [(&str, &str, bool); 23] = [
     ("OPT/DATAPROP-01", "dp-shared*/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1940,6 +1940,8 @@ const PROPS_WRITERS: [(&str, &str, bool); 21] = [
     ("OPT/PROPDEF-01", "dp-default:carry", false),
     ("OPT/PROPDEF-02", "cinh:decl", true),
     ("OPT/PROPDEF-03", "dp-absent:carry", false),
+    ("OPT/CAS-INHERITED", "confcasinh*:swap", false),
+    ("OPT/CAS-DEFAULT", "confcasdef*:swap", false),
     ("OPT/DATAPROP-ADDUP-01", "cadd*/{id}:op", true),
     ("OPT/DATAPROP-KEPT-01", "ckept*/{id}:op", true),
     ("OPT/OBJBIND-KEPT-RULE", "ckeptb*/{id}:op", true),

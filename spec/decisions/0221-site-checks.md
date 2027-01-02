@@ -226,9 +226,9 @@ the blob read of a binary value, so the memory, file and PostgreSQL stores behav
 - A scope at a deeper address leaves the caller able to choose the text of the address below it, and a function bound to
   `{id}` learns that path through `obj.path()`, so it can read caller text even where a preparation replaced the input.
 - A refused action that is not an HTTP verb has run, as has one whose check failed or was late. Only the writes held
-  until its end are dropped. At the `conditional` level, writes to other objects, and a `set-at-if` on any object, are
-  made at the call and stay, with the lifecycle hooks they fired. At every level, what a finished child action wrote, a
-  published event, an outbound call and anything a native handler changed in the host stay.
+  until its end are dropped. At the `conditional` level, writes to other objects, a `set-at-if` on any object and
+  a published event are made at the call and stay, with the lifecycle hooks the writes fired. At every level, what a
+  finished child action wrote and published, an outbound call and anything a native handler changed in the host stay.
 - A skipped kind is unchecked. Whoever can deploy at, below or above the scope can choose a kind that a check skips and
   say anything. A verb outside the scope can return content stored under it. The time a filtered listing takes, or a
   token after it, can tell a caller that a refused value matched. A paid check runs once for each open stream and event,
