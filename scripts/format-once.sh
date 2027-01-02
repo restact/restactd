@@ -64,7 +64,7 @@ say "make fmt-check"
 make --no-print-directory fmt-check || { echo "format-once: make fmt-check still fails" >&2; exit 1; }
 say "make check-calibration-inputs"
 make --no-print-directory check-calibration-inputs || {
-  echo "format-once: the format changed a wasm-runner pair input; its calibration no longer matches (#1743)" >&2; exit 1; }
+  echo "format-once: the format changed a wasm-runner pair input; its calibration no longer matches" >&2; exit 1; }
 
 if [ "$FMT_ONLY" = 1 ]; then
   echo "format-once: formatted (--fmt-only); nothing committed"

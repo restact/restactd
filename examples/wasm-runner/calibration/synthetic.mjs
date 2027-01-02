@@ -5,7 +5,7 @@
 // The fixtures are frozen data of one measured pair; a calibration re-run does not refresh them. If a deliberate render change moves
 // the unprojected regions, rebuild fixtures/regions-unprojected.json from `build().regions` after checking the change by eye.
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,8 +60,9 @@ export function writeBulkRun(cal, run, { offset = 0, omit = [], pair = PAIR, leg
  *  BULK_RUN_OFFSETS from each median; workerd's single run is at its median); `bulkOmit` leaves `leg/item` out of every run.
  *  `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
  *  (its data is an object that holds the point list) and a third run measures it. `rerunUnnamed`: the same for a node-hash
- *  point, whose rows carry no name. */
-export function build({ project = false, crash = false, workerd = false, rerun = false, rerunUnnamed = false, bulk = false, bulkOmit = [] } = {}) {
+ *  point, whose rows carry no name. `noVariant`: the runs had no compiler build without the pool-parity step. `log` is what
+ *  assemble.mjs printed. */
+export function build({ project = false, crash = false, workerd = false, rerun = false, rerunUnnamed = false, bulk = false, bulkOmit = [], noVariant = false } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
   made.push(out);
   const runner = join(out, 'examples/wasm-runner');
@@ -97,6 +98,7 @@ export function build({ project = false, crash = false, workerd = false, rerun =
     for (const [item, v] of Object.entries(items)) {
       let data = structuredClone(v[which]);
       if (Array.isArray(data)) data = data.map((p) => proj(item, p));
+      if (noVariant && item === 'translation_cost') data = { variant_dir: null, points: data.points.map((p) => ({ ...p, without_pool_parity: null })) };
       if (crash && item === 'adversarial_shapes') {
         const base = data.find((p) => p.accepted === true && /^nested_br_table_one/.test(p.shape));
         data.push({ ...base, name: 'crash probe', accepted: false, trapped: true, refusal: { code: 'internal', message: 'the host could not compile the component' } });
@@ -148,7 +150,8 @@ export function build({ project = false, crash = false, workerd = false, rerun =
   }
   const withWorkerd = workerd || bulk;
   const withRerun = rerun || rerunUnnamed || bulk;
-  execFileSync('node', [join(cal, 'assemble.mjs'), ...(withWorkerd ? ['--workerd', 'w1'] : []), ...(withRerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
+  const assembled = spawnSync('node', [join(cal, 'assemble.mjs'), ...(withWorkerd ? ['--workerd', 'w1'] : []), ...(withRerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, encoding: 'utf8' });
+  if (assembled.status !== 0) throw new Error(`assemble.mjs failed: ${assembled.stderr}`);
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
   const regionNames = bulk ? [...REGIONS, 'bulk', 'bulkfuel'] : REGIONS;
@@ -156,5 +159,5 @@ export function build({ project = false, crash = false, workerd = false, rerun =
   execFileSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, stdio: ['ignore', 'ignore', 'ignore'] });
   const text = readFileSync(page, 'utf8');
   const regions = Object.fromEntries(regionNames.map((n) => [n, text.match(new RegExp(`<!-- calibration:begin ${n} -->\\n([\\s\\S]*?)\\n<!-- calibration:end ${n} -->`))?.[1] ?? (n.startsWith('bulk') ? '' : undefined)]));
-  return { results, regions, projected: [...new Set(projected)], items, cal };
+  return { results, regions, projected: [...new Set(projected)], items, cal, log: assembled.stderr };
 }

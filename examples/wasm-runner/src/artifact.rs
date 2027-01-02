@@ -33,8 +33,11 @@ pub fn load_artifact(engine: &Engine, expected_sha256: &[u8; 32], bytes: &[u8]) 
             err(INTERNAL, "artifact incompatible with this runner")
         }
     })?;
-    let declared: Vec<policy::Import> =
-        component.component_type().imports(engine).map(|(name, _)| policy::Import { name: name.to_string(), implements: None }).collect();
+    let declared: Vec<policy::Import> = component
+        .component_type()
+        .imports(engine)
+        .map(|(name, _)| policy::Import { name: name.to_string(), implements: None })
+        .collect();
     policy::check_imports(&declared).map_err(|_| err(INTERNAL, "artifact integrity check failed"))?;
     Ok(component)
 }

@@ -75,10 +75,8 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
 pub(crate) use manage::{only_opens, owner_only_reasons};
 pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
-mod executor_impl;
-// A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
-#[rustfmt::skip]
 mod component_count;
+mod executor_impl;
 mod lifecycle;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::parse_max_component_functions;

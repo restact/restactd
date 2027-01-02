@@ -3,7 +3,9 @@
 //! the sizes, at restactd's 64-bit pointer size, so the check cannot drift from the pool's figures.
 //! The runner's tunables are used (no copy-on-write images), which can only count more runtime data
 //! than restactd does, never less.
-use wasmtime_environ::component::{ComponentTypesBuilder, GlobalInitializer, InstantiateModule, Translator, VMComponentOffsets};
+use wasmtime_environ::component::{
+    ComponentTypesBuilder, GlobalInitializer, InstantiateModule, Translator, VMComponentOffsets,
+};
 use wasmtime_environ::wasmparser::{Validator, WasmFeatures};
 use wasmtime_environ::{ScopeVec, Tunables, VMOffsets};
 
@@ -51,16 +53,22 @@ pub fn check(bytes: &[u8]) -> Result<(), Failure> {
 
         let memories = module.num_defined_memories();
         if memories > MAX_MEMORIES_PER_MODULE {
-            return Err(refuse(format!("a core module declares {memories} memories; at most {MAX_MEMORIES_PER_MODULE} is supported")));
+            return Err(refuse(format!(
+                "a core module declares {memories} memories; at most {MAX_MEMORIES_PER_MODULE} is supported"
+            )));
         }
         for m in module.memories.values().skip(module.num_imported_memories) {
             if m.shared || m.minimum_byte_size().map_or(true, |n| n > MAX_MEMORY_BYTES) {
-                return Err(refuse(format!("a core module's memory minimum is over {MAX_MEMORY_BYTES} bytes or is shared")));
+                return Err(refuse(format!(
+                    "a core module's memory minimum is over {MAX_MEMORY_BYTES} bytes or is shared"
+                )));
             }
         }
         let tables = module.num_defined_tables();
         if tables > MAX_TABLES_PER_MODULE {
-            return Err(refuse(format!("a core module declares {tables} tables; at most {MAX_TABLES_PER_MODULE} is supported")));
+            return Err(refuse(format!(
+                "a core module declares {tables} tables; at most {MAX_TABLES_PER_MODULE} is supported"
+            )));
         }
         for t in module.tables.values().skip(module.num_imported_tables) {
             if t.limits.min > TABLE_ELEMENTS as u64 {
@@ -69,7 +77,9 @@ pub fn check(bytes: &[u8]) -> Result<(), Failure> {
         }
         let size = INSTANCE_STATE_BYTES + u64::from(VMOffsets::new(HOST_POINTER_BYTES, module).size_of_vmctx());
         if size > CORE_INSTANCE_BYTES {
-            return Err(refuse(format!("a core module's instance state needs {size} bytes; at most {CORE_INSTANCE_BYTES} is supported")));
+            return Err(refuse(format!(
+                "a core module's instance state needs {size} bytes; at most {CORE_INSTANCE_BYTES} is supported"
+            )));
         }
         sizes.push(size);
     }
@@ -88,7 +98,8 @@ pub fn check(bytes: &[u8]) -> Result<(), Failure> {
             }
         }
     }
-    let total = total.saturating_add(u64::from(VMComponentOffsets::new(HOST_POINTER_BYTES, &component.component).size_of_vmctx()));
+    let total = total
+        .saturating_add(u64::from(VMComponentOffsets::new(HOST_POINTER_BYTES, &component.component).size_of_vmctx()));
     if total > COMPONENT_INSTANCE_BYTES {
         return Err(refuse(format!("the component's core instances need {total} bytes of instance state; at most {COMPONENT_INSTANCE_BYTES} is supported")));
     }
@@ -149,7 +160,10 @@ mod tests {
         assert_eq!(l["max_tables_per_module"], MAX_TABLES_PER_MODULE);
         assert_eq!(l["max_memory_bytes"], MAX_MEMORY_BYTES);
         assert_eq!(l["table_elements"], TABLE_ELEMENTS);
-        assert_eq!(HOST_POINTER_BYTES, 8, "restactd's host is 64-bit; a global costs 16 bytes at either size, a function reference does not");
+        assert_eq!(
+            HOST_POINTER_BYTES, 8,
+            "restactd's host is 64-bit; a global costs 16 bytes at either size, a function reference does not"
+        );
     }
 
     /// Every vector entry, generated here, hashes to the pinned bytes and gets the runner's verdict

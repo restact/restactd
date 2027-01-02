@@ -18,10 +18,13 @@ pub fn link_compose(linker: &mut Linker<RunState>) -> wasmtime::Result<()> {
         lend(c, |lent| outer::compose(&verb, &input, lent))
     })?;
     // The limits bound the child alone and the host applies them, so the loan is the same.
-    compose.func_wrap("invoke-limited", |c: StoreContextMut<'_, RunState>, (verb, input, limits): (String, Vec<u8>, CallLimits)| -> Answer {
-        let limits = OuterLimits { fuel: limits.fuel, wall_ms: limits.wall_ms };
-        lend(c, |lent| outer::compose_limited(&verb, &input, limits, lent))
-    })
+    compose.func_wrap(
+        "invoke-limited",
+        |c: StoreContextMut<'_, RunState>, (verb, input, limits): (String, Vec<u8>, CallLimits)| -> Answer {
+            let limits = OuterLimits { fuel: limits.fuel, wall_ms: limits.wall_ms };
+            lend(c, |lent| outer::compose_limited(&verb, &input, limits, lent))
+        },
+    )
 }
 
 /// One child call. The verb stays suspended while its child runs, so the whole of its fuel is lent and

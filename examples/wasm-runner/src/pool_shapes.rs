@@ -36,7 +36,10 @@ pub fn escaped_funcs(f: usize, k: usize) -> Vec<u8> {
 
 /// A nested component holding `globals(g, 1)`'s module, instantiated `k` times.
 pub fn nested(g: usize, k: usize) -> Vec<u8> {
-    let inner = format!("(component $n (core module $x {}) (core instance (instantiate $x)))", "(global i64 (i64.const 0))".repeat(g));
+    let inner = format!(
+        "(component $n (core module $x {}) (core instance (instantiate $x)))",
+        "(global i64 (i64.const 0))".repeat(g)
+    );
     root(format!("{inner}{}", "(instance (instantiate $n))".repeat(k)))
 }
 
