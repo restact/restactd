@@ -19,8 +19,10 @@
 #       until the key is placed, after which the identifiers are the ones read before;
 #   (7b) an online reset keeps the key id: reset, checkpoint, restore beside a different key still refuses, the same key boots;
 #   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do;
-#   (10) invoker() below another owner's runs_as=owner switch is 403 unless the called verb lists that account in
-#       invokerVia (ADR-0084), pairwise and under RESTACT_IDENTITY_DISCLOSE_REAL;
+#   (10) invoker() is 403 below another account's verb, caller-run or runs_as=owner, unless the called verb lists that
+#       account in invokerVia, and below code its owner did not save (ADR-0084, ADR-0241), a composing verb may catch
+#       that refusal, and the page example of docs/authoring-verbs.md answers as printed; pairwise and under
+#       RESTACT_IDENTITY_DISCLOSE_REAL;
 #   (9) native verbs read what a guest reads (RESTACT_DEMO_NATIVE=1): the demo `sys:objects` answers the caller's
 #       pairwise identifier over owner `anonymous`, an uploaded verb that composes it never reads the real name,
 #       and a disclosing host answers the real name on both paths. Under ISO=1 the whole tree runs in the worker.
@@ -488,6 +490,19 @@ consent_matrix "process" 1
 
 # --- invoker() and the chain of callers ------------------------------------------------------------
 CHAIN_SENTENCE="this verb may not ask who started this call, because a verb of another owner made it; this verb's owner can allow that account with invokerVia in the verb's policy"
+UNSAVED_SENTENCE="this verb may not ask who started this call, because a verb on the way here runs code that its owner did not save with their own credential; this lasts until that owner saves the code again"
+AUTHORING_PAGE=docs/authoring-verbs.md
+# page_block HEADING LANG TEXT: the first LANG block below HEADING that holds TEXT, as printed.
+page_block() {
+  awk -v h="$1" -v lang="$2" -v text="$3" '
+    /^```/ {
+      if (!code) { code = 1; take = ($0 == "```" lang); buf = "" }
+      else { code = 0; if (here && take && index(buf, text)) { printf "%s", buf; exit } }
+      next
+    }
+    !code && /^#/ { t = $0; sub(/^#+ /, "", t); here = (t == h); next }
+    code { buf = buf $0 "\n" }' "$AUTHORING_PAGE"
+}
 chain_matrix() {
   LABEL="$1"; ISO="${2:-}"
   local disclose="${3:-}" W MALLORY SITE ASK BOB_A BOB_S
@@ -501,11 +516,12 @@ chain_matrix() {
   put() { [ "$(deploy_js "$1" "$3" "$4" "$2")" = 201 ] && ok "[$LABEL] $1 deployed" || bad "[$LABEL] $1 deploy failed"; }
   # link ROUTE TOKEN QUERY CALLEE: a verb that returns what composing CALLEE answers.
   link() { put "$1" "$2" "$3&calls=$4" "function invoke(i){ return compose(\"$4\", i); }"; }
-  # reads WHAT ROUTE WANT / refused WHAT ROUTE: bob's call.
+  # reads WHAT ROUTE WANT / refused_403 WHAT ROUTE [SENTENCE]: bob's call.
   reads() { local g; g="$(read_as "$BOB" "$2")"; [ "$g" = "$3" ] && ok "[$LABEL] $1" || bad "[$LABEL] $1: wanted '$3', got '$g'"; }
   refused_403() {
-    local out; out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary x "$B/act/$2")"
-    case "$out" in *'"restact_code":"forbidden"'*"$CHAIN_SENTENCE"*403|*"$CHAIN_SENTENCE"*'"restact_code":"forbidden"'*403) ok "[$LABEL] $1";; *) bad "[$LABEL] $1: not the chain refusal: $out";; esac
+    local out want="\"detail\":\"${3:-$CHAIN_SENTENCE}\""
+    out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary x "$B/act/$2")"
+    case "$out" in *'"restact_code":"forbidden"'*"$want"*403|*"$want"*'"restact_code":"forbidden"'*403) ok "[$LABEL] $1";; *) bad "[$LABEL] $1: not the expected refusal: $out";; esac
   }
   put chn:sread "$SITE" '&runs_as=owner&invoker=1' "$ASK"
   put chn:hook "$ALICE" '&runs_as=owner&invoker=1' "$ASK"
@@ -521,14 +537,14 @@ chain_matrix() {
   # 2: the site over alice's hook, refused until she lists it.
   link chn:site "$SITE" '&runs_as=owner' chn:hook
   refused_403 "the site over alice's hook is refused without the list" chn:site
-  # 4: chains of the caller's or the callee owner's own frames, and a caller-run stranger.
+  # 4: chains of the caller's or the callee owner's own frames; a caller-run stranger is neither.
   link chn:inner "$SITE" '&runs_as=owner' chn:sread
   link chn:outer "$SITE" '&runs_as=owner' chn:inner
   link chn:bobs "$BOB" '&runs_as=owner' chn:sread
   link chn:stranger "$MALLORY" '' chn:sread
   reads "site -> site -> reader reads bob" chn:outer "$BOB_S"
   reads "bob's own switch -> reader reads bob" chn:bobs "$BOB_S"
-  reads "a caller-run stranger between reads bob" chn:stranger "$BOB_S"
+  refused_403 "a caller-run stranger between is refused" chn:stranger
   code "[$LABEL] alice lists the site" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"invokerVia":["sub:site"]}' "$B/act/chn:hook/policy"
   reads "the listed site reads bob in alice's form" chn:site "$BOB_A"
   # 3: a ban list and an allow list, directly and below mallory.
@@ -543,7 +559,67 @@ chain_matrix() {
   # 5: a later listed step does not repair the edge mallory -> site.
   link chn:msite "$MALLORY" '&runs_as=owner' chn:site
   refused_403 "mallory over the listed site is still refused" chn:msite
+  # 6: a caller-run stranger that the called verb lists.
+  put chn:lread "$SITE" '&runs_as=owner&invoker=1' "$ASK"
+  link chn:lstranger "$MALLORY" '' chn:lread
+  code "[$LABEL] the site lists mallory" 204 -X PUT -H "$JA" -H "Authorization: Bearer $SITE" --data-binary '{"invokerVia":["sub:mallory"]}' "$B/act/chn:lread/policy"
+  reads "a listed caller-run stranger reads bob" chn:lstranger "$BOB_S"
+  # 7: code saved by a write grantee is not the owner's until the owner saves it again.
+  link chn:gfront "$SITE" '' chn:sread
+  reads "the site's caller-run front reads bob" chn:gfront "$BOB_S"
+  code "[$LABEL] the site lets mallory write the front" 204 -X PUT -H "$JA" -H "Authorization: Bearer $SITE" --data-binary '{"write":["owner","sub:mallory"]}' "$B/act/chn:gfront/policy"
+  local FRONT_SRC='function invoke(i){ return compose("chn:sread", i); }'
+  code "[$LABEL] mallory saves the front's code" 204 -X PUT -H 'Content-Type: text/javascript' -H "Authorization: Bearer $MALLORY" --data-binary "$FRONT_SRC" "$B/act/chn:gfront/code"
+  refused_403 "the front with mallory's save is refused" chn:gfront "$UNSAVED_SENTENCE"
+  code "[$LABEL] the site saves the front's code again" 204 -X PUT -H 'Content-Type: text/javascript' -H "Authorization: Bearer $SITE" --data-binary "$FRONT_SRC" "$B/act/chn:gfront/code"
+  reads "the front saved by its owner reads bob" chn:gfront "$BOB_S"
+  # 8: a composing verb catches the refused read of a small verb; JavaScript try/catch.
+  put chn:ask "$SITE" '&invoker=1' "$ASK"
+  local CATCH_SRC='function invoke(i){ try { return compose("chn:ask", i); } catch(e) { return String(e).indexOf("forbidden") >= 0 ? "without a name" : "other " + e; } }'
+  put chn:catch "$SITE" '&calls=chn:ask' "$CATCH_SRC"
+  put chn:ocatch "$SITE" '&runs_as=owner&calls=chn:ask' "$CATCH_SRC"
+  link chn:mcatch "$MALLORY" '' chn:catch
+  link chn:mocatch "$MALLORY" '' chn:ocatch
+  reads "the catching verb reads bob directly" chn:catch "$BOB_S"
+  reads "below mallory the caller-run outer verb catches the refusal" chn:mcatch "without a name"
+  reads "below mallory the owner-run outer verb catches the refusal" chn:mocatch "without a name"
+  page_example
+  # 9: a seeded verb's code is anonymous's; it passes the name on only where sub:anonymous is listed.
+  local seeds; seeds="$(mktemp -d "$RUN_DIR/seed.XXXXXX")"
+  printf '%s' 'function invoke(i){ return compose("chn:sread", i); }' >"$seeds/front.js"
+  printf '%s' '{"restact_seed":1,"entries":[{"verb":"chnseed:front","module":"front.js","kind":"action","exec":"public","calls":["chn:sread"],"wall_ms":30000}]}' >"$seeds/restact-seed.json"
+  runs "[$LABEL] a restart seeds a composing verb" "$W" RESTACT_SEED_DIRS="$seeds" ${disclose:+RESTACT_IDENTITY_DISCLOSE_REAL=1} || return 1
+  refused_403 "a seeded verb over the site's reader is refused" chnseed:front
+  code "[$LABEL] the site lists sub:anonymous" 204 -X PUT -H "$JA" -H "Authorization: Bearer $SITE" --data-binary '{"invokerVia":["sub:anonymous"]}' "$B/act/chn:sread/policy"
+  reads "the seeded verb reads bob once sub:anonymous is listed" chnseed:front "$BOB_S"
   stop_host
+}
+
+# The example of "Answer less instead of failing", taken from the page; chain_matrix's host, names and helpers.
+page_example() {
+  local dir mine show hostcode url verb got body want
+  dir="$(mktemp -d "$RUN_DIR/page.XXXXXX")"
+  mine="$(page_block 'Answer less instead of failing' js 'caller.invoker()')"
+  show="$(page_block 'Answer less instead of failing' js 'compose("board:mine")')"
+  hostcode="$(page_block 'Distinguishing host errors (both scripting tiers)' js 'function hostCode')"
+  if [ -z "$mine" ] || [ -z "$show" ] || [ -z "$hostcode" ]; then
+    bad "[$LABEL] $AUTHORING_PAGE lacks a block of the example (board:mine, board:show or hostCode)"; return
+  fi
+  printf '%s\n' "$mine" >"$dir/mine.js"; printf '%s\n%s\n' "$show" "$hostcode" >"$dir/show.js"
+  for verb in mine show; do
+    # The query of the page's own curl line.
+    url="$(page_block 'Answer less instead of failing' sh "verb=board:$verb" | grep -o "'localhost:8080/act/modules?verb=board:$verb&[^']*'" | tr -d "'")"
+    [ -n "$url" ] || { bad "[$LABEL] $AUTHORING_PAGE has no curl line for board:$verb"; return; }
+    got="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SITE" -H 'Content-Type: text/javascript' --data-binary "@$dir/$verb.js" "$B${url#localhost:8080}")"
+    [ "$got" = 201 ] && ok "[$LABEL] the page's board:$verb deploys" || bad "[$LABEL] the page's board:$verb: wanted 201, got $got"
+  done
+  body="{\"entries\":[{\"for\":\"$BOB_S\",\"text\":\"yours\"},{\"for\":\"someone-else\",\"text\":\"theirs\"}]}"
+  code "[$LABEL] the site stores the board" 201 -X PUT -H "$JA" -H "Authorization: Bearer $SITE" --data-binary "$body" "$B/act/board"
+  want="{\"title\":\"Message board\",\"mine\":[{\"for\":\"$BOB_S\",\"text\":\"yours\"}]}"
+  got="$(curl -gs -H "Authorization: Bearer $BOB" "$B/act/board:show")"
+  [ "$got" = "$want" ] && ok "[$LABEL] a direct board:show answers bob's own entry" || bad "[$LABEL] direct board:show: wanted $want, got $got"
+  link chn:mboard "$MALLORY" '' board:show
+  reads "board:show below mallory answers without the entries" chn:mboard '{"title":"Message board","mine":null}'
 }
 
 chain_matrix "in-process" ""

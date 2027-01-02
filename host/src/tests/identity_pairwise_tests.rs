@@ -225,6 +225,10 @@ async fn core_composition(w: &W, n: &str) {
         r#"function invoke(i){{ return JSON.stringify({{o: {{s: caller.subject()||null, i: caller.invoker()||null}}, c: compose("{inner}","")}}); }}"#
     );
     let outer = deploy_probe(w, &at, &format!("calls={inner}"), &outer_src).await;
+    // alice's verb is another account's to bob's, so the child lists her (ADR-0241).
+    let via = json!({ "invokerVia": [format!("sub:{alice}")] });
+    let r = w.req("PUT", &format!("/act/{inner}/policy"), Some(&bt), Some(via)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
     let v = probe(w, &ct, &outer).await;
     let st = w.store.as_ref();
     assert_eq!(v["o"]["s"].as_str(), Some(pw(st, &alice, &carol).as_str()), "[{n}] outer frame: pw(alice, carol): {v}");
@@ -1086,6 +1090,10 @@ fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
     native_world_log(store, m).map(|(w, _, _)| w)
 }
 
+/// The owner of the verbs that compose `natanon:who` and `natcarol:who`; both list it in `invoker_via`
+/// (ADR-0241).
+const COMPOSER: &str = "idpw-composer";
+
 type FxLog = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// [`native_world`] plus the log `natfx/{id}:run` writes its per-call outcomes to and the executor's event bus
@@ -1097,8 +1105,12 @@ fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<cra
     let log = FxLog::default();
     let exec = executor(&store, config(store.as_ref(), m));
     let who: crate::wasm_exec::NativeHandler = Arc::new(native_who);
-    reg(&exec, "natanon:who", "anonymous", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
-    reg(&exec, "natcarol:who", "carol", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
+    let listed = |s: &mut NativeVerbSpec| {
+        s.invoker_grant = true;
+        s.invoker_via = vec![format!("sub:{COMPOSER}")];
+    };
+    reg(&exec, "natanon:who", "anonymous", VerbKind::Function, listed, who.clone());
+    reg(&exec, "natcarol:who", "carol", VerbKind::Function, listed, who.clone());
     reg(&exec, "natcarolng:who", "carol", VerbKind::Function, |_| {}, who.clone());
     reg(
         &exec,
@@ -1272,8 +1284,7 @@ async fn idpw_native_matches_an_upload_of_the_same_owner() {
 async fn idpw_native_output_does_not_launder_into_a_composer() {
     for b in bk() {
         let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
-        let (bob, marker) = (uniq("bob"), tok(MARKER));
-        let bt = tok(&bob);
+        let (bt, marker) = (tok(COMPOSER), tok(MARKER));
         for (native, owner) in [("natanon:who", "anonymous"), ("natcarol:who", "carol")] {
             let src = format!(
                 r#"function invoke(i){{ return JSON.stringify({{mine: caller.subject()||null, got: compose("{native}","")}}); }}"#
@@ -1308,8 +1319,7 @@ async fn idpw_native_output_does_not_launder_into_a_python_composer() {
         if !with_py(&w) {
             return;
         }
-        let (bob, marker) = (uniq("bob"), tok(MARKER));
-        let bt = tok(&bob);
+        let (bt, marker) = (tok(COMPOSER), tok(MARKER));
         let o = uniq("idpwpy");
         w.obj(&bt, &o).await;
         let route = format!("{o}:run");

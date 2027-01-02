@@ -314,8 +314,8 @@ run_write_scope_round() {
   held=$(mktemp "${TMPDIR:-/tmp}/m10-write-scope-held.XXXXXX")
   marker() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/vault" | jq -r '.marker // "absent"'; }
   reset_marker() { req PUT "$BASE/act/vault" '{"marker":"none"}' "$ALICE"; }
-  share_with_agent() { # <owner-token> <route>: add the agent to the execute list, leaving the rest of the policy
-    pol=$(curl -gs -H "authorization: Bearer $1" "$BASE/act/$2/policy" | jq -c '.execute=["owner","sub:agent"]')
+  share_with_agent() { # <owner-token> <route> [jq]: add the agent to the execute list, leaving the rest of the policy
+    pol=$(curl -gs -H "authorization: Bearer $1" "$BASE/act/$2/policy" | jq -c '.execute=["owner","sub:agent"]'"${3:-}")
     req PUT "$BASE/act/$2/policy" "$pol" "$1"
   }
   m10_status_is() { printf '%s' "$BODY" | jq -e --argjson s "$1" '.result.structuredContent.status == $s' >/dev/null 2>&1; }
@@ -332,7 +332,8 @@ run_write_scope_round() {
   deploy_js "vault:write" "action&runs_as=owner&invoker=1&object=allow" "" "$ALICE" \
     "function invoke(i){ if (caller.invoker() !== \"$PW\") { throw new Error(\"invoker is not the agent\"); } obj.set(\"marker\", \"written\"); return \"ok\"; }"
   W_RC="$RC"
-  share_with_agent "$ALICE" vault:write
+  # bob's relay is another account's verb, so the writer lists him for its invoker() check (ADR-0241).
+  share_with_agent "$ALICE" vault:write '|.invokerVia=["sub:bob"]'
   case "$W_RC" in
     2??) is_2xx && [ -n "$PW" ] && ok "alice deploys her runs_as=owner writer (execute: owner and the agent), checking the invoker against '${PW:0:8}...'" \
       || bad "writer share or invoker name failed (policy $RC, invoker name '$PW'): $BODY" ;;

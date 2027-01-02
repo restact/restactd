@@ -1,6 +1,7 @@
-//! ADR-0084 rules 2, 3, 6 and 7: a composed frame reads `identity.invoker()` only when every call on the way was
-//! made by a frame running as the tree's first principal, the called verb's owner, or an account that verb's policy
-//! lists in `invokerVia`. Otherwise the read ends the verb with `403`. Filter: `cargo test -p restactd --lib invoker_chain`.
+//! ADR-0084 rules 2, 3 and 7 and ADR-0241: a composed frame reads `identity.invoker()` only when, at every call on
+//! the way, the calling principal and the calling verb's owner are each the tree's first principal, the called verb's
+//! owner, or an account that verb's policy lists in `invokerVia`, and the owner saved the code. Otherwise the read
+//! ends the verb with `403`. Filter: `cargo test -p restactd --lib invoker_chain`.
 //!
 //! A reader composed below another owner's `runs_as=owner` switch is itself deployed `runs_as=owner`, or lent
 //! authority (ADR-0196) would refuse it first.
@@ -19,6 +20,8 @@ use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::test_support::{pw, run_async_cases};
 use crate::wasm_exec::WasmtimeExecutor;
+
+mod owner_code;
 
 pub(super) const NO_GRANT: &str = "this verb may not ask who started the call; deploy it with invoker=1";
 pub(super) const CHAIN: &str = "this verb may not ask who started this call, because a verb of another owner made it; \
@@ -254,7 +257,7 @@ async fn a_ban_list_and_an_allow_list_never_answer_below_a_strangers_switch() {
     }
 }
 
-/// Unchanged by the rule.
+/// A stranger's verb between is not the caller's or the owner's own, even where it runs as the caller (ADR-0241).
 async fn a_chain_of_the_callers_or_the_owners_own_frames_reads_the_caller() {
     let Some(w) = world() else { return };
     let reader = w.js("site", "reader", RAO, ASK).await;
@@ -264,7 +267,7 @@ async fn a_chain_of_the_callers_or_the_owners_own_frames_reads_the_caller() {
     let bobs = w.link("bob", "bobs", "&runs_as=owner", &reader).await;
     w.reads(&w.call(Some("bob"), &bobs, "").await, "site", "bob", "bob's own switch -> reader");
     let stranger = w.link("mallory", "stranger", "", &reader).await;
-    w.reads(&w.call(Some("bob"), &stranger, "").await, "site", "bob", "a caller-run stranger between");
+    refused(&w.call(Some("bob"), &stranger, "").await, CHAIN, "a caller-run stranger between");
 }
 
 async fn a_later_step_cannot_repair_an_unlisted_edge() {

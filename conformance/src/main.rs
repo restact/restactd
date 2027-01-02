@@ -15679,8 +15679,9 @@ fn refused_read(r: &Resp) -> Result<(), String> {
     Ok(())
 }
 
-/// ADR-0084: below another owner's `runs_as=owner` switch the read is refused unless the called verb lists
-/// that account in `invokerVia`. Bob calls, gina owns the composing verb, alice owns the reader.
+/// ADR-0084, ADR-0241: below another account's verb, whether it runs as its owner or as its caller, the read is
+/// refused unless the called verb lists that account in `invokerVia`. Bob calls, gina owns the composing verb,
+/// alice owns the reader.
 fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     if !has_js {
         r.skip("IDENT/INVOKER-CHAIN", "needs a JS source tier");
@@ -15726,12 +15727,13 @@ fn invoker_chain_check(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             }
             Ok(())
         };
-        reads(c, "invcg:run", &direct)?;
+        refused_read(&call(c, "invcg:run")?)?;
         let own = ident_text(c, Some(bh), "invcg:own")?;
         reading_of(real, &own, "bob")?;
         reads(c, "invcg:top", &own)?;
         list(c, serde_json::json!(["sub:gina"]))?;
-        reads(c, "invcg:site", &direct)
+        reads(c, "invcg:site", &direct)?;
+        reads(c, "invcg:run", &direct)
     });
 }
 

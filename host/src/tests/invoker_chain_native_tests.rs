@@ -1,5 +1,5 @@
-//! ADR-0084 rules 2, 3 and 7 for native verbs: `NativeCtx::invoker()` and `real_invoker()` follow the guest rule,
-//! and `NativeVerbSpec::invoker_via` is a native's list.
+//! ADR-0084 rules 2, 3 and 7 and ADR-0241 for native verbs: `NativeCtx::invoker()` and `real_invoker()` follow the
+//! guest rule, `NativeVerbSpec::invoker_via` is a native's list, and a native that calls is judged by its principal.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};
@@ -103,6 +103,44 @@ async fn a_native_without_the_grant_is_refused() {
     }
 }
 
+/// A stranger's caller-run verb is judged by its owner too, also above a native that reads.
+async fn a_strangers_caller_run_verb_over_a_native_is_refused() {
+    let Some(w) = world(&[("who", true, &[], both()), ("i", true, &[], ignoring(false))]) else { return };
+    for name in ["who", "i"] {
+        let route = w.r(name);
+        let mid = w.link("mallory", &format!("mid{name}"), "", &route).await;
+        let r = w.call(Some("bob"), &route, "").await;
+        assert_eq!(r.status, StatusCode::OK, "control: {name} direct: {}", r.text);
+        refused(&w.call(Some("bob"), &mid, "").await, CHAIN, name);
+    }
+}
+
+/// A native calling verb is host code: its policy's owner is not judged, and it repairs no step above it.
+async fn a_native_verb_between_is_judged_by_its_principal_alone() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let p = prefix();
+    let who = format!("{p}:who");
+    let mut reader = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+    reader.invoker_grant = true;
+    exec.register_native_verb(&who, reader, both());
+    // The relay's policy names neither the caller nor the reader's owner.
+    let mut relay = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("mallory"));
+    relay.granted_compose = true;
+    relay.allowed_calls = [who.clone()].into_iter().collect();
+    let to = who.clone();
+    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| Ok(ctx.compose(&to, Vec::new())?));
+    exec.register_native_verb(&format!("{p}:relay"), relay, handler);
+    let Some(w) = world_with(store, exec, p) else { return };
+    let relay = w.r("relay");
+    let want = json!({"i": w.name("alice", "bob"), "ri": "bob"});
+    let r = w.call(Some("bob"), &relay, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&r.text).ok(), Some(want), "{}", r.text);
+    let mid = w.link("carol", "mid", "", &relay).await;
+    refused(&w.call(Some("bob"), &mid, "").await, CHAIN, "a stranger above the native");
+}
+
 /// `serve()` refuses to start on the `Err`.
 #[test]
 fn invoker_chain_native_list_is_checked_at_boot() {
@@ -142,5 +180,7 @@ async fn invoker_chain_native() {
         a_native_that_ignores_the_refusal_still_fails,
         a_native_that_ignores_the_refusal_has_no_later_effect,
         a_native_without_the_grant_is_refused,
+        a_strangers_caller_run_verb_over_a_native_is_refused,
+        a_native_verb_between_is_judged_by_its_principal_alone,
     );
 }

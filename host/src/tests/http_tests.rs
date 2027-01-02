@@ -12871,6 +12871,10 @@ async fn invoker_hook_per_frame_cases() {
             )
             .await;
             assert_eq!(s, StatusCode::CREATED, "[per_frame] {b}");
+            // alice's verb is another account's to dave's, so the callee lists her (ADR-0241).
+            let via = br#"{"invokerVia":["sub:alice"]}"#;
+            let s = put_json_as(&st, "/act/frm/%7Bid%7D:granted/policy", &dave, via).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[per_frame] dave lists alice");
             let (s, b) = get_as(&st, "/act/frmu:ungrantedCaller", &bob).await;
             assert_eq!(s, StatusCode::OK, "[per_frame] {b}");
             let (_, d_direct) = get_as(&st, "/act/frm/x1:granted", &dave).await;
