@@ -2821,3 +2821,48 @@ fn a_grant_that_stays_throttled_fails_after_a_bounded_wait() {
     assert_eq!(rep.tag("AUTHZ/DELEG-REGISTRATION"), "FAIL", "{}", rep.dump());
     assert!(started.elapsed() < std::time::Duration::from_secs(90), "{:?}", started.elapsed());
 }
+
+/// A server can measure scripts without measuring Wasm (restact-js#1148). Zero is a valid count.
+#[test]
+fn compute_uses_the_measurable_tier_and_accepts_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.extend([
+        ("RESTACT_TOKEN_ALICE", "alice"),
+        ("RESTACT_TOKEN_BOB", "bob"),
+        ("RESTACT_CONFORMANCE_ONLY", "OPT/COMPUTE"),
+    ]);
+    for js in [true, false] {
+        let mut doc = discovery_doc(json!([]));
+        doc["service"]["features"] = json!(["source-languages", "composition", "invocation-compute-units"]);
+        doc["service"]["acceptedSourceLanguages"] =
+            if js { json!(["text/javascript"]) } else { json!(["text/x-python"]) };
+        let srv = serve(move |req| {
+            match req.path() {
+                "/.well-known/restact" => return Reply::json(200, doc.clone()),
+                "/act/modules" => {
+                    let ty = if js { "text/javascript" } else { "application/wasm" };
+                    return Reply::empty(if req.header("content-type") == Some(ty) { 201 } else { 415 });
+                }
+                path if path.starts_with("/act/meter") => {}
+                _ => return Reply::empty(404),
+            }
+            if req.header("if-match").is_some() {
+                return Reply::empty(412);
+            }
+            let code = if req.header("if-none-match").is_some() { 304 } else { 200 };
+            let reply = Reply::json(code, json!("other")).with_header("etag", "\"tag\"");
+            let asks = matches!(req.header("prefer"), Some("restact-compute-units" | "wait=1, RESTACT-COMPUTE-UNITS"));
+            if asks && req.header("authorization") == Some("Bearer alice") && !req.body.ends_with(b"other") {
+                reply.with_header("restact-compute-units", "0").with_header("cache-control", "no-store")
+            } else {
+                reply
+            }
+        });
+        let report = run_conformance(&srv.base, &env);
+        for id in ["OPT/COMPUTE", "OPT/COMPUTE-TREE"] {
+            assert_eq!(report.tag(id), "PASS", "js={js} {id}: {}", report.dump());
+        }
+    }
+}

@@ -296,6 +296,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/DISC-04" Core "Discovery";
     "CORE/ERR-01" Core "Errors";
     "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
+    "OPT/COMPUTE" Core "Resource Limits";
+    "OPT/COMPUTE-TREE" Core "Resource Limits";
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";

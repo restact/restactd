@@ -458,6 +458,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // parameter can only refuse.
         "delete-refuse-cascade",
     ];
+    if state.auth_configured() {
+        features.push("invocation-compute-units");
+    }
     if !langs.is_empty() {
         features.push("source-languages");
     }

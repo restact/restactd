@@ -481,6 +481,7 @@ model {
     restactd.host.server -> restactd.host.object_list "uses" #Minor
     restactd.host.server -> restactd.host.preconditions "uses" #Minor
     restactd.host.server -> restactd.host.query_params "uses" #Minor
+    restactd.host.server -> restactd.host.request "uses" #Minor
     restactd.host.server -> restactd.host.response_budget "uses" #Minor
     restactd.host.server -> restactd.host.telemetry "uses"
     restactd.host.server -> restactd.host.wasm_exec "uses"
@@ -530,6 +531,7 @@ model {
     restactd.host.wasm_exec -> restactd.host.registry "uses"
     restactd.host.wasm_exec -> restactd.host.reown "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.replay_floor "uses"
+    restactd.host.wasm_exec -> restactd.host.request "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.secrets "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.site_checks "uses" #Minor
     restactd.host.wasm_exec -> restactd.host.store "uses"

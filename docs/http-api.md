@@ -6,6 +6,7 @@ For your first request, follow the [Quickstart](start/quickstart.md). Use this r
 |---|---|
 | Find available verbs and features | [Discovery](#discovery) and [feature flags](reference/features.md) |
 | Call a verb | [Run a function with GET](#run-a-function) or [run an action with POST](#run-an-action) |
+| Measure the fuel a call used | [Compute per call](#compute-per-call) |
 | Store or find data | [Read and write objects](#data-plane-the-noun), [store binary values](#binary-object-values) or [query a collection](#object-collection-get-act-and-queries) |
 | Keep a credential for webhooks and outbound calls | [Secrets](#secrets) |
 | Publish a verb and control access | [Deploy a verb](#deploy-a-verb) and [edit its policy or code](#verb-properties) |
@@ -1540,6 +1541,37 @@ A verb that ran never produces the code for its caller. When a verb returns `ver
 passes it up from a call it made, the caller of that verb gets `404 not-found` with the same
 message. A composing verb can therefore read `verb-not-deployed`, and only that, as "nothing is
 deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+
+### Compute per call
+
+When discovery lists `invocation-compute-units`, send `Prefer: restact-compute-units` to measure a synchronous
+verb call. For example, to size the `fuel=` limit for your report function, call it with a typical input
+and inspect the response headers. The bare preference is case-insensitive and can share a list with other preferences.
+
+```sh
+curl -i -H "Authorization: Bearer $TOKEN" -H 'Prefer: restact-compute-units' \
+  'http://localhost:8080/act/reports:weekly?input=team'
+```
+
+An answer such as `Restact-Compute-Units: 18432` means the root and all the verbs it composed spent
+18,432 units of this server's fuel together. Compare runs on the same server with the same runtime.
+Servers can count in different units. Native code consumes no Wasm fuel. Lifecycle hooks run on their
+own budgets. To estimate a daily `RESTACT_QUOTA_FUEL`, allow for larger inputs, failed calls and
+deployment validation too.
+
+The host advertises this feature when authentication is configured. You must own **every** verb
+that ran, including composed verbs, or call directly as [an operator](configuration.md) named in
+`RESTACT_ADMIN_REOWN`. The host checks the original caller even across a `runs_as=owner` switch.
+A delegated credential for the owner must also be able to replace each definition's code. A read-only
+grant or a single `runs_as=owner` frame rules it out. A request's write scope limits invocation writes
+and leaves credential authority unchanged. Other callers get the usual answer. An absent field never
+means zero.
+
+The field can appear on a successful function or action, including an accessor or an HTTP verb that
+redirects the caller. A `304` can carry it too because the host ran the function to check its validator. The host replaces
+all cache directives with `Cache-Control: no-store` whenever it sends the count. It omits the count on errors, asynchronous starts, replays,
+verified webhook deliveries and calls with site-supplied replacement input. A trap anywhere in the
+tree, even one a parent catches, also suppresses the count because the quota may include an estimate.
 
 ### Write scope (`invocation-write-scope`)
 

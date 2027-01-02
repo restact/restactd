@@ -180,8 +180,8 @@ pub(crate) async fn handle_act(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    // `Some` for a read of a bare object, holding whether its caller is signed in.
-    let mut object_read = None;
+    let mut marks = ResponseMarks::default();
+    let deadline = deadline.map(|axum::Extension(d)| d);
     let cache_state = state.0.clone();
     let mut resp = handle_act_inner(
         eff_method,
@@ -192,17 +192,20 @@ pub(crate) async fn handle_act(
         raw_query,
         uri,
         headers,
-        deadline.map(|d| d.0),
+        deadline,
         write_scope,
         body,
-        &mut object_read,
+        &mut marks,
     )
     .instrument(auth_span)
     .await;
     if covered {
         keep_from_shared_caches(&mut resp);
     }
-    if let Some(signed_in) = object_read {
+    if let Some(compute) = marks.compute {
+        compute.report(cache_state.clone(), deadline.map(|d| d.0), &mut resp).await;
+    }
+    if let Some(signed_in) = marks.object_read {
         data_plane::mark_object_read(&cache_state, &mut resp, signed_in);
     }
     if is_head {
@@ -362,6 +365,124 @@ pub(crate) fn access_bound_admits_change(
         && write_scope.is_none_or(|ws| crate::write_scope::admits_write(ws, path))
 }
 
+#[derive(Default)]
+struct ResponseMarks {
+    /// A read of a bare object, holding whether its caller is signed in.
+    object_read: Option<bool>,
+    compute: Option<ComputeRequest>,
+}
+
+enum ComputeRequest {
+    Owner,
+    Operator,
+    Delegated(Box<Principal>, delegation::Delegation),
+}
+
+/// A comma in a quoted value is data, including when the value contains an escaped quote.
+fn prefers(headers: &HeaderMap, preference: &[u8]) -> bool {
+    headers.get_all("prefer").iter().any(|field| {
+        let (mut quoted, mut escaped) = (false, false);
+        field
+            .as_bytes()
+            .split(|&b| {
+                if escaped {
+                    escaped = false;
+                } else if quoted && b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    quoted = !quoted;
+                } else if !quoted && b == b',' {
+                    return true;
+                }
+                false
+            })
+            .any(|part| {
+                // RFC 7240 lets respond-async ignore unknown parameters. Compute requires a bare token.
+                let token = if preference == b"respond-async" {
+                    part.split(|&b| b == b';').next().unwrap_or_default()
+                } else {
+                    part
+                };
+                token.trim_ascii().eq_ignore_ascii_case(preference)
+            })
+    })
+}
+
+/// A timed-out store read must still count against both limits (ADR-0175, ADR-0214).
+async fn compute_check(
+    state: &AppState,
+    principal: &Principal,
+    stop: std::time::Instant,
+    check: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    if std::time::Instant::now() >= stop {
+        return false;
+    }
+    let run = async {
+        let Ok(slot) = state.principal_inflight.try_slot(state, principal) else { return false };
+        let Ok(permit) = state.acquire_read(principal, "").await else { return false };
+        invoke::run_blocking_read(permit, move || {
+            let _slot = slot;
+            check()
+        })
+        .await
+        .unwrap_or(false)
+    };
+    tokio::time::timeout_at(stop.into(), run).await.unwrap_or(false) && std::time::Instant::now() < stop
+}
+
+impl ComputeRequest {
+    fn from_headers(
+        state: &AppState,
+        headers: &HeaderMap,
+        principal: &Principal,
+        deleg: &Option<delegation::Delegation>,
+    ) -> Option<Self> {
+        if principal.is_anonymous() || principal.sub_scope.is_some() || !prefers(headers, b"restact-compute-units") {
+            return None;
+        }
+        if let Some(grant) = deleg {
+            return (!grant.read_only).then(|| Self::Delegated(Box::new(principal.clone()), grant.clone()));
+        }
+        Some(if ancestry_guard::is_operator_request(state, principal, false) { Self::Operator } else { Self::Owner })
+    }
+
+    async fn report(self, state: Arc<AppState>, deadline: Option<std::time::Instant>, resp: &mut Response) {
+        use crate::request::FuelAudience;
+        use axum::http::{header::CACHE_CONTROL, HeaderValue};
+        // HTTP verbs may redirect on success. A 304 ran the tree to check its validator too.
+        if !(resp.status().is_success() || resp.status().is_redirection()) {
+            return;
+        }
+        let Some(m) = resp.extensions_mut().remove::<crate::request::MeasuredFuel>() else { return };
+        match (self, m.audience) {
+            (Self::Operator, _) | (Self::Owner, FuelAudience::Owner) => {}
+            (Self::Delegated(principal, grant), FuelAudience::Delegated(definitions)) if !definitions.is_empty() => {
+                // ADR-0214 reads the store. The answer is settled, so give it time to leave even if a read stalls.
+                use std::time::{Duration, Instant};
+                let max = Instant::now() + Duration::from_secs(2);
+                let stop = deadline.map_or(max, |d| max.min(d - Duration::from_millis(250)));
+                let st = state.clone();
+                let who = principal.clone();
+                let allowed = compute_check(&state, &principal, stop, move || {
+                    let grant = Some(grant);
+                    definitions.iter().all(|(route, hash)| {
+                        Instant::now() < stop && management::may_replace_code(&st, &who, &grant, route, hash, false)
+                    })
+                })
+                .await;
+                if !allowed {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        let headers = resp.headers_mut();
+        headers.insert("restact-compute-units", m.units.into());
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
 /// Dispatcher for `/act/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -378,7 +499,7 @@ async fn handle_act_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     body: Bytes,
-    object_read: &mut Option<bool>,
+    marks: &mut ResponseMarks,
 ) -> Response {
     // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
     let path = crate::registry::join_verb_alias(&path).into_owned();
@@ -399,17 +520,18 @@ async fn handle_act_inner(
             // An event stream sets its own caching fields.
             let wants_sse = method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
             if method == Method::GET && !wants_sse {
-                *object_read = Some(false);
+                marks.object_read = Some(false);
             }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            if let Some(signed_in) = object_read {
+            if let Some(signed_in) = &mut marks.object_read {
                 *signed_in = principal.subject.is_some();
             }
             // Read and logged before any later refusal, so every operator request that carries a choice is on record.
             let operator = ancestry_guard::is_operator_request(&state, &principal, deleg.is_some());
+            marks.compute = ComputeRequest::from_headers(&state, &headers, &principal, &deleg);
             let choice = AccessorChoice::from_headers(&headers);
             if operator && choice != AccessorChoice::None {
                 log_accessor_choice(choice, &method, &path, principal.label());
@@ -845,6 +967,7 @@ async fn handle_act_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    marks.compute = ComputeRequest::from_headers(&state, &headers, &principal, &deleg);
     // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
     // resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
@@ -1152,11 +1275,7 @@ async fn handle_act_inner(
                     return with_allow_on_405(&state, &route, None, resp);
                 }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
-                let want_async = headers
-                    .get("prefer")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.contains("respond-async"))
-                    .unwrap_or(false);
+                let want_async = prefers(&headers, b"respond-async");
                 // Operations are owner-scoped by the caller's label, and every
                 // anonymous caller shares "anonymous", so under configured auth an
                 // anonymous caller's preference is ignored and the action runs
@@ -1431,5 +1550,43 @@ mod shared_cache_tests {
         {
             assert_eq!(after(values), values, "{values:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod compute_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_delegated_compute_check_holds_both_limits_until_the_read_finishes() {
+        let mut st = crate::tests::http_tests::fresh_state();
+        let state = Arc::get_mut(&mut st).unwrap();
+        state.principal_inflight = Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(1), None));
+        state.read_limiter = Arc::new(crate::read_limiter::ReadLimiter::new(Some(1), None, Duration::ZERO));
+        let who = Principal { subject: Some("alice".into()), ..Default::default() };
+        let stop = Instant::now() + Duration::from_secs(5);
+        let slot = state.principal_inflight.try_slot(state, &who).unwrap();
+        assert!(!compute_check(state, &who, stop, || true).await);
+        drop(slot);
+        let permit = state.acquire_read(&who, "").await.unwrap();
+        assert!(!compute_check(state, &who, stop, || true).await);
+        drop(permit);
+        assert!(compute_check(state, &who, stop, || true).await);
+
+        // A detached blocking read still owns its slots after the response has left.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let slow = compute_check(state, &who, Instant::now() + Duration::from_millis(500), move || {
+            started.send(()).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            true
+        });
+        let (result, began) = tokio::join!(slow, ready);
+        began.unwrap();
+        assert!(!result);
+        assert!(state.principal_inflight.try_slot(state, &who).is_err());
+        assert!(state.acquire_read(&who, "").await.is_err());
+        tx.send(()).unwrap();
     }
 }

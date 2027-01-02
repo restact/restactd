@@ -88,6 +88,11 @@ can read the calling frame's live fuel and debit the shared pool at each call bo
 It also overrides both `monotonic-clock` subscribe functions to stop a WASI clock wait at
 the frame's deadline. Sleeping and waiting count toward the wall-clock limit.
 
+The request tree records its measured fuel on the request context. Each frame compares its definition's
+owner to the original invoker. A trap or a site replacing input suppresses the measurement for the whole
+tree, independently of what the quota charges. For delegated calls it retains the defining routes and
+code hashes for the HTTP edge to check after the run (ADR-0235).
+
 The tree has one deadline. `run_tree` sets it from the root verb's limit when the
 root frame is armed. A tree started inside another, such as a lifecycle hook fired by a write,
 also inherits the outer deadline as a cap. `DeadlineScope` makes the deadline current on the

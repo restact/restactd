@@ -1497,21 +1497,17 @@ async fn a_full_owner_host_refused_runs_cases() {
 /// delegation actor and an `Idempotency-Key` are dropped; the credential is still authenticated and serves step 3.
 async fn a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope() {
     for be in BOTH {
-        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let Some(mut rig) = Rig::open(Opts::new(be)) else { return };
+        rig.st = crate::tests::http_tests::with_reown_policy(rig.st, &["sub:bob"]);
         let g = gated(&rig.st, "alice", "github", WHO, "").await;
         let body = br#"{"d":1}"#;
         let tok = token_with("bob", json!({"scope": "read write", "scopes": ["read", "write"]}));
-        let r = send(
-            &rig.st,
-            "POST",
-            &path_of(&g.route),
-            Some(&tok),
-            "application/json",
-            body.to_vec(),
-            &github(KEY, body),
-        )
-        .await;
+        let mut headers = github(KEY, body);
+        headers.push(("prefer".into(), "restact-compute-units".into()));
+        let r =
+            send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", body.to_vec(), &headers).await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
+        assert!(r.header("restact-compute-units").is_none(), "a verified delivery with an operator bearer");
         let seen: Value = serde_json::from_str(&r.text)
             .unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
         assert_eq!(seen["anon"], true, "[{be:?}] {seen}");
