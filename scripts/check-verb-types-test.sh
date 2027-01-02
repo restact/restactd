@@ -558,6 +558,8 @@ js_rec val-js-rec-getter "properties: { [name: string]: RestactValue }; get firs
 bad "a record with a getter in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
 js_rec val-js-rec-list "properties: { [name: string]: RestactValue }; values: string[];"
 bad "a record with another list of strings in the d.ts" "whose field \`values\` is typed \`string[]\`"
+js_rec val-js-rec-field-twice "first: string; first: RestactValue;"
+bad "a record with a field declared twice in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
 js_rec val-js-rec-twice "properties: { [name: string]: RestactValue }; } interface Many { first: string;"
 bad "a record declared twice in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
 mkfix val-js-rec-and; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "type Many = { properties: RestactValue } & { first: string };
@@ -584,6 +586,9 @@ bad "a record with a plain str field in the pyi" "whose field \`first\` is typed
 py_rec val-py-rec-list "    properties: dict[str, PropertyValue]
     values: list[str]"
 bad "a record with another list of str in the pyi" "whose field \`values\` is typed \`list[str]\`"
+py_rec val-py-rec-field-twice "    first: str
+    first: PropertyValue"
+bad "a record with a field declared twice in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
 py_rec val-py-rec-twice "    properties: dict[str, PropertyValue]
 class Many:
     first: str"

@@ -625,7 +625,7 @@ def js_record(text, name):
     while body[i:].strip(" \n\t;,"):
         f = re.compile(r"[\s;,]*(?:readonly\s+)?(\w+)\s*\??\s*:\s*").match(body, i)
         ty = read_type(body, f.end()) if f else ""
-        if not ty:
+        if not ty or f.group(1) in fields:
             return None
         fields[f.group(1)] = ty
         i = body.index(ty, f.end()) + len(ty)
@@ -640,7 +640,8 @@ def py_record(tree, name):
     fields = [x for x in found[0].body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
     if not all(isinstance(x, ast.AnnAssign) and isinstance(x.target, ast.Name) for x in fields):
         return None
-    return {x.target.id: ann_text(x.annotation) for x in fields}
+    types = {x.target.id: ann_text(x.annotation) for x in fields}
+    return types if len(types) == len(fields) else None
 
 
 NAME_LISTS = {"tooLarge": "string[]", "too_large": "list[str]"}  # fields that hold names, not values
