@@ -1,16 +1,15 @@
 # Status and roadmap
 
 restactd is pre-1.0. Its HTTP API and optional features can still change.
+The WIT contract that compiled verbs depend on is frozen.
 If you ship compiled verbs, check the WIT package version and digest in the
 release notes before upgrading.
 
-## What freezes at release
+## What is frozen
 
-The WIT package `rest-act:plugin@0.1.0` freezes at the first release that
-isn't a release candidate, or earlier if a maintainer declares it. Until then
-changes are rare and require a maintainer's approval. After the freeze, new
-capabilities can be added alongside existing declarations. Those declarations
-stay fixed so verbs built against them keep linking. See [WIT interfaces](../reference/wit.md#stability).
+The WIT package `rest-act:plugin@0.1.0` is frozen. Its declarations stay
+fixed, so verbs built against them keep linking. New capabilities can be added
+alongside them, and a breaking change needs a new package version. See [WIT interfaces](../reference/wit.md#stability).
 
 See also [Stability and versioning](stability.md), [Limits, and when not to use restactd](limits.md) and the [Glossary](../reference/glossary.md).
 

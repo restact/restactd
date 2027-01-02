@@ -50,8 +50,8 @@ Wasmtime links only the imports each component declares, so undeclared interface
 by default.
 
 The WIT contract lives in `wit/`. The `make check-host-wit` check keeps `host/wit/` identical
-to it. The `rest-act:plugin@0.1.0` package remains unfrozen until outside adoption. Changes
-require a maintainer's approval (ADR-0116). The two worlds in `wit/world.wit` use the interfaces
+to it. The `rest-act:plugin@0.1.0` package is frozen (ADR-0116): `wit/world.wit` is not edited,
+and an addition needs a maintainer's approval. The two worlds in `wit/world.wit` use the interfaces
 in `wit/types.wit`, `wit/host.wit` and `wit/compose.wit`. Each additional capability has its
 own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
 

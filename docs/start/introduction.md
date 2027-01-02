@@ -63,8 +63,9 @@ identity, so keep it on loopback. For a shared deployment, you choose how to
 how much work each tenant can do and whether to
 [isolate calls in separate processes](../operate/storage.md#pick-an-executor).
 
-restactd is **pre-1.0**. Its interfaces can change and it hasn’t had an
-independent security audit. Review the [security model](../architecture/security-model.md),
+restactd is **pre-1.0**. Its HTTP API can change. The WebAssembly interface
+`rest-act:plugin@0.1.0` is frozen and only grows, so verbs you compile today
+keep linking. restactd hasn’t had an independent security audit. Review the [security model](../architecture/security-model.md),
 [known limits](../project/limits.md) and [production checklist](../operate/production.md)
 before you accept other people’s code.
 

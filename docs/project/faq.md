@@ -120,7 +120,7 @@ explains which quotas apply across nodes and which apply to each process.
 
 ## Is restactd production ready?
 
-Not yet. It’s [pre-1.0](status.md), its [interfaces can change](stability.md)
+Not yet. It’s [pre-1.0](status.md), its [HTTP API can change](stability.md)
 and it hasn’t had an independent security audit. Review the [known limits](limits.md)
 and [production checklist](../operate/production.md) before deciding what
 traffic and uploads to accept.
