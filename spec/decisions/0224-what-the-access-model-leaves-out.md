@@ -83,7 +83,7 @@ group inside a group, and no `readers:` in an object's `$policy`.
   (ADR-0158). A group object elsewhere has none of this.
 - A group object that is deleted could be created again by a stranger, who would then own the group.
 
-**D7. Words that are not used are refused.** `authenticated`, `create`, `deny`, `except`, `members:<path>` and
+**D7. Words that are not used are refused.** `authenticated`, `deny`, `except`, `members:<path>` and
 `props:<name>` have no meaning here. A list or a `$policy` that holds one is refused with `400` like any other unknown
 word, so a later meaning cannot change what a stored rule does. This promises none of them.
 

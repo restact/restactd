@@ -330,7 +330,7 @@ const REVIEWED: &[Reviewed] = &[
     },
     Reviewed {
         file: "wasm_exec/data.rs",
-        function: "object_write_allowed_over",
+        function: "object_verb_write_allowed_over",
         calls: &["write_policy_checked"],
         why: "decides a write authority (deploy, cascade delete): answers no stored value",
     },

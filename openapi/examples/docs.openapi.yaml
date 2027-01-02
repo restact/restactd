@@ -400,13 +400,18 @@ components:
         An object's effective object-level policy (ADR-0031), returned by
         GET /act/<obj>?meta=policy. Each dimension is a list of canonical subject
         tokens (public / owner / sub: / role: / scope: / claim:); defaults are
-        filled for any dimension $policy left unset.
+        filled for any dimension $policy left unset. Under a policy with inherit true,
+        write and delete may also hold creator (the owner of the object changed).
       required: [owner, read, write, delete]
       properties:
         owner: { type: string, description: The recorded $owner the `owner` matcher resolves against. }
         read: { type: array, items: { type: string } }
         write: { type: array, items: { type: string } }
         delete: { type: array, items: { type: string } }
+        create:
+          type: array
+          description: Who may create an object below a folder. Present only where a list decides.
+          items: { type: string }
         publish:
           type: array
           description: >-

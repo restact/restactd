@@ -812,6 +812,79 @@ async fn a_large_value_does_not_tell_a_hidden_object_from_a_free_path() {
     clean(wrong);
 }
 
+/// Below a folder whose `create` list names bob and not carol: a hidden object answers each of them as a free path,
+/// and carol is refused before the size counts.
+#[tokio::test]
+async fn a_large_value_below_a_folder_with_a_create_list() {
+    let mut wrong = Vec::new();
+    for b in backends() {
+        for atomic in LEVELS {
+            for reads in ["public", "owner"] {
+                let cfg = Cfg { atomic, folder_rules: true, ..Cfg::default() };
+                let fx = Fx::new(b.store.clone(), cfg).await;
+                merge_accessor(&fx);
+                fx.put(&fx.o(), json!({ "x": "1" })).await;
+                declare(&fx, json!([decl(Some(4))])).await;
+                let folder = json!({
+                    "inherit": true, "read": [reads], "create": ["sub:bob"], "write": ["owner"], "delete": ["owner"]
+                });
+                let [free, hidden] = ["free", "hidden"].map(|n| format!("{}/{n}", fx.root));
+                let mut body = json!({ MEMBER: "old" });
+                if reads == "public" {
+                    body["$policy"] = json!({ "read": ["owner"], "write": ["owner"], "delete": ["owner"] });
+                }
+                let r = put(&fx, "alice", &hidden, body).await;
+                assert!(r.status.is_success(), "setup: {}", r.text);
+                // After the object: the list does not name alice either.
+                let r = put(&fx, "alice", &fx.root, json!({ "$policy": folder })).await;
+                assert!(r.status.is_success(), "setup: {}", r.text);
+                for who in ["bob", "carol"] {
+                    let n = format!("[{} atomic={atomic}] read={reads} {who}", b.name);
+                    let mut told = Vec::new();
+                    for path in [&free, &hidden] {
+                        let before = row(&fx, path);
+                        let mut by_value = Vec::new();
+                        // A small value from bob creates the object at the free path, so he sends the large one alone.
+                        for value in if who == "bob" { &["abcde"][..] } else { &["abcde", "abc"][..] } {
+                            let body = json!({ MEMBER: value });
+                            let p = patch(&fx, who, path, body.clone()).await;
+                            let w = put(&fx, who, path, body).await;
+                            let s = run(&fx, who, path, &format!("set {MEMBER} {value}")).await;
+                            let a = run(&fx, who, &fx.o(), &format!("setat {path} {MEMBER} {value}")).await;
+                            let mut answers: Vec<String> = [p, w, s, a]
+                                .map(|r| format!("{} {}", r.status, r.text.replace(path.as_str(), "PATH")))
+                                .into();
+                            let (code, m) = set_at_if(&fx, who, path, json!(value), None).await;
+                            answers.push(format!("{code} {}", m.replace(path.as_str(), "PATH")));
+                            by_value.push(answers);
+                        }
+                        let mut failed = Vec::new();
+                        for (value, expected) in [("abc", "old"), ("abc", "oth"), ("abcde", "old"), ("abcde", "oth")] {
+                            let (code, m) = set_at_if(&fx, who, path, json!(value), Some(json!(expected))).await;
+                            failed.push(format!("{code} {}", m.replace(path.as_str(), "PATH")));
+                        }
+                        assert_eq!(row(&fx, path), before, "{n} {path}: nothing is stored");
+                        told.push((by_value, failed));
+                    }
+                    if told[0] != told[1] {
+                        wrong.push(format!("{n}: free {:?}, hidden {:?}", told[0], told[1]));
+                    }
+                    let (by_value, failed) = &told[0];
+                    let sized = by_value[0].iter().filter(|a| a.contains("object-too-large")).count();
+                    if sized != if who == "bob" { 5 } else { 0 } || by_value.iter().any(|v| *v != by_value[0]) {
+                        wrong.push(format!("{n}: {by_value:?}"));
+                    }
+                    if failed.iter().any(|a| *a != failed[0]) || failed[0].starts_with("precondition") != (who == "bob")
+                    {
+                        wrong.push(format!("{n}: swaps {failed:?}"));
+                    }
+                }
+            }
+        }
+    }
+    clean(wrong);
+}
+
 // ---- several declarations -----------------------------------------------------------------------------
 
 #[tokio::test]

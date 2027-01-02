@@ -685,8 +685,8 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
 /// object must exist (`strict`: refuse), and when it already exists the caller must OWN it AND be allowed to
-/// write it (the object's effective `$policy.write`, never a path-confined
-/// credential), as a data-plane write would decide. This keeps every verb on an
+/// write it (the object's effective `$policy.write` without `creator`, never a path-confined
+/// credential). This keeps every verb on an
 /// object within the authority of an owner who may still write it, so it cannot be
 /// bypassed through a verb-property update.
 ///
@@ -828,15 +828,15 @@ fn object_binding_gate_decide(
         // ADR-0089 D4: rollback is exempt from ancestor
         // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
-        // The owner must also be allowed to write the object, as the data plane would decide it
-        // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
+        // The owner must also be allowed to write the object (effective `$policy.write` without `creator`,
+        // no path-confined credential); a fault is 503, not a denial.
         Some(owner) => {
             let refused = || GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
             };
-            let may_write = || exec.object_write_allowed_checked(&obj, principal);
+            let may_write = || exec.object_verb_write_allowed_checked(&obj, principal);
             match crate::policy::owner_may_bind(&owner, principal, may_write) {
                 Err(_) => binding_gate_unavailable(),
                 Ok(true) => GateDecision::Proceed,
@@ -3969,6 +3969,9 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
+            if policy::is_creator_word(t) {
+                return Err(format!("'{key}' does not take 'creator'; use 'owner'"));
+            }
             match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
@@ -4163,6 +4166,9 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                         "property '{}': readers: matchers apply only to verb policy, not property ACLs",
                         p.name
                     ));
+                }
+                if policy::is_creator_word(m) {
+                    return Err(format!("property '{}': 'acl.{key}' does not take 'creator'; use 'owner'", p.name));
                 }
                 let known = Subject::try_parse(m);
                 if known.as_ref().is_some_and(Subject::has_blank_name) {

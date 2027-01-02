@@ -218,6 +218,10 @@ fn naming(list: &str) -> Value {
         "publish" => rule["publish"] = json!(["prop:members"]),
         "publish by code" => rule["publish"] = json!([{ "code": "owner", "principal": "prop:members" }]),
         "list" => rule["list"] = json!(["prop:members"]),
+        "create" => {
+            rule["inherit"] = json!(true);
+            rule["create"] = json!(["prop:members"]);
+        }
         _ => rule[list].as_array_mut().unwrap().push(json!("prop:members")),
     }
     rule
@@ -363,7 +367,7 @@ async fn a_native_verb_cannot_change_a_list_that_the_object_policy_names() {
                 ("over nothing", &WRITING_A_LIST, None),
             ];
             let mut i = 0;
-            for list in ["read", "list", "write", "delete", "publish", "publish by code"] {
+            for list in ["read", "list", "write", "delete", "create", "publish", "publish by code"] {
                 for (state, ops, stored) in &tables {
                     for op in ops.iter() {
                         for (caller, who) in [("owner", &n.alice), ("editor", &n.bob)] {
