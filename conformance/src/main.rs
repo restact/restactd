@@ -6258,7 +6258,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-SELECT-01", "verb-object-query-select") {
         r.run("OPT/OBJQUERY-SELECT-01", Optional("verb-object-query-select"), |c| {
             let base = format!("confqsel{}", run_uid());
-            let src = br#"function invoke(i){ var a=JSON.parse(i); return JSON.stringify(a.all ? obj.query(a) : obj.querySelect(a)); }"#;
+            let src = br#"function invoke(i){ var a=JSON.parse(i), all=a.all; delete a.all; return JSON.stringify(all ? obj.query(a) : obj.querySelect(a)); }"#;
             deploy_replaced(&c.send(
                 "POST",
                 &format!("/act/modules?verb={base}tool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000"),

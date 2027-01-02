@@ -177,7 +177,8 @@ select_leg() { # select_leg <mode>
   code "[$m] seed own/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":"text","constructor":"c"}' "$B/act/own/1"
   code "[$m] seed own/2" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":{"x":1},"constructor":"c"}' "$B/act/own/2"
   for row in q:selbase q:sel; do
-    got="$(q "$row" '{"prefix":"own/","properties":["__proto__","constructor"],"limit":50}' | jq -cS '[.objects[].properties]' 2>/dev/null)"
+    names=''; [ "$row" = q:sel ] && names='"properties":["__proto__","constructor"],'
+    got="$(q "$row" "{\"prefix\":\"own/\",$names\"limit\":50}" | jq -cS '[.objects[].properties]' 2>/dev/null)"
     [ "$got" = '[{"__proto__":"text","constructor":"c"},{"__proto__":{"x":1},"constructor":"c"}]' ] && ok "[$m] $row: a row holds every stored property" || bad "[$m] $row: a row holds every stored property - got '$got'"
   done
 
