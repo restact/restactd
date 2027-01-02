@@ -499,6 +499,9 @@ mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+/// ADR-0234: a new path holds no hidden character.
+#[cfg(test)]
+mod path_characters_tests;
 /// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
 #[cfg(test)]
 pub(crate) mod path_depth_tests;

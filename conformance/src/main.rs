@@ -2804,6 +2804,107 @@ fn reserved_segments(c: &Client, data_plane: bool) -> Result<Option<Note>, Strin
     Ok((!not_run.is_empty()).then(|| Note(not_run.join("; "))))
 }
 
+/// A failure message with each character that is not printable ASCII written as `U+XXXX`.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_string() } else { format!("U+{:04X}", u32::from(c)) })
+        .collect()
+}
+
+/// `CORE/ADDR-07` (draft §Grammar, ADR-0234): a new object path, or the object part of a new verb route, with a
+/// control, format or blank character, or a segment with a space at its edge, is `400 invalid-input`. Each
+/// probe counts only beside a plain control that succeeds.
+fn hidden_characters(c: &Client, data_plane: bool) -> Result<Option<Note>, String> {
+    let ns = format!("confchar{}", run_uid());
+    let mut ran = false;
+    let mut not_run = Vec::new();
+    if data_plane {
+        match new_path_characters(c, &ns)? {
+            None => ran = true,
+            Some(why) => not_run.push(format!("data-plane leg not run: {why}")),
+        }
+    }
+    match new_route_characters(c, &ns) {
+        Ok(None) => ran = true,
+        Ok(Some(why)) => not_run.push(format!("deploy leg not run: {why}")),
+        Err(e) if e.starts_with(UNAVAILABLE) => {
+            not_run.push(format!("deploy leg not run: {}", e.trim_start_matches(UNAVAILABLE)));
+        }
+        Err(e) => return Err(e),
+    }
+    if !ran {
+        return Err(format!(
+            "{UNAVAILABLE}a refusal proves nothing without a plain control that succeeds: {}",
+            not_run.join("; ")
+        ));
+    }
+    Ok((!not_run.is_empty()).then(|| Note(not_run.join("; "))))
+}
+
+/// The data-plane leg of `CORE/ADDR-07`; `Some` says why it did not run.
+fn new_path_characters(c: &Client, ns: &str) -> Result<Option<String>, String> {
+    let json = [("content-type", "application/json")];
+    let body = br#"{"x":"1"}"#;
+    let path = |name: &str| format!("/act/{ns}/{name}");
+    let refused = [
+        ("a%0Ab", "a path holding U+000A"),
+        ("a%E2%80%8Bb", "a path holding U+200B"),
+        ("a%E2%80%AEb", "a path holding U+202E"),
+        ("a%E3%85%A4b", "a path holding U+3164"),
+        ("a%E2%A0%80b", "a path holding U+2800"),
+        ("a%C2%A0b", "a path holding U+00A0"),
+        ("a%20", "a segment ending with U+0020"),
+        ("%20a", "a segment starting with U+0020"),
+        ("a%E2%80%8D", "a path holding U+200D after an ASCII letter"),
+    ];
+    // A Persian word: U+200C between two letters belongs to its spelling.
+    let persian = path("%D9%85%DB%8C%E2%80%8C%D8%B1%D9%88%D9%85");
+    let plain = path("plain");
+    let control = c.send("PUT", &plain, &json, Some(body))?;
+    if stored(&control).is_err() {
+        return Ok(Some(format!("the control PUT answered {}", control.status)));
+    }
+    let probed = (|| -> Result<(), String> {
+        for (name, what) in refused {
+            let r = c.send("PUT", &path(name), &json, Some(body))?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| shown(&format!("PUT of {what}: {e}")))?;
+        }
+        let (name, what) = refused[1];
+        let r = c.send("GET", &path(name), &[], None)?;
+        status(&r, 404).map_err(|e| shown(&format!("GET of {what}, refused as a new path: {e}")))?;
+        let r = c.send("PUT", &persian, &json, Some(body))?;
+        stored(&r).map_err(|e| {
+            shown(&format!("PUT of a Persian word with U+200C between two letters must create the object: {e}"))
+        })
+    })();
+    let mut made: Vec<String> = refused.iter().map(|(name, _)| path(name)).collect();
+    made.extend([persian, plain]);
+    remove_fixtures(c, &[], &made.iter().map(String::as_str).collect::<Vec<_>>());
+    probed.map(|()| None)
+}
+
+/// The deploy leg of `CORE/ADDR-07`; `Some` says why it did not run. The routes are bound below `{id}`, so the
+/// object a coupled server needs first has a plain name.
+fn new_route_characters(c: &Client, ns: &str) -> Result<Option<String>, String> {
+    let wc = fixture("RESTACT_FIX_WC")?;
+    let ct = [("content-type", "application/wasm")];
+    let plain = format!("{ns}/%7Bid%7D/plain:wc");
+    let hidden = format!("{ns}/%7Bid%7D/a%E2%80%8Bb:wc");
+    let deploy = |route: &str| c.send("POST", &format!("/act/modules?verb={route}&kind=function"), &ct, Some(&wc));
+    let probed = (|| -> Result<Option<String>, String> {
+        let control = deploy(&plain)?;
+        if deploy_replaced(&control).is_err() {
+            return Ok(Some(format!("the control deploy answered {}", control.status)));
+        }
+        vnd_problem(&deploy(&hidden)?, 400, "invalid-input")
+            .map_err(|e| shown(&format!("a deploy with U+200B in the object part of its route: {e}")))?;
+        Ok(None)
+    })();
+    let made = [format!("/act/{hidden}/code"), format!("/act/{plain}/code"), format!("/act/{ns}")];
+    remove_fixtures(c, &[], &made.each_ref().map(String::as_str));
+    probed
+}
+
 /// Registers `target` at the shortest interval the server accepts, so a check can observe a firing;
 /// returns the interval and the `201`.
 fn shortest_schedule(c: &Client, reap: &Reap, target: &str) -> Result<(u64, Resp), String> {
@@ -3083,6 +3184,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     r.run("CORE/ADDR-06", Must, move |c| reserved_segments(c, has_data_plane));
+    r.run("CORE/ADDR-07", Must, move |c| hidden_characters(c, has_data_plane));
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", &qin("/act/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))

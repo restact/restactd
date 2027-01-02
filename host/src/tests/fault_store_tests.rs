@@ -92,8 +92,13 @@ impl Leaving {
     }
 }
 
+/// A route, the reads of it to let pass, and what then runs once.
+type BeforeRead = (String, usize, Box<dyn FnOnce() + Send>);
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
+    /// `(route, skip, hook)`: the hook runs before the `deployment(route)` read after `skip` more.
+    before_deployment: Mutex<Option<BeforeRead>>,
     leaving: Mutex<Leaving>,
     loads: Mutex<Vec<Loaded>>,
     park: Mutex<Option<Arc<Park>>>,
@@ -259,6 +264,7 @@ impl FaultStore {
             query_calls: AtomicUsize::new(0),
             panic_get: Mutex::new(None),
             after_get: Mutex::new(None),
+            before_deployment: Mutex::new(None),
             each_get: Mutex::new(None),
             panic_faults: std::sync::atomic::AtomicBool::new(false),
             fail_delete_registration: std::sync::atomic::AtomicBool::new(false),
@@ -273,6 +279,10 @@ impl FaultStore {
         let (tx, rx) = std::sync::mpsc::channel();
         *self.on_deployment_read.lock().unwrap() = Some((route.to_string(), tx));
         rx
+    }
+    /// Arm a one-shot hook that runs before the `deployment(route)` read after `skip` more of them.
+    pub(crate) fn before_deployment_read(&self, route: &str, skip: usize, f: Box<dyn FnOnce() + Send>) {
+        *self.before_deployment.lock().unwrap() = Some((route.to_string(), skip, f));
     }
     /// Arm (restact#1168): `deployment_routes` now returns `Err` (counted by `injected()`).
     pub(crate) fn fail_deployment_routes(&self) {
@@ -889,6 +899,20 @@ impl Store for FaultStore {
     }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         self.deployment_reads.fetch_add(1, Ordering::SeqCst);
+        let hook = {
+            let mut armed = self.before_deployment.lock().unwrap();
+            match armed.as_mut() {
+                Some((at, skip, _)) if at == route && *skip > 0 => {
+                    *skip -= 1;
+                    None
+                }
+                Some((at, _, _)) if at == route => armed.take().map(|(_, _, f)| f),
+                _ => None,
+            }
+        };
+        if let Some(f) = hook {
+            f();
+        }
         if self.fail_deployment_reads.lock().unwrap().contains(route) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
