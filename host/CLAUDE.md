@@ -158,7 +158,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
   per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
   valid only in property ACLs + object `$policy` (where instance attrs exist, threaded via the
-  `matches_ctx`/`allows_*_ctx` variants), rejected `400` in verb policy; feature `prop-matchers`; and `inherited`, only in an object's `read` list: `ExecCtx::lists_above`):
+  `matches_ctx`/`allows_*_ctx` variants), rejected `400` in verb policy; feature `prop-matchers`; and `inherited`, only in an object's `read` list: `ExecCtx::lists_above`; and `creator`, only in `write`/`delete` of an `inherit: true` policy: the object's own `$owner` for data, never for verbs, `EffectivePolicy::allows_verb_write`):
   each verb-policy action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows`
   grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
   string or an array (backward-compatible). `auth.rs` = the identity

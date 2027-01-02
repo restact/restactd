@@ -228,6 +228,7 @@ impl Fx {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: AclRecord { read: read.iter().map(|s| s.to_string()).collect(), write: vec!["owner".to_string()] },
         };

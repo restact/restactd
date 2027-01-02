@@ -8107,9 +8107,9 @@ async fn inherited_code_read_names_cases() {
         assert!(cc.contains("private"), "function response is private: {cc}");
         assert!(h.get(header::VARY).is_some(), "function response varies on Authorization");
     }
-    /// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
-    /// rejection (`429`) carries an advisory `Retry-After`.
-    async fn deploy_location_and_budget_retry_after_headers() {
+    /// A `201` deploy carries `Location` for the created verb, and a used-up compute budget (`429`) carries no
+    /// `Retry-After`: the same call needs the same compute again (ADR-0057).
+    async fn deploy_location_and_cpu_budget_headers() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
         let req = Request::builder()
@@ -8122,17 +8122,18 @@ async fn inherited_code_read_names_cases() {
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(h.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/act/loc:run"));
 
-        // An infinite loop trips the compute budget → 429 with Retry-After.
+        // An infinite loop trips the compute budget.
         let req = Request::builder().method("POST").uri("/act/loc:run").body(Body::from(&b"loop"[..])).unwrap();
-        let (s, h, _) = send(&st, req).await;
+        let (s, h, b) = send(&st, req).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-        assert!(h.get(header::RETRY_AFTER).is_some(), "429 carries Retry-After");
+        assert!(String::from_utf8_lossy(&b).contains("cpu-budget"), "{b:?}");
+        assert!(h.get(header::RETRY_AFTER).is_none(), "{h:?}");
     }
     crate::tests::test_support::run_async_cases!(
         inherited_code_read_names_defining_object,
         conditional_delete_honors_if_match,
         function_response_is_privately_cacheable,
-        deploy_location_and_budget_retry_after_headers,
+        deploy_location_and_cpu_budget_headers,
     );
 }
 
@@ -16391,11 +16392,11 @@ async fn create_only_unauthorized_caller_cases() {
         }
         assert_eq!((created, refused), (1, 7));
     }
-    /// D10 — no other precondition is accepted on `POST /act/modules`: any other
-    /// `If-None-Match`, or any `If-Match`, is 400 invalid-input, never ignored, on
-    /// a fresh key (which must stay unregistered) and on an existing one (which
-    /// must stay unchanged). A plain POST (no precondition) replaces as before.
-    async fn other_preconditions_on_post_modules_are_400() {
+    /// D10/D15 — no other precondition is ignored on `POST /act/modules`: any other
+    /// `If-None-Match`, or an `If-Match` with `exec`, is 400 invalid-input, and an
+    /// `If-Match` on a fresh key is 412. A fresh key must stay unregistered and an
+    /// existing verb unchanged. A plain POST (no precondition) replaces as before.
+    async fn other_preconditions_on_post_modules_are_refused() {
         let comp = component_with_no_imports();
         let st = auth_state();
         let (alice, _) = alice_bob();
@@ -16406,8 +16407,12 @@ async fn create_only_unauthorized_caller_cases() {
         for (i, (k, v)) in cases.iter().enumerate() {
             let (s, _, b) =
                 upload_hdr_as(&st, &format!("verb=pc:fresh{i}&kind=action"), &alice, &[(*k, *v)], &comp).await;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on fresh: {b}");
-            assert!(b.contains("\"restact_code\":\"invalid-input\""), "{k}: {v}: {b}");
+            let (want, code) = match *k {
+                "if-match" => (StatusCode::PRECONDITION_FAILED, "precondition-failed"),
+                _ => (StatusCode::BAD_REQUEST, "invalid-input"),
+            };
+            assert_eq!(s, want, "{k}: {v} on fresh: {b}");
+            assert!(b.contains(&format!("\"restact_code\":\"{code}\"")), "{k}: {v}: {b}");
             let (s, _) = get_as(&st, &format!("/act/pc:fresh{i}/policy"), &alice).await;
             assert_ne!(s, StatusCode::OK, "{k}: {v}: a refused upload registers nothing");
 
@@ -16437,7 +16442,7 @@ async fn create_only_unauthorized_caller_cases() {
         create_only_unauthorized_caller_gets_403_not_412,
         create_only_refusal_precedes_the_declared_call_graph,
         create_only_is_atomic_among_concurrent_creators,
-        other_preconditions_on_post_modules_are_400,
+        other_preconditions_on_post_modules_are_refused,
         discovery_advertises_verb_conditional_requests,
     );
 }
@@ -21988,6 +21993,7 @@ async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::tests::fault_store
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -22038,6 +22044,7 @@ async fn inherited_value_walk_fault_cases() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         }];
@@ -28053,7 +28060,7 @@ async fn openapi_size_cases() {
 
 type AfterRunHook = Box<dyn FnOnce() + Send>;
 
-fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
+pub(super) fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
     static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> = std::sync::OnceLock::new();
     H.get_or_init(Default::default)
 }
@@ -28578,7 +28585,7 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
+    assert_eq!(keys, ["deploymentTag", "imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.

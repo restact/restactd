@@ -63,7 +63,7 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/act/docs/page          # {"title":"Hello"}
 ```
 
-`PUT` merges the fields you send. `GET` returns the properties you are allowed to read. A missing object is `404`. The same data is what a verb sees through its `object` capability, so a verb and a client are two ways to reach one store. A non-JSON `PUT` stores binary content, served back with its content type. The first writer of an object becomes its owner. Properties can be declared with read and write rules and a write-once flag. See [Store and query object data](../guides/object-data.md).
+`PUT` merges the fields you send. `GET` returns the properties you are allowed to read. A missing object is `404`. The same data is what a verb sees through its `object` capability, so a verb and a client are two ways to reach one store. A non-JSON `PUT` stores binary content, served back with its content type. The first writer of an object becomes its owner. Properties can be declared with read and write rules, a write-once flag and a size limit. See [Store and query object data](../guides/object-data.md).
 
 ## Collections
 

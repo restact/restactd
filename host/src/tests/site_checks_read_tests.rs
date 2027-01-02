@@ -85,6 +85,7 @@ fn declared(name: &str, scope: PropScope, default: Option<Value>, inherit: bool,
         final_: false,
         ty: None,
         default,
+        max_bytes: None,
         inherit,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     }

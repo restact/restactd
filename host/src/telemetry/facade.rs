@@ -262,6 +262,7 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::Composition(_))
         | Err(InvokeError::PropertyFinal(_))
         | Err(InvokeError::TooLarge(_))
+        | Err(InvokeError::PropertyTooLarge(_))
         | Err(InvokeError::Trap(_))
         | Err(InvokeError::VerbFailed(_))
         | Err(InvokeError::Unavailable(_))

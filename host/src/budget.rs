@@ -1034,6 +1034,7 @@ fn birth_row(
         inherit: crate::store::Inherit::Off,
         publish: None,
         list: None,
+        create: None,
     };
     let policy_json = serde_json::to_string(&policy)
         .map_err(|e| InvokeError::Trap(format!("the row's birth `$policy` failed to serialize: {e}")))?;

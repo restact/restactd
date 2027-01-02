@@ -58,6 +58,19 @@ test("an empty ACL field leaves its list out of the declaration", () => {
   assert.strictEqual(acl("", "owner"), '{"write":["owner"]}');
 });
 
+test("a declaration keeps maxBytes through the grid", () => {
+  assert.ok(propRowHtml({ name: "title", maxBytes: 200 }).includes('class="p-max" value="200"'));
+  const cells = (max) => ({
+    ".p-name": { value: "title" }, ".p-scope": { value: "instance" }, ".p-final": { checked: false },
+    ".p-inherit": { checked: false }, ".p-read": { value: "" }, ".p-write": { value: "" },
+    ".p-type": { value: "" }, ".p-default": { value: "" }, ".p-max": { value: max },
+  });
+  const record = (max) => JSON.parse(JSON.stringify(sandbox.declFromRow({ querySelector: (s) => cells(max)[s] })));
+  assert.strictEqual(record(" 200 ").maxBytes, 200);
+  assert.ok(!("maxBytes" in record("")), "an empty field declares no limit");
+  assert.strictEqual(record("x").maxBytes, null, "what is no number reaches the host, which refuses it");
+});
+
 test("property-definition rows escape server-supplied values (no attribute break-out)", () => {
   // The property editor renders server-controlled declaration values (name,
   // type, default, ACL tokens) into value="" attributes; each must pass through

@@ -135,7 +135,7 @@ pub(crate) fn run_with_request_marks<R>(edge: request::EdgeMarks, f: impl FnOnce
         unknown_outcome: ctx.unknown_outcome(),
         store_fault: ctx.store_fault(),
         property_refused: ctx.property_refused(),
-        measured_caller_owned: ctx.measured_fuel.get().map(|m| m.caller_owned),
+        fuel_audience: ctx.measured_fuel.get().map(|m| m.audience.clone()),
     };
     (r, marks)
 }
@@ -153,7 +153,7 @@ pub(crate) struct RequestMarks {
     /// The root route whose stored code the fence check refused, with the fault.
     pub store_fault: Option<(String, crate::registry::CodeFault)>,
     pub property_refused: bool,
-    pub measured_caller_owned: Option<bool>,
+    pub(crate) fuel_audience: Option<crate::request::FuelAudience>,
 }
 
 /// The store fault a reply names, from typed, host-set state only: a restore that could not list the deployments,
@@ -662,7 +662,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 code: None,
                 detail: None,
                 consumed_fuel,
-                measured_caller_owned: marks.measured_caller_owned,
+                fuel_audience: marks.fuel_audience,
                 events,
                 pending_marks,
                 outcome: None,
@@ -696,7 +696,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     code: Some(code),
                     detail: Some(detail),
                     consumed_fuel,
-                    measured_caller_owned: None,
+                    fuel_audience: None,
                     events,
                     pending_marks,
                     outcome: Some(outcome),

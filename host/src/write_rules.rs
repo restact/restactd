@@ -160,6 +160,19 @@ pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether `route` names a verb on an object path that takes no new code (ADR-0234).
+pub(crate) fn hidden_route(route: &str) -> bool {
+    crate::wasm_exec::hidden_path_char(crate::wasm_exec::split_route(route).0)
+}
+
+/// Asked wherever a request would store new code at `route`, whether or not a verb is there.
+pub(crate) fn check_new_code_route(route: &str) -> Result<(), Refusal> {
+    if hidden_route(route) {
+        return Err(Refusal::invalid(crate::wasm_exec::HIDDEN_ROUTE_DETAIL, route).about("verb"));
+    }
+    Ok(())
+}
+
 /// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`)
 /// form: every discovery surface repeats the route.
 fn route_len(route: &str) -> usize {
@@ -180,21 +193,35 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
     format!("{}:{verb}", path.join("/"))
 }
 
-/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable
-/// and without a `:`, and its verb name is one a definition may have.
+/// Whether some call could name the concrete entry `e`: its object path is empty (the service root) or addressable,
+/// without a `:` and within the character rule (ADR-0234), and its verb name is one a definition may have.
 fn is_callable_entry(e: &str) -> bool {
     let e = canonical_call_entry(e);
     let (path, verb) = crate::wasm_exec::split_route(&e);
     (path.is_empty() || (crate::wasm_exec::is_addressable_object_path(path) && !path.contains(':')))
+        && !hidden_route(&e)
         && crate::wasm_exec::is_verb_name(verb)
 }
 
-/// The start of an entry, enough to find it in the request without repeating a long one.
+/// The start of an entry, enough to find it in the request without repeating a long one, with what a reader
+/// would not see escaped. An entry within the character rule (ADR-0234) is shown as written.
 fn shown_entry(e: &str) -> String {
-    match e.char_indices().nth(64) {
-        Some((cut, _)) => format!("{}…", &e[..cut]),
-        None => e.to_string(),
+    let (start, cut) = match e.char_indices().nth(64) {
+        Some((cut, _)) => (&e[..cut], "…"),
+        None => (e, ""),
+    };
+    if !crate::wasm_exec::hidden_path_char(start) {
+        return format!("{start}{cut}");
     }
+    let mut shown = String::new();
+    for (c, unseen) in crate::invisible::with_unseen(start) {
+        if unseen || c.is_control() || (c.is_whitespace() && c != ' ') {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown + cut
 }
 
 /// The most placeholder entries one deploy's warnings name; the rest are counted.
@@ -340,7 +367,7 @@ fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
 fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String, String> {
     if let Some(m) = store::policy_unknown_member(v) {
         return Err(format!(
-            "'$policy' has an unknown member '{m}'; the members are read, list, write, delete, publish and inherit"
+            "'$policy' has an unknown member '{m}'; the members are read, list, write, delete, create, publish and inherit"
         ));
     }
     // Ahead of the record parse, so the refusal names the list and the entry rather than the policy's shape.
@@ -359,13 +386,19 @@ fn canonical_policy(v: &serde_json::Value, folder_rules: bool) -> Result<String,
     if v.get("read").is_none() {
         return Err("'$policy' must name 'read', the list of who may read".to_string());
     }
+    let folder = rec.inherit == store::Inherit::Folder;
     for (name, list) in [("read", &rec.read), ("write", &rec.write), ("delete", &rec.delete)] {
-        if let Some(fault) = v.get(name).and_then(|_| list_fault(list, name == "read")) {
+        if let Some(fault) = v.get(name).and_then(|_| list_fault(name, list, folder)) {
             return Err(format!("'$policy' list '{name}' {fault}"));
         }
     }
-    if let Some(fault) = rec.list.as_deref().and_then(list_only_fault) {
-        return Err(format!("'$policy' list 'list' {fault}"));
+    if rec.create.is_some() && !folder {
+        return Err("'$policy' list 'create' needs \"inherit\": true; without it the list decides nothing".to_string());
+    }
+    for (name, list) in [("list", &rec.list), ("create", &rec.create)] {
+        if let Some(fault) = list.as_deref().and_then(|list| exact_list_fault(name, list, folder)) {
+            return Err(format!("'$policy' list '{name}' {fault}"));
+        }
     }
     // A marker the host does not apply would tell its writer that the folder's rule protects what is below.
     if rec.inherit == store::Inherit::Folder && !folder_rules {
@@ -384,7 +417,17 @@ pub(crate) fn secret_policy(v: &serde_json::Value) -> Result<String, &'static st
                           each an array of 1 to 64 known subject matchers";
     for (name, member) in v.as_object().ok_or(DETAIL)? {
         match name.as_str() {
-            "read" | "write" | "delete" => {}
+            "read" | "write" | "delete" => {
+                let mut words = member.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+                if words.any(crate::policy::is_creator_word) {
+                    return Err(match name.as_str() {
+                        "read" => "'$policy' of a secret: 'read' does not take 'creator'; use 'owner'",
+                        "write" => "'$policy' of a secret: 'write' does not take 'creator'; use 'owner'",
+                        _ => "'$policy' of a secret: 'delete' does not take 'creator'; use 'owner'",
+                    });
+                }
+            }
+            "create" => return Err("'$policy' of a secret takes no 'create': it governs nothing below it"),
             "inherit" if *member == serde_json::Value::Bool(false) => {}
             "inherit" => {
                 return Err("'$policy' of a secret takes 'inherit' only as false: it governs nothing below it")
@@ -423,13 +466,14 @@ pub(crate) fn unnamed_lists_refusal(text: &str) -> Option<String> {
 /// The first member of a `$policy` object whose value has the wrong JSON type.
 fn mistyped_member(v: &serde_json::Value) -> Option<&'static str> {
     let strings = |x: &serde_json::Value| x.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string));
-    let list = ["read", "list", "write", "delete"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
+    let list =
+        ["read", "list", "write", "delete", "create"].into_iter().find(|n| v.get(*n).is_some_and(|x| !strings(x)));
     let inherit = |x: &serde_json::Value| <store::Inherit as serde::Deserialize>::deserialize(x).is_err();
     list.or_else(|| v.get("inherit").is_some_and(inherit).then_some("inherit"))
 }
 
-/// What is wrong with a list a `$policy` sends. Only the `read` list may hold `inherited` (ADR-0062).
-fn list_fault(list: &[String], read: bool) -> Option<String> {
+/// What is wrong with the list `name` that a `$policy` sends. Only the `read` list may hold `inherited` (ADR-0062).
+fn list_fault(name: &str, list: &[String], folder: bool) -> Option<String> {
     if list.is_empty() {
         return Some("is empty; [\"owner\"] admits nobody else".to_string());
     }
@@ -440,7 +484,10 @@ fn list_fault(list: &[String], read: bool) -> Option<String> {
         if word.len() > MAX_MATCHER_LEN {
             Some(format!("holds a matcher of {} bytes; the limit is {MAX_MATCHER_LEN}", word.len()))
         } else if word.trim() == "inherited" {
-            (!read).then(|| "holds 'inherited', which only 'read' may hold".to_string())
+            (name != "read").then(|| "holds 'inherited', which only 'read' may hold".to_string())
+        } else if crate::policy::is_creator_word(word) {
+            (!(folder && matches!(name, "write" | "delete")))
+                .then(|| "does not take 'creator'; use 'owner'".to_string())
         } else if !Subject::accepted_in_list(word) {
             Some(
                 "holds an unrecognized subject matcher, or one without its name \
@@ -453,8 +500,9 @@ fn list_fault(list: &[String], read: bool) -> Option<String> {
     })
 }
 
-/// [`list_fault`] for `list`, which names the two words another list in the host takes and this one does not.
-fn list_only_fault(list: &[String]) -> Option<String> {
+/// [`list_fault`] for an exact list (`list`, `create`), which names the two words another list in the host takes and
+/// these do not.
+fn exact_list_fault(name: &str, list: &[String], folder: bool) -> Option<String> {
     let foreign = |word: &String| {
         if word == "inherited" {
             Some("'inherited'")
@@ -466,7 +514,7 @@ fn list_only_fault(list: &[String]) -> Option<String> {
     };
     match list.iter().find_map(foreign) {
         Some(word) => Some(format!("does not take {word} (use public/owner/sub:/role:/group:/scope:/claim:/prop:)")),
-        None => list_fault(list, false),
+        None => list_fault(name, list, folder),
     }
 }
 
@@ -601,12 +649,13 @@ impl WriteRules {
         check_route_len(self.max_route_bytes, route)
     }
 
-    /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
-    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing). The data plane keeps accepting control characters (ADR-0028).
+    /// A seed's object path: what the data plane accepts, within the character rule (ADR-0234) and without a `:`.
+    /// The segment limit alone is left to the apply, since an object already stored deeper stays seedable.
     pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
         check_object_path(path)?;
-        if path.chars().any(char::is_control) {
-            return Err(Refusal::invalid("object path may not contain a control character", ""));
+        let refusal = crate::wasm_exec::new_object_path_refusal(path);
+        if let Some(detail) = refusal.filter(|_| crate::wasm_exec::hidden_path_char(path)) {
+            return Err(Refusal::invalid(detail, ""));
         }
         if path.contains(':') {
             return Err(Refusal::invalid("object path may not contain ':'", ""));
@@ -618,6 +667,9 @@ impl WriteRules {
     /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), on an anchor an object entry
     /// could name.
     pub(crate) fn check_seed_route(&self, route: &str) -> Result<(), Refusal> {
+        if hidden_route(route) {
+            return Err(Refusal::invalid(crate::wasm_exec::HIDDEN_ROUTE_DETAIL, ""));
+        }
         if route.chars().any(char::is_control) {
             return Err(Refusal::invalid("route may not contain a control character", ""));
         }
@@ -664,13 +716,17 @@ impl WriteRules {
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         if let Some(e) = entries.iter().find(|e| !e.contains('*') && !is_callable_entry(e)) {
-            let detail = format!(
-                "calls entry '{}' names no route a verb can have: an entry is '<object path>:<verb>', the path without a ':' \
-                 or a '.', '..' or '@' segment and at most {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); entries \
-                 are separated by a ',' that is not percent-encoded",
-                shown_entry(e),
-                crate::wasm_exec::MAX_OBJECT_PATH_BYTES
-            );
+            let why = if hidden_route(&canonical_call_entry(e)) {
+                crate::wasm_exec::HIDDEN_ROUTE_DETAIL.to_string()
+            } else {
+                format!(
+                    "an entry is '<object path>:<verb>', the path without a ':' or a '.', '..' or '@' segment and at most \
+                     {} bytes, the verb camelCase ([a-z][a-zA-Z0-9]*); entries are separated by a ',' that is not \
+                     percent-encoded",
+                    crate::wasm_exec::MAX_OBJECT_PATH_BYTES
+                )
+            };
+            let detail = format!("calls entry '{}' names no route a verb can have: {why}", shown_entry(e));
             return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         Ok(())

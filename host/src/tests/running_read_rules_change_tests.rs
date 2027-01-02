@@ -27,6 +27,7 @@ pub(super) fn prop(name: &str, scope: &str, read: &[&str], write: &[&str]) -> Pr
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: AclRecord { read: strings(read), write: strings(write) },
     }

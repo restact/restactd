@@ -792,6 +792,7 @@ fn mn_props_conflict_with_native_declaration_is_409() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: crate::policy::PropAcl::default_acl(),
         }];

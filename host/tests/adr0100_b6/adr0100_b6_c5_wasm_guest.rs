@@ -543,10 +543,10 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
     assert_eq!(status, 201, "deploy of the composing relay verb should succeed");
 
     // The GUEST chooses this id (via `relay:go`'s own request body, which
-    // becomes the `compose()` argument) — a control byte plus recognizable
+    // becomes the `compose()` argument) — a quote, which JSON must escape, plus recognizable
     // text proves the path landing in the pinned message is the GUEST'S,
     // not a fixed host template's own words.
-    let guest_id = "b\nguest-chose-this-754";
+    let guest_id = "b\"guest-chose-this-754";
     let (status, body) = host.post_routebody("relay:go", guest_id);
     host.settle();
     let stderr = host.stderr_text();
@@ -555,15 +555,30 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
     // `forbidden`, so the relay answers 403 and the host has nothing to drop at commit.
     assert_eq!(status, 403, "the refused create fails the invocation at the call: {body}");
     // The refusal text carries the guest-chosen path. It reaches the caller only as a
-    // JSON string (the control byte is the two characters `\n`, never a raw newline),
-    // and no log record is written for it: the path never reaches stderr.
+    // JSON string (the quote is the two characters `\"`), and no log record is written
+    // for it: the path never reaches stderr.
     assert!(
-        body.contains(r"things/b\nguest-chose-this-754") && !body.contains('\n'),
+        body.contains(r#"things/b\"guest-chose-this-754"#),
         "the path rides the problem body JSON-escaped: {body:?}"
     );
     assert!(
         !stderr.contains("guest-chose-this-754") && !stderr.contains("dropped bound object.set"),
         "a refusal at the call writes no log record naming the guest-chosen path; stderr:\n{stderr}"
+    );
+
+    // A path with a line break is refused before the governed check, and neither the answer nor
+    // the log repeats it.
+    let (status, body) = host.post_routebody("relay:go", "b\nguest-chose-this-755");
+    host.settle();
+    let stderr = host.stderr_text();
+    assert_eq!(status, 422, "a new path with a line break is refused at the call: {body}");
+    assert!(
+        body.contains("control, format or blank character") && !body.contains("guest-chose-this-755"),
+        "the answer names the rule and not the path: {body:?}"
+    );
+    assert!(
+        !stderr.contains("guest-chose-this-755") && !stderr.contains("dropped bound object.set"),
+        "the refusal writes no log record naming the guest-chosen path; stderr:\n{stderr}"
     );
 }
 

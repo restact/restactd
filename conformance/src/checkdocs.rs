@@ -165,6 +165,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-DEPLOY-ABSENT" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
     "AUTHZ/CREATE-ONLY" Objects "Conditional verb management";
     "AUTHZ/DELEG-ACTOR" Delegation "Delegated tokens";
@@ -236,6 +238,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/READ-UNLISTED" Objects "A separate list permission";
     "AUTHZ/LIST-HANDDOWN" Objects "A separate list permission";
     "AUTHZ/LIST-REFUSED-FORMS" Objects "A separate list permission";
+    "AUTHZ/CREATE-RIGHT-ONLY" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-EXACT" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATE-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-OWN" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NOT-OTHERS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-REFUSED-FORMS" Objects "Prefix-inherited object policy";
+    "AUTHZ/CREATOR-NO-VERB" Objects "Prefix-inherited object policy";
     "AUTHZ/VERB-ACCESS" Core "Verb properties (the program itself)";
     "AUTHZ/READ-INHERITED" Objects "Prefix-inherited object policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
@@ -272,6 +281,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
     "CORE/ADDR-06" Core "Grammar";
+    "CORE/ADDR-07" Core "Grammar";
     "CORE/CALLS-SCHEME-01" Core "Grammar";
     "CORE/PATH-UTF8-01" Core "Grammar";
     "CORE/PATH-UTF8-02" Core "Grammar";
@@ -368,6 +378,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/ATOMICCOND-02" Core "Consistency";
     "OPT/ATOMICCOND-03" Core "Consistency";
     "OPT/CAP-01" Core "Capability Model";
+    "OPT/CAS-DEFAULT" Objects "Object Data Access";
+    "OPT/CAS-INHERITED" Objects "Object Data Access";
     "OPT/CODE-01" Core "Verb properties (the program itself)";
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";
@@ -423,6 +435,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-ABORT-PY" Objects "Declared Data Properties";
     "OPT/DATAPROP-ADDUP-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-KEPT-01" Restactd "data-properties";
+    "OPT/DATAPROP-MAXBYTES-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";

@@ -189,9 +189,9 @@ Nothing else is checked:
   stored path, matching is linear
   in the prefix, the token's size does not depend on it (the prefix is AAD, not plaintext), and the
   URI limit bounds it. A cap would be a number with no store rule behind it.
-- Other control characters, `:` and spaces are accepted. `is_addressable_object_path` accepts them
-  in paths that a verb or the data plane can write and the listing returns, and the prefix is never
-  logged or echoed (L6).
+- Other control characters, `:` and spaces are accepted. A stored object's path can hold them, and the
+  listing returns it, so its owner can ask for it. Which characters a new path may hold is ADR-0234's.
+  The prefix is never logged or echoed (L6).
 
 There are two fixed problem details, one for a missing trailing `/` and one for a prefix no path can
 begin with, and neither contains the value. Check order: authenticate, refuse a sub-token (`403`),
@@ -307,9 +307,10 @@ against it (`openapi/scripts/check_discovery.py`), so the host cannot advertise 
 - **Answer an unlistable prefix with an empty page.** Lost on the HTTP plane: the common mistake, a
   leading `/`, would look like an empty store. `obj.query` refuses the same
   prefixes (below).
-- **Refuse every control character.** Lost: paths can hold them, the data plane reads them, and the
-  prefix is neither logged nor echoed, so the refusal would close no injection surface and would only
-  make such paths unlistable by prefix. Only U+0000, which PostgreSQL cannot store, is refused.
+- **Refuse every control character in a prefix.** Lost: a stored path can hold them (ADR-0234 refuses
+  them only in a new one), the data plane reads them, and the prefix is neither logged nor echoed, so the
+  refusal would close no injection surface and would only make such paths unlistable by prefix. Only
+  U+0000, which PostgreSQL cannot store, is refused.
 - **Leave PostgreSQL on `LIKE $1` and fix restact#378 later.** Lost: with the parameter public, a
   prefix late in collation order makes each anonymous request walk the table. The scan cap does not
   bound that, because it counts the candidates the ACL loop sees, not the rows the database discards.

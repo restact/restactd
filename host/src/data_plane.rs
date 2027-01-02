@@ -503,6 +503,10 @@ pub(crate) fn meta_op(
                     if let Some(folder) = list_from {
                         body["listFrom"] = serde_json::Value::String(folder);
                     }
+                    // Shown only where a list decides; without one, `write` decides a creation.
+                    if let Some(create) = rec.create {
+                        body["create"] = serde_json::json!(create);
+                    }
                     // The executor decides whether a list is shown (ADR-0223 D10).
                     if let Some(publish) = rec.publish {
                         body["publish"] = serde_json::json!(publish);

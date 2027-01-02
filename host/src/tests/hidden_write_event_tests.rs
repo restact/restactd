@@ -62,6 +62,7 @@ impl Fx {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Owner, Subject::parse("sub:ops")], write: vec![Subject::Owner] },
         };

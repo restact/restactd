@@ -69,11 +69,18 @@ pub(crate) struct EdgeMarks {
     pub operator_unchosen: bool,
 }
 
-/// The request tree's measured fuel and whether the original caller owned every frame (ADR-0022).
-#[derive(Clone, Copy)]
+/// The worker knows which definitions actually ran. The HTTP edge checks the credential (ADR-0235).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum FuelAudience {
+    OperatorOnly,
+    Owner,
+    Delegated(std::collections::BTreeMap<String, String>),
+}
+
+#[derive(Clone)]
 pub(crate) struct MeasuredFuel {
     pub units: u64,
-    pub caller_owned: bool,
+    pub audience: FuelAudience,
 }
 
 /// The request's negotiation inputs + the verb's response-Content-Type channel +

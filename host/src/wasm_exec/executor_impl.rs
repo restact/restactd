@@ -439,12 +439,12 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
     }
-    fn object_write_allowed_checked(
+    fn object_verb_write_allowed_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_write_allowed_checked(self, object_path, principal)
+        WasmtimeExecutor::object_verb_write_allowed_checked(self, object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)

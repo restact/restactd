@@ -190,6 +190,7 @@ fn get_at_shared_scope_store_fault_fails_the_invocation_503_not_no_value() {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -285,6 +286,7 @@ pub(crate) fn snapshot_exec_on(
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         },
@@ -294,6 +296,7 @@ pub(crate) fn snapshot_exec_on(
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
         },
@@ -363,7 +366,8 @@ fn bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never
 fn snapshot_store_fault_targets_follow_who_chose_the_key() {
     use crate::telemetry::facade::{TARGET_GUEST_WASM, TARGET_WASM};
     let (store, exec, _ran) = snapshot_exec();
-    seed(&exec, "inv/o\n1", "alice", &[("title", "hi")]);
+    // No create takes a control character (ADR-0234), so the row goes into the store.
+    store.put_attrs("inv/o\n1", &attrs(&[("$owner", "alice"), ("title", "hi")])).expect("seed");
     store.fail_get_attrs("inv/o\n1");
     let ev = captured_events(|| {
         assert!(run(&exec, "inv/o\n1").is_err());
@@ -635,6 +639,7 @@ fn foreign_shared_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: false,
         acl: public(),
     };
@@ -914,6 +919,7 @@ pub(crate) fn inherit_exec_on(
         final_: false,
         ty: None,
         default: None,
+        max_bytes: None,
         inherit: true,
         acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
     }];
@@ -1208,6 +1214,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: true,
             acl: crate::store::AclRecord { read: vec!["public".into()], write: vec!["public".into()] },
         };

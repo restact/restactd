@@ -39,6 +39,7 @@ struct Gate {
     state: Mutex<GateState>,
     cv: Condvar,
     total: u32,
+    wait: Duration,
 }
 
 struct GateState {
@@ -47,6 +48,7 @@ struct GateState {
     serving: u64,
     /// Tickets of waiters that timed out before being served; `serving` skips them.
     abandoned: Vec<u64>,
+    last_release: Option<Instant>,
 }
 
 impl GateState {
@@ -60,10 +62,21 @@ impl GateState {
 
 impl Gate {
     const fn new(total: u32) -> Self {
+        Self::with_wait(total, GATE_WAIT)
+    }
+
+    const fn with_wait(total: u32, wait: Duration) -> Self {
         Self {
-            state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }),
+            state: Mutex::new(GateState {
+                free: total,
+                next_ticket: 0,
+                serving: 0,
+                abandoned: Vec::new(),
+                last_release: None,
+            }),
             cv: Condvar::new(),
             total,
+            wait,
         }
     }
 
@@ -80,9 +93,11 @@ impl Gate {
         let mut st = self.lock();
         let ticket = st.next_ticket;
         st.next_ticket += 1;
-        let deadline = Instant::now() + GATE_WAIT;
+        let queued = Instant::now();
         while st.serving != ticket || st.free < units {
-            let left = deadline.saturating_duration_since(Instant::now());
+            // From the last release: the wait of a queued test is the sum of the holds ahead of it.
+            let since = st.last_release.map_or(queued, |r| r.max(queued));
+            let left = (since + self.wait).saturating_duration_since(Instant::now());
             if left.is_zero() {
                 let (free, serving) = (st.free, st.serving);
                 // Give the ticket up so the tests queued behind it are not stalled by this panic.
@@ -91,9 +106,9 @@ impl Gate {
                 self.cv.notify_all();
                 drop(st);
                 panic!(
-                    "a PG test waited {GATE_WAIT:?} for {units} connection units: {free} free of {}, ticket {ticket} \
-                     with {serving} being served; some test holds units it is not releasing",
-                    self.total
+                    "a PG test waited {:?} for {units} connection units, the last {:?} with none released: {free} free of {}, \
+                     ticket {ticket} with {serving} being served; some test holds units it is not releasing",
+                    queued.elapsed(), self.wait, self.total
                 );
             }
             st = self.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -106,12 +121,16 @@ impl Gate {
     }
 
     fn release(&self, units: u32) {
-        self.lock().free += units;
+        let mut st = self.lock();
+        st.free += units;
+        st.last_release = Some(Instant::now());
+        drop(st);
         self.cv.notify_all();
     }
 }
 
-/// Longer than any test holds a backend, so only a leak or a hold-and-wait reaches it.
+/// How long a waiter goes on with no units released. Longer than any test holds a backend, so only a leak or a
+/// hold-and-wait reaches it.
 const GATE_WAIT: Duration = Duration::from_secs(300);
 
 static GATE: Gate = Gate::new(TOTAL_UNITS);
@@ -262,7 +281,7 @@ pub(crate) fn connect_with_bounds(url: &str, bounds: EventLogBounds) -> io::Resu
 /// [`connect`] with environment variables set around the connect, restored after it, all under the
 /// environment lock: for tests that set a variable the connect reads.
 pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<PgBackends> {
-    connect_with_env_and_bounds(url, vars, None)
+    connect_with_env_and_bounds(backend_budget(), url, vars, None)
 }
 
 /// The limits for a test that queues more writers than a test pool holds. A writer's acquire wait counts
@@ -276,15 +295,20 @@ pub(crate) const PATIENT_LIMITS: &[(&str, &str)] = &[
 
 /// [`connect_with_bounds`] under [`PATIENT_LIMITS`].
 pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
+    connect_with_env_and_bounds(backend_budget(), url, PATIENT_LIMITS, Some(bounds))
+}
+
+/// [`connect_in`] under [`PATIENT_LIMITS`].
+pub(crate) fn connect_patient_in(budget: Budget, url: &str) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(budget, url, PATIENT_LIMITS, None)
 }
 
 fn connect_with_env_and_bounds(
+    budget: Budget,
     url: &str,
     vars: &[(&str, &str)],
     bounds: Option<EventLogBounds>,
 ) -> io::Result<PgBackends> {
-    let budget = backend_budget();
     let env = allow_plaintext();
     let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
     for (k, v) in vars {
@@ -697,9 +721,33 @@ mod tests {
         assert_eq!(G.lock().free, 4, "every unit is back");
     }
 
+    /// The wait of a queued test is the sum of the holds ahead of it, which says nothing about a leak.
+    #[test]
+    fn a_long_queue_that_keeps_moving_does_not_time_out() {
+        static G: Gate = Gate::with_wait(1, Duration::from_secs(4));
+        let holders: Vec<_> = (0..5)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _held = G.acquire(1);
+                    std::thread::sleep(Duration::from_millis(1500));
+                })
+            })
+            .collect();
+        let failed = holders.into_iter().map(|h| h.join()).filter(Result::is_err).count();
+        assert_eq!(failed, 0, "waiters gave up although units were released in time");
+    }
+
+    #[test]
+    #[should_panic(expected = "not releasing")]
+    fn units_that_are_never_released_still_time_out() {
+        static G: Gate = Gate::with_wait(1, Duration::from_millis(200));
+        let _leaked = G.acquire(1);
+        let _ = G.acquire(1);
+    }
+
     #[test]
     fn a_timed_out_ticket_does_not_stall_the_ones_behind_it() {
-        let mut st = GateState { free: 2, next_ticket: 4, serving: 1, abandoned: vec![2, 1] };
+        let mut st = GateState { free: 2, next_ticket: 4, serving: 1, abandoned: vec![2, 1], last_release: None };
         st.skip_abandoned();
         assert_eq!(st.serving, 3, "tickets 1 and 2 gave up, so ticket 3 is next");
     }

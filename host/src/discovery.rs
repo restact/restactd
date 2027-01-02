@@ -79,7 +79,7 @@ pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Princi
 /// The `meta` property body (ADR-0206): the entry's `route` and `verb`, the same values discovery gives,
 /// plus members every reader sees alike. Nothing here reads the caller; every member name is a host
 /// constant, so an upload controls only values inside `verb`.
-pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Value {
+pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo, deployment_tag: Option<String>) -> serde_json::Value {
     let verb = verb_descriptor_json(vi);
     let held = |n: &str| {
         let want = format!("rest-act:plugin/{n}");
@@ -114,7 +114,26 @@ pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Valu
     if vi.paused {
         meta["paused"] = serde_json::Value::Bool(true);
     }
+    if let Some(tag) = deployment_tag {
+        meta["deploymentTag"] = serde_json::Value::String(tag);
+    }
     meta
+}
+
+/// The deployment tag (ADR-0108 D15): a quoted sha256 over the code tag and the descriptor without the data
+/// properties, both from one snapshot. `None` for a native, which no deploy replaces.
+pub(crate) fn deployment_tag(vi: &crate::registry::VerbInfo) -> Option<String> {
+    if vi.source_media_type == crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE {
+        return None;
+    }
+    let mut verb = verb_descriptor_json(vi);
+    if let Some(members) = verb.as_object_mut() {
+        members.remove("dataProperties");
+    }
+    // The members of one object frame the two parts unambiguously.
+    let input = serde_json::json!({ "code": format!("\"{}\"", vi.code_sha256), "verb": verb });
+    let input = crate::canonical_json::canonical_json(&input);
+    Some(format!("\"{}\"", store::sha256_hex(input.as_bytes())))
 }
 
 /// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
@@ -355,6 +374,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-policy",
         "object-policy-read",
         "property-inheritance",
+        // A declaration's `maxBytes` (ADR-0238). Always on: a host that could turn it off would not keep a limit it took.
+        "property-max-bytes",
         "caller-identity",
         // `identity.groups()` — added to the identity interface later
         // (ADR-0027 addendum). A separate token because a component importing
@@ -426,14 +447,18 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // every verb-management write, `If-None-Match: *` create-only on
         // `POST /act/modules`. Unconditional.
         "verb-conditional-requests",
+        // ADR-0108 D15: `If-Match` on `POST /act/modules` compares the deployment tag. Unconditional.
+        "verb-conditional-deployment",
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
         "invocation-write-scope",
-        "compute-used",
         // `DELETE /act/<obj>?_cascade=refuse` (ADR-0219): both binding modes and no off-switch, since the
         // parameter can only refuse.
         "delete-refuse-cascade",
     ];
+    if state.auth_configured() {
+        features.push("invocation-compute-units");
+    }
     if !langs.is_empty() {
         features.push("source-languages");
     }
@@ -527,6 +552,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // resolver uses, so the advert can't drift from the behavior.
     if state.policy_inheritance {
         features.push("object-policy-inheritance");
+        // `$policy.create`: who may create below a folder, apart from who may write.
+        features.push("object-create-policy");
+        // The matcher `creator` in a folder's `write` and `delete`: the owner of the object changed.
+        features.push("creator-matcher");
     }
     // Reading handed down by a folder's `inherit: ["read"]` (ADR-0226).
     features.push("object-read-inheritance");
@@ -1093,6 +1122,7 @@ mod tests {
             action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
+            code_sha256: String::new(),
             granted_compose: false,
             granted_data: true,
             granted_event: false,
@@ -1104,6 +1134,7 @@ mod tests {
                 final_: false,
                 ty: None,
                 default: None,
+                max_bytes: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
             }
@@ -1334,6 +1365,7 @@ mod tests {
             action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "text/javascript".to_string(),
+            code_sha256: String::new(),
             granted_compose: false,
             granted_data: false,
             granted_event: false,

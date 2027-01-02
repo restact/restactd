@@ -16,9 +16,9 @@ to every reserved code. No `wit/` change: the code stays a string in `invocation
 ## Context
 
 The status table (`http_util.rs`, `restact_status`) gives a reserved code a status and, for some, a
-header: `unauthorized` is 401 with `WWW-Authenticate: Bearer`, `quota` and `cpu-budget` are 429 with
-`Retry-After`. A guest reaches the table by returning the code from `invoke`, or in JavaScript and
-Python by throwing the SOH-delimited host-error tag. Without a gate on every reserved code a verb could
+header: `unauthorized` is 401 with `WWW-Authenticate: Bearer`, `quota` is 429, with
+`Retry-After` where waiting helps. A guest reaches the table by returning the code from `invoke`, or in
+JavaScript and Python by throwing the SOH-delimited host-error tag. Without a gate on every reserved code a verb could
 answer a caller as if the host had refused the request.
 
 ## Decision

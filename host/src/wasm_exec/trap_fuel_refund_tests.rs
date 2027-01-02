@@ -619,7 +619,9 @@ fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burn
         let parent = route("parent");
         deploy(&rig, &child, &host_error_guest(&burn()), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
-        let (result, charged) = run(&rig, &parent);
+        let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+        let (result, charged) = crate::request::with_request(ctx.clone(), || run(&rig, &parent));
+        assert!(ctx.measured_fuel.get().is_none(), "{n} a caught host trap also suppresses the report");
         assert_eq!(
             result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")),
             b"trap",
@@ -803,4 +805,22 @@ fn a_hook_that_traps_inside_a_request_reports_nothing() {
         "the hook ran to its wall and trapped, so it had a forfeit to report: {hook_charged}"
     );
     assert!(reported.iter().sum::<u64>() < GRANT / 2, "the hook's forfeit was reported as the request's: {reported:?}");
+}
+
+#[test]
+fn delegated_compute_evidence_is_bounded_and_version_specific() {
+    let mut defs = super::MeasuredDefinitions::default();
+    for i in 0..256 {
+        assert!(defs.record(&format!("p/{i}:run"), "a"));
+    }
+    assert!(defs.record("p/0:run", "a"));
+    assert!(!defs.record("p/0:run", "b"));
+    assert!(!defs.record("p/256:run", "a"));
+
+    let mut defs = super::MeasuredDefinitions::default();
+    for i in 0..4 {
+        let route = format!("{}{i}:run", "x".repeat(16 * 1024 - 6));
+        assert!(defs.record(&route, "a"));
+    }
+    assert!(!defs.record("another:run", "b"));
 }

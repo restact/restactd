@@ -244,7 +244,8 @@ pub(crate) struct Node {
 }
 
 /// Every backend with its own coordinator: in-process over Mem and Fs, the PostgreSQL one over
-/// PostgreSQL. `tag` prefixes every object the case stores.
+/// PostgreSQL, where a case may have more writers than the node has lock connections. `tag` prefixes every object the
+/// case stores.
 pub(crate) fn nodes(tag: &str) -> Vec<Node> {
     let (backends, spare) = backends_with_spare(1);
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables, unused_mut))]
@@ -257,7 +258,9 @@ pub(crate) fn nodes(tag: &str) -> Vec<Node> {
                 "postgres" => {
                     let url = std::env::var("RESTACT_DATABASE_URL").expect("the PostgreSQL URL");
                     let budget = spare.take().expect("a spare node budget");
-                    crate::pg::test_support::connect_in(budget, &url).expect("connect a second node").coordinator
+                    crate::pg::test_support::connect_patient_in(budget, &url)
+                        .expect("connect a second node")
+                        .coordinator
                 }
                 _ => Arc::new(InProcessCoordinator::new(b.store.clone()).expect("coordinator")),
             };
@@ -500,6 +503,7 @@ impl Fx {
             final_: false,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: crate::policy::PropAcl {
                 read: vec![crate::policy::Subject::Public],

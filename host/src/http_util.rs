@@ -112,10 +112,9 @@ pub(crate) fn not_allowed(methods: &[&str]) -> Response {
 pub(crate) struct VerbNotDeployedMarker;
 
 pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
-    // A quota 429's Retry-After is corrected below: the generic advisory `1`
-    // (MIN-8) is honest for a transient compute-budget 429 but not for a quota
-    // hit, where the rollover is knowable (windowed) or waiting won't help at
-    // all (lifetime caps, the storage dimension) — ADR-0057.
+    // A quota 429's Retry-After is corrected below: the generic advisory `1` is wrong for a quota hit, where
+    // the rollover is knowable (windowed) or waiting won't help at all (lifetime caps, the storage dimension)
+    // — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
         // The object-count or storage refusal as a verb frame carries it (a guest that let the call's
@@ -211,7 +210,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
         PreconditionFailed(m) => (StatusCode::PRECONDITION_FAILED, "precondition-failed".into(), m),
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
-        TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
+        TooLarge(m) | PropertyTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         BadRequest(m) | BadParameter { detail: m, .. } => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
@@ -538,9 +537,10 @@ fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
-    // A rate/budget rejection (`429`) and a body-read cut (`408`) carry an advisory `Retry-After`
-    // (RFC 9110 §10.2.3). A `504` does not: a deadline the server enforced recurs on retry.
-    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
+    // A `429` and a body-read cut (`408`) carry an advisory `Retry-After` (RFC 9110 §10.2.3). A call that met its
+    // own compute budget or model-call cap gets none, for it meets the limit again (ADR-0057). Nor does a `504`.
+    let own_limit = matches!(body["restact_code"].as_str(), Some("cpu-budget" | crate::llm::LLM_CALLS_EXCEEDED));
+    if (status == StatusCode::TOO_MANY_REQUESTS && !own_limit) || status == StatusCode::REQUEST_TIMEOUT {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     resp
@@ -1185,6 +1185,29 @@ fn f() { ie("kept-f") }
         assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
         let r = problem(StatusCode::REQUEST_TIMEOUT, "timeout", "x".into(), "/act");
+        assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
+    }
+
+    /// Waiting does not make the same call cheaper, so a call that met a limit of its own carries no `Retry-After`
+    /// (ADR-0057). Another `429` keeps its own.
+    #[test]
+    fn a_call_that_met_its_own_limit_carries_no_retry_after() {
+        let relayed = |text: &str| InvokeError::Guest { code: "cpu-budget".into(), message: text.into() };
+        for e in [
+            InvokeError::OutOfFuel,
+            InvokeError::BudgetExhausted,
+            InvokeError::ScriptLimit { limit: crate::wasm_exec::ScriptLimit::Cpu, detail: "x".into() },
+            relayed("sub-verb CPU budget exhausted"),
+            relayed("a call of this verb used up its fuel limit"),
+            InvokeError::Remote { status: 429, code: "cpu-budget".into(), detail: "x".into(), over_limit: false },
+            InvokeError::Guest { code: crate::llm::LLM_CALLS_EXCEEDED.into(), message: "x".into() },
+        ] {
+            let form = format!("{e:?}");
+            let r = invoke_error_to_problem("v", e);
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "{form}");
+            assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none(), "{form}");
+        }
+        let r = problem(StatusCode::TOO_MANY_REQUESTS, "quota", "x".into(), "v");
         assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
     }
 

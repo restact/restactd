@@ -22,7 +22,7 @@ a lock on the anchor and a fresh index, two things let an object end up below a 
 the control its owner had set.
 
 - **The locks do not meet.** A creating write holds the new object's lock and not the anchor's. A creation that passed
-  the anchor's `write` policy before the walk can store its object after the removal. Clearing a descendant's
+  the anchor's check of who may create before the walk can store its object after the removal. Clearing a descendant's
   `$policy`, or removing the marker from an anchor nested below, races the delete the same way.
 - **The walk can read an old index.** The filesystem store caches the list of object paths and drops the cache when it
   writes, or when an isolation worker exits. A verb in a worker can create an object below the anchor and keep
@@ -66,7 +66,7 @@ sorted acquisition. The write therefore runs under the object's lock first. On t
 makes at the call (`set-at` or `set-bytes-at` on another object at the `conditional` level, or `set-at-if`), a write
 that passes every authorization, precondition and size check and turns out to be newly governed stops before the
 ancestor-creation and storage checks and before it has stored, stamped or published anything. A bound `object.set` commit asks earlier, right after the creation gate and before it decides which names it
-may write or checks the size, so a creation whose names would all be dropped can still take the second pass or be
+may write or checks the size, so a creation whose names would all be refused can still take the second pass or be
 refused `409`. An atomic commit asks after it has checked the whole set, the ancestor-creation check included, and
 before it stores or publishes anything. The write then releases its locks, takes the object's lock, the anchor's and
 those of the missing parents together, and runs again from the start. The second pass reads the object and the anchor again and repeats every check.
@@ -81,10 +81,9 @@ marked anchor is not the one the first pass found (there is none, or it is anoth
 `conflict` and stores nothing. The detail says that the policy governing the object changed during the write, and names
 neither the anchor nor any other object. A refusal the second pass finds on its own comes first. The data plane and a
 write made at the call answer it (`404`, `403`, `412`, governed creation's `403` included). At commit, an authorization
-refusal drops the write as any commit-time one does (the whole set under atomic invocation) and the call succeeds (a
-set holding a verb's delete answers `409` `conflict` instead, ADR-0208 D5). One by a declared property's `final` or
-`acl` ends the call instead, with `409` `property-final` or `403` `forbidden`, and so does a property whose declaration
-moved between `instance` and `shared` during the call, with `503` `unavailable`; none of the frame's buffered writes
+refusal ends the call with its own code (ADR-0046). One by a declared property's `final` or
+`acl` ends it with `409` `property-final` or `403` `forbidden`, and a property whose declaration
+moved between `instance` and `shared` during the call with `503` `unavailable`; in each case none of the frame's buffered writes
 commit (ADR-0046). A write made at the call gets the `409` as its own error, code `conflict`. When a verb's writes are committed after
 it returns, the `409` fails the invocation, as `ancestor-claim` does: the bound and `@shared` writes
 are dropped and an atomic set is discarded whole, while conditional writes that already landed stay. A native verb's
@@ -93,12 +92,12 @@ say what the losing write gets; `conflict` is this host's choice, the code it al
 reown.
 
 A creation is checked against the parents the second pass finds. A parent stored since the first pass with a marked
-policy that does not admit the caller gives the ordinary `404` or `403` (at commit, the write is dropped as above).
+policy that does not admit the caller gives the ordinary `404` or `403` (at commit, it ends the call).
 One that admits the caller becomes the anchor of a creation with no `$policy` of its own: when the first pass had found
 no anchor, the object is stored under it if the parent has at most 4 segments, because its own key is held; if it is deeper, the write is refused `409` `conflict` and a retry succeeds. If a
 parent that was stored on the first pass is gone on the second and no held key covers it, the creation is refused `409`
-`conflict` as for a changed anchor. A bound or atomic write that loses this race at commit answers `409` `conflict`; only
-a refusal by the creation gate at commit is dropped and answered as success.
+`conflict` as for a changed anchor. A bound or atomic write that loses this race at commit answers `409` `conflict`;
+a refusal by the creation gate at commit answers with its own code (ADR-0046).
 
 **D4. The nearest anchor is enough.** While it is held it cannot be deleted, un-marked or rewritten. An anchor that
 appears nearer to the object has its own delete and its own walk, which either finds the object or ran before the object

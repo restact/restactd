@@ -2,8 +2,8 @@
 
 use super::*;
 
-const ASK: (&str, &str) = ("restact-want-compute", "?1");
-const USED: &str = "restact-compute-used";
+const ASK: (&str, &str) = ("prefer", "restact-compute-units");
+const USED: &str = "restact-compute-units";
 
 fn report(r: &Resp, code: u16, expected: bool) -> Result<(), String> {
     status(r, code)?;
@@ -11,21 +11,16 @@ fn report(r: &Resp, code: u16, expected: bool) -> Result<(), String> {
     if !expected {
         return if values.is_empty() { Ok(()) } else { Err(format!("unexpected {USED}")) };
     }
-    if !matches!(&values[..], [n] if n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok_and(|v| v > 0)) {
-        return Err(format!("wanted one positive {USED}, got {values:?}"));
+    if !matches!(&values[..], [n] if n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()) {
+        return Err(format!("wanted one unsigned decimal {USED}, got {values:?}"));
     }
-    if !r
-        .header_values("cache-control")
-        .iter()
-        .flat_map(|h| h.split(','))
-        .any(|v| v.trim().eq_ignore_ascii_case("no-store"))
-    {
-        return Err(format!("{USED} without no-store"));
+    if !matches!(&r.header_values("cache-control")[..], [value] if value.trim().eq_ignore_ascii_case("no-store")) {
+        return Err(format!("{USED} must replace cache directives with no-store"));
     }
     Ok(())
 }
 
-pub fn checks(r: &mut Runner, alice: Option<&str>, bob: Option<&str>) {
+pub fn checks(r: &mut Runner, disc: &Resp, alice: Option<&str>, bob: Option<&str>) {
     let (Some(a), Some(b)) = (alice, bob) else {
         r.skip("OPT/COMPUTE", "needs Alice and Bob");
         r.skip("OPT/COMPUTE-TREE", "needs Alice and Bob");
@@ -34,17 +29,25 @@ pub fn checks(r: &mut Runner, alice: Option<&str>, bob: Option<&str>) {
     let (a, b) = (format!("Bearer {a}"), format!("Bearer {b}"));
     let owner = ("authorization", a.as_str());
     let other = ("authorization", b.as_str());
-    let wasm = ("content-type", "application/wasm");
-    let opt = Level::Optional("compute-used");
+    // A server may measure scripts but not Wasm components (restact-js#1148).
+    let js = json_of(disc)["service"]["acceptedSourceLanguages"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|l| l == "text/javascript"));
+    let media = ("content-type", if js { "text/javascript" } else { "application/wasm" });
+    let opt = Level::Optional("invocation-compute-units");
     r.run("OPT/COMPUTE", opt, |c| {
-        let wc = fixture("RESTACT_FIX_WC")?;
+        let src = if js { br#"function invoke(i){ return i; }"#.to_vec() } else { fixture("RESTACT_FIX_WC")? };
         let route = format!("meter{}:count", run_uid());
-        let url = format!("/act/modules?verb={route}&kind=function&exec=public");
-        deployed(&route, &c.send("POST", &url, &[owner, wasm], Some(&wc))?)?;
+        let url = format!("/act/modules?verb={route}&kind=function&exec=public&wall_ms=30000");
+        deployed(&route, &c.send("POST", &url, &[owner, media], Some(&src))?)?;
         let path = format!("/act/{route}?input=one%20two");
         let plain = c.send("GET", &path, &[owner], None)?;
         report(&plain, 200, false)?;
         let tag = plain.etag.ok_or("missing function validator")?;
+        for prefer in ["restact-compute-units=1", r#"example="a, restact-compute-units, b""#] {
+            report(&c.send("GET", &path, &[owner, ("prefer", prefer)], None)?, 200, false)?;
+        }
+        report(&c.send("HEAD", &path, &[owner, ("prefer", "wait=1, RESTACT-COMPUTE-UNITS")], None)?, 200, true)?;
         let measured = c.send("GET", &path, &[owner, ASK], None)?;
         report(&measured, 200, true)?;
         if measured.body != plain.body || measured.etag.as_ref() != Some(&tag) {
@@ -59,7 +62,17 @@ pub fn checks(r: &mut Runner, alice: Option<&str>, bob: Option<&str>) {
     if gate(r, "OPT/COMPUTE-TREE", "composition") {
         let switch = if r.features.contains("runs-as-owner") { "&runs_as=owner" } else { "" };
         r.run("OPT/COMPUTE-TREE", opt, |c| {
-            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let src = if js {
+                // The same "call <route> <input>" and "echo <text>" commands as the demo component.
+                br#"function invoke(i) {
+                    const words = i.split(" ");
+                    if (words[0] === "call") return compose(words[1], words.slice(2).join(" "));
+                    return words.slice(1).join(" ");
+                }"#
+                .to_vec()
+            } else {
+                fixture("RESTACT_FIX_DEMO")?
+            };
             let id = run_uid();
             let foreign = format!("meterb{id}:other");
             let child = format!("metera{id}:child");
@@ -70,7 +83,7 @@ pub fn checks(r: &mut Runner, alice: Option<&str>, bob: Option<&str>) {
                 (owner, &root, format!("&calls={child}")),
             ] {
                 let url = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000{extra}");
-                deployed(route, &c.send("POST", &url, &[who, wasm], Some(&demo))?)?;
+                deployed(route, &c.send("POST", &url, &[who, media], Some(&src))?)?;
             }
             let call = |who, input: &str| c.send("POST", &format!("/act/{root}"), &[who, ASK], Some(input.as_bytes()));
             report(&call(owner, &format!("call {child} echo own"))?, 200, true)?;

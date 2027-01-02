@@ -8,10 +8,11 @@
 //! `ObjData` / `persist_object_data` in the parent module).
 
 use crate::auth::Principal;
-use crate::registry::PropertyRule;
+use crate::registry::{PropertyRule, Refused};
 
 /// A host-side refusal of a data-property access (ADR-0020), returned by [`prop_write_check`] and the bound
-/// write checks. A declared property's `acl` or `final` refusal also ends the frame (restactd#2480).
+/// write checks. A declared property's `acl` or `final` refusal also ends the frame (restactd#2480); a size
+/// refusal does not (ADR-0238).
 #[derive(Clone)]
 pub(crate) enum Deny {
     /// A reserved name or the object's own policy refused the write → 403.
@@ -20,9 +21,18 @@ pub(crate) enum Deny {
     PropertyForbidden(String),
     /// A write to an already-set `final` (write-once) property → 409.
     PropertyFinal(String),
+    /// A value over a declared property's `maxBytes` → 413.
+    PropertyTooLarge(String),
     /// A host rule refused the write under its own reserved code (ADR-0094's
     /// connector birth rule, restact#327).
     Refused { code: String, detail: String },
+}
+
+impl Deny {
+    /// [`crate::InvokeError::passed_property_lists`] for the bound write checks.
+    pub(crate) fn passed_property_lists(&self) -> bool {
+        matches!(self, Deny::PropertyFinal(_) | Deny::PropertyTooLarge(_))
+    }
 }
 
 /// `$`- and `@`-prefixed names are RESERVED (concepts.md §13, e.g. `$owner`).
@@ -77,7 +87,7 @@ pub(crate) fn prop_read(
 /// Decide whether a write to property `name` is permitted. On success returns
 /// whether the property is `shared`-scoped (so the caller routes the value to
 /// the right map); on refusal returns the `Deny`. Undeclared properties default
-/// to instance-scoped, mutable, write-allowed.
+/// to instance-scoped, mutable, write-allowed. `value` is `None` for a removal.
 pub(crate) fn prop_write_check(
     rule: Option<&PropertyRule>,
     principal: &Principal,
@@ -85,20 +95,23 @@ pub(crate) fn prop_write_check(
     instance: &crate::store::Attrs,
     shared: &crate::store::Attrs,
     name: &str,
+    value: Option<&serde_json::Value>,
 ) -> Result<bool, Deny> {
     if is_reserved_property(name) {
         return Err(Deny::Forbidden(format!("'{name}' is in a reserved namespace")));
     }
     match rule {
         Some(rule) => {
-            if !rule.admits_write(principal, object_owner, instance) {
-                return Err(Deny::PropertyForbidden(format!("may not write property '{name}'")));
-            }
             let is_shared = rule.is_shared();
             let present = if is_shared { shared.contains_key(name) } else { instance.contains_key(name) };
-            if rule.is_final() && present {
-                return Err(Deny::PropertyFinal(format!("property '{name}' is final (write-once) and already set")));
-            }
+            rule.check_write(principal, object_owner, instance, present, value).map_err(|refused| {
+                let detail = refused.detail(name);
+                match refused {
+                    Refused::List => Deny::PropertyForbidden(detail),
+                    Refused::Final => Deny::PropertyFinal(detail),
+                    Refused::Size(_) => Deny::PropertyTooLarge(detail),
+                }
+            })?;
             Ok(is_shared)
         }
         None => Ok(false),
@@ -117,6 +130,7 @@ mod tests {
             final_,
             ty: None,
             default: None,
+            max_bytes: None,
             inherit: false,
             acl: PropAcl { read: vec![read], write: vec![write] },
         }
@@ -225,26 +239,29 @@ mod tests {
         let anon = Principal::anonymous();
 
         // Undeclared → allowed, instance-scoped.
-        assert!(matches!(prop_write_check(None, &anon, "anonymous", &instance, &shared, "x"), Ok(false)));
+        assert!(matches!(prop_write_check(None, &anon, "anonymous", &instance, &shared, "x", None), Ok(false)));
         // Reserved system field → forbidden.
         assert!(matches!(
-            prop_write_check(None, &anon, "anonymous", &instance, &shared, "$owner"),
+            prop_write_check(None, &anon, "anonymous", &instance, &shared, "$owner", None),
             Err(Deny::Forbidden(_))
         ));
         // Declared shared, public-write → Ok(true) (routes to shared).
         let sp = rule(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Public));
-        assert!(matches!(prop_write_check(sp.as_ref(), &anon, "anonymous", &instance, &shared, "count"), Ok(true)));
+        assert!(matches!(
+            prop_write_check(sp.as_ref(), &anon, "anonymous", &instance, &shared, "count", None),
+            Ok(true)
+        ));
         // write:owner, caller is not the owner → forbidden.
         let op = rule(pdef("k", PropScope::Instance, false, Subject::Public, Subject::Owner));
         assert!(matches!(
-            prop_write_check(op.as_ref(), &anon, "alice", &instance, &shared, "k"),
+            prop_write_check(op.as_ref(), &anon, "alice", &instance, &shared, "k", None),
             Err(Deny::PropertyForbidden(_))
         ));
         // final + already present → property-final.
         let fp = rule(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
         shared.insert("once".to_string(), serde_json::Value::from("set".to_string()));
         assert!(matches!(
-            prop_write_check(fp.as_ref(), &anon, "anonymous", &instance, &shared, "once"),
+            prop_write_check(fp.as_ref(), &anon, "anonymous", &instance, &shared, "once", None),
             Err(Deny::PropertyFinal(_))
         ));
     }

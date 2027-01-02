@@ -1505,16 +1505,17 @@ the catalog; the tasks that read files own the path confinement.
 which token says so depends on the plane. Data plane (`put_object`, `delete_object`): `conditional-requests`.
 Verb plane (`delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`): `verb-conditional-requests`
 (ADR-0108 D8-D12; `rollback_verb` compares against the current head, not the rollback target). `deploy_verb`'s
-plain redeploy (`PUT :code`) has always enforced it, so either token qualifies. `POST /act/modules` (a new
-route, or an options redeploy) refuses `If-Match` (400 under the token, ignored without), so `deploy_verb`
-learns after its discovery fetch whether the route exists and refuses `if_match` on a create or an options
-redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` also takes `if_none_match: "*"`
+plain redeploy (`PUT :code`) takes either token, against the code tag. An options redeploy goes through
+`POST /act/modules`, which honours `If-Match` under `verb-conditional-deployment`, against the deployment tag
+(ADR-0108 D15). `deploy_verb` learns after its discovery fetch which route the call takes, and refuses
+`if_match` on a create, on a route whose token is not advertised, and beside `exec` on an options redeploy (the
+tag does not cover the policy `exec` sets). `deploy_verb` also takes `if_none_match: "*"`
 (create-only, `verb-conditional-requests`): it always goes through `POST /act/modules`, even for a route
 discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. `put_object`
 takes `if_none_match: "*"` too, under `conditional-requests` (the token that covers create-only on the data
 plane), with the same refusal beside `if_match`; `delete_object` does not take it. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
-The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned when the token is advertised; a facet whose read carried no ETag is absent). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
+The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned under `verb-conditional-requests`; a facet whose read carried no ETag is absent) or `etags.deployment`, the `deploymentTag` of `meta` (only under `verb-conditional-deployment`, and only for a verb defined at that route: the host never matches an inherited verb's tag there). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
 (sent as `Idempotency-Key`) is on `call_action`, `put_object` and `delete_object`; the host honours it for an
 object write only when an accessor action (`:update` for a `PUT`, `:delete` for a `DELETE`) serves it and the
 caller is authenticated, and ignores it on a plain write. The verb management tools do not take it. `filter`/`read_mask` are on
@@ -1586,7 +1587,15 @@ it exposed when the restore failed.
 *With the token* ADR-0108 D2/D3 remove the problem rather than manage it: an owner replacement keeps the policy,
 and `exec` replaces `execute` alone. The bridge therefore sends ONE `POST /act/modules` after reading the
 descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and reads, writes and restores no
-policy, so there is no policy window and no restore to fail. The redeploy does replace the source unconditionally, though: `if_match` is refused on it, so a code publish or declaration change landing between the descriptor read and the POST is overwritten (a conditional replacement is a source-only redeploy with `if_match`). Every other declaration is re-declared from the upload
+policy, so there is no policy window and no restore to fail. Under `verb-conditional-deployment` the POST carries
+`If-Match`: the caller's `if_match`, else the `deploymentTag` of the `meta` just read, so a deploy that landed in
+between is never undone. A `412` says the verb changed and that `get_verb` should be read again; the bridge does
+not retry. No tag is sent with `exec`, and without the token or the tag the POST replaces whatever is there.
+Over an inherited verb (`meta` answers with the ancestor's `route`) the deploy is a create: it carries
+`If-None-Match: *` instead of a tag where the host advertises `verb-conditional-requests`, with `exec` too, unless the
+caller gave `if_match`. It answers `created: true`, and a `412` says that somebody else defined the verb in between.
+The new definition takes over no authority: `runs_as=owner`, `invoker`, `calls` and a `verify` gate apply only when this
+deploy names them (saving a `calls` edge vouches for the owner of the verb it reaches, ADR-0197), and a warning in the result lists those of the inherited verb that it did not name. Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
 limits. One `produces` is not carried: exactly `application/json` on a JavaScript or Python verb whose new code is a script too. It is the type
@@ -1606,10 +1615,9 @@ a verb created with options, including `runs_as=owner`, is public between its cr
 policy write; the web UI's deploy path has the same window on such a host. A host advertising the
 token closes it in its upload path (born owner-only, ADR-0108), not in this bridge.
 
-**`if_match` and create-only.** `if_match` only on a plain code redeploy. It is refused on a new route and on
-an options redeploy, both of which go through `POST /act/modules`. That endpoint ignores `If-Match` on a host
-without `verb-conditional-requests` and answers `400` on one with it (ADR-0108 D10), so the bridge
-refuses it either way (D22, `SPEC-GAPS.md` (k)). A create (a route absent from discovery) sends
+**`if_match` and create-only.** `if_match` applies to a redeploy of an existing route: the code tag on a
+source-only one, the deployment tag on an options one (D22). It is refused on a new route, which the bridge
+creates with `If-None-Match: *` (`SPEC-GAPS.md` (k)). A create (a route absent from discovery) sends
 `If-None-Match: *` whenever the host advertises `verb-conditional-requests`, so the discovery check and the
 POST are atomic (a verb another caller made in between is a 412, not a replacement). A `POST /act/modules`
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
@@ -1714,7 +1722,7 @@ bridge-side, so one rule holds on every path-shaped argument.
   its value on the host (`invokerVia: []` clears that list). A non-object policy is `invalid_params`. An `owner` key (any case) is
   refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
-- **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there).
+- **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there). A declaration's `maxBytes` (feature `property-max-bytes`) goes through as given.
 - **`if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb` and `delete_verb` needs
   `verb-conditional-requests`. A host without it ignores `If-Match` on those routes, so there the
   option is refused at call time (D22) and left out of the schema.

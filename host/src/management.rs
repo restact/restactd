@@ -7,14 +7,15 @@
 
 use super::*;
 
-use crate::discovery::verb_meta_json;
+use crate::discovery::{deployment_tag, verb_meta_json};
 use crate::executors::{DeclarationOverlap, PropsWrite, RefusedName};
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::wasm_exec::{CodeTarget, InputRefusal, ParamCause, Retry};
 use crate::write_rules::{
-    canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
-    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, placeholder_call_warnings, WriteRules,
+    canonical_call_entry, check_canonical_route, check_description_len, check_new_code_route, check_presentation_kind,
+    check_produces_len, check_produces_media, hidden_route, non_canonical_object_path, parse_exec, parse_kind,
+    placeholder_call_warnings, WriteRules,
 };
 
 #[derive(Deserialize)]
@@ -684,8 +685,8 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
 /// object must exist (`strict`: refuse), and when it already exists the caller must OWN it AND be allowed to
-/// write it (the object's effective `$policy.write`, never a path-confined
-/// credential), as a data-plane write would decide. This keeps every verb on an
+/// write it (the object's effective `$policy.write` without `creator`, never a path-confined
+/// credential). This keeps every verb on an
 /// object within the authority of an owner who may still write it, so it cannot be
 /// bypassed through a verb-property update.
 ///
@@ -827,15 +828,15 @@ fn object_binding_gate_decide(
         // ADR-0089 D4: rollback is exempt from ancestor
         // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
-        // The owner must also be allowed to write the object, as the data plane would decide it
-        // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
+        // The owner must also be allowed to write the object (effective `$policy.write` without `creator`,
+        // no path-confined credential); a fault is 503, not a denial.
         Some(owner) => {
             let refused = || GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
             };
-            let may_write = || exec.object_write_allowed_checked(&obj, principal);
+            let may_write = || exec.object_verb_write_allowed_checked(&obj, principal);
             match crate::policy::owner_may_bind(&owner, principal, may_write) {
                 Err(_) => binding_gate_unavailable(),
                 Ok(true) => GateDecision::Proceed,
@@ -1237,8 +1238,10 @@ fn parse_if_match(headers: &HeaderMap) -> Result<Option<&str>, ()> {
     }
 }
 
+const BAD_IF_MATCH_DETAIL: &str = "If-Match is not a visible-ASCII entity-tag list";
+
 fn bad_if_match(route: &str) -> Response {
-    problem(StatusCode::BAD_REQUEST, "invalid-input", "If-Match is not a visible-ASCII entity-tag list".into(), route)
+    problem(StatusCode::BAD_REQUEST, "invalid-input", BAD_IF_MATCH_DETAIL.into(), route)
 }
 
 /// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
@@ -1334,29 +1337,35 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
 }
 
 /// Whether `route` resolves to a source-language verb.
-fn is_script_verb(state: &Arc<AppState>, route: &str) -> bool {
-    state.exec.verb_info(route).is_some_and(|i| {
+fn is_script_verb(exec: &dyn crate::executors::Executor, route: &str) -> bool {
+    exec.verb_info(route).is_some_and(|i| {
         !["application/wasm", crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE].contains(&i.source_media_type.as_str())
     })
 }
 
 /// What `GET …/code` returns by default: bytes, hash and media type of the source for a source-language verb, else
 /// of the component. A lost source is `None`: the runner that would run it is not the verb's code.
-fn default_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
-    if is_script_verb(state, route) {
-        return state.exec.try_verb_source(route);
+fn default_code(
+    exec: &dyn crate::executors::Executor,
+    route: &str,
+) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    if is_script_verb(exec, route) {
+        return exec.try_verb_source(route);
     }
-    component_code(state, route)
+    component_code(exec, route)
 }
 
 /// The component `route` runs, the shared runner for a source-language verb.
-fn component_code(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
-    Ok(state.exec.try_verb_code(route)?.map(|(b, sha)| (b, sha, "application/wasm".to_string())))
+fn component_code(
+    exec: &dyn crate::executors::Executor,
+    route: &str,
+) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+    Ok(exec.try_verb_code(route)?.map(|(b, sha)| (b, sha, "application/wasm".to_string())))
 }
 
 /// The code validator `GET …/code` returns by default.
-fn current_code_etag(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<String>> {
-    Ok(default_code(state, route)?.map(|(_, sha, _)| format!("\"{sha}\"")))
+fn current_code_etag(exec: &dyn crate::executors::Executor, route: &str) -> std::io::Result<Option<String>> {
+    Ok(default_code(exec, route)?.map(|(_, sha, _)| format!("\"{sha}\"")))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -1522,7 +1531,7 @@ async fn upload_module_inner(
         return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, "", parameter.as_deref());
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
-    if let Err(r) = check_canonical_route(&p.verb) {
+    if let Err(r) = check_canonical_route(&p.verb).and_then(|()| check_new_code_route(&p.verb)) {
         return r.into_upload_response();
     }
     let rules = WriteRules::from_state(&state);
@@ -1679,26 +1688,28 @@ async fn upload_module_inner(
         }
     }
 
-    // ADR-0108 D10: the only precondition `POST /act/modules` accepts is
-    // `If-None-Match: *` (create-only). Any other `If-None-Match`, or any
-    // `If-Match`, is a 400 -- but decided only AFTER authorization (D11), so a
-    // caller with no authority over an existing verb gets their 403 first.
-    let create_only;
-    let mut bad_precondition: Option<&'static str> = None;
-    // A header that is present but undecodable counts as present (and invalid),
-    // never as absent.
-    match (headers.get(IF_NONE_MATCH), headers.get(IF_MATCH)) {
-        (None, None) => create_only = false,
-        (Some(inm), None) if inm.to_str().is_ok_and(|v| v.trim() == "*") => create_only = true,
-        (Some(_), _) => {
-            create_only = false;
-            bad_precondition = Some("POST /act/modules accepts only 'If-None-Match: *' (create-only)");
+    // ADR-0108 D10/D15: `If-None-Match: *` (create-only) or `If-Match` (the deployment tag). A refusal is answered
+    // only AFTER authorization (D11), so a caller with no authority over an existing verb gets their 403 first. A
+    // header that is present but undecodable counts as present, never as absent.
+    let mut create_only = false;
+    let mut if_match = None;
+    let mut bad_precondition: Option<InputRefusal> = None;
+    let unnamed = |detail: &str| Some(InputRefusal::new(ParamCause::NONE, detail));
+    match (headers.get(IF_NONE_MATCH), parse_if_match(&headers)) {
+        (None, Ok(None)) => {}
+        (None, Err(())) => bad_precondition = unnamed(BAD_IF_MATCH_DETAIL),
+        // `exec` changes the policy, which the tag does not cover.
+        (None, Ok(Some(_))) if p.exec.is_some() => {
+            let detail =
+                "exec does not go with If-Match: the deploymentTag does not cover the policy that exec changes";
+            bad_precondition = Some(InputRefusal::new(ParamCause::Sent(&["exec"]), detail));
         }
-        (None, Some(_)) => {
-            create_only = false;
-            bad_precondition =
-                Some("POST /act/modules does not accept If-Match; use PUT :verb/code for a conditional replacement");
+        (None, Ok(Some(im))) => if_match = Some(im.to_string()),
+        (Some(inm), Ok(None)) if inm.to_str().is_ok_and(|v| v.trim() == "*") => create_only = true,
+        (Some(_), Ok(None)) => {
+            bad_precondition = unnamed("POST /act/modules accepts only 'If-None-Match: *' (create-only)");
         }
+        (Some(_), _) => bad_precondition = unnamed("POST /act/modules takes If-Match or If-None-Match, not both"),
     }
     // ADR-0089: the deployer of record is the authenticated uploader (absent
     // for an anonymous deploy, never fabricated).
@@ -2008,12 +2019,8 @@ async fn upload_module_inner(
         }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
-        if let Some(detail) = bad_precondition {
-            return Err(GateOrDeploy::Gate {
-                status: StatusCode::BAD_REQUEST,
-                code: "invalid-input",
-                detail: detail.to_string(),
-            });
+        if let Some(refusal) = bad_precondition {
+            return Err(GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal });
         }
         if create_only && exec.verb_registration_at(&verb).is_some() {
             return Err(GateOrDeploy::Gate {
@@ -2021,6 +2028,24 @@ async fn upload_module_inner(
                 code: "precondition-failed",
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
+        }
+        // ADR-0108 D15: only the registration at the exact key counts, so `If-Match` never creates. The tag names the
+        // code by its hash, so a deploy can repair lost code under it.
+        if let Some(im) = &if_match {
+            let admitted = match exec.verb_registration_at(&verb).and_then(|_| exec.verb_info(&verb)) {
+                None => false,
+                Some(vi) => if_match_admits(im, deployment_tag(&vi).as_deref()),
+            };
+            if !admitted {
+                return Err(GateOrDeploy::Gate {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    code: "precondition-failed",
+                    detail: format!(
+                        "If-Match does not match a verb defined at '{verb}': read deploymentTag in the 201 of its \
+                         deploy or in GET …/meta"
+                    ),
+                });
+            }
         }
         // The HTTP shape this deployment leaves: verify kept, set or cleared against the stored record.
         let prior = exec.verb_registration_at(&verb);
@@ -2062,7 +2087,11 @@ async fn upload_module_inner(
             warnings.push(HOOK_UNREADABLE_WARNING.to_string());
         }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http, grants: recorded })),
+            Ok(info) => {
+                // Read under the verb's lock, so it is the tag of the record this deploy stored.
+                let deployment_tag = exec.verb_info(&verb).as_ref().and_then(deployment_tag);
+                Ok((info, DeployExtras { warnings, http: effective_http, grants: recorded, deployment_tag }))
+            }
             Err(e) => Err(GateOrDeploy::Deploy(e)),
         }
         };
@@ -2109,6 +2138,7 @@ async fn upload_module_inner(
                 source_len,
                 stated_fuel: p.fuel,
                 effective_fuel,
+                deployment_tag: extras.deployment_tag,
             };
             created_response(state.accessor_dispatch, created, advisory)
         }
@@ -2146,6 +2176,8 @@ struct CreatedVerb<'a> {
     source_len: usize,
     stated_fuel: Option<u64>,
     effective_fuel: u64,
+    /// The tag a later `POST` names in `If-Match` (ADR-0108 D15).
+    deployment_tag: Option<String>,
 }
 
 /// The `warnings` entry for a stored verb that this server refuses to run as a signed-in caller other than its owner,
@@ -2188,6 +2220,7 @@ fn created_response(
         source_len,
         stated_fuel,
         effective_fuel,
+        deployment_tag,
     } = created;
     // `imports` lists what the verb holds: its declared imports less each gated interface this
     // write withheld (ADR-0205). A script declares the runner's superset.
@@ -2237,6 +2270,9 @@ fn created_response(
     });
     if let (Some(h), Some(o)) = (&http, body.as_object_mut()) {
         o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
+    }
+    if let Some(tag) = deployment_tag {
+        body["deploymentTag"] = serde_json::Value::String(tag);
     }
     let mut resp = json_response(StatusCode::CREATED, body);
     // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110 §10.2.2) — its invocation path
@@ -2289,6 +2325,7 @@ struct DeployExtras {
     /// The grants the deployment recorded, after an omitted flag kept the stored one (ADR-0205).
     grants: crate::registry::DeclaredGrants,
     http: Option<crate::http_verb::HttpDecl>,
+    deployment_tag: Option<String>,
 }
 
 /// The HTTP declaration a deployment that states neither `http=true` nor `verify` keeps: a verify-gated verb's (ADR-0161 D4).
@@ -2463,6 +2500,7 @@ pub(crate) fn native_property_refusal(
         || (matches!(prop, "code" | "policy")
             && *method == Method::PUT
             && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (prop == "code" && *method == Method::PUT && hidden_route(route))
         || (kind == NativeWrite::Define && root_scope_gate(state, principal, delegated, route).is_some())
     {
         return None;
@@ -2471,7 +2509,8 @@ pub(crate) fn native_property_refusal(
 }
 
 /// Whether the server would accept a replacement of `route`'s code from this credential, where the code
-/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no.
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no, but
+/// the character rule for new code (ADR-0234) is not asked: it says nothing about who may see the failure.
 /// Reads the store, so it runs on a blocking thread.
 pub(crate) fn may_replace_code(
     state: &AppState,
@@ -2846,7 +2885,7 @@ fn save_override(
     match parse_if_match(headers) {
         Err(()) => return bad_if_match(route),
         Ok(None) => {}
-        Ok(Some(im)) => match current_code_etag(state, route) {
+        Ok(Some(im)) => match current_code_etag(&*state.exec, route) {
             Ok(cur) if if_match_admits(im, cur.as_deref()) => {}
             Ok(_) => return precondition_failed(route),
             Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
@@ -2879,6 +2918,8 @@ fn save_override(
         source_len: body.len(),
         stated_fuel: None,
         effective_fuel: saved.fuel,
+        // Read under the verb's lock, so it is the tag of the definition this write stored.
+        deployment_tag: state.exec.verb_info(route).as_ref().and_then(deployment_tag),
     };
     // `property_op` adds the accessor advisory, once the locks are released.
     let mut resp = created_response(state.accessor_dispatch, created, None);
@@ -3010,6 +3051,7 @@ fn plan_gates(
     let policy_write = prop == "policy";
     if non_canonical_object_path(route)
         || ((put_code || policy_write) && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (put_code && hidden_route(route))
         || (principal.is_anonymous() && state.auth_configured())
         || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
@@ -3082,6 +3124,7 @@ fn replace_hint(
     }
     if non_canonical_object_path(route)
         || (put_code && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (put_code && hidden_route(route))
         || (principal.is_anonymous() && state.auth_configured())
         || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
@@ -3161,6 +3204,12 @@ fn property_op_locked(
     // before any lookup, so no spelling can alias another's registration.
     if let Err(r) = check_canonical_route(route) {
         return r.into_response();
+    }
+    // New code only: a stored verb on such a route keeps its policy, props, rollback and delete (ADR-0234).
+    if matches!((prop, method), ("code", &Method::PUT)) {
+        if let Err(r) = check_new_code_route(route) {
+            return r.into_upload_response();
+        }
     }
     // PUT :code may create a registration at the concrete route; a policy write re-stores one.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
@@ -3293,14 +3342,15 @@ fn property_op_locked(
             // runner). A wasm verb only has the wasm representation.
             let wants_wasm = header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
             // A script verb has two representations and `Accept` picks one, so every answer varies on it.
-            let negotiated = is_script_verb(state, route);
+            let negotiated = is_script_verb(&*state.exec, route);
             let varying = |mut r: Response| {
                 if negotiated {
                     r.headers_mut().append(axum::http::header::VARY, HeaderValue::from_static("Accept"));
                 }
                 r
             };
-            let found = if wants_wasm { component_code(state, route) } else { default_code(state, route) };
+            let found =
+                if wants_wasm { component_code(&*state.exec, route) } else { default_code(&*state.exec, route) };
             let (bytes, sha, ctype) = match found {
                 Ok(Some(found)) => found,
                 Ok(None) => {
@@ -3361,7 +3411,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let cur = match current_code_etag(state, route) {
+                let cur = match current_code_etag(&*state.exec, route) {
                     Ok(cur) => cur,
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 };
@@ -3422,7 +3472,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                match current_code_etag(state, route) {
+                match current_code_etag(&*state.exec, route) {
                     Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
@@ -3516,7 +3566,7 @@ fn property_op_locked(
             }
             match state.exec.verb_info(route) {
                 // One body for every reader allowed to read it (ADR-0206).
-                Some(info) => json_response(StatusCode::OK, verb_meta_json(&info)),
+                Some(info) => json_response(StatusCode::OK, verb_meta_json(&info, deployment_tag(&info))),
                 None => absent("verb not found"),
             }
         }
@@ -3638,7 +3688,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                match current_code_etag(state, route) {
+                match current_code_etag(&*state.exec, route) {
                     Ok(current) if if_match_admits(im, current.as_deref()) => {}
                     Ok(_) => return precondition_failed(route),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
@@ -3919,6 +3969,9 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
+            if policy::is_creator_word(t) {
+                return Err(format!("'{key}' does not take 'creator'; use 'owner'"));
+            }
             match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
@@ -4001,6 +4054,8 @@ const MAX_PROP_TYPE_BYTES: usize = 256;
 const MAX_DECLARED_PROPS: usize = 256;
 /// #1204: a `default`'s size after normalization, measured as `store::value_size` (as toward `MAX_OBJECT_BYTES`).
 const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
+/// The largest `maxBytes` a declaration may name: a whole object's cap (ADR-0238).
+const MAX_PROP_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Parse the body of a `PUT …/props`: a JSON object whose only member is `dataProperties`, the
 /// array of declarations (the Objects draft's wire shape). A bare array is refused, not read.
@@ -4025,21 +4080,29 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
         ));
     }
-    for d in arr.as_array().into_iter().flatten() {
+    // The declarations with each `maxBytes` as the integer serde reads: `200.0` is `200`, and `null` is no number.
+    let mut decls = arr.clone();
+    for d in decls.as_array_mut().into_iter().flatten() {
         // serde also reads a record from an array, by position, which would skip the member checks below.
-        let Some(d) = d.as_object() else {
+        let Some(d) = d.as_object_mut() else {
             return Err("a declaration in dataProperties must be an object, for example {\"name\": \"title\"}".into());
         };
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
-        if let Some(k) = d
-            .keys()
-            .find(|k| !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "inherit" | "acl"))
-        {
+        if let Some(k) = d.keys().find(|k| {
+            !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "maxBytes" | "inherit" | "acl")
+        }) {
             return Err(format!(
-                "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, inherit and acl",
+                "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, maxBytes, inherit and acl",
                 esc(k)
             ));
+        }
+        if let Some(v) = d.get_mut("maxBytes") {
+            let n = v.as_f64().filter(|n| n.fract() == 0.0 && (1.0..=MAX_PROP_MAX_BYTES as f64).contains(n));
+            let Some(n) = n else {
+                return Err(format!("property '{name}': maxBytes must be an integer from 1 to {MAX_PROP_MAX_BYTES}"));
+            };
+            *v = serde_json::Value::from(n as u64);
         }
         if let Some(acl) = d.get("acl") {
             let Some(acl) = acl.as_object() else {
@@ -4053,7 +4116,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             }
         }
     }
-    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(arr.clone()).map_err(|e| {
+    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(decls).map_err(|e| {
         // serde quotes a value of the wrong type whole (escaped).
         let e: String = e.to_string().chars().take(200).collect();
         format!("invalid data properties: {e}")
@@ -4104,6 +4167,9 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                         p.name
                     ));
                 }
+                if policy::is_creator_word(m) {
+                    return Err(format!("property '{}': 'acl.{key}' does not take 'creator'; use 'owner'", p.name));
+                }
                 let known = Subject::try_parse(m);
                 if known.as_ref().is_some_and(Subject::has_blank_name) {
                     return Err(format!(
@@ -4130,6 +4196,9 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             let n = store::value_size(&d);
             if n > MAX_PROP_DEFAULT_BYTES {
                 return Err(format!("property '{}': default exceeds {MAX_PROP_DEFAULT_BYTES} bytes (got {n})", p.name));
+            }
+            if let Some(max) = p.max_bytes.filter(|max| n > max.get() as usize) {
+                return Err(format!("property '{}': default exceeds its maxBytes of {max} (got {n})", p.name));
             }
             p.default = Some(d);
         }

@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "http://localhost:8090";
 
-/// `registries/cors-header-fields.md` at restact/restact 0f32a2454 plus the proposed compute fields (#450).
+/// `registries/cors-header-fields.md` at restact/restact 0f32a2454 plus the compute response field (#450).
 const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -18,7 +18,6 @@ const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("idempotency-key", None),
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
-    ("restact-want-compute", Some("compute-used")),
     ("last-event-id", Some("event-subscriptions")),
     ("mcp-protocol-version", Some("mcp-facet")),
     ("mcp-method", Some("mcp-facet")),
@@ -32,7 +31,7 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("allow", None),
     ("www-authenticate", None),
     ("restact-write-scope", Some("invocation-write-scope")),
-    ("restact-compute-used", Some("compute-used")),
+    ("restact-compute-units", Some("invocation-compute-units")),
     ("restact-read-set", Some("targeted-invalidation")),
     ("restact-read-set-coarse", Some("targeted-invalidation")),
     ("content-disposition", Some("verb-http-handler")),
@@ -43,7 +42,7 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
 const EXTRA_RESPONSE: &[&str] = &["restact-warning", "content-disposition"];
 const TOKENS: &[&str] = &[
     "invocation-write-scope",
-    "compute-used",
+    "invocation-compute-units",
     "event-subscriptions",
     "targeted-invalidation",
     "verb-http-handler",

@@ -16,6 +16,7 @@ grants). In a verb policy a single matcher may be a bare string; an object
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
 | `prop:<name>` | caller's subject equals THIS object's `<name>` property value, or one text element of it when it is a list (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. Use `obj.setSubject(name)` to store the real subject. On a pairwise host, outside the verb owner's own chain this requires `identity:disclose` on a non-delegated credential. The default `caller.subject()` is pairwise. |
 | `inherited` | a folder above lets the caller read it: the anchor's `read` list, else what a folder hands down, else nobody (feature `inherited-matcher`; valid ONLY in the `read` list of an object `$policy`, `400` elsewhere). Does not let anyone use a connector or a secret | as the list it stands for |
+| `creator` | caller is the recorded owner of the object written or deleted, never anonymous; `owner` stays the folder's owner (feature `creator-matcher`; valid ONLY in `write`/`delete` of a `$policy` with `"inherit": true`, `400` elsewhere). Data only: no verb binding, no `$policy` | `sub` vs that object's `$owner` |
 | `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /act/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /act/<obj>:<verb>/policy`)
@@ -60,7 +61,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"read":["public"],"write":["owner","group:builders"]}}' "$BASE/act/rooms/lobby"
 ```
 
-- Dimensions: `read`, `write`, `delete`, `publish` (below), and optionally `list`. Default = owner only for `read`, `write` and
+- Dimensions: `read`, `write`, `delete`, `publish` (below), and optionally `list` and `create`. Default = owner only for `read`, `write` and
   `delete`; an object `anonymous` owns is public-read. On a seeded object under auth, `owner` in `write`/`delete` matches no anonymous caller. A write **replaces the whole rule**, unlike `PUT :verb/policy`,
   which keeps the actions you leave out. Name every list you still want, with
   `owner` in it if the owner should keep the right.
@@ -71,6 +72,11 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 - `"inherit": ["read"]` (feature `object-read-inheritance`): readers of this object also
   read objects below it that have no `$policy`. The nearest object above with a
   `$policy` decides. `"inherit": true` needs `RESTACT_POLICY_INHERITANCE`, else `400`.
+- `create` (feature `object-create-policy`) = who creates below, only beside `"inherit": true`
+  (`400` otherwise). Without it `write` decides; with it `create` decides creation alone and is exact,
+  the folder's owner included. No `inherited`, `readers:` or `creator`. It gives no right over an
+  existing object. Members post and edit their own:
+  `{"inherit":true,"read":["role:member"],"create":["role:member"],"write":["owner","role:moderator","creator"],"delete":["owner","role:moderator","creator"]}`.
 - Set only by the object's owner (the anchor's owner when governed; a nested anchor's policy is managed by the anchor above it), who needs no `write` grant; read back, by the same principal only, with
   `GET /act/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - On an object somebody else owns (below an anchor), name all three lists: one left

@@ -718,6 +718,7 @@ pub(crate) fn birth_policy_json() -> String {
         inherit: crate::store::Inherit::Off,
         publish: None,
         list: None,
+        create: None,
     };
     serde_json::to_string(&rec).unwrap_or_default()
 }
