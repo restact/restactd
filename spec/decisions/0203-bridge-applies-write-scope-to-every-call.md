@@ -17,10 +17,10 @@ summary: >-
 
 ADR-0190 scopes a call to `none` only for another principal's stateful action, and an operator who must run
 `RESTACT_MCP_FOREIGN_ACTIONS=allow` gets no scope at all. That leaves a relay open. An application keeps its
-harness-only writers as `runs_as=owner` verbs whose execute list admits an agent and which check that their invoker is
-the agent. Another principal, owning any object on the host, deploys a relay verb with a `*:<verb>` call edge to such a
-writer and an execute list admitting the agent. The model, acting as the agent through an `allow` bridge, invokes the
-relay; composition passes the agent through as invoker and the writer runs. The host already refuses that composed
+harness-only writers as `runs_as=owner` verbs whose execute list admits an agent. Another principal, owning any object
+on the host, deploys a relay verb with a `*:<verb>` call edge to such a writer and an execute list admitting the agent.
+The model, acting as the agent through an `allow` bridge, invokes the relay, and the writer runs unless it asks
+`invoker()` ([ADR-0241](0241-whose-code-may-speak-for-the-person-who-started-a-call.md)). Whatever else the relay does as the agent runs too. The host already refuses that composed
 entry when the request carries a write scope (ADR-0187 R2: a scoped tree may not enter another owner's `runs_as=owner`
 frame, at any depth). An `allow` bridge sends none. The host cannot supply the field, since it cannot tell that the
 caller means to bound the call. The bridge holds the credential and sits in front of the model, so the operator can

@@ -4,7 +4,7 @@ amends: [60]
 summary: >-
   identity.invoker() returns the subject on whose behalf an invocation tree runs (the frame originator),
   only to a verb its owner deployed with ?invoker=1 (descriptor-visible, per-frame). Without the grant, or
-  below a runs_as=owner verb whose owner the reading verb's invokerVia does not list, the read ends the verb
+  below another owner's verb that the verb it calls does not list in invokerVia, the read ends the verb
   with 403. Never derived from input; feature identity-invoker.
 ---
 # ADR-0084 — `identity.invoker()`: the host-asserted frame originator, under a deploy-time grant (feature `identity-invoker`)
@@ -86,20 +86,22 @@ time; descriptor-visible; refused where not granted).
    field it is **safe to use as an authorization or accounting input** — the one caller-derived
    value that is not attacker-controlled. Verb input remains attacker-controlled.
 6. **Read only where every step of the call chain can be relied on.** A composed verb's execute policy is
-   checked against the principal the calling frame runs as. Below another owner's `runs_as=owner`
-   verb that is this other owner, whose code chose the call, and not the originator. A frame may
-   therefore read the originator only when, at every call on the way from the root down to it, the
-   calling frame runs as one of these, compared by subject:
+   checked against the principal the calling frame runs as, which does not say whose code chose the
+   call. A frame may therefore read the originator only when, at every call on the way from the root
+   down to it, both the principal the calling frame runs as and the owner of the calling verb are one
+   of these, compared by subject:
    - the principal the tree started as;
    - the owner of the verb it calls. The anonymous owner does not count, since it is nobody's
      account;
    - an account that the policy of the verb it calls lists in `invokerVia` (rule 7).
 
-   The root frame may always read it. One owner's verbs, and code that runs as the caller, pass it
-   on, and a later step cannot repair one that was not allowed. In every other frame the read ends
+   An owner counts only for code it saved, and a native verb is judged by its principal alone
+   ([ADR-0241](0241-whose-code-may-speak-for-the-person-who-started-a-call.md)). The root frame may
+   always read it. One owner's verbs pass it on, and a later step cannot repair one that was not
+   allowed. In every other frame the read ends
    the verb with `403` `forbidden`. Verb code cannot catch this: a caught error would become an answer, such
-   as "not on the list". The detail is a fixed sentence that says what to set and names no
-   principal and no route. A composing verb gets an `invocation-error` with the code `forbidden`,
+   as "not on the list". The detail is one of two fixed sentences that say what to set
+   or to save and name no principal and no route. A composing verb gets an `invocation-error` with the code `forbidden`,
    and the status stays `403` when it passes that on. A verb that does not ask is not affected.
    `NativeCtx::invoker()` and `real_invoker()` follow the same rule and return the refusal; the
    invocation then fails with `forbidden` even if the handler ignores it.
@@ -154,7 +156,7 @@ The js-runner and the py-runner expose `caller.invoker()`.
 - **Immediate-caller semantics.** Lost per rule 1.
 - **`none` outside switched frames.** Lost: forces every granted consumer to branch on frame kind;
   "am I switched" stays derivable under the total semantics.
-- **The originator in every frame of a granted verb.** Lost: another owner's `runs_as=owner` verb
+- **The originator in every frame of a granted verb.** Lost: another owner's verb
   could call a granted verb in the name of its own caller, and the reading verb could not tell.
 - **The calling owner in place of the originator, below that owner's switch.** Lost: an application
   that asks a person's hook "may this visitor come in?" would be named in the visitor's place, so a
@@ -169,9 +171,9 @@ The js-runner and the py-runner expose `caller.invoker()`.
 - **A deploy parameter beside `invoker=1`.** Lost: each redeploy that forgot it would drop it, and
   showing it would put account names in the descriptor.
 - **Trusting each account that `execute` names.** Lost: `execute` also names people who call
-  directly, and each one's `runs_as=owner` verb could then use anybody's name.
-- **Listing verbs instead of accounts.** Lost: it needs rules for patterns and shadowing. Only the
-  owner of a `runs_as=owner` verb can change its code, so the account is what is trusted.
+  directly, and each one's verbs could then use anybody's name.
+- **Listing verbs instead of accounts.** Lost: it needs rules for patterns and shadowing. A verb
+  counts only with code its owner saved, so the account is what is trusted.
 - **A second function that names the account whose code made the call.** Not a substitute: a verb
   that calls only `invoker()` would keep the gap. It can be added later.
 - **An in-band trigger field in hook-style payloads.** Works only for host-constructed payloads;
@@ -192,16 +194,15 @@ The js-runner and the py-runner expose `caller.invoker()`.
 - **A hook that an application asks about a visitor has to list the application's account.** Its owner
   sets this once. Without the entry every read of `invoker()` in the hook fails, so the mistake is
   seen and lets nobody in.
-- **A shared helper that calls `invoker()` cannot be used from a stranger's `runs_as=owner` verb**
-  unless its owner lists that stranger. The way round is an outer verb that runs as the caller, calls
-  the helper and leaves only the privileged part to a `runs_as=owner` verb.
-- **Listing an account trusts every `runs_as=owner` verb it has or will have.** A call that reaches such
-  a verb through an account it did not allow is refused all the same (rule 6).
+- **A shared helper that calls `invoker()` cannot be used from another owner's verb**
+  unless its owner lists that account. A helper that has no use for the name does not ask.
+- **Listing an account trusts every verb it has or will have,** whoever the verb runs as. A call that
+  reaches such a verb through an account it did not allow is refused all the same (rule 6).
 - **A verb should ask before it writes.** What it wrote before a refusal is treated as after any other
   failure.
 - **What stays with the originator in every frame:** billing, quotas, llm budget keys, the audit
   line, the write scope and site checks. They do not depend on whether a verb may read it.
-- **What a hostile owner gains:** nothing. Names are only withheld. Its `runs_as=owner` verb can make its
+- **What a hostile owner gains:** nothing. Names are only withheld. Its verb can make its
   own call fail, and learns from that that the called verb does not list its account.
 - **Reach.** HTTP and `/mcp` get the rule from the host. The policy tool of `restact mcp` sends and shows
   `invokerVia`.
