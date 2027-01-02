@@ -13,6 +13,7 @@ Python runners expose it. This gate checks, in both directions:
   5. the .pyi files parse;
   6. the table marks exactly the positions wit/ types as property-value (value_params, value_return,
      value_fields), and each is typed with the tier's value alias (value_types), never a plain string;
+     a return may also be a record of the same file whose fields are such values or the list tooLarge;
      neither stub still says property values are strings;
   7. the web-platform globals (sdk/bindings.json "web") are declared by sdk/js/restact-web.d.ts and
      by nothing else, every one is in the runner's PINNED_GLOBALS, and the list is exactly what
@@ -614,6 +615,51 @@ def py_alias_problem(tree, alias):
     return f"does not declare the {alias} type (sdk/bindings.json value_types)"
 
 
+def js_record(text, name):
+    """{field: type} of an interface declared once, with plain fields and no base, else None."""
+    t = strip_c_comments(text)
+    m = re.search(r"\binterface\s+%s\s*\{" % re.escape(name), t)
+    if not m or len(re.findall(r"\b(?:interface|class|type|enum)\s+%s\b" % re.escape(name), t)) != 1:
+        return None
+    body, fields, i = t[m.end():match_brace(t, m.end() - 1)], {}, 0
+    while body[i:].strip(" \n\t;,"):
+        f = re.compile(r"[\s;,]*(?:readonly\s+)?(\w+)\s*\??\s*:\s*").match(body, i)
+        ty = read_type(body, f.end()) if f else ""
+        if not ty or f.group(1) in fields:
+            return None
+        fields[f.group(1)] = ty
+        i = body.index(ty, f.end()) + len(ty)
+    return fields
+
+
+def py_record(tree, name):
+    """{field: type} of a class declared once, with plain fields and no base, else None."""
+    found = [s for s in ast.walk(tree) if isinstance(s, ast.ClassDef) and s.name == name]
+    if len(found) != 1 or found[0].bases:
+        return None
+    fields = [x for x in found[0].body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+    if not all(isinstance(x, ast.AnnAssign) and isinstance(x.target, ast.Name) for x in fields):
+        return None
+    types = {x.target.id: ann_text(x.annotation) for x in fields}
+    return types if len(types) == len(fields) else None
+
+
+NAME_LISTS = {"tooLarge": "string[]", "too_large": "list[str]"}  # fields that hold names, not values
+
+
+def return_type_problem(text, alias, strip_key, record):
+    """value_type_problem, or for a record of the same file: each field but a NAME_LISTS one is a value, one at least."""
+    fields = record(text)
+    values = {f: ty for f, ty in (fields or {}).items() if NAME_LISTS.get(f) != ty}
+    if not values:
+        return value_type_problem(text, alias, strip_key)
+    for f, ty in sorted(values.items()):
+        why = value_type_problem(ty, alias, strip_key)
+        if why:
+            return f"is typed `{text}`, whose field `{f}` {why}"
+    return None
+
+
 def check_value_types(funcs, fields, vtypes, dts, pyi_tree, pyi_text, fail):
     """Every position the table marks as a property value is typed with the tier's value alias."""
     for side, label, strip_key in (("js", "restact.d.ts", js_strip_key), ("py", "restact.pyi", py_strip_key)):
@@ -639,7 +685,8 @@ def check_value_types(funcs, fields, vtypes, dts, pyi_tree, pyi_text, fail):
                     if why:
                         fail(f"{label}: {name} parameter `{p}` {why}")
                 if row.get("value_return"):
-                    why = value_type_problem(ret, alias, strip_key)
+                    record = (lambda n: js_record(dts, n)) if side == "js" else (lambda n: py_record(pyi_tree, n))
+                    why = return_type_problem(ret, alias, strip_key, record)
                     if why:
                         fail(f"{label}: {name} return {why}")
         for fld in fields:

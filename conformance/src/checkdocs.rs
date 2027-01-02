@@ -160,6 +160,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/UPDATE-NONREADER" Objects "Object Data Access";
     "AUTHZ/UPDATE-COMPARE-ACL" Objects "Object Data Access";
+    "AUTHZ/OBJGETMANY-HIDDEN" Objects "Object Data Access";
+    "AUTHZ/OBJGETMANY-HIDDEN-PY" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
     "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
@@ -680,6 +682,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
     "OPT/OBJGETMANY-01" Objects "Object Data Access";
+    "OPT/OBJGETMANY-02" Objects "Object Data Access";
+    "OPT/OBJGETMANY-02-PY" Objects "Object Data Access";
     "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";

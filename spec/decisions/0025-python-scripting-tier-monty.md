@@ -190,7 +190,7 @@ depth cap.
   argument (most take strings; `llm.complete` takes one dict, and `query` also takes a bool, ints and
   a dict), an extra positional, an unknown keyword or an argument given both ways is `invalid-input`.
   A required argument may not be `None`; the optional arguments of `query` and `set_at_if` read
-  `None` as left out. `compose` and `publish` read theirs the same way, except that the trailing
+  `None` as left out, except `max_bytes` (ADR-0240). `compose` and `publish` read theirs the same way, except that the trailing
   `input` and `data` may be left out (they read as empty); a given one must be a string.
 - `eval()` and `exec()` are available and documented. They run inside the same VM, under the same
   limits and name resolution, so they add no reach beyond the script itself; the docs warn against

@@ -182,14 +182,14 @@ if TYPE_CHECKING:
     from restact import obj, caller, log, api_root, compose, compose_limited, publish, publish_ephemeral, llm  # pyright: ignore[reportMissingModuleSource]
 ```
 
-The Python runner provides `obj.path()`, `obj.get_many_at(path, names)`, `obj.set_at_if(path, name, value, expected=None)`,
+The Python runner provides `obj.path()`, `obj.get_many_at(path, names, *, max_bytes=...)`, `obj.set_at_if(path, name, value, expected=None)`,
 `obj.update_at(path, name, value)`, `obj.update_at_if(path, name, value, expected=None, compare=None)`,
 `obj.remove_at_if(path, name, expected=None, compare=None)`,
-`obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
+`obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None, *, max_bytes=...)`,
 `obj.query_select(prefix, properties, order_by=None, ...)`,
 `compose_limited(verb, input="", fuel=None, wall_ms=None)`,
 `caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` takes
-its arguments by keyword as well as by position (`llm.complete`'s keyword is `req`, which the stub
+its arguments by keyword as well as by position, `max_bytes` by keyword only (`llm.complete`'s keyword is `req`, which the stub
 leaves undeclared).
 
 Property values are typed: a string, number, boolean, array or object (`RestactValue` in the JavaScript

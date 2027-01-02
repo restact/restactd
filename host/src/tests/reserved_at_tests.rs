@@ -421,9 +421,11 @@ async fn verb_get_get_at_and_query_hide_an_at_attribute() {
             r#"function invoke(i){{
                 var q = obj.query({{prefix: "{root}/"}});
                 var qo = obj.query({{prefix: "{root}/", orderBy: "@x"}});
-                var qp = obj.query({{prefix: "{root}/", where: {{"@x": "{secret}"}}}});
+                var qp = obj.query({{prefix: "{root}/", predicate: {{key: "@x", value: "{secret}"}}}});
+                var qk = obj.query({{prefix: "{root}/", predicate: {{key: "a", value: "1"}}}});
+                var match = "hidden=" + qp.objects.length + " shown=" + qk.objects.map(o => o.path).join() + ";";
                 return JSON.stringify({{ g: obj.get("@x"), ga: obj.getAt("{path}", "@x"), gok: obj.getAt("{path}", "a"),
-                                        q: q, qo: qo, qp: qp }});
+                                        q: q, qo: qo, qp: qp, match: match }});
             }}"#,
             root = fx.root,
             path = path,
@@ -436,6 +438,13 @@ async fn verb_get_get_at_and_query_hide_an_at_attribute() {
         assert!(
             r.body.contains(r#"\"gok\":\"1\""#) || r.body.contains(r#""gok":"1""#),
             "[{}] the probe did not run as expected: {}",
+            be.name,
+            r.body
+        );
+        // The same filter on the ordinary member finds the object, so no match on `@x` means hidden.
+        assert!(
+            r.body.contains(&format!("hidden=0 shown={path};")),
+            "[{}] a filter on an @ attribute matched, or the control did not: {}",
             be.name,
             r.body
         );

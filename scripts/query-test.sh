@@ -74,6 +74,7 @@ if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}${RESTACT_QUERY_T
 fi
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init query; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
 # plane's `object_list::MAX_PAGE_SIZE`) — the cap this suite proves is enforced.
 CAP=1000
@@ -100,7 +101,7 @@ start_host() {
     DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-query.XXXXXX")"
   fi
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -176,7 +177,8 @@ select_leg() { # select_leg <mode>
   code "[$m] seed own/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":"text","constructor":"c"}' "$B/act/own/1"
   code "[$m] seed own/2" 201 -X PUT -H 'Content-Type: application/json' --data '{"__proto__":{"x":1},"constructor":"c"}' "$B/act/own/2"
   for row in q:selbase q:sel; do
-    got="$(q "$row" '{"prefix":"own/","properties":["__proto__","constructor"],"limit":50}' | jq -cS '[.objects[].properties]' 2>/dev/null)"
+    names=''; [ "$row" = q:sel ] && names='"properties":["__proto__","constructor"],'
+    got="$(q "$row" "{\"prefix\":\"own/\",$names\"limit\":50}" | jq -cS '[.objects[].properties]' 2>/dev/null)"
     [ "$got" = '[{"__proto__":"text","constructor":"c"},{"__proto__":{"x":1},"constructor":"c"}]' ] && ok "[$m] $row: a row holds every stored property" || bad "[$m] $row: a row holds every stored property - got '$got'"
   done
 
@@ -751,6 +753,113 @@ scan_bound_leg() {
   [ "$c" = 200 ] && ok "[$p] a narrower prefix of the same column is 200" || bad "[$p] a narrower prefix wanted 200, got HTTP $c: '$out'"
 }
 
+# ---- A value over maxBytes is left out and named (ADR-0240) ----------------------------------------------------
+# Every page of querySelect: each row's title, "-" when it carries none, and what each row names as too large.
+BIG_WALK_JS='function invoke(i){ var a=JSON.parse(i), cur=null, rows=[], big=[], pages=0;
+  do { var o={prefix:a.prefix, properties:["title"], limit:50, cursor:cur}; if(a.max) o.maxBytes=a.max;
+    var p=obj.querySelect(o);
+    p.objects.forEach(function(r){ var id=r.path.slice(a.prefix.length), t=r.properties.title;
+      rows.push(id+"="+(t===undefined?"-":t)); if(a.max&&r.tooLarge.length) big.push(id+":"+r.tooLarge.join("+")); });
+    cur=p.cursor; } while (cur && ++pages<20);
+  return rows.join(",")+" tooLarge="+big.join(","); }'
+BIG_WALK_PY='import json
+def invoke(i):
+    a = json.loads(i)
+    cur = None
+    rows = []
+    big = []
+    for page in range(20):
+        if a.get("max"):
+            p = obj.query_select(a["prefix"], ["title"], limit=50, cursor=cur, max_bytes=a["max"])
+        else:
+            p = obj.query_select(a["prefix"], ["title"], limit=50, cursor=cur)
+        for r in p.objects:
+            name = r.path[len(a["prefix"]):]
+            rows.append(name + "=" + str(r.properties.get("title", "-")))
+            if a.get("max") and r.too_large:
+                big.append(name + ":" + "+".join(r.too_large))
+        cur = p.cursor
+        if cur is None:
+            break
+    return ",".join(rows) + " tooLarge=" + ",".join(big)'
+
+# A row as the bound verb reads it: by getManyAt, or as the first row of querySelect ordered by `rank`.
+HID_JS='function invoke(i){ var a=JSON.parse(i), me=obj.path();
+  if (a.how==="many") { var names=["open","secret","rank"];
+    if (!a.max) return JSON.stringify({p:obj.getManyAt(me,names)});
+    var m=obj.getManyAt(me,names,{maxBytes:a.max}); return JSON.stringify({p:m.properties, t:m.tooLarge}); }
+  var q={prefix:a.prefix, properties:["open","secret"], orderBy:"rank"}; if (a.max) q.maxBytes=a.max;
+  var r=obj.querySelect(q).objects[0];
+  return JSON.stringify({path:r.path, p:r.properties, o:r.orderValue===undefined?null:r.orderValue, t:r.tooLarge}); }'
+HID_PY='import json
+def invoke(i):
+    a = json.loads(i)
+    me = obj.path()
+    if a["how"] == "many":
+        names = ["open", "secret", "rank"]
+        if not a.get("max"):
+            return json.dumps({"p": obj.get_many_at(me, names)})
+        m = obj.get_many_at(me, names, max_bytes=a["max"])
+        return json.dumps({"p": m.properties, "t": m.too_large})
+    if a.get("max"):
+        r = obj.query_select(a["prefix"], ["open", "secret"], order_by="rank", max_bytes=a["max"]).objects[0]
+        return json.dumps({"path": r.path, "p": r.properties, "o": r.order_value, "t": r.too_large})
+    r = obj.query_select(a["prefix"], ["open", "secret"], order_by="rank").objects[0]
+    return json.dumps({"path": r.path, "p": r.properties, "o": r.order_value})'
+
+# over_budget DESC VERB INPUT: 429 cpu-budget, so the value is one the runner cannot parse.
+over_budget() {
+  local d="$1" out c; out="$(q "$2" "$3" -w '\n%{http_code}')"; c="${out##*$'\n'}"
+  if [ "$c" = 429 ] && [[ "$out" == *cpu-budget* ]]; then ok "$d (429 cpu-budget)"; else bad "$d: wanted 429 cpu-budget, got $c ${out:0:200}"; fi
+}
+big_rows_lang() { # big_rows_lang <mode> <js|py>
+  local m="$1" l="$2" t=text/javascript src="$BIG_WALK_JS" i pre="big$2/" v="big$2:walk" want="1=t1,2=t2,3=t3,4=t4,5=t5,6=t6,7=t7 tooLarge="
+  [ "$l" = py ] && { t=text/x-python; src="$BIG_WALK_PY"; }
+  code "[$m] deploy $v" 201 -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$v&kind=function&lang=$t&$WALL"
+  for i in 1 2 3 4 5 6 7; do
+    code "[$m] $l: seed $pre$i" 201 -X PUT -H 'Content-Type: application/json' --data "{\"title\":\"t$i\"}" "$B/act/$pre$i"
+  done
+  g="$(q "$v" "{\"prefix\":\"$pre\"}")"
+  if [ "$g" = "$want" ]; then ok "[$m] $l control: without the option every row is read"; else bad "[$m] $l control: wanted '$want', got '${g:0:300}'"; fi
+  code "[$m] $l: a 1 MB list becomes the title of row 4" 204 -X PUT -H 'Content-Type: application/json' --data-binary "@$RUN_DIR/big-title.json" "$B/act/${pre}4"
+  over_budget "[$m] $l control: without the option the large row ends the call" "$v" "{\"prefix\":\"$pre\"}"
+  g="$(q "$v" "{\"prefix\":\"$pre\",\"max\":4096}")"
+  want="1=t1,2=t2,3=t3,4=-,5=t5,6=t6,7=t7 tooLarge=4:title"
+  if [ "$g" = "$want" ]; then ok "[$m] $l: maxBytes lists all seven rows and names the large value"; else bad "[$m] $l: wanted '$want', got '${g:0:300}'"; fi
+}
+big_rows_leg() { # big_rows_leg <mode>
+  local g
+  say "[$1] querySelect with maxBytes goes past a value that is too large (ADR-0240)"
+  python3 -c 'import json,sys; json.dump({"title": [123456789] * 100000}, open(sys.argv[1], "w"), separators=(",", ":"))' "$RUN_DIR/big-title.json"
+  big_rows_lang "$1" js
+  if [ -f "$PY_RUNNER" ]; then big_rows_lang "$1" py; else bad "[$1] the Python runner is not built (scripts/build-py-runner.sh)"; fi
+}
+
+# hid_ask VERB-ROUTE INPUT [curl auth args]: the answer with sorted members.
+hid_ask() { local r="$1" input="$2"; shift 2; local g; g="$(q "$r" "$input" "$@")"; printf '%s' "$g" | jq -cS . 2>/dev/null || printf '%s' "$g"; }
+hid_is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: wanted '$2', got '${3:0:300}'"; fi; }
+# A large value the caller may not read is in neither list; the owner sees the name. Needs A and BOB.
+hidden_large_lang() { # hidden_large_lang <mode> <js|py>
+  local m="$1" l="$2" t=text/javascript src="$HID_JS" o="hl$2" r base many row large
+  [ "$l" = py ] && { t=text/x-python; src="$HID_PY"; }
+  r="$o/1:read"; large="$(printf 'z%.0s' $(seq 1 8000))"
+  code "[$m] $l: alice deploys $o/{id}:read" 201 "${A[@]}" -X POST -H "Content-Type: $t" --data-binary "$src" "$B/act/modules?verb=$o/%7Bid%7D:read&exec=public&kind=function&lang=$t&$WALL"
+  code "[$m] $l: declare the properties only alice reads" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"secret","acl":{"read":["sub:alice"],"write":["sub:alice"]}},{"name":"rank","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]}' "$B/act/$o/%7Bid%7D:read/props"
+  code "[$m] $l: alice seeds $o/1" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data "{\"open\":\"o\",\"secret\":\"s$large\",\"rank\":\"r$large\",\"\$policy\":{\"read\":[\"owner\",\"sub:bob\"],\"list\":[\"owner\",\"sub:bob\"],\"write\":[\"owner\"]}}" "$B/act/$o/1"
+  many='{"how":"many","max":4096}'; row="{\"how\":\"row\",\"prefix\":\"$o/\",\"max\":4096}"
+  hid_is "[$m] $l owner: getManyAt names both large values" '{"p":{"open":"o"},"t":["rank","secret"]}' "$(hid_ask "$r" "$many" "${A[@]}")"
+  hid_is "[$m] $l owner: a row names the large property and the large order property" "{\"o\":null,\"p\":{\"open\":\"o\"},\"path\":\"$o/1\",\"t\":[\"rank\",\"secret\"]}" "$(hid_ask "$r" "$row" "${A[@]}")"
+  hid_is "[$m] $l caller: getManyAt names neither hidden value" '{"p":{"open":"o"},"t":[]}' "$(hid_ask "$r" "$many" "${BOB[@]}")"
+  base="$(hid_ask "$r" "{\"how\":\"row\",\"prefix\":\"$o/\"}" "${BOB[@]}")"
+  case "$base" in *zzzz*) bad "[$m] $l control: the caller's row without the option holds a hidden value";; *"$o/1"*) ok "[$m] $l control: the caller gets the row without the option";; *) bad "[$m] $l control: the caller must get the row, got '${base:0:300}'";; esac
+  hid_is "[$m] $l caller: the row is the one without the option, and names nothing" "$(printf '%s' "$base" | jq -cS '. + {t: []}' 2>/dev/null)" "$(hid_ask "$r" "$row" "${BOB[@]}")"
+}
+hidden_large_leg() { # hidden_large_leg <mode>
+  say "[$1] a hidden value is not named in tooLarge (ADR-0240)"
+  hidden_large_lang "$1" js
+  if [ -f "$PY_RUNNER" ]; then hidden_large_lang "$1" py; else bad "[$1] the Python runner is not built (scripts/build-py-runner.sh)"; fi
+}
+
 # Everything above only defines; the legs start here, after the one the pg-only switch runs alone.
 if [ -n "${RESTACT_QUERY_TEST_ONLY_PG:-}" ]; then pg_legs; finish; exit 0; fi
 
@@ -765,6 +874,7 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 matrix "inproc"
 typed_query_matrix "inproc"
 select_leg "inproc"
+big_rows_leg "inproc"
 # obj.query shows an object to a caller who may both read it and list it (ADR-0228). Runs as alice and bob.
 list_leg() { # list_leg <mode>
   local m="$1" AL=(-H "Authorization: Bearer $(mint alice)") BO=(-H "Authorization: Bearer $(mint bob)") J=(-H 'Content-Type: application/json')
@@ -850,6 +960,7 @@ if command -v openssl >/dev/null 2>&1; then
   order_scope_leg "inproc"
   row_dependent_leg "inproc"
   list_leg "inproc"
+  hidden_large_leg "inproc"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
@@ -857,6 +968,7 @@ start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
 select_leg "isolation"
+big_rows_leg "isolation"
 query_names_leg "isolation"
 wide_rows_leg "isolation"
 verb_page_leg "isolation"
@@ -885,6 +997,7 @@ if command -v openssl >/dev/null 2>&1; then
   order_scope_leg "isolation"
   row_dependent_leg "isolation"
   list_leg "isolation"
+  hidden_large_leg "isolation"
 
   # Last, because seeding the rows costs the most: seeded once under atomic-invocation, then checked by a
   # default-consistency host and by an isolating host over the same data directory.

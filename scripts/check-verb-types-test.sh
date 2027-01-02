@@ -533,6 +533,72 @@ mkfix val-js-wrap-ok; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactV
     | null;"
 ok "a value return wrapped before its null arm"
 
+# a return may be a record of the same file: its values have the alias, its lists of names are strings
+js_rec() { # case, the fields of the record
+  mkfix "$1"; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Many { $2 }
+interface ObjectApi {"
+  edit "$t/sdk/js/restact.d.ts" "  get(name: string): RestactValue | null;" "  get(name: string): RestactValue | null;
+  get(name: string, options: { maxBytes: number }): Many;"
+}
+js_rec val-js-rec "properties: { [name: string]: RestactValue | undefined }; tooLarge: string[];"
+ok "a record of values and a list of names in the d.ts"
+js_rec val-js-rec-map "properties: { [name: string]: string }; tooLarge: string[];"
+bad "a record with a string-valued map in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, whose field \`properties\` is typed"
+js_rec val-js-rec-plain "properties: { [name: string]: RestactValue }; first: string;"
+bad "a record with a plain string field in the d.ts" "whose field \`first\` is typed \`string\`"
+js_rec val-js-rec-none "tooLarge: string[];"
+bad "a record without a value in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-method "properties: { [name: string]: RestactValue }; first(): string;"
+bad "a record with a method in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-quoted 'properties: { [name: string]: RestactValue }; "first": string;'
+bad "a record with a quoted field in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-index "properties: { [name: string]: RestactValue }; [name: string]: string;"
+bad "a record with an index signature in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-getter "properties: { [name: string]: RestactValue }; get first(): string;"
+bad "a record with a getter in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-list "properties: { [name: string]: RestactValue }; values: string[];"
+bad "a record with another list of strings in the d.ts" "whose field \`values\` is typed \`string[]\`"
+js_rec val-js-rec-field-twice "first: string; first: RestactValue;"
+bad "a record with a field declared twice in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+js_rec val-js-rec-twice "properties: { [name: string]: RestactValue }; } interface Many { first: string;"
+bad "a record declared twice in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+mkfix val-js-rec-and; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "type Many = { properties: RestactValue } & { first: string };
+interface ObjectApi {"
+edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): Many;"
+bad "a record that is an intersection in the d.ts" "restact.d.ts: obj.get return is typed \`Many\`, not the RestactValue type"
+py_rec() { # case, the body of the class
+  mkfix "$1"; edit "$t/sdk/python/restact.pyi" "class _Obj:" "class Many:
+$2
+class _Obj:"
+  edit "$t/sdk/python/restact.pyi" "    def set(self" "    def get(self, name: str, *, max_bytes: int) -> Many: ...
+    def set(self"
+}
+py_rec val-py-rec '    """Values."""
+    properties: dict[str, PropertyValue]
+    too_large: list[str]'
+ok "a record of values and a list of names in the pyi"
+py_rec val-py-rec-map "    properties: dict[str, str]
+    too_large: list[str]"
+bad "a record with a str-valued dict in the pyi" "restact.pyi: obj.get return is typed \`Many\`, whose field \`properties\` is typed"
+py_rec val-py-rec-plain "    properties: dict[str, PropertyValue]
+    first: str"
+bad "a record with a plain str field in the pyi" "whose field \`first\` is typed \`str\`"
+py_rec val-py-rec-list "    properties: dict[str, PropertyValue]
+    values: list[str]"
+bad "a record with another list of str in the pyi" "whose field \`values\` is typed \`list[str]\`"
+py_rec val-py-rec-field-twice "    first: str
+    first: PropertyValue"
+bad "a record with a field declared twice in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
+py_rec val-py-rec-twice "    properties: dict[str, PropertyValue]
+class Many:
+    first: str"
+bad "a record declared twice in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
+py_rec val-py-rec-none "    too_large: list[str]"
+bad "a record without a value in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
+py_rec val-py-rec-method "    properties: dict[str, PropertyValue]
+    def first(self) -> str: ..."
+bad "a record with a method in the pyi" "restact.pyi: obj.get return is typed \`Many\`, not the PropertyValue type"
+
 # cannot run (exit 2)
 cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }
 mkfix no-install; edit "$t/examples/js-runner/src/lib.rs" "fn install_globals" "fn install_other"

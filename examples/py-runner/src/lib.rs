@@ -37,12 +37,15 @@
 //!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
 //!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
-//!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
+//!     limit=None, cursor=None, *, max_bytes=...)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
 //!     back as `cursor=`);
 //!     `obj.query_select(prefix, properties, order_by=None, ...)` → the same page with only the
 //!     named properties of each row;
-//!     `obj.get_many_at(path, names)` → a dict of the properties `get_at` would give a value for.
+//!     `obj.get_many_at(path, names, *, max_bytes=...)` → a dict of the properties `get_at` would
+//!     give a value for. With `max_bytes` a larger value is not parsed and its name is in
+//!     `too_large`: on each row of a page, and on what `get_many_at` then returns, beside
+//!     `.properties` (ADR-0240).
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
@@ -51,8 +54,8 @@
 //!     verb unless it has the invoker grant and every call down to it passes the originator on.
 //!   * `obj.get_bytes()` / `obj.get_bytes_at(path)` → `BinaryValue(content_type, data)` or
 //!     `None`, capped by the host (ADR-0126).
-//!   * `llm` is a third host dataclass; `llm.complete(request)` takes one dict and returns a
-//!     frozen result (ADR-0095 D3), gated by the verb's `llm` grant.
+//!   * `llm` is a third host dataclass; `llm.complete(request)` takes one dict with no key it does
+//!     not declare and returns a frozen result (ADR-0095 D3), gated by the verb's `llm` grant.
 //!
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
@@ -520,6 +523,7 @@ const QUERY_ROW_CLASS: u128 = 8;
 const QUERY_CURSOR_CLASS: u128 = 9;
 const REQUEST_CLASS: u128 = 10;
 const RESPONSE_CLASS: u128 = 11;
+const MANY_PROPERTIES_CLASS: u128 = 12;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
@@ -611,6 +615,9 @@ fn member<'a>(pairs: &[(ObjectRef<'a>, ObjectRef<'a>)], name: &str) -> Option<Ob
     pairs.iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| *v).filter(|v| !is_none(*v))
 }
 
+/// The keys of `llm.complete`'s request.
+const COMPLETION_REQUEST: [&str; 6] = ["connector", "system", "messages", "model", "max_output_tokens", "temperature"];
+
 /// Read `llm.complete`'s one dict argument into the WIT `completion-request` (the same fields
 /// and rules as the JavaScript binding, in snake_case). A problem is `invalid-input` naming the
 /// field, raised before any host call.
@@ -618,6 +625,13 @@ fn read_completion_request(arg: Option<ObjectRef<'_>>) -> Result<llm::Completion
     let pairs = arg
         .and_then(|a| a.pairs().filter(|_| a.type_name() == "dict"))
         .ok_or("`llm.complete` takes one dict argument")?;
+    // A misspelled key must not be a request without it (ADR-0240 D6).
+    for (key, _) in &pairs {
+        let key = key.as_str().ok_or("`llm.complete`: a request key must be a str")?;
+        if !COMPLETION_REQUEST.contains(&key) {
+            return Err(format!("`llm.complete` has no request key `{}`", printable_key(key)));
+        }
+    }
     let string = |name: &str| -> Result<Option<String>, String> {
         match member(&pairs, name) {
             None => Ok(None),
@@ -713,35 +727,85 @@ fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
     )
 }
 
-/// A `query` page (ADR-0071) as frozen dataclasses: `.objects` is a list of rows with
-/// `.path`, `.properties` (a dict of the caller-readable values) and `.order_value`;
-/// `.cursor` is None once the result set is exhausted, else a value to pass straight
-/// back as `cursor=`. Every instance gets its own id so no two rows alias.
-fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationError> {
+/// An id of its own for each instance of a result dataclass, so that no two alias.
+fn fresh_id() -> MontyUuid {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x100);
-    let id = || MontyUuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)));
+    MontyUuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Whether the text of `v`, as the host hands it over, is longer than a limit.
+fn exceeds(v: &object::PropertyValue, max_bytes: Option<u64>) -> bool {
+    let (object::PropertyValue::Text(text) | object::PropertyValue::Json(text)) = v;
+    max_bytes.is_some_and(|max| text.len() as u64 > max)
+}
+
+/// The pairs as a dict. A value of more than `max_bytes` is dropped unparsed and its name kept in `too_large`.
+fn pairs_to_dict(
+    pairs: Vec<(String, object::PropertyValue)>,
+    max_bytes: Option<u64>,
+    too_large: &mut Vec<String>,
+) -> Result<MontyObject, InvocationError> {
+    let mut kept = Vec::with_capacity(pairs.len());
+    for (name, v) in pairs {
+        if exceeds(&v, max_bytes) {
+            too_large.push(name);
+            continue;
+        }
+        kept.push((MontyObject::string(name), pv_to_monty(v)?));
+    }
+    Ok(MontyObject::dict(kept))
+}
+
+/// `too_large`: each name once, in byte order.
+fn too_large_to_monty(mut names: Vec<String>) -> MontyObject {
+    names.sort_unstable();
+    names.dedup();
+    string_list(names)
+}
+
+/// What `max_bytes` limits in a page. `order_by` names the property that `order_value` is the value
+/// of; without one it is the path.
+struct RowLimit {
+    max_bytes: u64,
+    order_by: Option<String>,
+}
+
+#[cfg(test)]
+fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationError> {
+    page_to_monty(p, None)
+}
+
+/// A `query` page (ADR-0071) as frozen dataclasses: `.objects` is a list of rows with
+/// `.path`, `.properties` (a dict of the caller-readable values), `.order_value` and, under a
+/// limit, `.too_large`; `.cursor` is None once the result set is exhausted, else a value to pass
+/// straight back as `cursor=`.
+fn page_to_monty(p: object::QueryPage, limit: Option<RowLimit>) -> Result<MontyObject, InvocationError> {
+    let max_bytes = limit.as_ref().map(|l| l.max_bytes);
     let mut rows = Vec::with_capacity(p.objects.len());
     for row in p.objects {
-        let props = MontyObject::dict(
-            row.properties
-                .into_iter()
-                .map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o)))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        rows.push(MontyObject::class_instance(
-            host_class("QueryRow", QUERY_ROW_CLASS),
-            id(),
-            [
-                (MontyObject::string("path"), MontyObject::string(row.path)),
-                (MontyObject::string("properties"), props),
-                (MontyObject::string("order_value"), pv_to_monty(row.order_value)?),
-            ],
-        ));
+        let mut too_large = Vec::new();
+        let props = pairs_to_dict(row.properties, max_bytes, &mut too_large)?;
+        let order_value = match limit.as_ref().and_then(|l| l.order_by.as_ref()) {
+            Some(order_by) if exceeds(&row.order_value, max_bytes) => {
+                too_large.push(order_by.clone());
+                MontyObject::none()
+            }
+            _ => pv_to_monty(row.order_value)?,
+        };
+        let mut attrs = vec![
+            (MontyObject::string("path"), MontyObject::string(row.path)),
+            (MontyObject::string("properties"), props),
+            (MontyObject::string("order_value"), order_value),
+        ];
+        if max_bytes.is_some() {
+            attrs.push((MontyObject::string("too_large"), too_large_to_monty(too_large)));
+        }
+        rows.push(MontyObject::class_instance(host_class("QueryRow", QUERY_ROW_CLASS), fresh_id(), attrs));
     }
     let cursor = match p.cursor {
         Some(c) => MontyObject::class_instance(
             host_class("QueryCursor", QUERY_CURSOR_CLASS),
-            id(),
+            fresh_id(),
             [
                 (MontyObject::string("order_value"), MontyObject::string(c.order_value)),
                 (MontyObject::string("path"), MontyObject::string(c.path)),
@@ -751,7 +815,7 @@ fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationEr
     };
     Ok(MontyObject::class_instance(
         host_class("QueryPage", QUERY_PAGE_CLASS),
-        id(),
+        fresh_id(),
         [(MontyObject::string("objects"), MontyObject::list(rows)), (MontyObject::string("cursor"), cursor)],
     ))
 }
@@ -776,10 +840,35 @@ fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<
 
 /// Refuse an extra positional or a keyword outside `names`.
 fn check_names(method: &str, args: &CallArgs, names: &[&str]) -> Result<(), String> {
-    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
-        return Err(format!("`{method}` takes {}", names.join(", ")));
+    check_args(method, args, names, &[])
+}
+
+/// `check_names` for a method that also has parameters given by keyword only.
+fn check_args(method: &str, args: &CallArgs, names: &[&str], keyword_only: &[&str]) -> Result<(), String> {
+    let known = |n: &str| names.contains(&n) || keyword_only.contains(&n);
+    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(known)) {
+        return Err(format!("`{method}` takes {}", [names, keyword_only].concat().join(", ")));
     }
     Ok(())
+}
+
+/// The keyword of the size limit of a read (ADR-0240).
+const MAX_BYTES: &str = "max_bytes";
+
+/// `max_bytes`, an int of at least 1 or left out. `None` and a bool are refused: a limit the script
+/// asked for is never dropped.
+fn max_bytes_arg(method: &str, args: &CallArgs) -> Result<Option<u64>, String> {
+    let Some(v) = args.kwarg(MAX_BYTES) else {
+        return Ok(None);
+    };
+    let n = match unstable::node(v) {
+        MontyNode::Int(i) => u64::try_from(*i).ok(),
+        // Bounded first, as in `limit_arg`. A larger positive int is a limit that no value exceeds.
+        MontyNode::BigInt(i) if i.bits() <= 64 => i.to_string().parse().ok(),
+        MontyNode::BigInt(i) => (*i > Default::default()).then_some(u64::MAX),
+        _ => None,
+    };
+    n.filter(|n| *n >= 1).map(Some).ok_or_else(|| format!("`{method}`: `{MAX_BYTES}` must be an integer of at least 1"))
 }
 
 /// The value of the string-keyed attribute or dict entry `name` of a dataclass or dict.
@@ -808,7 +897,7 @@ fn read_query_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<Quer
         return Err(format!("{method} takes at most {} arguments", names.len()));
     }
     for (k, _) in args.kwargs() {
-        if !k.as_str().is_some_and(|n| names.contains(&n)) {
+        if !k.as_str().is_some_and(|n| n == MAX_BYTES || names.contains(&n)) {
             return Err(format!("{method} got an unexpected keyword argument"));
         }
     }
@@ -849,11 +938,12 @@ fn read_query_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<Quer
 }
 
 fn query_call(args: &CallArgs) -> ExtFunctionResult {
-    match read_query_args("query", args, &QUERY_NAMES) {
-        Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
+    let read = || Ok::<_, String>((read_query_args("query", args, &QUERY_NAMES)?, max_bytes_arg("query", args)?));
+    match read() {
+        Ok(((prefix, order_by, descending, predicate, limit, cursor), max_bytes)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
-            conv_result(query_page_to_monty(page))
+            conv_result(page_to_monty(page, max_bytes.map(|max_bytes| RowLimit { max_bytes, order_by })))
         }
         Err(m) => invalid_input(m),
     }
@@ -880,22 +970,32 @@ fn str_list(v: ObjectRef<'_>, max: usize) -> Option<Vec<String>> {
 const GET_MANY_NAMES_READ_MAX: usize = 2049;
 
 /// `obj.get_many_at(path, names)`: a dict with one key for each pair the host answers, in its order.
+/// With `max_bytes`, a `ManyProperties` of that dict and `too_large`.
 fn get_many_at_call(args: &CallArgs) -> ExtFunctionResult {
     let read = || -> Result<_, String> {
-        check_names("get_many_at", args, &["path", "names"])?;
+        check_args("get_many_at", args, &["path", "names"], &[MAX_BYTES])?;
+        let max_bytes = max_bytes_arg("get_many_at", args)?;
         let path = required_str(args, 0, "path")?;
         let names = arg_or_kw(args, 1, "names")?.ok_or("`names` is required")?;
         let names = str_list(names, GET_MANY_NAMES_READ_MAX).ok_or("`names` must be a list or tuple of str")?;
-        Ok((path, names))
+        Ok((path, names, max_bytes))
     };
     match read() {
-        Ok((path, names)) => conv_result(
-            object::get_many_at(&path, &names)
-                .into_iter()
-                .map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o)))
-                .collect::<Result<Vec<_>, _>>()
-                .map(MontyObject::dict),
-        ),
+        Ok((path, names, max_bytes)) => {
+            let mut too_large = Vec::new();
+            let properties = pairs_to_dict(object::get_many_at(&path, &names), max_bytes, &mut too_large);
+            conv_result(properties.map(|properties| match max_bytes {
+                Some(_) => MontyObject::class_instance(
+                    host_class("ManyProperties", MANY_PROPERTIES_CLASS),
+                    fresh_id(),
+                    [
+                        (MontyObject::string("properties"), properties),
+                        (MontyObject::string("too_large"), too_large_to_monty(too_large)),
+                    ],
+                ),
+                None => properties,
+            }))
+        }
         Err(m) => invalid_input(m),
     }
 }
@@ -909,13 +1009,13 @@ fn read_query_select_args(args: &CallArgs) -> Result<(QueryArgs, Vec<String>), S
 }
 
 fn query_select_call(args: &CallArgs) -> ExtFunctionResult {
-    match read_query_select_args(args) {
-        Ok(((prefix, order_by, descending, predicate, limit, cursor), properties)) => {
+    let read = || Ok::<_, String>((read_query_select_args(args)?, max_bytes_arg("query_select", args)?));
+    match read() {
+        Ok((((prefix, order_by, descending, predicate, limit, cursor), properties), max_bytes)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
-            let order_by = order_by.as_deref();
-            let page =
-                object::query_select(&prefix, order_by, descending, predicate, limit, cursor.as_ref(), &properties);
-            conv_result(query_page_to_monty(page))
+            let by = order_by.as_deref();
+            let page = object::query_select(&prefix, by, descending, predicate, limit, cursor.as_ref(), &properties);
+            conv_result(page_to_monty(page, max_bytes.map(|max_bytes| RowLimit { max_bytes, order_by })))
         }
         Err(m) => invalid_input(m),
     }
@@ -3982,5 +4082,205 @@ mod tests {
         // A coroutine inside a returned value is still only a repr.
         let out = run(b"async def work():\n    return 1\ndef invoke(i):\n    return [work()]\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), r#"[{"$repr":"<coroutine object work>"}]"#);
+    }
+}
+
+/// ADR-0240: `max_bytes` on `get_many_at`, `query` and `query_select`, and the refusal of an unknown key of `llm.complete`.
+#[cfg(test)]
+mod max_bytes_tests {
+    use super::object::{PropertyValue, QueryObject};
+    use super::run;
+    use super::test_host::{set_many, set_page, take_calls};
+
+    fn text(v: &str) -> PropertyValue {
+        PropertyValue::Text(v.into())
+    }
+
+    fn json(v: &str) -> PropertyValue {
+        PropertyValue::Json(v.into())
+    }
+
+    fn pairs(properties: &[(&str, PropertyValue)]) -> Vec<(String, PropertyValue)> {
+        properties.iter().map(|(n, v)| ((*n).to_string(), v.clone())).collect()
+    }
+
+    fn row(path: &str, properties: &[(&str, PropertyValue)], order_value: PropertyValue) -> QueryObject {
+        QueryObject { path: path.into(), properties: pairs(properties), order_value }
+    }
+
+    /// What `invoke` returns for `body`, as the runner serializes it.
+    fn returned(body: &str) -> String {
+        let script = format!("def invoke(i):\n    {body}\n");
+        let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{body}: {}: {}", e.code, e.message));
+        String::from_utf8(out).unwrap()
+    }
+
+    const FUNCTIONS: [&str; 3] = ["get_many_at", "query", "query_select"];
+
+    /// A call of `function` with `extra` as its last arguments.
+    fn call_of(function: &str, extra: &str) -> String {
+        match function {
+            "get_many_at" => format!("obj.get_many_at('p', ['a'], {extra})"),
+            "query" => format!("obj.query({extra})"),
+            _ => format!("obj.query_select('', ['a'], {extra})"),
+        }
+    }
+
+    /// `[properties, too_large]` of the one answer or row that `function` gives for `values`.
+    fn read(function: &str, values: &[(&str, PropertyValue)], max: u64) -> String {
+        set_many(pairs(values));
+        set_page(vec![row("t/1", values, text("t/1"))], None);
+        let row = if function == "get_many_at" { "" } else { ".objects[0]" };
+        let call = call_of(function, &format!("max_bytes={max}"));
+        returned(&format!("a = {call}{row}\n    return [a.properties, a.too_large]"))
+    }
+
+    #[test]
+    fn a_value_of_the_limit_is_returned_and_one_byte_more_is_not() {
+        // Without the option the answer has no `too_large` at all.
+        set_many(pairs(&[("a", text("abcde"))]));
+        set_page(vec![row("t/1", &[("a", text("abcde"))], text("t/1"))], None);
+        assert_eq!(returned("return obj.get_many_at('p', ['a'])"), r#"{"a":"abcde"}"#);
+        for source in ["obj.query()", "obj.query_select('', ['a'])"] {
+            let got = returned(&format!(
+                "r = {source}.objects[0]\n    try:\n        r.too_large\n        absent = False\n    except AttributeError:\n        absent = True\n    return [absent, r.properties['a'], r.order_value]"
+            ));
+            assert_eq!(got, r#"[true,"abcde","t/1"]"#, "{source}");
+        }
+        for function in FUNCTIONS {
+            let ascii = [("exact", text("abcd")), ("over", text("abcde"))];
+            assert_eq!(read(function, &ascii, 4), r#"[{"exact":"abcd"},["over"]]"#, "{function}: ASCII");
+            // Four bytes in two characters, and five in three.
+            let two_byte = [("exact", text("\u{e9}\u{e9}")), ("over", text("\u{e9}\u{e9}x"))];
+            assert_eq!(read(function, &two_byte, 4), "[{\"exact\":\"\u{e9}\u{e9}\"},[\"over\"]]", "{function}: 2-byte");
+            // The JSON text as handed over is counted, its spaces included.
+            let values = [("exact", json("[1,2]")), ("over", json("[1, 2]"))];
+            assert_eq!(read(function, &values, 5), r#"[{"exact":[1,2]},["over"]]"#, "{function}: JSON");
+            for large in [1_u64 << 40, i64::MAX as u64] {
+                assert_eq!(read(function, &[("a", text("x"))], large), r#"[{"a":"x"},[]]"#, "{function}: {large}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_left_out_is_not_parsed() {
+        for function in FUNCTIONS {
+            let values = [("bad", json("{not json")), ("ok", text("v"))];
+            assert_eq!(read(function, &values, 4), r#"[{"ok":"v"},["bad"]]"#, "{function}");
+        }
+        set_page(vec![row("t/1", &[], json("{not json"))], None);
+        for source in ["obj.query(order_by='o', max_bytes=4)", "obj.query_select('', [], order_by='o', max_bytes=4)"] {
+            let got = returned(&format!("r = {source}.objects[0]\n    return [r.order_value is None, r.too_large]"));
+            assert_eq!(got, r#"[true,["o"]]"#, "{source}");
+        }
+    }
+
+    #[test]
+    fn too_large_has_each_name_once_in_byte_order() {
+        let big = || text("0123456789");
+        for function in FUNCTIONS {
+            let values = [("b", big()), ("\u{e9}", big()), ("a", big()), ("Z", big())];
+            assert_eq!(read(function, &values, 4), "[{},[\"Z\",\"a\",\"b\",\"\u{e9}\"]]", "{function}");
+            assert_eq!(read(function, &[("a", text("x"))], 4), r#"[{"a":"x"},[]]"#, "{function}: all fit");
+        }
+        // The order value is the value of `m`: not selected, then selected.
+        for values in [vec![("z", big()), ("a", big())], vec![("z", big()), ("m", big()), ("a", big())]] {
+            set_page(vec![row("t/1", &values, big())], None);
+            for source in ["obj.query(", "obj.query_select('', ['a'], "] {
+                let got = returned(&format!(
+                    "r = {source}order_by='m', max_bytes=4).objects[0]\n    return [r.properties, r.order_value is None, r.too_large]"
+                ));
+                assert_eq!(got, r#"[{},true,["a","m","z"]]"#, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_order_value_that_is_a_property_has_the_limit() {
+        let path = "t/a-path-that-is-longer-than-the-limit";
+        let long = "a-sealed-cursor-that-is-longer-than-the-limit";
+        for (source, order_value, want) in [
+            ("obj.query(", path, path),
+            ("obj.query_select('', [], ", path, path),
+            ("obj.query(order_by='e', ", "", ""),
+            ("obj.query_select('', [], order_by='e', ", "", ""),
+        ] {
+            set_page(vec![row(path, &[], text(order_value))], Some((long, "")));
+            let got = returned(&format!(
+                "p = {source}max_bytes=4)\n    r = p.objects[0]\n    return [r.path, r.order_value, r.too_large, p.cursor.order_value]"
+            ));
+            assert_eq!(got, format!(r#"["{path}","{want}",[],"{long}"]"#), "{source}");
+        }
+        // An empty `order_by` names the property `""`.
+        set_page(vec![row(path, &[], text(long))], None);
+        for source in ["obj.query(", "obj.query_select('', [], "] {
+            let got = returned(&format!(
+                "r = {source}order_by='', max_bytes=4).objects[0]\n    return [r.order_value is None, r.too_large]"
+            ));
+            assert_eq!(got, r#"[true,[""]]"#, "{source}");
+        }
+        // The host is asked for the same page with and without the option.
+        take_calls();
+        for source in ["obj.query(prefix='t/'", "obj.query_select('t/', ['a']"] {
+            returned(&format!("return len({source}).objects)"));
+            let without = take_calls();
+            returned(&format!("return len({source}, max_bytes=4).objects[0].too_large)"));
+            assert_eq!(take_calls(), without, "{source}");
+        }
+    }
+
+    /// A call that must be refused before the host is reached, uncaught and caught.
+    fn assert_refused(source: &str, names: &[&str]) {
+        take_calls();
+        let uncaught = format!("def invoke(i):\n    {source}\n    return 'no-error'\n");
+        match run(uncaught.as_bytes(), b"") {
+            Ok(out) => panic!("{source}: not refused, returned {:?}", String::from_utf8_lossy(&out)),
+            Err(e) => {
+                assert_eq!(e.code, "invalid-input", "{source}: {}", e.message);
+                for name in names {
+                    assert!(e.message.contains(name), "{source}: the message must name `{name}`: {}", e.message);
+                }
+            }
+        }
+        let caught = returned(&format!(
+            "try:\n        {source}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)"
+        ));
+        assert!(caught.starts_with("caught:") && caught.contains("invalid-input"), "{source}: {caught}");
+        assert_eq!(take_calls(), vec![], "{source}: the host was reached");
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_positive_int_is_refused() {
+        for function in FUNCTIONS {
+            for bad in ["0", "-1", "1.5", "4.0", "'4'", "float('nan')", "True", "False", "None"] {
+                assert_refused(&call_of(function, &format!("max_bytes={bad}")), &[function, "max_bytes"]);
+            }
+        }
+        // By keyword only: a further positional argument is not the limit.
+        for source in [
+            "obj.get_many_at('p', ['a'], 4)",
+            "obj.query('', None, False, None, 0, None, 4)",
+            "obj.query_select('', ['a'], None, False, None, 0, None, 4)",
+        ] {
+            let name = source.split(['.', '(']).nth(1).unwrap();
+            assert_refused(source, &[name]);
+        }
+    }
+
+    #[test]
+    fn a_request_key_that_llm_complete_does_not_have_is_refused() {
+        let request = "'connector': 'c', 'messages': [{'role': 'user', 'content': 'x', 'extra': 1}]";
+        // Every declared key passes, as `None` too, and the keys of a message are not checked.
+        take_calls();
+        let good =
+            format!("{{{request}, 'system': None, 'model': None, 'max_output_tokens': None, 'temperature': None}}");
+        let _ = run(format!("def invoke(i):\n    llm.complete({good})\n").as_bytes(), b"");
+        assert_eq!(take_calls().len(), 1);
+        for (extra, name) in
+            [("'max_tokens': 5", "max_tokens"), ("'maxOutputTokens': 5", "maxOutputTokens"), ("'bogus': None", "bogus")]
+        {
+            assert_refused(&format!("llm.complete({{{request}, {extra}}})"), &["complete", name]);
+        }
+        assert_refused(&format!("llm.complete({{{request}, 1: 2}})"), &["complete"]);
     }
 }
