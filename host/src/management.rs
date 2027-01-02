@@ -13,8 +13,9 @@ use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::wasm_exec::{CodeTarget, InputRefusal, ParamCause, Retry};
 use crate::write_rules::{
-    canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
-    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, placeholder_call_warnings, WriteRules,
+    canonical_call_entry, check_canonical_route, check_description_len, check_new_code_route, check_presentation_kind,
+    check_produces_len, check_produces_media, hidden_route, non_canonical_object_path, parse_exec, parse_kind,
+    placeholder_call_warnings, WriteRules,
 };
 
 #[derive(Deserialize)]
@@ -1530,7 +1531,7 @@ async fn upload_module_inner(
         return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, "", parameter.as_deref());
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
-    if let Err(r) = check_canonical_route(&p.verb) {
+    if let Err(r) = check_canonical_route(&p.verb).and_then(|()| check_new_code_route(&p.verb)) {
         return r.into_upload_response();
     }
     let rules = WriteRules::from_state(&state);
@@ -2499,6 +2500,7 @@ pub(crate) fn native_property_refusal(
         || (matches!(prop, "code" | "policy")
             && *method == Method::PUT
             && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (prop == "code" && *method == Method::PUT && hidden_route(route))
         || (kind == NativeWrite::Define && root_scope_gate(state, principal, delegated, route).is_some())
     {
         return None;
@@ -2507,7 +2509,8 @@ pub(crate) fn native_property_refusal(
 }
 
 /// Whether the server would accept a replacement of `route`'s code from this credential, where the code
-/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no.
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no, but
+/// the character rule for new code (ADR-0234) is not asked: it says nothing about who may see the failure.
 /// Reads the store, so it runs on a blocking thread.
 pub(crate) fn may_replace_code(
     state: &AppState,
@@ -3048,6 +3051,7 @@ fn plan_gates(
     let policy_write = prop == "policy";
     if non_canonical_object_path(route)
         || ((put_code || policy_write) && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (put_code && hidden_route(route))
         || (principal.is_anonymous() && state.auth_configured())
         || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
@@ -3120,6 +3124,7 @@ fn replace_hint(
     }
     if non_canonical_object_path(route)
         || (put_code && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
+        || (put_code && hidden_route(route))
         || (principal.is_anonymous() && state.auth_configured())
         || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
@@ -3199,6 +3204,12 @@ fn property_op_locked(
     // before any lookup, so no spelling can alias another's registration.
     if let Err(r) = check_canonical_route(route) {
         return r.into_response();
+    }
+    // New code only: a stored verb on such a route keeps its policy, props, rollback and delete (ADR-0234).
+    if matches!((prop, method), ("code", &Method::PUT)) {
+        if let Err(r) = check_new_code_route(route) {
+            return r.into_upload_response();
+        }
     }
     // PUT :code may create a registration at the concrete route; a policy write re-stores one.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {

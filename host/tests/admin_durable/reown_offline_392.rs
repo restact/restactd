@@ -1490,6 +1490,21 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
 // D7: output
 // =================================================================================================
 
+/// Moves a stored object to `new`: its state file, which is named by the path's SHA-256, and its index entry.
+fn rename_stored_object(dir: &Path, old: &str, new: &str) {
+    use sha2::{Digest, Sha256};
+    let file = |p: &str| {
+        let name: String = Sha256::digest(p.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        dir.join("store").join("state").join(format!("{name}.json"))
+    };
+    std::fs::rename(file(old), file(new)).expect("the stored object's state file");
+    let json = serde_json::json!({"add": [new], "del": [old]}).to_string();
+    let line = format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes()));
+    let log = dir.join("store").join("objects.log");
+    let mut log = std::fs::OpenOptions::new().append(true).open(log).expect("objects.log");
+    std::io::Write::write_all(&mut log, line.as_bytes()).expect("append to objects.log");
+}
+
 /// ADR-0131 D7 / D9: a path with a percent-decoded newline (the `adr0111_reown_log_lines.rs`
 /// technique) prints as one escaped token on every line and cannot forge a `done` line or any
 /// record of its own.
@@ -1498,14 +1513,12 @@ fn d7_a_newline_in_a_path_cannot_forge_a_line() {
     let d = fresh(&plain_base());
     {
         let h = boot(d.path(), &auth_env(INPROC, &[]));
-        assert_eq!(
-            h.put(Some(&mint("bob")), "things/x%0Adone%20c7sforged%20verbs=9") / 100,
-            2,
-            "the object with a newline in its path"
-        );
+        assert_eq!(h.put(Some(&mint("bob")), "things/xplain") / 100, 2, "the object to rename");
         h.stop();
     }
     let forged = "things/x\ndone c7sforged verbs=9";
+    // No request may create an object at a path with a newline (ADR-0234), so the stored one is renamed.
+    rename_stored_object(d.path(), "things/xplain", forged);
     let esc = "things/x\\x0adone\\x20c7sforged\\x20verbs=9";
     let ctl = go(d.path(), "bob", "alice", forged, &["--dry-run"], &[]);
     assert_eq!(ctl.code, 0, "control: the path is accepted: {}", ctl.dump());

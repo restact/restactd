@@ -169,7 +169,7 @@ impl ExecCtx {
             match rule {
                 CreationRule::Depth => {
                     if !c.host_row {
-                        refuse_new_object_depth(c.path)?;
+                        refuse_new_object_path(c.path)?;
                     }
                 }
                 // ADR-0062 rule 5 and ADR-0085: decided before first-writer-owns assigns `$owner`.

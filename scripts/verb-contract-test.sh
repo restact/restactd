@@ -1604,14 +1604,84 @@ mb_cells() { # mb_cells <label> [KEY=VAL...]
   body "[$p] and stored" '"title":"abcd"' "$B/act/mb/o"
 }
 
+# ---- hidden characters in a new path (ADR-0234) ----------------------------------------------------
+# refused_path DESC CURL-ARGS...: 400 invalid-input with the character rule's text.
+refused_path() {
+  local d="$1"; shift; local out c g
+  out="$(curl -gs -w '\n%{http_code}' "$@")"; c="${out##*$'\n'}"; g="${out%$'\n'*}"
+  if [ "$c" = 400 ] && case "$g" in *invalid-input*"blank character"*|*"blank character"*invalid-input*) true;; *) false;; esac; then
+    ok "$d (400 invalid-input)"
+  else bad "$d - wanted 400 invalid-input naming the character rule, got $c: ${g:0:200}"; fi
+}
+line_refused_path() { case "$2" in ERR:invalid-input:*"blank character"*) ok "$1";; *) bad "$1 - wanted ERR:invalid-input naming the character rule, got '${2:0:200}'";; esac; }
+
+# script_path_cells LABEL js|py: a script verb's write to a hidden path. The path is the verb's input.
+script_path_cells() {
+  local p="$1" t="$2" v lang src runner req hidden g
+  v="pc$t$p$$"; hidden="$v/a"$'\xe2\x80\x8b'"b"
+  if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; req="${RESTACT_REQUIRE_JS:-0}"
+    src='function invoke(i){ try { obj.setAt(i, "k", "v"); return "stored"; } catch (e) { return String(e) + " " + String(e.message); } }'
+  else lang=text/x-python; runner="$PY_RUNNER"; req="${RESTACT_REQUIRE_PY:-0}"
+    src=$'def invoke(i):\n    try:\n        obj.set_at(i, "k", "v")\n        return "stored"\n    except Exception as e:\n        return repr(e) + " " + str(e)'
+  fi
+  if [ ! -f "$runner" ]; then
+    if [ "$req" = 1 ]; then bad "[$p] $runner missing but the $t tier is required"; else echo "  (skip) [$p] $t runner not built"; fi
+    return
+  fi
+  code "[$p] deploy the $t writer" 201 -X POST -H "Content-Type: $lang" --data-binary "$src" \
+    "$B/act/modules?verb=$v/%7Bid%7D:w&kind=action&lang=$lang&exec=public&object=allow&$WALL"
+  code "[$p] seed $v/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$v/home"
+  want "[$p] control: the $t verb creates a plain path" stored "$(curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$v/plain" "$B/act/$v/home:w")"
+  g="$(curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$hidden" "$B/act/$v/home:w")"
+  want "[$p] the $t verb's set-at of a hidden path is refused" 'blank character' "$g"
+  code "[$p] the $t verb stored nothing" 404 "$B/act/$v/a%E2%80%8Bb"
+}
+
+path_cells() {
+  local p="$1" t g q zw
+  t="hc$p$$"; zw=$'\xe2\x80\x8b'
+
+  say "[$p] a new object path with a hidden character is refused on the data plane"
+  refused_path "[$p] PUT with a zero width space" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$t/a%E2%80%8Bb"
+  refused_path "[$p] PUT with a line break" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$t/a%0Ab"
+  refused_path "[$p] PUT with a no-break space" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$t/a%C2%A0b"
+  refused_path "[$p] PUT with a space at the end" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$t/ab%20"
+  refused_path "[$p] binary PUT with a zero width space" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/act/$t/c%E2%80%8Bd"
+  code "[$p] the refused object was not stored" 404 "$B/act/$t/a%E2%80%8Bb"
+  code "[$p] the refused binary object was not stored" 404 "$B/act/$t/c%E2%80%8Bd"
+  # U+0645 U+200C U+0645: a joiner between letters of a script that uses it.
+  code "[$p] control: a joiner inside a Persian name creates" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/act/$t/%D9%85%E2%80%8C%D9%85"
+
+  say "[$p] a verb creating an object at a hidden path is refused"
+  dp_deploy "[$p] deploy the probe as $t/{id}:wrun" "$t"
+  code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$t/home"
+  g="$(run_probe "$t/home" "multi
+setat $t/e${zw}f k v
+setbytesat $t/g${zw}h text/plain x
+setat $t/plain k v")"
+  line_refused_path "[$p] set-at of a hidden path" "$(printf '%s\n' "$g" | sed -n 1p)"
+  line_refused_path "[$p] set-bytes-at of a hidden path" "$(printf '%s\n' "$g" | sed -n 2p)"
+  want "[$p] control: set-at of a plain path" 'ok' "$(printf '%s\n' "$g" | sed -n 3p)"
+  code "[$p] set-at stored nothing" 404 "$B/act/$t/e%E2%80%8Bf"
+  code "[$p] set-bytes-at stored nothing" 404 "$B/act/$t/g%E2%80%8Bh"
+
+  say "[$p] a route and a calls entry with a hidden character are refused"
+  local m=(-X POST -H 'Content-Type: application/wasm' --data-binary "@$PC_PROBE")
+  q="kind=action&exec=public&$WALL"
+  refused_param "[$p] deploy on a hidden route" verb "${m[@]}" "$B/act/modules?verb=$t/r%E2%80%8B:run&$q"
+  refused_param "[$p] deploy with a hidden calls entry" calls "${m[@]}" "$B/act/modules?verb=$t:calls&$q&calls=$t/x%E2%80%8B:run"
+  nbody "[$p] the refused calls deploy is not listed" "\"$t:calls\"" "$B/.well-known/restact"
+  code "[$p] control: deploy on a plain route" 201 "${m[@]}" "$B/act/modules?verb=$t:plain&$q&calls=$t:other"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
 js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; colon_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
-  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; colon_cells "$p"; path_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; script_path_cells "$p" js; script_path_cells "$p" py; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 
